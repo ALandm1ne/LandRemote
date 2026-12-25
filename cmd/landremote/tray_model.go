@@ -1,0 +1,804 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"landremote/internal/rendezvous"
+	"landremote/internal/winmedia"
+)
+
+type controllerBackend interface {
+	observation() *workbenchSnapshot
+	command(context.Context, workbenchRequest) string
+	beginMaintenance() (MaintenanceStatus, error)
+	maintenanceStatus() (MaintenanceStatus, SessionActivitySnapshot, error)
+	abortMaintenance() MaintenanceStatus
+	viewerContext() context.Context
+	openSignal(context.Context, string, context.CancelFunc) (signalTransport, func(), error)
+	peerStore() *localPeerStore
+	networkChanges() <-chan struct{}
+}
+
+// Busy is the inbound reservation. A worker may also see another
+// workbench's outbound route, which this model cannot cancel.
+type SessionActivitySnapshot struct {
+	Busy, SessionBusy                     bool
+	ActiveSessions                        int
+	InboundState, OutboundState           string
+	SuperScreenActive                     bool
+	CanDisconnectInbound, CanStopOutbound bool
+}
+
+var errMaintenanceOwner = errors.New("无法确认远程会话归属，请在管理此主机的 LandRemote 实例中操作")
+
+func (m *trayModel) backendLocked() controllerBackend {
+	if m.external != nil {
+		return m.external
+	}
+	if m.r != nil {
+		return m.r
+	}
+	return nil
+}
+
+func initTrayModel(ctx context.Context, o residentOptions, id *rendezvous.Identity, external controllerBackend) *trayModel {
+	ctx, cancel := context.WithCancel(ctx)
+	return &trayModel{ctx: ctx, cancel: cancel, o: o, id: id, external: external}
+}
+
+// Only snapshots cross onto the Win32 thread. Native capture, WSS I/O and
+// pairing never call into HWNDs or wait for the window message pump.
+type trayModel struct {
+	outputs       outputCache
+	audioMuted    atomic.Bool
+	ctx           context.Context
+	cancel        context.CancelFunc
+	o             residentOptions
+	id            *rendezvous.Identity
+	mu            sync.Mutex
+	maintenanceMu sync.Mutex // serialize begin/abort without holding mu over IPC
+	maintenance   bool
+	r             *residentRun
+	external      controllerBackend
+	runController func(context.Context, PairedVideoControllerConfig) error // optional alternate media backend; fixed at construction
+	qtViewers     bool                                                     // desktop-bridge owns Qt; tray and standalone retain their native viewer
+	viewer        *localViewer
+	pairing       bool
+	msg           string
+	pairState     desktopPairState
+	pairCancel    context.CancelFunc
+	expires       time.Time
+	workers       sync.WaitGroup
+}
+
+// A nil model is the bridge's resident-in-use mode. Never attempt to
+// manage that instance via the read-only resident status pipe.
+func (m *trayModel) maintenanceBackend(begin bool) (controllerBackend, error) {
+	if m != nil {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if b := m.backendLocked(); b != nil && !m.pairing {
+			if begin {
+				// Reserve against pairing, restarts and new viewers before IPC.
+				// A lost reply may mean the worker already began draining.
+				m.maintenance = true
+			}
+			return b, nil
+		}
+	}
+	return nil, errMaintenanceOwner
+}
+
+func (m *trayModel) maintenanceSnapshot() (MaintenanceStatus, SessionActivitySnapshot, error) {
+	b, err := m.maintenanceBackend(false)
+	if err != nil {
+		return maintenanceUnavailable(err), SessionActivitySnapshot{}, err
+	}
+	s, a, err := b.maintenanceStatus()
+	if err != nil {
+		return s, a, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if v := m.viewer; v != nil {
+		a.SessionBusy = true
+		a.CanStopOutbound = v.cancel != nil && v.done != nil
+		a.SuperScreenActive = a.SuperScreenActive || v.superScreenActive
+		a.OutboundState = "connecting"
+		if v.reconnecting {
+			a.OutboundState = "reconnecting"
+		} else if v.verified {
+			a.OutboundState = "connected"
+		}
+		// The service does not count the workbench process's lease.
+		if m.external != nil {
+			a.ActiveSessions++
+		}
+	}
+	if s.State == "drained" && a.SessionBusy {
+		s.State, s.LeaseReleased = "draining", false
+	}
+	return s, a, nil
+}
+
+func (m *trayModel) SessionActivity() (SessionActivitySnapshot, error) {
+	_, a, err := m.maintenanceSnapshot()
+	return a, err
+}
+
+func (m *trayModel) MaintenanceStatus() MaintenanceStatus {
+	s, _, _ := m.maintenanceSnapshot()
+	return s
+}
+
+func (m *trayModel) BeginMaintenance(reason string) (MaintenanceStatus, error) {
+	if m == nil {
+		return maintenanceUnavailable(errMaintenanceOwner), errMaintenanceOwner
+	}
+	m.maintenanceMu.Lock()
+	defer m.maintenanceMu.Unlock()
+	b, err := m.maintenanceBackend(true)
+	if err != nil {
+		return maintenanceUnavailable(err), err
+	}
+	s, err := b.beginMaintenance()
+	if err == nil {
+		m.mu.Lock()
+		if v := m.viewer; v != nil && v.cancel != nil {
+			v.cancel()
+			if s.State == "drained" {
+				s.State, s.LeaseReleased = "draining", false
+			}
+		}
+		m.mu.Unlock()
+	}
+	return s, err
+}
+
+func (m *trayModel) AbortMaintenance() MaintenanceStatus {
+	if m == nil {
+		return maintenanceUnavailable(errMaintenanceOwner)
+	}
+	m.maintenanceMu.Lock()
+	defer m.maintenanceMu.Unlock()
+	b, err := m.maintenanceBackend(false)
+	if err != nil {
+		return maintenanceUnavailable(err)
+	}
+	s := b.abortMaintenance()
+	if s.State == "idle" {
+		m.mu.Lock()
+		m.maintenance = false
+		m.mu.Unlock()
+	}
+	return s
+}
+
+// done is published only after the routing and byte-0 leases are released.
+func (m *trayModel) StopOutbound(ctx context.Context) error {
+	if m == nil {
+		return errMaintenanceOwner
+	}
+	m.mu.Lock()
+	v := m.viewer
+	m.mu.Unlock()
+	if v == nil {
+		return nil
+	}
+	if v.cancel == nil || v.done == nil {
+		return errMaintenanceOwner
+	}
+	v.cancel()
+	select {
+	case <-v.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func newTrayModel(ctx context.Context, o residentOptions) (*trayModel, error) {
+	id, e := rendezvous.LoadOrCreateIdentity(o.dir)
+	if e != nil {
+		return nil, e
+	}
+	m := initTrayModel(ctx, o, id, nil)
+	m.start()
+	return m, nil
+}
+
+func (m *trayModel) start() {
+	if m.external != nil || m.ctx.Err() != nil {
+		return
+	}
+	cfg, e := m.o.config(m.id)
+	if e != nil {
+		m.msg = "未配置信令服务器，请先运行 landremote signal-config"
+		return
+	}
+	m.r, e = startResident(m.ctx, m.o, cfg)
+	if e != nil {
+		m.msg = "无法启动主机，请检查媒体组件和信令配置"
+		if errors.Is(e, errDirectListen) || errors.Is(e, errDirectTLS) {
+			m.msg = e.Error()
+		}
+	}
+}
+
+func (m *trayModel) tracker() *PeerStatusTracker {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.r == nil {
+		return nil
+	}
+	return m.r.tracker
+}
+
+func (m *trayModel) close() {
+	m.cancel()
+	m.workers.Wait()
+	m.mu.Lock()
+	r := m.r
+	m.r = nil
+	m.mu.Unlock()
+	if r != nil {
+		r.close()
+	}
+}
+
+type trayState struct {
+	id, ip, signal, host, msg string
+	ready, busy, allow        bool
+	peers                     []PeerStatus
+}
+
+func (m *trayModel) snapshot() trayState {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.snapshotLocked()
+}
+
+func (m *trayModel) snapshotLocked() trayState {
+	s := trayState{signal: "未配置", host: "离线", msg: m.msg}
+	if m.id != nil {
+		s.id = m.id.DeviceID
+	}
+	if backend := m.backendLocked(); backend != nil {
+		p := backend.observation()
+		if p == nil {
+			s.signal = "已断开"
+			s.msg = "主机已停止，请检查设备存储并刷新"
+		} else {
+			s.allow, s.busy, s.host, s.peers = p.ControlAllowed, p.Busy, p.Host, p.Peers
+			s.ready = p.connected && p.local.Ready
+			s.ip = p.local.LANIP
+			s.signal = "重连中"
+			if p.connected {
+				s.signal = "已连接"
+			}
+			if p.diagnostic != "" {
+				s.msg = addDiagnosticLine(s.msg, p.diagnostic)
+			}
+		}
+	} else {
+		s.allow = m.o.policy.check() == nil
+	}
+	if v := m.viewer; v != nil && v.input != nil {
+		s.msg = addDiagnosticLine(s.msg, v.input.diagnosticText())
+	}
+	if m.o.redact && s.ip != "" {
+		s.ip = "<已脱敏>"
+	}
+	if !m.qtViewers && m.pairState.Code != "" {
+		s.msg = fmt.Sprintf("一次性配对码：%s   剩余 %d 秒", m.pairState.Code, max(0, int(time.Until(m.expires).Seconds())))
+	}
+	return s
+}
+
+// Presence, the user's saved grant, and control of this desktop are separate.
+func residentTrayLabel(p rendezvous.HostStatusPayload, connected bool) string {
+	switch {
+	case p.Busy && p.SessionState == hostLoginScreen && p.ControlMode == "desktop":
+		return "正在锁屏控制（" + p.ActivePeer + "）"
+	case p.Busy && p.SessionState != hostOrdinaryDesktop:
+		return "会话暂不可控，等待普通桌面"
+	case p.Busy && p.ControlMode != "desktop":
+		return "会话已占用，未开放控制（" + p.ActivePeer + "）"
+	case p.Busy:
+		return "正在被控（" + p.ActivePeer + "）"
+	case !connected:
+		return "离线重连中"
+	case p.LANIP == "":
+		return "等待可用局域网"
+	case p.SessionState == hostDesktopSwitching:
+		return "正在切换桌面，暂不可连接"
+	case p.SessionState == hostLoginScreen && p.Ready:
+		return "锁屏在线就绪（可解锁）"
+	case p.SessionState != hostOrdinaryDesktop:
+		return "已联网，等待可用的普通桌面"
+	case !p.Ready:
+		return "主机尚未就绪"
+	case p.ControlMode != "desktop":
+		return "在线就绪（仅查看）"
+	default:
+		return "在线就绪（可控制）"
+	}
+}
+
+func (m *trayModel) message(s string) { m.mu.Lock(); m.msg = s; m.mu.Unlock() }
+func (m *trayModel) action(fn func()) { m.workers.Add(1); go func() { defer m.workers.Done(); fn() }() }
+func (m *trayModel) policy(allow bool) {
+	m.action(func() {
+		m.mu.Lock()
+		r := m.r
+		if r == nil {
+			err := m.o.policy.set(!allow)
+			m.mu.Unlock()
+			if err != nil {
+				m.message("无法保存控制权限")
+			}
+			return
+		}
+		m.mu.Unlock()
+		if err := r.host.SetControlAllowed(m.ctx, allow); err != nil {
+			m.message("无法更改控制权限")
+		}
+	})
+}
+
+func (m *trayModel) disconnect() {
+	m.action(func() {
+		m.mu.Lock()
+		r := m.r
+		m.mu.Unlock()
+		if r != nil {
+			_ = r.host.DisconnectSession(m.ctx)
+		}
+	})
+}
+
+func (m *trayModel) refresh() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.external != nil || m.maintenance {
+		return
+	}
+	if m.r != nil && m.r.stopped() && !m.pairing && m.viewer == nil {
+		m.r.close()
+		m.r = nil
+	}
+	if m.r == nil && !m.pairing {
+		m.start()
+	}
+	if m.r != nil {
+		m.r.tracker.Refresh()
+	}
+}
+
+// localViewer is one reservation, not a remote Busy bit. Its callbacks are
+// owned by this process and survive a transport reconnect, not a new viewer.
+type localViewer struct {
+	output            audioOutputState
+	outputSeq         uint64
+	outputRequestID   uint64
+	media             peerMediaConfig
+	ui                controllerUIConfig
+	liveMedia         *viewerMediaControls
+	sharing           *sharingEpoch
+	peer              string
+	verified          bool
+	reconnecting      bool
+	superScreenActive bool
+	input             *pairedViewerInput // nil for a read-only viewer; observed locally only
+	reveal            winmedia.RevealViewer
+	qt                *qtViewerPipe
+	readOnly          bool
+	cancel            context.CancelFunc
+	done              chan struct{}
+}
+
+func (m *trayModel) view(peer, rate string) string {
+	code, _ := m.viewSession(peer, rate, false, false)
+	return code
+}
+
+func (m *trayModel) viewSession(peer, rate string, readOnly, qt bool) (string, *qtViewerSession) {
+	m.outputs.refresh(false)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.maintenance {
+		m.msg = errUpdateMaintenanceActive.Error()
+		return "viewer-unavailable", nil
+	}
+	if m.viewer != nil || m.pairing {
+		m.msg = "已有查看器或配对正在进行"
+		return "viewer-busy", nil
+	}
+	r := m.backendLocked()
+	var state *workbenchSnapshot
+	if r != nil {
+		state = r.observation()
+	}
+	if m.ctx.Err() != nil || state == nil {
+		m.msg = "主机未启动，不能连接"
+		return "not-ready", nil
+	}
+	for _, p := range state.Peers {
+		if p.ID == peer && peerPhase(p) == "ready" {
+			v := &localViewer{peer: peer, readOnly: readOnly, done: make(chan struct{})}
+			var err error
+			v.media, err = loadPeerMediaConfig(m.o.dir, peer)
+			if err == nil {
+				v.ui, err = loadControllerUIConfig(m.o.dir)
+			}
+			if err != nil {
+				m.msg = err.Error()
+				return "setting-failed", nil
+			}
+			if rate != "auto" {
+				bps, err := winmedia.ParseBitrate(rate)
+				if err != nil {
+					m.msg = err.Error()
+					return "setting-failed", nil
+				}
+				v.media.BitrateMbps = bps / winmedia.Mbps
+			}
+			release, err := acquireSessionLease(m.o.dir)
+			if err != nil {
+				m.msg = "无法锁定会话状态，请稍后重试"
+				if errors.Is(err, errUpdateMaintenanceActive) {
+					m.msg = err.Error()
+				}
+				return "viewer-unavailable", nil
+			}
+			var descriptor *qtViewerSession
+			if qt {
+				var err error
+				v.qt, err = openQtViewerPipe(peer, p.Label, readOnly)
+				if err != nil {
+					release()
+					m.msg = "无法打开查看器管道"
+					return "viewer-unavailable", nil
+				}
+				v.qt.media = makeQtMediaState(v.media, v.ui, "")
+				v.qt.setMedia = func(c peerMediaConfig) error { return m.setMediaPrefs(peer, c, false) }
+				v.qt.setOutput = func(id *string, req uint64) error { return m.setViewerOutput(v, id, req) }
+				v.qt.listOutputs = func() { m.refreshOutputs(true) }
+				v.qt.updateUI = m.updateUI
+				v.reveal = v.qt.reveal
+				s := v.qt.snapshot()
+				descriptor = &s
+			}
+			ctx, cancel := context.WithCancel(r.viewerContext())
+			v.cancel = cancel
+			v.output.RequestedID = resolveAudioOutput(v.ui, v.media)
+			v.publishOutput(m.outputs.snapshot())
+			m.viewer = v // reserve before returning to the UI, not on first RTP
+			m.msg = "正在连接所选设备…"
+			m.action(func() { m.runViewer(ctx, r, v, release) })
+			return "ok", descriptor
+		}
+	}
+	m.msg = "所选设备尚未就绪"
+	return "not-ready", nil
+}
+
+func (m *trayModel) runViewer(ctx context.Context, r controllerBackend, v *localViewer, releaseLease func()) {
+	handshake := time.AfterFunc(2*sessionTimeout, v.cancel)
+	defer handshake.Stop()
+	var err error
+	defer func() {
+		if v.qt != nil {
+			reason := "local_close"
+			if err != nil {
+				var remote hostVideoEnd
+				if errors.As(err, &remote) {
+					reason = "peer_bye_" + string(remote)
+				} else {
+					reason = "session_error"
+				}
+			}
+			v.qt.finish(reason)
+		}
+		v.cancel()
+		m.mu.Lock()
+		m.msg = viewerEndMessage(err, v.verified)
+		releaseLease()
+		m.viewer = nil
+		close(v.done)
+		m.mu.Unlock()
+	}()
+	if v.qt != nil {
+		go v.qt.serve(v.cancel)
+		select {
+		case <-v.qt.ready:
+		case <-ctx.Done():
+			return
+		}
+	}
+	onConnected := func(_ uint64, _ videoPath, mode string) {
+		handshake.Stop()
+		m.mu.Lock()
+		v.verified = true
+		v.reconnecting = false
+		if mode == "" {
+			m.msg = "查看器已连接（仅观看）"
+		} else {
+			m.msg = "查看器已连接（已协商控制）"
+		}
+		m.mu.Unlock()
+	}
+	onInput := func(p *pairedViewerInput) { m.mu.Lock(); v.input = p; m.mu.Unlock() }
+	onWindow := func(reveal winmedia.RevealViewer) { m.mu.Lock(); v.reveal = reveal; m.mu.Unlock() }
+	route, release, err := r.openSignal(ctx, v.peer, v.cancel)
+	if err == nil {
+		m.mu.Lock()
+		b := v.media.BitrateMbps * winmedia.Mbps
+		m.mu.Unlock()
+		var displayCfg peerDisplayConfig
+		if !v.readOnly {
+			displayCfg, err = loadPeerDisplayConfig(m.o.dir, v.peer)
+		}
+		if err == nil {
+			run := m.runController
+			if run == nil {
+				run = RunPairedVideoController
+			}
+			var viewerOut io.Writer
+			if m.o.redact {
+				var closeViewerLog func()
+				viewerOut, closeViewerLog = openHostDiagLog(viewerDiagPath())
+				defer closeViewerLog()
+			}
+			cfg := PairedVideoControllerConfig{
+				OnOutputState: func(seq uint64, s audioOutputState) { m.observeOutput(v, seq, s) },
+				BindMedia: func(live *viewerMediaControls) {
+					m.mu.Lock()
+					defer m.mu.Unlock()
+					v.liveMedia = live
+					if live != nil {
+						live.setMedia(v.effectiveMedia())
+						live.setVolume(v.ui.AudioVolume)
+						v.requestOutput(m.outputs.snapshot())
+					}
+				},
+				ReadOnly: v.readOnly, DisplayConfig: displayCfg,
+				Sharing: nativeSharing(), OnSharing: func(s *sharingEpoch) { m.mu.Lock(); v.sharing = s; m.mu.Unlock() }, AudioMuted: &m.audioMuted,
+				Identity: m.id, Store: r.peerStore(), Client: route, PeerID: v.peer, Bitrate: b,
+				Visible: true, CaptureKeyboard: true, OnConnected: onConnected, OnViewerWindow: onWindow, OnViewerInput: onInput,
+				OnTearDown: func(reason string) {
+					switch reason {
+					case "ip_changed", "link_lost", "rtp_timeout", "video_recovery_timeout":
+					default:
+						return
+					}
+					m.mu.Lock()
+					v.reconnecting = v.verified && ctx.Err() == nil
+					m.mu.Unlock()
+				},
+				OnDisplayState: func(state displayWireState) {
+					m.mu.Lock()
+					v.superScreenActive = state.SuperScreenActive
+					m.mu.Unlock()
+				},
+				OnDisplayResult: func(result displayWireResult) {
+					if result.State != nil {
+						m.mu.Lock()
+						v.superScreenActive = result.State.SuperScreenActive
+						m.mu.Unlock()
+					}
+				},
+				SampleEndpoint: residentEndpoint, OSNotify: r.networkChanges(), Redact: m.o.redact, Out: viewerOut,
+			}
+			if _, external := route.(*workbenchSignalTransport); external {
+				profiles, e := rendezvous.NewProfileStore(m.o.dir).Load()
+				if e != nil {
+					err = errSignalConfig
+				} else {
+					cfg.SampleEndpoint = samplerForProfile(peerProfile(profiles, v.peer), residentEndpoint, cfg.LocalIP)
+				}
+			}
+			if v.qt != nil {
+				v.qt.configure(&cfg, m.o.dir)
+			}
+			if err == nil {
+				err = run(ctx, cfg)
+			}
+		}
+		release() // release the routing lease before another click can reserve it
+	}
+}
+
+// A waiting device row or local readiness cannot explain why a remote viewer ended.
+func viewerEndMessage(err error, wasConnected bool) string {
+	switch {
+	case err == nil:
+		return "查看器已关闭"
+	case errors.Is(err, hostVideoEnd(byeDesktopUnavailable)):
+		if wasConnected {
+			return "远控会话已结束：被控端的普通桌面不可用。回到已解锁桌面后可重新连接。"
+		}
+		return "暂不可连接：被控端的普通桌面不可用。请等被控端回到已解锁桌面。"
+	case errors.Is(err, hostVideoEnd(byeHostUnavailable)):
+		return "被控端暂未就绪，请等设备就绪后再连接。"
+	case errors.Is(err, hostVideoEnd(byeSourceFailed)):
+		return "被控端无法继续共享画面，请检查被控端后再连接。"
+	case wasConnected:
+		return "远控会话已中断，请检查设备状态。"
+	default:
+		return "查看器连接失败，请刷新设备状态"
+	}
+}
+
+// The native tray uses the same admission and persistence path as Qt.
+func (m *trayModel) pair(host bool, code string) {
+	req := desktopPairRequest{Role: rendezvous.RoleController, Transport: rendezvous.ModeSignalServer, Code: code}
+	if host {
+		req.Role = rendezvous.RoleHost
+	}
+	if msg := m.startPair(req, nil); msg != "" {
+		m.message(msg)
+	}
+}
+
+// Keep saved choices for both editors. Only project the gate into negotiation.
+func (v *localViewer) effectiveMedia() peerMediaConfig {
+	c := v.media
+	c.Chroma444 = v.ui.ExperimentalFeatures && c.Chroma444
+	return c
+}
+
+func (m *trayModel) setMediaPrefs(id string, c peerMediaConfig, outputPresent bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	saved, err := updateMediaPrefs(m.o.dir, id, func(old peerMediaConfig) (peerMediaConfig, error) {
+		if !outputPresent {
+			c.AudioOutputDeviceID = old.AudioOutputDeviceID
+		}
+		return c, nil
+	})
+	if err != nil {
+		return err
+	}
+	if v := m.viewer; v != nil && v.peer == id {
+		v.media = saved
+		if outputPresent || v.output.RequestedID != resolveAudioOutput(v.ui, v.media) {
+			v.requestOutput(m.outputs.snapshot())
+		}
+		if v.liveMedia != nil {
+			v.liveMedia.setMedia(v.effectiveMedia())
+		}
+		v.publishMedia()
+	}
+	return nil
+}
+func (m *trayModel) updateUI(edit func(*controllerUIConfig)) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ui, err := updateControllerUI(m.o.dir, edit)
+	if err != nil {
+		return err
+	}
+	if v := m.viewer; v != nil {
+		gateChanged := v.ui.ExperimentalFeatures != ui.ExperimentalFeatures
+		changed := ui.AudioOutputDeviceID != v.ui.AudioOutputDeviceID
+		v.ui = ui
+		if changed && v.media.AudioOutputDeviceID == nil {
+			v.requestOutput(m.outputs.snapshot())
+		}
+		if v.liveMedia != nil {
+			v.liveMedia.setVolume(ui.AudioVolume)
+			if gateChanged {
+				v.liveMedia.setMedia(v.effectiveMedia())
+			}
+		}
+		v.publishMedia()
+	}
+	return nil
+}
+
+// The model lock orders persistence, live updates and notifications for both UIs.
+func (v *localViewer) publishMedia() {
+	if v.qt != nil {
+		v.qt.mu.Lock()
+		defer v.qt.mu.Unlock()
+		v.qt.media = makeQtMediaState(v.media, v.ui, "")
+		if v.qt.authed && v.qt.mediaControls {
+			v.qt.enqueueControl(qtJSON(qtMsgMediaState, v.qt.media))
+		}
+	}
+}
+
+// Called without model or pipe locks. The cache lock is never needed when
+// publishing a state change, including one triggered by a preference write.
+func (m *trayModel) refreshOutputs(force bool) {
+	m.outputs.refresh(force)
+	if !force {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.viewer != nil {
+		m.viewer.publishOutput(m.outputs.snapshot())
+	}
+}
+
+func (m *trayModel) observeOutput(v *localViewer, seq uint64, s audioOutputState) {
+	m.mu.Lock()
+	if m.viewer != v || v.outputSeq != seq {
+		m.mu.Unlock()
+		return
+	}
+	changed := s.ActiveID != v.output.ActiveID || s.Fallbacks != v.output.Fallbacks
+	v.output = s
+	v.publishOutput(m.outputs.snapshot())
+	m.mu.Unlock()
+	if changed {
+		m.refreshOutputs(true)
+	}
+}
+
+func (m *trayModel) setViewerOutput(v *localViewer, id *string, requestID uint64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.viewer != v {
+		return context.Canceled
+	}
+	saved, err := updateMediaPrefs(m.o.dir, v.peer, func(c peerMediaConfig) (peerMediaConfig, error) {
+		c.AudioOutputDeviceID = id
+		return c, nil
+	})
+	v.outputRequestID = requestID
+	if err != nil {
+		return err
+	}
+	v.media.AudioOutputDeviceID = saved.AudioOutputDeviceID
+	v.requestOutput(m.outputs.snapshot())
+	return nil
+}
+
+// Caller holds the model lock. Sequence numbers cover desktop changes as
+// well as viewer requests, whose requestId is echoed only on the local pipe.
+func (v *localViewer) requestOutput(list outputList) {
+	v.outputSeq++
+	v.output.RequestedID = resolveAudioOutput(v.ui, v.media)
+	v.output.Status, v.output.Error = "idle", ""
+	// Enumeration can lag the live renderer. BindMedia replays a preference
+	// saved before startup, and a missing catalog must never suppress a request.
+	if v.liveMedia != nil && v.liveMedia.setOutputDevice != nil {
+		v.output.Status = "switching"
+		v.liveMedia.setOutputDevice(outputRequest{v.outputSeq, v.output.RequestedID})
+	}
+	v.publishOutput(list)
+}
+
+func (v *localViewer) publishOutput(list outputList) {
+	p := v.qt
+	if p == nil {
+		return
+	}
+	s := list.describe(v.output)
+	state := qtOutputState{
+		Supported: list.Supported, Effective: s.RequestedID,
+		ActiveID: s.ActiveID, ActiveName: s.ActiveName, Status: s.Status,
+		Fallbacks: s.Fallbacks, Error: s.Error, RequestID: v.outputRequestID, Outputs: list.Devices,
+	}
+	if id := v.media.AudioOutputDeviceID; id != nil {
+		state.Override, state.OverrideID = true, *id
+	}
+	if state.Error == "" {
+		state.Error = list.Error
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.output = state
+	if p.authed && p.audioOutputControls {
+		p.enqueueControl(qtJSON(qtAudioOutputState, state))
+	}
+}

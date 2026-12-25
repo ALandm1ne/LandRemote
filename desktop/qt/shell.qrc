@@ -1,0 +1,39 @@
+<RCC>
+  <qresource prefix="/desktop">
+    <file>landremote.ico</file>
+    <file>ui/mark.png</file>
+    <file>ui/mark.svg</file>
+    <file>ui/ThemeToggleButton.qml</file>
+    <file>ui/ClosePromptDialog.qml</file>
+    <file>ui/FileManagerDialog.qml</file>
+    <file>ui/UtilityIcon.qml</file>
+    <file alias="qt/ui/UtilityIcon.qml">ui/UtilityIcon.qml</file>
+    <file>ui/MediaPrefsEditor.qml</file>
+    <file>ui/StatusHud.qml</file>
+    <file>ui/Main.qml</file>
+    <file>ui/PairDeviceDialog.qml</file>
+    <file>ui/SettingsDialog.qml</file>
+    <file>ui/UpdatePane.qml</file>
+    <file>ui/SignalPane.qml</file>
+    <file>ui/DiagPane.qml</file>
+    <file>ui/RemoteViewerWindow.qml</file>
+    <file alias="components/AudioOutputSelector.qml">../components/AudioOutputSelector.qml</file>
+    <file alias="components/DeviceWorkspace.qml">../components/DeviceWorkspace.qml</file>
+    <file alias="components/PlainLabel.qml">../components/PlainLabel.qml</file>
+    <file alias="components/ViewButton.qml">../components/ViewButton.qml</file>
+    <file alias="components/Theme.qml">../components/Theme.qml</file>
+    <file alias="components/qmldir">../components/qmldir</file>
+    <file alias="components/KleinSwitch.qml">../components/KleinSwitch.qml</file>
+    <file alias="components/KleinSlider.qml">../components/KleinSlider.qml</file>
+    <file alias="components/KleinField.qml">../components/KleinField.qml</file>
+    <file alias="components/KleinProgress.qml">../components/KleinProgress.qml</file>
+    <file alias="components/StatusBadge.qml">../components/StatusBadge.qml</file>
+    <file alias="components/SessionControlCenter.qml">../components/SessionControlCenter.qml</file>
+    <file alias="components/ViewportControls.qml">../components/ViewportControls.qml</file>
+    <file alias="components/InboundBanner.qml">../components/InboundBanner.qml</file>
+    <file alias="components/KleinDialog.qml">../components/KleinDialog.qml</file>
+    <file alias="components/KleinGroup.qml">../components/KleinGroup.qml</file>
+    <file alias="components/KleinSegmented.qml">../components/KleinSegmented.qml</file>
+    <file alias="components/KleinSurface.qml">../components/KleinSurface.qml</file>
+  </qresource>
+</RCC>

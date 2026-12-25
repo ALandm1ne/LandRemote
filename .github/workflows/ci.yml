@@ -1,0 +1,40 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      CGO_ENABLED: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - name: Verify OpenSSH client toolchain
+        shell: pwsh
+        run: |
+          $ssh = (Get-Command ssh.exe -ErrorAction Stop).Source
+          $sftp = (Get-Command sftp.exe -ErrorAction Stop).Source
+          Write-Host "ssh.exe:  $ssh"
+          Write-Host "sftp.exe: $sftp"
+          & $ssh -V
+      - run: go mod download
+      - run: go mod verify
+      - run: go vet ./...
+      - run: go test -count=1 ./...
+      - run: go build ./cmd/landremote-signal
+      - run: go build ./cmd/landremote-update
+      - run: go test -count=1 ./tools/release-sign/...
+      - run: python -m unittest discover -s tools -p "test_installer_contract.py"

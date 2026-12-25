@@ -1,0 +1,144 @@
+package winupdate
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"time"
+)
+
+type applyOps struct {
+	stage    func(TransactionRequest, string) (*stagedInstaller, error)
+	snapshot func() (serviceSnapshot, error)
+	setup    func(string, string, []string, time.Duration) (uint32, error)
+	recover  func(context.Context, serviceSnapshot, TransactionRequest, func(context.Context, string) error) error
+}
+
+func productionOps() applyOps {
+	return applyOps{stage: stageInstaller, snapshot: snapshotService, setup: runSetup, recover: recoverService}
+}
+
+// Always report abort or completion *after* cleanup. Losing the pipe before
+// commitment abandons the transaction. Afterwards recovery is unconditional.
+func applyUpdate(c net.Conn, req TransactionRequest, opID string, ops applyOps) error {
+	reply, err := apply(c, req, opID, ops)
+	if err != nil {
+		if reply.Kind == "install_done" {
+			reply.Success = false
+			reply.Detail = err.Error()
+		} else {
+			reply = failure(err)
+		}
+	}
+	c.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	return errors.Join(err, send(c, reply))
+}
+
+func apply(c net.Conn, req TransactionRequest, opID string, ops applyOps) (reply message, err error) {
+	procs := make(processSet)
+	defer procs.close()
+	if err = procs.add(req.WatchPIDs); err != nil {
+		return reply, err
+	}
+	stage, err := ops.stage(req, opID)
+	if err != nil {
+		return reply, err
+	}
+	defer func() { err = errors.Join(err, stage.close()) }()
+	initial, err := ops.snapshot()
+	if err != nil {
+		return reply, err
+	}
+	locks, err := reserveMaintenance(req.StateDir, initial)
+	if err != nil {
+		return reply, err
+	}
+	defer func() { err = errors.Join(err, locks.close()) }()
+
+	c.SetDeadline(time.Now().Add(drainTimeout))
+	if err = send(c, message{Kind: "elevation_ready"}); err != nil {
+		return reply, err
+	}
+	decision, err := receive(c)
+	if err != nil {
+		return reply, err
+	}
+	switch decision.Kind {
+	case "abort":
+		return message{Kind: "aborted"}, nil
+	case "commit":
+		if err = procs.add(decision.WatchPIDs); err != nil {
+			return reply, err
+		}
+	default:
+		return reply, errors.New("invalid transaction decision")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for _, l := range locks {
+		if err = l.acquire(activeByte, deadline); err != nil {
+			return reply, err
+		}
+	}
+	if err = send(c, message{Kind: "handoff_committed"}); err != nil {
+		return reply, err
+	}
+
+	reply.Kind = "install_done"
+	before := initial
+	if err = procs.wait(15 * time.Second); err == nil {
+		var snapshot serviceSnapshot
+		snapshot, err = ops.snapshot()
+		if err == nil {
+			if snapshot.Installed != initial.Installed || snapshot.BinaryPath != initial.BinaryPath {
+				err = errors.New("service configuration changed during update")
+			} else {
+				before = snapshot
+			}
+		}
+	}
+	// Setup takes its own exclusive byte 0 in PrepareToInstall. Keep byte
+	// 1 throughout, including the gap between these two acquisitions.
+	for _, l := range locks {
+		err = errors.Join(err, l.release(activeByte))
+	}
+	if err == nil {
+		var code uint32
+		code, err = ops.setup(stage.path, statePath(req.StateDir), setupArgs, 5*time.Minute)
+		if err == nil {
+			reply.ExitCode = &code
+			reply.RebootRequired = code == 3010
+			if code != 0 && !reply.RebootRequired {
+				err = fmt.Errorf("Setup exited with code %d", code)
+			}
+		}
+	}
+	err = errors.Join(err, locks.close())
+	ctx, cancel := context.WithTimeout(context.Background(), recoveryTimeout)
+	defer cancel()
+	err = errors.Join(err, ops.recover(ctx, before, req, workerProbe(c)))
+	reply.Success = err == nil
+	return reply, err
+}
+
+func workerProbe(c net.Conn) func(context.Context, string) error {
+	return func(ctx context.Context, dir string) error {
+		deadline, _ := ctx.Deadline()
+		ms := time.Until(deadline).Milliseconds()
+		if ms <= 0 {
+			return context.DeadlineExceeded
+		}
+		c.SetDeadline(deadline)
+		if err := send(c, message{Kind: "probe_worker", StateDir: dir, TimeoutMS: ms}); err != nil {
+			return err
+		}
+		m, err := receive(c)
+		if err != nil {
+			return err
+		}
+		if m.Kind != "worker_status" || !m.Success {
+			return errors.New("worker unavailable")
+		}
+		return nil
+	}
+}

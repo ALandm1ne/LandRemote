@@ -1,0 +1,379 @@
+"""Offline checks for the Windows release and silent upgrade contract."""
+from pathlib import Path
+import base64
+import json
+import re
+import shutil
+import subprocess
+import unittest
+
+
+TOOLS = Path(__file__).resolve().parent
+ROOT = TOOLS.parent
+POWERSHELL = shutil.which('powershell.exe') or shutil.which('pwsh')
+ISS = (TOOLS / 'installer/LandRemote.iss').read_text(encoding='utf-8-sig')
+CODE = ISS.split('[Code]', 1)[1]
+
+
+def section(name):
+    return [line.strip() for line in ISS.split(f'[{name}]', 1)[1].split('\n[', 1)[0].splitlines()
+            if line.strip() and not line.lstrip().startswith(';')]
+
+
+class InstallerContract(unittest.TestCase):
+    def assert_order(self, source, *steps):
+        cursor = 0
+        for step in steps:
+            index = source.find(step, cursor)
+            self.assertGreaterEqual(index, 0, f'Missing or out of order: {step}')
+            cursor = index + len(step)
+
+    def test_restart_manager(self):
+        setup = dict(line.split('=', 1) for line in section('Setup'))
+        self.assertNotRegex(ISS, r'(?im)^\s*AppMutex\s*=')
+        self.assertEqual(setup['CloseApplications'], 'yes')
+        self.assertEqual(setup['CloseApplicationsFilter'], 'landremote-qt.exe')
+        self.assertEqual(setup['RestartApplications'], 'no')
+        self.assertIn("WizardSilent and not IsSupervisedUpdate and HasSetupSwitch('/RELAUNCH')", CODE)
+
+    def test_upgrade_preserves_service_arguments(self):
+        paths = CODE.split('function ReadServicePaths', 1)[1].split('function GetTickCount64', 1)[0]
+        # Keep the original Unicode argument string. Redact and allow-temp-sas can be
+        # absent, bare switches or explicit booleans. Do not silently opt in on upgrade.
+        self.assert_order(paths, "RegQueryStringValue(HKLM", "'ImagePath', Command)",
+                          "NextServiceArgument(Command) <> 'service-run'", 'ServiceArgs := Command;',
+                          "while Command <> '' do", "P := Pos('=', Flag);",
+                          "(Flag = '--redact') or (Flag = '--allow-temp-sas') then continue;",
+                          'if P = 0 then Value := NextServiceArgument(Command);',
+                          "if Flag = '--state-dir' then StateDir := Value",
+                          "if Flag = '--sas-journal' then SASJournal := Value",
+                          "if Flag = '--service-name' then", "CompareText(Value, ServiceName)")
+        for flag in ('--host-log', '--signal', '--cert-pin', '--token-file', '--worker'):
+            self.assertIn(f"(Flag <> '{flag}')", paths)
+        prepare = CODE.split('function PrepareToInstall', 1)[1].split('function QuotedPath', 1)[0]
+        self.assert_order(prepare, 'if State = 0 then', "ServiceArgs := '';", 'else if not ReadServicePaths')
+        manage = CODE.split('procedure ManageService', 1)[1].split('function WaitForWorker', 1)[0]
+        self.assert_order(manage, "if Action = 'service-install' then begin",
+                          'if ServiceWasInstalledBeforeUpgrade then', "Params := Action + ' ' + ServiceArgs",
+                          "else", "QuotedPath(StateDir) + ' --allow-temp-sas';",
+                          "Params := Params + ' --start-type auto';", 'end else begin',
+                          "Params := Action + ' --state-dir ' + QuotedPath(StateDir);",
+                          "Params := Params + ' --sas-journal ' + QuotedPath(SASJournal);")
+        self.assertEqual(manage.count('--allow-temp-sas'), 1)
+        self.assertEqual(manage.count('ServiceArgs'), 1)
+
+    def test_run_and_autostart(self):
+        run = section('Run')
+        self.assertEqual(len(run), 1)
+        self.assertIn(r'Filename: "{app}\landremote-qt.exe"', run[0])
+        for flag in ('postinstall', 'skipifsilent', 'runasoriginaluser'):
+            self.assertIn(flag, run[0].split('Flags:')[1].split())
+        self.assertIn(r'ValueData: """{app}\landremote-qt.exe"" --autostart"; Tasks: autostart',
+                      next(line for line in section('Registry') if line.startswith('Root: HKCU;') and 'ValueData:' in line))
+
+    def test_lock_abi_and_range(self):
+        for name in ('CreateFileW', 'LockFileEx', 'UnlockFileEx', 'CloseHandle'):
+            self.assertIn(f"external '{name}@kernel32.dll stdcall'", CODE)
+        self.assertIn('function CreateFileW(FileName: String;', CODE)
+        self.assertEqual(CODE.count('var Overlapped: TOverlapped): BOOL;'), 2)
+        fields = CODE.split('TOverlapped = record', 1)[1].split('end;', 1)[0]
+        self.assertEqual(' '.join(fields.split()),
+                         'Internal, InternalHigh: DWORD_PTR; Offset, OffsetHigh: DWORD; hEvent: THandle;')
+        for field in ('Internal', 'InternalHigh', 'Offset', 'OffsetHigh', 'hEvent'):
+            self.assertIn(f'Ov.{field} := 0;', CODE)
+        for constant, value in (('GENERIC_READ', '$80000000'), ('GENERIC_WRITE', '$40000000'),
+                                ('FILE_SHARE_READ', 1), ('FILE_SHARE_WRITE', 2), ('OPEN_ALWAYS', 4),
+                                ('LOCKFILE_FAIL_IMMEDIATELY', 1), ('LOCKFILE_EXCLUSIVE_LOCK', 2),
+                                ('ERROR_SHARING_VIOLATION', 32), ('ERROR_LOCK_VIOLATION', 33)):
+            self.assertIn(f'{constant} = {value};', CODE)
+        guard = CODE.split('function AcquireSessionGuard', 1)[1].split('function PrepareToInstall', 1)[0]
+        self.assertIn("CreateFileW(AddBackslash(StateDir) + 'session-activity.lock', "
+                      "GENERIC_READ or GENERIC_WRITE, FILE_SHARE_READ or FILE_SHARE_WRITE, "
+                      "0, Creation, Attributes, 0)", ' '.join(guard.split()))
+        self.assert_order(guard, 'ZeroOverlapped(Ov)',
+                          'LockFileEx(H, LOCKFILE_FAIL_IMMEDIATELY or LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, Ov)',
+                          'SessionGuard := H;', "Result := '';", 'exit;')
+        release = CODE.split('procedure ReleaseSessionGuard', 1)[1].split('function AcquireSessionGuard', 1)[0]
+        self.assert_order(release, 'if SessionGuard = 0 then exit;', 'ZeroOverlapped(Ov)',
+                          'UnlockFileEx(SessionGuard, 0, 1, 0, Ov)', 'CloseHandle(SessionGuard)', 'SessionGuard := 0')
+
+    def test_guard_handoff_and_errors(self):
+        guard = CODE.split('function AcquireSessionGuard', 1)[1].split('function PrepareToInstall', 1)[0]
+        self.assert_order(guard, "Result := CustomMessage('SessionGuardError')",
+                          'if not DirExists(StateDir)', 'if not ForceDirectories(StateDir) then exit;',
+                          'Creation := OPEN_ALWAYS;', 'Attributes := FILE_ATTRIBUTE_NORMAL;',
+                          'if WizardSilent then TimeoutMs := 8000 else TimeoutMs := 2000;',
+                          'Started := GetTickCount64;', 'repeat', 'CreateFileW(', 'if H = THandle(-1)',
+                          'ErrorCode := DLLGetLastError', 'LockFileEx(', 'ErrorCode := DLLGetLastError;',
+                          'CloseHandle(H);', '(ErrorCode <> ERROR_LOCK_VIOLATION) and '
+                          '(ErrorCode <> ERROR_SHARING_VIOLATION)', 'exit;', 'Sleep(100);',
+                          'until GetTickCount64 - Started >= TimeoutMs;',
+                          "Result := CustomMessage('ActiveSessionBlocked')")
+        self.assertEqual(guard.count("Result := '';"), 1)
+
+    def test_supervised_standalone_uses_existing_lock_and_no_service(self):
+        guard = CODE.split('function AcquireSessionGuard', 1)[1].split('function PrepareToInstall', 1)[0]
+        self.assert_order(guard, 'if IsSupervisedUpdate and not ServiceWasInstalledBeforeUpgrade then',
+                          "StateDir := GetEnv('LANDREMOTE_UPDATE_STATE_DIR');",
+                          'GetDriveTypeW(Copy(StateDir, 1, 3))', 'ExpandFileName(StateDir) <> StateDir',
+                          'not DirExists(StateDir)', 'Creation := OPEN_EXISTING;',
+                          'Attributes := FILE_FLAG_OPEN_REPARSE_POINT;', 'end else begin', 'ForceDirectories(')
+        post = CODE.split('procedure CurStepChanged', 1)[1].split('procedure DeinitializeSetup', 1)[0]
+        self.assertIn("if ServiceWasInstalledBeforeUpgrade or "
+                      "(not IsSupervisedUpdate and WizardIsTaskSelected('installservice')) then begin",
+                      ' '.join(post.split()))
+
+    def test_guard_before_stop_and_abort_recovery(self):
+        prepare = CODE.split('function PrepareToInstall', 1)[1].split('function QuotedPath', 1)[0]
+        self.assertEqual(CODE.count("RunSC('stop'"), 1)
+        self.assert_order(prepare, 'State := ServiceState;', 'if State = 0 then',
+                          r"StateDir := ExpandConstant('{commonappdata}\LandRemote')", 'else if not ReadServicePaths',
+                          'Result := AcquireSessionGuard;', "if Result <> '' then exit;",
+                          'if State <> ServiceRunning then exit;', "RunSC('stop'", 'RestoreOnAbort := True;',
+                          'while GetTickCount64 - Started < 15000', 'if ServiceState = ServiceStopped then exit;',
+                          "CustomMessage('ServiceStopTimeout')")
+        self.assertNotIn('ReleaseSessionGuard', prepare.split('Result := AcquireSessionGuard;')[1].split("RunSC('stop'")[0])
+        abort = CODE.split('procedure DeinitializeSetup', 1)[1].split('procedure CurUninstallStepChanged', 1)[0]
+        self.assert_order(abort, 'ReleaseSessionGuard;', 'if RestoreOnAbort then',
+                          "if ServiceState = ServiceStopped then RunSC('start'")
+
+    def test_first_run_launch_does_not_require_worker(self):
+        launch, = section('Run')
+        self.assertIn('Check: not IsSupervisedUpdate;', launch)
+        self.assertIn('postinstall', launch)
+        self.assertIn('skipifsilent', launch)
+
+    def test_supervisor_owns_relaunch_even_with_relaunch_switch(self):
+        self.assertIn("Result := HasSetupSwitch('/SUPERVISEDUPDATE');", CODE)
+        self.assertIn('Uppercase(ParamStr(I)) = Name', CODE)
+        relaunch = CODE.split('function ShouldSilentRelaunch', 1)[1].split('end;', 1)[0]
+        self.assertIn("WizardSilent and not IsSupervisedUpdate and HasSetupSwitch('/RELAUNCH')", relaunch)
+        self.assertEqual(CODE.count(r"ExecAsOriginalUser(ExpandConstant('{app}\landremote-qt.exe')"), 1)
+
+    def test_worker_probe_uses_gui_user(self):
+        self.assertIn('runasoriginaluser', section('Run')[0])
+        probe = CODE.split('function WaitForWorker', 1)[1].split('procedure CurStepChanged', 1)[0]
+        self.assert_order(probe, "Probe := 'service-wait-ready --state-dir ' + QuotedPath(StateDir);",
+                          r"ExecAsOriginalUser(ExpandConstant('{app}\landremote.exe'), Probe + ' --timeout 15s'",
+                          'ewWaitUntilTerminated, Code)', 'Result := Code = 0;',
+                          'for Attempt := 1 to 3 do', 'TimeoutMs := 15000 - (GetTickCount64 - Started);',
+                          'if Result or (TimeoutMs <= 0) then exit;', 'if TimeoutMs > 5000 then TimeoutMs := 5000;',
+                          "Probe + ' --timeout ' + IntToStr(TimeoutMs) + 'ms'")
+
+    def test_slow_worker_does_not_suppress_silent_relaunch(self):
+        manage = CODE.split('procedure ManageService', 1)[1].split('function WaitForWorker', 1)[0]
+        for check in ("' --start'", 'ewWaitUntilTerminated', 'Code <> 0', 'RaiseException'):
+            self.assertIn(check, manage)
+        post = CODE.split('procedure CurStepChanged', 1)[1].split('procedure DeinitializeSetup', 1)[0]
+        self.assertNotRegex(post.split('if not WaitForWorker')[0], 'ShouldSilentRelaunch|WizardSilent')
+        self.assert_order(post, 'CurStep = ssPostInstall', 'ReleaseSessionGuard;',
+                          "ManageService('service-install')", 'if ShouldStartService then',
+                          'ServiceState <> ServiceRunning', 'RaiseException',
+                          'if not IsSupervisedUpdate then', "if not WaitForWorker then", "Log(CustomMessage('WorkerNotReady'))",
+                          'RestoreOnAbort := False', 'if ShouldSilentRelaunch then',
+                          'ExecAsOriginalUser(', r'{app}\landremote-qt.exe')
+        self.assertNotRegex(post.split('if not WaitForWorker')[1], r'(?i)\b(exit|RaiseException|abort)\b')
+
+    def test_package_builds_detached_helper(self):
+        package = (TOOLS / 'package-qt-windows.ps1').read_text(encoding='utf-8-sig')
+        self.assert_order(package, r'"$PSScriptRoot\media-go.ps1"', "'./cmd/landremote'",
+                          '$oldCgo = $env:CGO_ENABLED', '$oldGoPath = $env:GOPATH', 'try {',
+                          "$env:CGO_ENABLED = '0'", r"$env:GOPATH = Join-Path $root '.local\gopath'",
+                          "Invoke-Step $go @('build','-trimpath','-ldflags','-H=windowsgui -s -w','-o',",
+                          r'"$stage\landremote-update.exe"', "'./cmd/landremote-update'", '} finally {',
+                          '$env:CGO_ENABLED = $oldCgo', '$env:GOPATH = $oldGoPath',
+                          "$executables = @(Get-ChildItem -LiteralPath $stage -Recurse -File -Filter '*.exe')",
+                          '$executables.Count -ne 3')
+        for name in ('landremote.exe', 'landremote-qt.exe', 'landremote-update.exe'):
+            self.assertIn(rf'$executables.FullName -notcontains "$stage\{name}"', package)
+        self.assertTrue(any(r'Source: "{#SourceDir}\*"; DestDir: "{app}"' in line for line in section('Files')))
+
+    def test_default_update_mirror_is_forwarded_to_go(self):
+        build = (TOOLS / 'build-installer.ps1').read_text(encoding='utf-8-sig')
+        package = (TOOLS / 'package-qt-windows.ps1').read_text(encoding='utf-8-sig')
+        for script in (build, package):
+            self.assertIn("[string]$DefaultUpdateMirror = ''", script)
+        self.assert_order(build, 'DefaultUpdateMirror = $DefaultUpdateMirror',
+                          'package-qt-windows.ps1" @package')
+        self.assert_order(package, '$link = "', '-X main.defaultUpdateMirror=$DefaultUpdateMirror',
+                          "'-ldflags',$link", "'./cmd/landremote'")
+
+    def test_default_update_public_key_is_forwarded_to_go(self):
+        build = (TOOLS / 'build-installer.ps1').read_text(encoding='utf-8-sig')
+        package = (TOOLS / 'package-qt-windows.ps1').read_text(encoding='utf-8-sig')
+        for script in (build, package):
+            self.assertIn("[string]$DefaultUpdatePublicKey = ''", script)
+        self.assert_order(build, 'DefaultUpdatePublicKey = $DefaultUpdatePublicKey',
+                          'package-qt-windows.ps1" @package')
+        self.assert_order(package, '$link = "', '-X main.defaultUpdatePublicKey=$DefaultUpdatePublicKey',
+                          "'-ldflags',$link", "'./cmd/landremote'")
+
+    def test_release_signing_key_derivation_and_self_verification(self):
+        build = (TOOLS / 'build-installer.ps1').read_text(encoding='utf-8-sig')
+        self.assertIn("[string]$ReleaseSigningKey = ''", build)
+        self.assert_order(build, "$env:CGO_ENABLED = '0'", r"$env:GOPATH = Join-Path $root '.local\gopath'",
+                          '& $go run ./tools/release-sign @Arguments',
+                          'Test-Path -LiteralPath $ReleaseSigningKey -PathType Leaf',
+                          "Invoke-ReleaseSign @('pubkey', '-key', $resolvedKey)",
+                          '$DefaultUpdatePublicKey = $derivedPublicKey',
+                          "($DefaultUpdatePublicKey -split ',') -cnotcontains $derivedPublicKey",
+                          'DefaultUpdatePublicKey = $DefaultUpdatePublicKey',
+                          "Join-Path $output 'SHA256SUMS.txt'", 'Set-Content -LiteralPath $sums',
+                          "Join-Path $output 'SHA256SUMS.txt.sig'",
+                          "Invoke-ReleaseSign @('sign', '-key', $resolvedKey, '-version', $Version, '-sums', $sums, '-out', $signature)",
+                          "Invoke-ReleaseSign @('verify', '-pub', $DefaultUpdatePublicKey, '-version', $Version, '-sums', $sums, '-sig', $signature)")
+
+    def assert_package_setting(self, name, invalid, valid, error):
+        # Reusing the directory guarantees the script stops before invoking build tools or writing files.
+        script = r'''
+            $directories = @{ QtRoot = '.'; MingwBin = '.'; BuildDirectory = '.'; PackageDirectory = '.'; Commit = 'test' }
+            $settings = ConvertFrom-Json -InputObject ([Console]::In.ReadToEnd())
+            $options = @{}
+            $messages = foreach ($value in $settings.values) {
+                $options[$settings.name] = $value
+                try {
+                    & .\package-qt-windows.ps1 @directories @options
+                    'Packaging unexpectedly succeeded.'
+                } catch {
+                    $_.Exception.Message
+                }
+            }
+            ConvertTo-Json -InputObject @($messages) -Compress
+        '''
+        result = subprocess.run(
+            [POWERSHELL, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script],
+            cwd=TOOLS, input=json.dumps({'name': name, 'values': invalid + valid}),
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        messages = json.loads(result.stdout)
+        expected = ([error] * len(invalid) +
+                    ['Build and package must be separate, non-nested directories.'] * len(valid))
+        for value, actual, wanted in zip(invalid + valid, messages, expected, strict=True):
+            with self.subTest(value=value):
+                self.assertEqual(actual, wanted)
+
+    @unittest.skipUnless(POWERSHELL, 'PowerShell is required to exercise public key validation')
+    def test_package_validates_default_update_public_key(self):
+        key = base64.b64encode(bytes(32)).decode('ascii')
+        other = base64.b64encode(bytes([255]) * 32).decode('ascii')
+        invalid = (
+            'not-base64',
+            base64.b64encode(bytes(31)).decode('ascii'),
+            base64.b64encode(bytes(33)).decode('ascii'),
+            key[:-2] + 'B=',  # Noncanonical base64 pad bits.
+            key.rstrip('='),
+            f' {key}', f'{key} ', f'{key}\n', f'"{key}"', f"'{key}'", f'{key};',
+            f',{key}', f'{key},', f'{key},,{other}', f'{key}, {other}', f'{key},bad',
+        )
+        self.assert_package_setting('DefaultUpdatePublicKey', invalid, ('', key, f'{key},{other}'),
+                                    'Invalid update public key.')
+
+    @unittest.skipUnless(POWERSHELL, 'PowerShell is required to exercise package URL validation')
+    def test_package_validates_default_update_mirror(self):
+        invalid = (
+            'http://updates.example.com/latest.json',
+            'https:///latest.json',
+            'https://bad host/latest.json',
+            'https://updates.example.com:abc/latest.json',
+            'https://user:password@updates.example.com/latest.json',
+            'https://@updates.example.com/latest.json',
+            'https://updates.example.com/latest.json?file=x',
+            'https://updates.example.com/latest.json#preview',
+            'https://updates.example.com/',
+            'https://updates.example.com/index.html',
+            'https://updates.example.com/update notes.json',
+            "https://updates.example.com/update'notes.json",
+            'https://updates.example.com/update"notes.json',
+            'https://updates.example.com//latest.json',
+            'https://updates.example.com/releases/../latest.json',
+            'https://updates.example.com/releases/%2e%2e/latest.json',
+            r'https://updates.example.com/releases\latest.json',
+            'https://updates.example.com/releases%5Clatest.json',
+            'https://updates.example.com/%zz.json',
+            'https://updates.example.com/' + 'a' * 512 + '.json',
+        )
+        valid = (
+            '',
+            'https://updates.example.com/latest.json',
+            'https://mirror.example:8443/windows/stable.json',
+        )
+        self.assert_package_setting('DefaultUpdateMirror', invalid, valid, 'Invalid update mirror URL.')
+
+    def test_tasks_languages(self):
+        self.assertEqual(ISS.splitlines()[0], '; Compile with tools/build-installer.ps1 (Inno Setup 6.5+).')
+        for option in ('ShowLanguageDialog', 'UsePreviousLanguage', 'UsePreviousTasks'):
+            self.assertIn(f'{option}=yes', section('Setup'))
+        tasks = section('Tasks')
+        self.assertEqual(len(tasks), 3)
+        self.assertEqual({line.split('"')[1] for line in tasks}, {'desktopicon', 'autostart', 'installservice'})
+        for line in tasks:
+            name = line.split('"')[1]
+            if name == 'installservice':
+                self.assertIn('flags: unchecked', line.lower())
+            else:
+                self.assertNotIn('unchecked', line.lower())
+        self.assertEqual({line.split('"')[1] for line in section('Languages')}, {'chinesesimplified', 'english'})
+
+    def test_desktop_shortcut_on_silent_upgrade(self):
+        icon, = [line for line in section('Icons') if line.startswith(r'Name: "{autodesktop}\LandRemote";')]
+        self.assertIn('Tasks: desktopicon; Check: ShouldCreateDesktopIcon', icon)
+        self.assertNotIn(r'{autodesktop}', ISS.replace(icon, ''))
+
+        app_id = dict(line.split('=', 1) for line in section('Setup'))['AppId'].removeprefix('{')
+        self.assertIn(rf"UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{app_id}_is1';", CODE)
+        upgrade = CODE.split('function IsUpgrade: Boolean;', 1)[1].split('end;', 1)[0]
+        self.assertIn('RegKeyExists(HKLM, UninstallKey) or RegKeyExists(HKCU, UninstallKey)', upgrade)
+        check = CODE.split('function ShouldCreateDesktopIcon: Boolean;', 1)[1].split('end;', 1)[0]
+        self.assertIn('Result := not (IsSupervisedUpdate or (WizardSilent and IsUpgrade));', check)
+
+    def test_interactive_upgrade_resets_only_desktop_once(self):
+        explicit = CODE.split('function HasExplicitTasks', 1)[1].split('procedure CurPageChanged', 1)[0]
+        self.assert_order(explicit, 'Arg := Uppercase(ParamStr(I));', "Pos('/TASKS=', Arg) = 1",
+                          "Pos('/MERGETASKS=', Arg) = 1")
+        page = CODE.split('procedure CurPageChanged(CurPageID: Integer);', 1)[1].split('\nend;', 1)[0]
+        self.assert_order(' '.join(page.split()),
+                          'if (CurPageID = wpSelectTasks) and not WizardSilent and not DesktopTaskResetOnUpgrade '
+                          'and IsUpgrade and not HasExplicitTasks then begin',
+                          "WizardSelectTasks('!desktopicon');", 'DesktopTaskResetOnUpgrade := True;')
+        self.assertEqual(CODE.count('WizardSelectTasks('), 1)
+
+    def test_updater_skips_desktop_task(self):
+        process = (ROOT / 'internal/winupdate/process_windows.go').read_text(encoding='utf-8')
+        args = process.split('var setupArgs = []string{', 1)[1].split('}', 1)[0]
+        self.assertIn('"/MERGETASKS=!desktopicon"', args)
+        service = (ROOT / 'cmd/landremote/service_cli_windows.go').read_text(encoding='utf-8')
+        launch = service.split('func launchInstallerWith(', 1)[1].split('\n}', 1)[0]
+        self.assertIn('/MERGETASKS=!desktopicon', launch)
+
+    def test_guard_translations(self):
+        raw = (TOOLS / 'installer/Languages/ChineseSimplified.isl').read_bytes()
+        self.assertTrue(raw.startswith(b'\xef\xbb\xbf'))
+        chinese = raw.decode('utf-8-sig').split('[CustomMessages]', 1)[1]
+        english = dict(line.split('=', 1) for line in section('CustomMessages'))
+        for key in ('ActiveSessionBlocked', 'SessionGuardError', 'WorkerNotReady'):
+            self.assertTrue(english['english.' + key].strip())
+            self.assertRegex(chinese, rf'(?m)^{key}=.*[\u4e00-\u9fff]')
+            self.assertIn(f"CustomMessage('{key}')", CODE)
+
+    def test_release_version(self):
+        build = (TOOLS / 'build-installer.ps1').read_text(encoding='utf-8-sig')
+        package = (TOOLS / 'package-qt-windows.ps1').read_text(encoding='utf-8-sig')
+        go = (ROOT / 'cmd/landremote/version.go').read_text(encoding='utf-8')
+        qt = (ROOT / 'desktop/qt/CMakeLists.txt').read_text(encoding='utf-8')
+        default = re.search(r'var appVersion = "([^"]+)"', go).group(1)
+        self.assertIn(f'set(LANDREMOTE_VERSION "{default}"', qt)
+        for script in (package, build):
+            self.assertIn(f"$Version = '{default}'", script)
+            self.assertIn("$Version = $Version -creplace '^v', ''", script)
+        for item in ('Version = $Version', 'package-qt-windows.ps1" @package', '/DMyAppVersion=$Version',
+                     'LandRemote-Setup-$Version-x64.exe', 'SHA256SUMS.txt'):
+            self.assertIn(item, build)
+        self.assertIn('OutputBaseFilename=LandRemote-Setup-{#MyAppVersion}-x64', section('Setup'))
+        self.assertIn('-DLANDREMOTE_VERSION=$Version', package)
+        self.assertIn('-X main.appVersion=$Version', package)
+        self.assertIn("'-ldflags',$link", package)
+
+
+if __name__ == '__main__':
+    unittest.main()

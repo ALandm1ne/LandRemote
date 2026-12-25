@@ -1,0 +1,287 @@
+pragma ComponentBehavior: Bound
+import QtQuick
+import QtQuick.Controls.Basic
+import QtQuick.Layouts
+import "../components" as Views
+
+Views.KleinDialog {
+    id: dialog
+    objectName: "pairDeviceDialog"
+    required property var bridge
+    readonly property var info: bridge.pairState
+    readonly property string phase: info.phase || "idle"
+    readonly property bool idle: phase === "idle"
+    readonly property bool waiting: phase === "waiting"
+    readonly property bool paired: phase === "paired"
+    readonly property bool terminal: phase === "cancelled" || phase === "failed"
+    property bool host: false
+    property bool direct: true
+    property bool submitted: false
+    readonly property var endpoints: info.directEndpoints || []
+    property int addressIndex: 0
+    readonly property string normalizedCode: code.text.toUpperCase().replace(/[ -]/g, "")
+    readonly property bool ready: (direct ? !!info.canPairDirect : !!info.canPairServer)
+        && (host ? !direct || !port.text.length || port.acceptableInput && Number(port.text) <= 65535
+                 : /^[A-HJ-NP-Z2-9]{16}$/.test(normalizedCode)
+                    && (!direct || /^(?:\[[0-9a-fA-F:.]+\]|[A-Za-z0-9.-]+):[1-9]\d{0,4}$/.test(address.text.trim())
+                        && Number(address.text.split(":").pop()) <= 65535))
+
+    title: qsTr("配对新设备")
+    width: Math.min(480, parent.width - 32)
+    onAboutToShow: {
+        host = false
+        direct = !info.canPairServer
+        addressIndex = 0
+        submitted = false
+        if (terminal && !bridge.busy) bridge.resetPair()
+    }
+    onClosed: {
+        if (info.active || (submitted && idle)) bridge.cancelPair()
+        else if (!idle && !bridge.busy) bridge.resetPair()
+        code.clear()
+        address.clear()
+        port.clear()
+        label.clear()
+    }
+    onPhaseChanged: {
+        if (!idle) submitted = false
+        if (waiting) addressIndex = 0
+    }
+
+    function submit() {
+        if (!ready || bridge.busy || !idle) return
+        const params = {role: host ? "host" : "controller", transport: direct ? "direct" : "signal_server"}
+        if (!host) {
+            params.code = normalizedCode
+            if (direct) params.directAddr = address.text.trim()
+        } else if (direct && port.text) params.listenPort = Number(port.text)
+        if (label.text.trim()) params.label = label.text.trim()
+        submitted = true
+        bridge.startPair(params)
+        code.clear()
+    }
+
+    component Hint: Views.PlainLabel {
+        Layout.fillWidth: true
+        font.pixelSize: Views.Theme.compact
+        color: Views.Theme.secondary
+        wrapMode: Text.Wrap
+    }
+    component CopyField: Views.KleinField {
+        readOnly: true
+        selectByMouse: true
+        Layout.fillWidth: true
+        font.family: Views.Theme.monoFontFamily
+        function copyAll() {
+            selectAll()
+            copy()
+            deselect()
+        }
+    }
+
+    contentItem: ColumnLayout {
+        spacing: 12
+        Views.KleinGroup {
+            visible: dialog.idle
+            rowSpacing: 8
+            verticalPadding: 14
+            Views.KleinSegmented {
+                Layout.fillWidth: true
+                currentValue: dialog.host
+                model: [
+                    {objectName: "pairRoleController", label: qsTr("输入配对码（连接主机）"), value: false},
+                    {objectName: "pairRoleHost", label: qsTr("生成配对码（允许被控）"), value: true}
+                ]
+                onChosen: host => dialog.host = host
+            }
+            Views.KleinSegmented {
+                Layout.fillWidth: true
+                currentValue: dialog.direct
+                model: [
+                    {objectName: "pairTransportServer", label: qsTr("信令服务器"), value: false, enabled: !!dialog.info.canPairServer},
+                    {objectName: "pairTransportDirect", label: qsTr("直连地址（免服务器）"), value: true, enabled: !!dialog.info.canPairDirect}
+                ]
+                onChosen: direct => dialog.direct = direct
+            }
+            Hint { visible: !!text; text: dialog.info.notice || "" }
+            Hint {
+                visible: dialog.host
+                text: dialog.direct ? qsTr("临时监听所有网络接口。使用端口转发时，请填写映射的本机端口。")
+                                    : qsTr("在另一台设备上选择同一信令服务器，输入本机生成的配对码。")
+            }
+            GridLayout {
+                Layout.fillWidth: true
+                Layout.topMargin: 6
+                columns: 2; rowSpacing: 8; columnSpacing: 14
+                Views.PlainLabel { visible: address.visible; text: qsTr("目标主机地址") }
+                Views.KleinField {
+                    id: address
+                    objectName: "pairDirectAddrField"
+                    font.family: Views.Theme.monoFontFamily
+                    Layout.fillWidth: true
+                    visible: !dialog.host && dialog.direct
+                    maximumLength: 260
+                    Accessible.name: qsTr("目标主机地址")
+                    placeholderText: qsTr("主机名:端口 或 [IPv6]:端口")
+                    onAccepted: code.forceActiveFocus()
+                }
+                Views.PlainLabel { visible: port.visible; text: qsTr("监听端口") }
+                Views.KleinField {
+                    id: port
+                    objectName: "pairListenPortField"
+                    font.family: Views.Theme.monoFontFamily
+                    Layout.fillWidth: true
+                    visible: dialog.host && dialog.direct
+                    maximumLength: 5
+                    validator: RegularExpressionValidator { regularExpression: /[1-9][0-9]{0,4}/ }
+                    Accessible.name: qsTr("监听端口")
+                    placeholderText: qsTr("留空自动分配")
+                    onAccepted: dialog.submit()
+                }
+                Views.PlainLabel { visible: code.visible; text: qsTr("配对码") }
+                Views.KleinField {
+                    id: code
+                    objectName: "pairCodeField"
+                    font.family: Views.Theme.monoFontFamily
+                    Layout.fillWidth: true
+                    visible: !dialog.host
+                    maximumLength: 64
+                    Accessible.name: qsTr("配对码")
+                    placeholderText: "XXXX-XXXX-XXXX-XXXX"
+                    onAccepted: dialog.submit()
+                }
+                Views.PlainLabel { text: qsTr("本机备注名") }
+                Views.KleinField {
+                    id: label
+                    objectName: "pairLabelField"
+                    Layout.fillWidth: true
+                    maximumLength: 64
+                    Accessible.name: qsTr("本机备注名")
+                    placeholderText: qsTr("选填，例如：主力台式机")
+                    Accessible.description: remarkHint.text
+                    onAccepted: dialog.submit()
+                }
+                Item {}
+                Hint {
+                    id: remarkHint
+                    text: qsTr("显示在对方设备上")
+                    font.pixelSize: Views.Theme.caption
+                }
+            }
+        }
+        RowLayout {
+            visible: !!dialog.info.active
+            Views.StatusBadge {
+                tone: "warning"
+                text: dialog.waiting ? qsTr("等待对方输入配对码") : qsTr("正在建立配对连接…")
+            }
+            Item { Layout.fillWidth: true }
+            Views.PlainLabel {
+                text: qsTr("剩余 %1 秒").arg(dialog.info.expiresInSec || 0)
+                font.family: Views.Theme.monoFontFamily
+                font.pixelSize: Views.Theme.compact
+            }
+        }
+        RowLayout {
+            visible: dialog.waiting
+            CopyField {
+                id: generated
+                objectName: "pairGeneratedCode"
+                text: dialog.info.code || ""
+                Accessible.name: qsTr("一次性配对码")
+                font.bold: true; font.pixelSize: Views.Theme.title
+            }
+            Views.ViewButton {
+                objectName: "pairCopyCodeButton"
+                text: qsTr("复制配对码")
+                onClicked: generated.copyAll()
+            }
+        }
+        ColumnLayout {
+            visible: dialog.waiting && dialog.info.transport === "direct"
+            Layout.fillWidth: true
+            Hint { text: dialog.endpoints.length ? qsTr("将对方可访问的地址和配对码通过可信渠道发给对方。") : dialog.info.notice || "" }
+            RowLayout {
+                visible: dialog.endpoints.length > 0
+                CopyField {
+                    id: endpoint
+                    objectName: "pairEndpointField"
+                    Accessible.name: qsTr("直连地址")
+                    text: dialog.endpoints[dialog.addressIndex] || ""
+                }
+                Views.ViewButton {
+                    visible: dialog.endpoints.length > 1
+                    text: qsTr("换一个")
+                    onClicked: dialog.addressIndex = (dialog.addressIndex + 1) % dialog.endpoints.length
+                }
+                Views.ViewButton { text: qsTr("复制地址"); onClicked: endpoint.copyAll() }
+            }
+        }
+        ColumnLayout {
+            visible: dialog.paired
+            Layout.fillWidth: true
+            spacing: 10
+            Views.StatusBadge { text: qsTr("已配对"); tone: "online" }
+            Views.PlainLabel {
+                Layout.fillWidth: true
+                wrapMode: Text.WrapAnywhere
+                text: dialog.info.peerName && dialog.info.peerName !== dialog.info.peerId
+                    ? dialog.info.peerName + "  ·  " + dialog.info.peerId : dialog.info.peerId || ""
+            }
+            RowLayout {
+                Views.PlainLabel { text: qsTr("SAS 安全核对码") }
+                CopyField {
+                    objectName: "pairSasText"
+                    font.family: Views.Theme.monoFontFamily
+                    Accessible.name: qsTr("SAS 安全核对码")
+                    text: dialog.info.sas || ""
+                    horizontalAlignment: TextInput.AlignHCenter
+                    font.bold: true; font.pixelSize: Views.Theme.heading
+                }
+            }
+            Hint { text: qsTr("请核对两端的 6 位数字。若不一致，请立即撤销配对，切勿连接。") }
+        }
+        Hint {
+            visible: dialog.terminal
+            text: dialog.phase === "cancelled" ? qsTr("配对已取消，配对码已失效。") : dialog.info.error || ""
+        }
+        RowLayout {
+            Layout.alignment: Qt.AlignRight
+            Layout.topMargin: 4
+            spacing: 8
+            Views.ViewButton {
+                objectName: "pairStartButton"
+                visible: dialog.idle
+                enabled: dialog.ready && !dialog.bridge.busy
+                primary: true
+                text: dialog.host ? qsTr("生成配对码") : qsTr("开始配对")
+                onClicked: dialog.submit()
+            }
+            Views.ViewButton {
+                objectName: "pairCancelButton"
+                visible: !!dialog.info.active
+                text: dialog.info.role === "host" ? qsTr("取消配对") : qsTr("取消")
+                onClicked: dialog.bridge.cancelPair()
+            }
+            Views.ViewButton {
+                objectName: "pairRetryButton"
+                visible: dialog.terminal
+                enabled: !dialog.bridge.busy
+                text: qsTr("重试"); primary: true
+                onClicked: dialog.bridge.resetPair()
+            }
+            Views.ViewButton {
+                visible: dialog.idle || dialog.terminal
+                text: qsTr("关闭")
+                onClicked: dialog.close()
+            }
+            Views.ViewButton {
+                objectName: "pairDoneButton"
+                visible: dialog.paired
+                enabled: !dialog.bridge.busy
+                text: qsTr("完成"); primary: true
+                onClicked: dialog.close()
+            }
+        }
+    }
+}

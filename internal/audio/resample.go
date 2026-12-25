@@ -1,0 +1,136 @@
+package audio
+
+// LinearResampler accepts complete interleaved source frames. phase measures
+// the next output position from the previous source frame in 1/dstRate units.
+// Both rates are scaled by a million for fractional drift correction.
+type LinearResampler struct {
+	srcRate, dstRate, step   int64
+	srcChannels, dstChannels int
+	previous, current        []float32
+	phase                    int64
+	started                  bool
+}
+
+func NewLinearResampler(srcRate, srcChannels, dstRate, dstChannels int) *LinearResampler {
+	if srcRate <= 0 || dstRate <= 0 || srcChannels <= 0 || dstChannels <= 0 {
+		panic("audio: invalid PCM format")
+	}
+	return &LinearResampler{
+		srcRate: int64(srcRate) * 1_000_000, dstRate: int64(dstRate) * 1_000_000,
+		step:        int64(srcRate) * 1_000_000,
+		srcChannels: srcChannels, dstChannels: dstChannels,
+		previous: make([]float32, dstChannels), current: make([]float32, dstChannels),
+	}
+}
+
+// SetDriftPPM changes the source increment without resetting interpolation
+// history. Call on the Process thread. Zero restores the negotiated ratio.
+func (r *LinearResampler) SetDriftPPM(ppm int) {
+	ppm = max(-maxDriftPPM, min(maxDriftPPM, ppm))
+	r.step = r.srcRate + (r.srcRate/1_000_000)*int64(ppm)
+}
+
+func (r *LinearResampler) Reset() {
+	r.started = false
+	r.phase = 0
+}
+
+func remix(src, dst []float32) {
+	if len(src) == len(dst) {
+		copy(dst, src)
+		return
+	}
+	clear(dst)
+	left := src[0]
+	right := left
+	if len(src) >= 2 {
+		right = src[1]
+	}
+	if len(dst) == 2 && len(src) >= 6 {
+		center := src[2] * 0.7071
+		left = min(1, max(-1, left+center))
+		right = min(1, max(-1, right+center))
+	}
+	if len(dst) == 1 {
+		dst[0] = (left + right) * 0.5
+		return
+	}
+	copy(dst, src)
+	dst[0], dst[1] = left, right
+}
+
+// Process reuses dst's capacity. src and dst must not overlap.
+func (r *LinearResampler) Process(src, dst []float32) []float32 {
+	dst = dst[:0]
+	if len(src)%r.srcChannels != 0 {
+		panic("audio: incomplete interleaved source frame")
+	}
+	if !r.started && r.step == r.dstRate && r.srcChannels == r.dstChannels {
+		return append(dst, src...)
+	}
+	for len(src) > 0 {
+		remix(src[:r.srcChannels], r.current)
+		src = src[r.srcChannels:]
+		if !r.started {
+			dst = append(dst, r.current...)
+			r.phase = r.step
+			r.started = true
+		} else {
+			for r.phase <= r.dstRate {
+				if r.phase == r.dstRate {
+					dst = append(dst, r.current...)
+				} else {
+					fraction := float32(float64(r.phase) / float64(r.dstRate))
+					for ch, sample := range r.current {
+						dst = append(dst, r.previous[ch]+fraction*(sample-r.previous[ch]))
+					}
+				}
+				r.phase += r.step
+			}
+			r.phase -= r.dstRate
+		}
+		r.previous, r.current = r.current, r.previous
+	}
+	return dst
+}
+
+// FrameAccumulator's zero value is ready for use. Frames are borrowed only
+// for the duration of the callback.
+type FrameAccumulator struct {
+	frame [FrameFloats]float32
+	used  int
+}
+
+func (a *FrameAccumulator) Reset() { a.used = 0 }
+
+// PadSilence completes the current frame with zeros. If the buffer is empty,
+// it emits one whole silent frame for the idle playout clock.
+func (a *FrameAccumulator) PadSilence(onFrame func([]float32) error) error {
+	clear(a.frame[a.used:])
+	a.used = 0
+	return onFrame(a.frame[:])
+}
+
+func (a *FrameAccumulator) Push(pcm []float32, onFrame func([]float32) error) error {
+	for len(pcm) > 0 {
+		n := copy(a.frame[a.used:], pcm)
+		a.used += n
+		pcm = pcm[n:]
+		if a.used == FrameFloats {
+			a.used = 0
+			if err := onFrame(a.frame[:]); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func IsSilent(pcm []float32) bool {
+	for _, s := range pcm {
+		if !(s >= -1e-6 && s <= 1e-6) {
+			return false
+		}
+	}
+	return true
+}

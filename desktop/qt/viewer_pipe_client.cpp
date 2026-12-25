@@ -1,0 +1,510 @@
+#include "viewer_pipe_client.h"
+#include "media_prefs.h"
+#include <QDeadlineTimer>
+#include <QJsonDocument>
+#include <QJsonArray>
+#include <QtEndian>
+#include <chrono>
+#include <limits>
+#include <cstring>
+
+namespace viewer {
+namespace {
+constexpr quint32 maxAU = 4 * 1024 * 1024;
+constexpr quint32 maxJson = 65536;
+bool transfer(HANDLE pipe, HANDLE stop, HANDLE event, char *data, DWORD size, bool writing)
+{
+    while (size && WaitForSingleObject(stop, 0) == WAIT_TIMEOUT) {
+        OVERLAPPED io{};
+        ResetEvent(event);
+        io.hEvent = event;
+        DWORD n = 0;
+        BOOL ok = writing ? WriteFile(pipe, data, size, &n, &io) : ReadFile(pipe, data, size, &n, &io);
+        if (!ok) {
+            if (GetLastError() != ERROR_IO_PENDING) return false;
+            HANDLE events[] = {stop,event};
+            if (WaitForMultipleObjects(2, events, FALSE, INFINITE) != WAIT_OBJECT_0+1) {
+                CancelIoEx(pipe, &io);
+                GetOverlappedResult(pipe, &io, &n, TRUE);
+                return false;
+            }
+            if (!GetOverlappedResult(pipe, &io, &n, FALSE)) return false;
+        }
+        if (!n) return false;
+        size -= n;
+        data += n;
+    }
+    return size == 0;
+}
+
+bool validHeader(Message type, quint32 size, int version, Direction direction)
+{
+    if (version != 1 && version != 2) return false;
+    if (direction == Direction::ToGo)
+        return version == 2 && (type == ConfigAck || type == Present2) && size >= 2 && size <= maxJson;
+    if (type == VideoAU2) return version == 2 && size > 48 && size <= maxAU+48;
+    if (type == VideoConfig || type == PathStats) return version == 2 && size >= 2 && size <= maxJson;
+    if (type == Video) return version == 1 && size > 32 && size <= maxAU+32;
+    if (type == AudioOutputState) return size >= 2 && size <= maxJson;
+    if (type == ClipboardState) return size <= maxJson;
+    return type >= Cursor && type <= MediaState && size >= 2 && size <= (type == Cursor ? 2*maxJson : maxJson);
+}
+struct Field { const char *key; QJsonValue::Type type; bool optional = false; };
+using J = QJsonValue;
+
+bool fields(const QJsonObject &object, std::initializer_list<Field> schema)
+{
+    qsizetype matched = 0;
+    for (auto field : schema) {
+        const auto value = object.value(QLatin1String(field.key));
+        if (value.isUndefined() && field.optional) continue;
+        if (value.type() != field.type) return false;
+        ++matched;
+    }
+    return matched == object.size();
+}
+
+bool validState(const QJsonObject &state)
+{
+    if (!fields(state,{{"currentMode",J::Object},{"resolutions",J::Array,true},{"dpi",J::Object},
+                       {"hasBaseline",J::Bool,true},{"pendingUnlock",J::Bool,true},
+                       {"superScreenSupported",J::Bool,true},{"superScreenActive",J::Bool,true},
+                       {"superScreenPendingRestore",J::Bool,true},{"superScreenError",J::String,true}})) return false;
+    if (!fields(state["currentMode"].toObject(),{{"width",J::Double},{"height",J::Double},{"refreshHz",J::Double}}))
+        return false;
+    auto dpi = state["dpi"].toObject();
+    if (!fields(dpi,{{"supported",J::Bool},{"currentPercent",J::Double},{"recommendedPercent",J::Double},
+                     {"availablePercents",J::Array,true},{"error",J::String,true}})) return false;
+    for (const auto &pct : dpi["availablePercents"].toArray())
+        if (!pct.isDouble() || pct.toInt(-1) < 0) return false;
+    for (const auto &r : state["resolutions"].toArray()) {
+        auto resolution = r.toObject();
+        if (!fields(resolution,{{"Width",J::Double},{"Height",J::Double},{"RefreshRatesHz",J::Array}})) return false;
+        for (const auto &hz : resolution["RefreshRatesHz"].toArray())
+            if (!hz.isDouble() || hz.toInt(-1) < 0) return false;
+    }
+    return true;
+}
+
+bool uint32Field(QJsonValue v)
+{
+    const auto n = v.toInteger(-1);
+    return n >= 0 && n <= std::numeric_limits<quint32>::max();
+}
+
+// Match Go's canonical decimal strings, including the signed ns endpoints.
+bool decimal(QJsonValue v, bool signedValue = false)
+{
+    const auto s = v.toString();
+    bool ok = false;
+    const QString canonical = signedValue ? QString::number(s.toLongLong(&ok, 10))
+                                          : QString::number(s.toULongLong(&ok, 10));
+    return ok && canonical == s;
+}
+
+bool validIdentity(const QJsonObject &o)
+{
+    return uint32Field(o["configId"]) && o["configId"].toInteger() > 0
+        && decimal(o["epoch"]) && o["epoch"] != "0";
+}
+
+bool validMessage(Message type, const QJsonObject &o, int version)
+{
+    switch (type) {
+    case VideoConfig:
+        return parseVideoConfig(o).has_value();
+    case ConfigAck:
+        return o.size() == 4 && validIdentity(o) && o["ok"].isBool()
+            && o["reason"].isString() && o["reason"].toString().toUtf8().size() <= 128;
+    case Present2:
+        return o.size() == 10 && validIdentity(o) && o["shown"].isBool() && o["active"].isBool()
+            && o["tagged"].isBool() && uint32Field(o["width"]) && uint32Field(o["height"])
+            && decimal(o["seq"]) && decimal(o["captureNs"], true) && decimal(o["receivedNs"], true);
+    case PathStats:
+        if (o.size() != 11 || !decimal(o["epoch"]) || o["epoch"] == "0" || !o["route"].isString()
+            || !o["family"].isString() || !o["relayProtocol"].isString() || !o["rttKnown"].isBool()
+            || !o["videoKbps"].isDouble()) return false;
+        for (auto key : {"rttMs","rxKbps","txKbps","lossPct","jitterMs"})
+            if (!o[key].isNull() && !o[key].isDouble()) return false;
+        return o["rttKnown"].toBool() == o["rttMs"].isDouble();
+    case Cursor:
+        return fields(o,{{"visible",J::Bool},{"width",J::Double},{"height",J::Double},{"hotX",J::Double},
+                         {"hotY",J::Double},{"system",J::Double,true},{"rgba",J::String,true},
+                         {"reset",J::Bool,true},{"inVideo",J::Bool,true}});
+    case SessionState:
+        return fields(o,{{"phase",J::String},{"readOnly",J::Bool},{"controlAuthorized",J::Bool},
+                         {"audioAvailable",J::Bool},{"audioMuted",J::Bool},{"peerId",J::String},{"peerName",J::String},
+                         {"reason",J::String},{"hostWidth",J::Double},{"hostHeight",J::Double}})
+            && QStringList{"connecting","connected","reconnecting","closed"}.contains(o["phase"].toString());
+    case DisplayState: {
+        if (!fields(o,{{"state",J::Object,true},{"preference",J::Object},{"result",J::Object,true}})) return false;
+        auto pref = o["preference"].toObject();
+        if (!fields(pref,{{"resolutionMode",J::String},{"dpiMode",J::String},{"customWidth",J::Double,true},
+                          {"customHeight",J::Double,true},{"refreshHz",J::Double,true},{"customDpiPercent",J::Double,true},
+                          {"dpiByResolution",J::Object,true},{"restoreOnDisconnect",J::Bool,true},{"superScreenOnConnect",J::Bool,true}})) return false;
+        if (o.contains("state") && !validState(o["state"].toObject())) return false;
+        if (!o.contains("result")) return true;
+        auto r = o["result"].toObject();
+        return fields(r,{{"ok",J::Bool},{"deferred",J::Bool,true},{"degradedReason",J::String,true},{"error",J::String,true},
+                         {"superScreenChanged",J::Bool,true},{"superScreenActive",J::Bool,true},
+                         {"resolutionChanged",J::Bool,true},{"refreshChanged",J::Bool,true},{"dpiChanged",J::Bool,true},{"state",J::Object,true}})
+            && (!r.contains("state") || validState(r["state"].toObject()));
+    }
+    case Telemetry:
+        return fields(o,{{"fps",J::Double},{"bitrateKbps",J::Double},{"rttMs",J::Double},{"width",J::Double},
+                         {"height",J::Double},{"droppedFrames",J::Double},{"pipeDrops",J::Double},
+                         {"rttKnown",J::Bool,true},{"sessionSeconds",J::Double,true},{"transport",J::String,true},
+                         {"codec",J::String,true},{"upstreamDrops",J::Double,true},{"audioTargetMs",J::Double,true},
+                         {"audioPlcFrames",J::Double,true},{"requestedBitrateMbps",J::Double,true},
+                         {"requestedFpsCap",J::Double,true},{"effectiveFpsCap",J::Double,true},
+                         {"maxFpsForRes",J::Double,true},{"h264Level",J::Double,true},
+                         {"monitorRefreshHz",J::Double,true},{"capturePath",J::String,true}});
+    case AudioOutputState:
+        return o.size() == 11 && media::validRoute(o) && o["supported"].isBool() && o["override"].isBool()
+            && media::validOutputId(o["overrideDeviceId"]) && media::validOutputId(o["effectiveRequestedId"])
+            && o["requestId"].toInteger(-1) >= 0 && media::validOutputs(o["outputs"]);
+    case MediaState:
+        return o.size() == (version == 2 ? 16 : 11) && media::validPrefs(o)
+            && (version == 1 || (media::validVideoPrefs(o) && o["experimentalFeatures"].isBool()
+                && o["activeCodec"].isString() && o["activeChroma"].isString()))
+            && o["audioVolume"].toInt(-1) >= 0 && o["audioVolume"].toInt() <= 100
+            && o["hudVisible"].isBool() && o["hudExpanded"].isBool()
+            && media::validPosition(o["hudPosX"]) && media::validPosition(o["hudPosY"]) && o["notice"].isString();
+    case ClipboardState:
+        return fields(o,{{"enabled",J::Bool},{"effective",J::Bool},{"available",J::Bool},{"reason",J::String}})
+            && QStringList{"","disabled_local","disabled_remote","secure_desktop","readonly",
+                           "reconnecting","unavailable","host_policy_disabled"}.contains(o["reason"].toString());
+    case ControlCommand:
+        return fields(o,{{"action",J::String}}) && (o["action"] == "reveal" || o["action"] == "close");
+    default: return false;
+    }
+}
+
+}
+
+std::optional<landremote::decoder::VideoStreamConfig> parseVideoConfig(const QJsonObject &o)
+{
+    if (o.size() != 20 || !validIdentity(o)) return {};
+    for (auto key : {"codec","profile","tier","framing","chroma","primaries","transfer","matrix","range"})
+        if (!o[key].isString()) return {};
+    for (auto key : {"codedW","codedH","visibleX","visibleY","visibleW","visibleH","maxAU"})
+        if (!uint32Field(o[key])) return {};
+    landremote::decoder::VideoStreamConfig cfg;
+    cfg.configId = quint32(o["configId"].toInteger());
+    cfg.epoch = o["epoch"].toString().toULongLong();
+    cfg.codec = o["codec"].toString();
+    cfg.profile = o["profile"].toString();
+    cfg.level = o["level"].toInt(-1);
+    cfg.tier = o["tier"].toString();
+    cfg.framing = o["framing"].toString();
+    cfg.codedW = quint32(o["codedW"].toInteger());
+    cfg.codedH = quint32(o["codedH"].toInteger());
+    cfg.visibleX = quint32(o["visibleX"].toInteger());
+    cfg.visibleY = quint32(o["visibleY"].toInteger());
+    cfg.visibleW = quint32(o["visibleW"].toInteger());
+    cfg.visibleH = quint32(o["visibleH"].toInteger());
+    cfg.chroma = o["chroma"].toString();
+    cfg.bitDepth = o["bitDepth"].toInt();
+    cfg.primaries = o["primaries"].toString();
+    cfg.transfer = o["transfer"].toString();
+    cfg.matrix = o["matrix"].toString();
+    cfg.range = o["range"].toString();
+    cfg.maxAU = quint32(o["maxAU"].toInteger());
+    if (cfg.level < 0 || cfg.bitDepth <= 0 || !cfg.maxAU || cfg.maxAU > maxAU
+        || cfg.visibleX > cfg.codedW || cfg.visibleW > cfg.codedW - cfg.visibleX
+        || cfg.visibleY > cfg.codedH || cfg.visibleH > cfg.codedH - cfg.visibleY) return {};
+    return cfg;
+}
+
+std::optional<ParsedFrame> parseFrame(QByteArray wire, int version, Direction direction)
+{
+    if (wire.size() < 8 || wire[6] || wire[7]) return {};
+    const auto *header = wire.constData();
+    const auto type = Message(qFromLittleEndian<quint16>(header + 4));
+    const auto size = qFromLittleEndian<quint32>(header);
+    if (wire.size()-8 != size || !validHeader(type, size, version, direction)) return {};
+    ParsedFrame result{type};
+    const char *p = header + 8;
+    if (type != Video && type != VideoAU2) {
+        const auto doc = QJsonDocument::fromJson(QByteArray::fromRawData(p, size));
+        if (!doc.isObject() || !validMessage(type, doc.object(), version)) return {};
+        result.object = doc.object();
+        return result;
+    }
+    const auto flags = quint8(p[24]);
+    if (flags & ~3) return {};
+    auto &au = result.video;
+    au.meta = {qFromLittleEndian<qint64>(p), qFromLittleEndian<qint64>(p+8),
+               qFromLittleEndian<quint64>(p+16), bool(flags & 1)};
+    au.idr = flags & 2;
+    if (type == VideoAU2) {
+        au.codec = quint8(p[25]);
+        au.configId = au.meta.configId = qFromLittleEndian<quint32>(p+28);
+        au.epoch = au.meta.epoch = qFromLittleEndian<quint64>(p+32);
+        au.rtpTimestamp90k = qFromLittleEndian<quint32>(p+40);
+        if (!au.meta.seq || !au.configId || !au.epoch || au.codec < 1 || au.codec > 3
+            || qFromLittleEndian<quint16>(p+26) != 48 || qFromLittleEndian<quint32>(p+44) != size-48) return {};
+    } else if (QByteArrayView(p+25,7) != QByteArray(7,0)) return {};
+    wire.remove(0, 8 + (type == VideoAU2 ? 48 : 32));
+    au.bytes = std::move(wire);
+    return result;
+}
+
+QByteArray encodeConfigAck(quint32 id, quint64 epoch, bool ok, const QString &reason)
+{
+    const auto tail = QJsonDocument(QJsonObject{{"reason",reason}}).toJson(QJsonDocument::Compact);
+    return QByteArray("{\"configId\":") + QByteArray::number(id) + ",\"epoch\":\"" + QByteArray::number(epoch)
+        + "\",\"ok\":" + (ok ? "true," : "false,") + tail.mid(1);
+}
+
+QByteArray encodePresent2(const landremote::render::FrameMeta &m, bool shown, bool active)
+{
+    return QByteArray("{\"shown\":") + (shown ? "true" : "false") + ",\"active\":" + (active ? "true" : "false")
+        + ",\"tagged\":" + (m.tagged ? "true" : "false") + ",\"width\":" + QByteArray::number(m.width)
+        + ",\"height\":" + QByteArray::number(m.height) + ",\"seq\":\"" + QByteArray::number(m.seq)
+        + "\",\"captureNs\":\"" + QByteArray::number(m.captureNs) + "\",\"receivedNs\":\"" + QByteArray::number(m.receivedNs)
+        + "\",\"epoch\":\"" + QByteArray::number(m.epoch) + "\",\"configId\":" + QByteArray::number(m.configId) + '}';
+}
+
+QByteArray frame(Message type, const QByteArray &payload)
+{
+    QByteArray bytes(8, 0);
+    qToLittleEndian<quint32>(payload.size(), bytes.data());
+    qToLittleEndian<quint16>(type, bytes.data()+4);
+    return bytes + payload;
+}
+
+QByteArray receipt(const landremote::render::FrameMeta &m, bool shown, bool active)
+{
+    return QByteArray("{\"captureNs\":") + QByteArray::number(m.captureNs)
+        + ",\"receivedNs\":" + QByteArray::number(m.receivedNs) + ",\"seq\":" + QByteArray::number(m.seq)
+        + ",\"width\":" + QByteArray::number(m.width) + ",\"height\":" + QByteArray::number(m.height)
+        + ",\"tagged\":" + (m.tagged ? "true" : "false") + ",\"shown\":" + (shown ? "true" : "false")
+        + ",\"active\":" + (active ? "true}" : "false}");
+}
+
+ViewerPipeClient::ViewerPipeClient(VideoHandler video, MessageHandler message, std::function<void()> disconnected)
+    : video_(std::move(video)), message_(std::move(message)), disconnected_(std::move(disconnected)),
+      stop_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+
+ViewerPipeClient::~ViewerPipeClient()
+{
+    { std::lock_guard lock(mutex_); SetEvent(stop_); }
+    wake_.notify_all();
+    if (reader_.joinable()) reader_.join();
+    CloseHandle(stop_);
+}
+
+void ViewerPipeClient::start(QString path, QJsonObject hello, Microsoft::WRL::ComPtr<ID3D11Device> device)
+{
+    version_ = hello.value("version").toInt(1);
+    audioOutputControls_ = hello.value("audioOutputControls").toBool();
+    clipboardControls_ = hello.value("clipboardControls").toBool();
+    reader_ = std::thread([this, path, hello, device]() mutable {
+        if (version_ == 2)
+            hello["decodeCaps"] = QJsonObject{{"codecs", probeQuickDecodeCaps(device.Get())}};
+        run(path, frame(Hello, QJsonDocument(hello).toJson(QJsonDocument::Compact)));
+    });
+}
+
+bool ViewerPipeClient::send(Message type, const QJsonObject &object)
+{
+    if (!((type >= Key && type <= SetHudPrefs) || type == SuperScreenSet || type == MonitorMetrics
+          || type == SetClipboardSync || type == SetAudioOutput || type == ListAudioOutputs)) return false;
+    if (type == SetMediaPrefs && (!media::validPrefs(object) || (object.size() != 5
+        && !(version_ == 2 && object.size() == 7 && media::validVideoPrefs(object))))) return false;
+    if (type == ListAudioOutputs && (!audioOutputControls_ || !object.isEmpty())) return false;
+    if (type == SetAudioOutput) {
+        const auto id = object.value("audioOutputDeviceId");
+        if (!audioOutputControls_ || object.size() != 2 || object["requestId"].toInteger(-1) < 0
+            || !(id.isNull() || media::validOutputId(id))) return false;
+    }
+    if (type == SetClipboardSync && (!clipboardControls_ || !fields(object,{{"enabled",J::Bool}}))) return false;
+    const auto data = type >= SetMediaPrefs && type <= SetHudPrefs
+        ? media::commandBytes(object) : QJsonDocument(object).toJson(QJsonDocument::Compact);
+    return data.size() <= maxJson && enqueue(type, frame(type, data), type == Pointer && object["kind"] == "move");
+}
+
+bool ViewerPipeClient::sendConfigAck(quint32 id, quint64 epoch, bool ok, const QString &reason)
+{
+    return version_ == 2 && id && epoch && reason.toUtf8().size() <= 128
+        && enqueue(ConfigAck, frame(ConfigAck, encodeConfigAck(id, epoch, ok, reason)));
+}
+
+void ViewerPipeClient::sendReceipt(const landremote::render::FrameMeta &meta, bool shown, bool active)
+{
+    if (version_ == 2) {
+        if (meta.configId && meta.epoch) enqueue(Present2, frame(Present2, encodePresent2(meta, shown, active)));
+        return;
+    }
+    enqueue(PresentReceipt, frame(PresentReceipt, receipt(meta, shown, active)));
+}
+
+bool WriteQueue::enqueue(Write write)
+{
+    if (write.pointerMove) {
+        move_ = std::move(write);
+        return true;
+    }
+    // Presentation receipts also update the bridge's input grant and geometry.
+    const bool flush = move_.has_value();
+    if (ready_.size() + flush + 1 > 512) return false;
+    if (flush) {
+        ready_.push_back(std::move(*move_));
+        move_.reset();
+    }
+    ready_.push_back(std::move(write));
+    return true;
+}
+
+std::optional<WriteQueue::Clock::time_point> WriteQueue::deadline() const
+{
+    if (move_) return nextMove_;
+    return std::nullopt;
+}
+
+std::optional<WriteQueue::Write> WriteQueue::take(Clock::time_point now)
+{
+    std::optional<Write> result;
+    if (!ready_.empty()) {
+        result = std::move(ready_.front());
+        ready_.pop_front();
+    } else if (move_ && now >= nextMove_) {
+        result = std::move(move_);
+        move_.reset();
+    }
+    if (result && result->pointerMove) nextMove_ = now + std::chrono::milliseconds(6);
+    return result;
+}
+
+quint64 ViewerPipeClient::enqueue(Message type, QByteArray bytes, bool pointerMove)
+{
+    std::lock_guard lock(mutex_);
+    if (closed_ || closing_ || WaitForSingleObject(stop_, 0) != WAIT_TIMEOUT) return 0;
+    const bool replacingMove = pointerMove && outbound_.deadline().has_value();
+    if (!outbound_.enqueue({type, std::move(bytes), ++queued_, pointerMove})) {
+        if (type == SetClipboardSync || type == SetAudioOutput || type == ListAudioOutputs) return 0; // A preference edit can be rejected locally.
+        // A stalled peer cannot safely retain the current pressed-key state.
+        SetEvent(stop_);
+        wake_.notify_all();
+        return 0;
+    }
+    closing_ = type == CloseSession;
+    if (!replacingMove) wake_.notify_all();
+    return queued_;
+}
+
+void ViewerPipeClient::sendClearInput()
+{
+    auto ticket = enqueue(ClearInput,frame(ClearInput,"{}"));
+    std::unique_lock lock(mutex_);
+    if (!authenticated_ || !ticket) return;
+    if (!wake_.wait_for(lock,std::chrono::milliseconds(100),[&] { return written_ >= ticket || closed_; })) {
+        // Losing the pipe revokes the lease even when the peer stops draining it.
+        SetEvent(stop_);
+        wake_.notify_all();
+    }
+}
+
+void ViewerPipeClient::closeSession()
+{
+    send(CloseSession);
+    std::unique_lock lock(mutex_);
+    wake_.wait_for(lock, std::chrono::milliseconds(250), [&] { return closed_ || closeWritten_; });
+}
+
+void ViewerPipeClient::writeLoop(HANDLE pipe)
+{
+    HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    while (event) {
+        std::unique_lock lock(mutex_);
+        if (WaitForSingleObject(stop_, 0) != WAIT_TIMEOUT) break;
+        auto write = outbound_.take(WriteQueue::Clock::now());
+        if (!write) {
+            if (auto deadline = outbound_.deadline()) wake_.wait_until(lock, *deadline);
+            else wake_.wait(lock);
+            continue;
+        }
+        lock.unlock();
+        if (!transfer(pipe, stop_, event, write->bytes.data(), DWORD(write->bytes.size()), true)) break;
+        lock.lock();
+        written_ = write->ticket;
+        if (write->type == ClearInput || write->type == CloseSession) wake_.notify_all();
+        if (write->type == CloseSession) { closeWritten_ = true; break; }
+    }
+    SetEvent(stop_);
+    if (event) CloseHandle(event);
+}
+
+void ViewerPipeClient::run(const QString &path, const QByteArray &hello)
+{
+    HANDLE pipe = INVALID_HANDLE_VALUE;
+    if (path.startsWith(QStringLiteral("\\\\.\\pipe\\landremote-qt-viewer-"))
+        && !path.mid(10).contains('\\')) {
+        const auto name = reinterpret_cast<LPCWSTR>(path.utf16());
+        const QDeadlineTimer deadline(1500, Qt::PreciseTimer);
+        while (WaitForSingleObject(stop_, 0) == WAIT_TIMEOUT && !deadline.hasExpired()) {
+            pipe = CreateFileW(name, GENERIC_READ|GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                               FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+            if (pipe != INVALID_HANDLE_VALUE) break;
+            const DWORD err = GetLastError();
+            const auto remaining = deadline.remainingTime();
+            if (remaining <= 0) break;
+            if (err == ERROR_PIPE_BUSY) {
+                if (WaitForSingleObject(stop_, 0) != WAIT_TIMEOUT) break;
+                WaitNamedPipeW(name, DWORD(qMin<qint64>(remaining, 50)));
+            } else if (err == ERROR_FILE_NOT_FOUND) {
+                if (WaitForSingleObject(stop_, DWORD(qMin<qint64>(remaining, 25))) != WAIT_TIMEOUT) break;
+            } else {
+                break;
+            }
+        }
+    }
+    HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    QByteArray first = hello;
+    if (pipe != INVALID_HANDLE_VALUE && event && stop_ &&
+        transfer(pipe, stop_, event, first.data(), DWORD(first.size()), true)) {
+        std::thread writer;
+        bool authenticated = false;
+        char header[8];
+        while (transfer(pipe, stop_, event, header, sizeof(header), false)) {
+            auto type = Message(qFromLittleEndian<quint16>(header+4));
+            quint32 size = qFromLittleEndian<quint32>(header);
+            if (header[6] || header[7] || !validHeader(type,size,version_,Direction::FromGo)
+                || (!authenticated && type != SessionState)) break;
+            QByteArray wire(size+8, Qt::Uninitialized);
+            std::memcpy(wire.data(), header, 8);
+            if (!transfer(pipe, stop_, event, wire.data()+8, size, false)) break;
+            if (type == AudioOutputState && !audioOutputControls_) continue;
+            if (type == ClipboardState && !clipboardControls_) continue;
+            auto parsed = parseFrame(std::move(wire), version_);
+            if (parsed && (type == Video || type == VideoAU2)) {
+                video_(std::move(parsed->video));
+            } else {
+                if (!parsed) {
+                    // A bounded but invalid preference reply revokes only clipboard state.
+                    if (type != ClipboardState) break;
+                    message_(ClipboardState, {});
+                    continue;
+                }
+                if (type == SessionState) {
+                    if (!authenticated) {
+                        authenticated = true;
+                        { std::lock_guard lock(mutex_); authenticated_ = true; }
+                        writer = std::thread(&ViewerPipeClient::writeLoop,this,pipe);
+                    }
+                }
+                message_(type, parsed->object);
+            }
+        }
+        { std::lock_guard lock(mutex_); SetEvent(stop_); }
+        wake_.notify_all();
+        if (writer.joinable()) writer.join();
+    }
+    if (event) CloseHandle(event);
+    if (pipe != INVALID_HANDLE_VALUE) CloseHandle(pipe);
+    { std::lock_guard lock(mutex_); closed_ = true; }
+    wake_.notify_all();
+    disconnected_();
+}
+}

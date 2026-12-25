@@ -1,0 +1,1945 @@
+//go:build windows && cgo
+
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/netip"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/pion/webrtc/v4"
+	"landremote/internal/input"
+	"landremote/internal/input/inputtest"
+	"landremote/internal/inputwire"
+	"landremote/internal/rendezvous"
+	"landremote/internal/winaudio"
+	"landremote/internal/wininput"
+	"landremote/internal/winmedia"
+)
+
+func TestMaintenanceHostAdmission(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	host, _ := rendezvous.NewEphemeralIdentity()
+	peer, _ := rendezvous.NewEphemeralIdentity()
+	hs, _ := pairStores(t, host, peer)
+	sig := newTestSignal()
+	d := newHostDaemon(host, hs, sig)
+	d.lanIP = loopEndpoint(t).IP.String()
+	d.probeDesktop = func() string { return hostOrdinaryDesktop }
+	go d.Run(ctx, PairedVideoHostConfig{Policy: tempPolicy(t), Source: "pattern"})
+	defer func() { cancel(); <-d.done }()
+	sharingWait(t, "host ready", func() bool { return d.Snapshot().Ready })
+	send := func(kind string, epoch uint64, want string) {
+		t.Helper()
+		var payload any = rendezvous.VideoHelloPayload{Video: true}
+		if kind == rendezvous.KindOffer {
+			payload = rendezvous.SDPPayload{SDP: "unavailable"}
+		}
+		e, err := rendezvous.SignEnvelope(peer, host.DeviceID, kind, "maintenance", epoch, 0, payload, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		sig.in <- rendezvous.RelayMessage{From: peer.DeviceID, Envelope: e}
+		for {
+			reply := simAwait(t, ctx, sig.out).Envelope
+			if reply.Kind == rendezvous.KindHostStatus {
+				continue
+			}
+			if reply.Kind != want || reply.SessionID != e.SessionID ||
+				rendezvous.VerifyEnvelope(reply, host.Public, host.DeviceID, peer.DeviceID, time.Now()) != nil {
+				t.Fatalf("unexpected host response to %s: %s", kind, reply.Kind)
+			}
+			if reply.Kind == rendezvous.KindBye && parseHostVideoEnd(reply.Payload) != byeHostUnavailable {
+				t.Fatal("unexpected rejection reason")
+			}
+			return
+		}
+	}
+	send(rendezvous.KindHello, 1, rendezvous.KindReady)
+	// A signed Ready predating the updater's byte-1 lock confers no lease.
+	unlock, err := acquireMaintenanceAdmissionLock(filepath.Dir(hs.path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	send(rendezvous.KindOffer, 1, rendezvous.KindBye)
+	if _, err := d.BeginMaintenance("update_maintenance"); err != nil {
+		t.Fatal(err)
+	}
+	sharingWait(t, "host drained", func() bool { return d.MaintenanceStatus().State == "drained" })
+	unlock()
+	send(rendezvous.KindHello, 2, rendezvous.KindBye)
+	send(rendezvous.KindOffer, 2, rendezvous.KindBye)
+	d.AbortMaintenance()
+	send(rendezvous.KindHello, 3, rendezvous.KindReady)
+}
+
+func TestMaintenanceAbortAndFailedAgent(t *testing.T) {
+	d := newHostDaemon(nil, nil, nil)
+	d.BeginMaintenance("update_maintenance")
+	d.AbortMaintenance()
+	d.completeMaintenance(DisplayCleanupResult{}, nil)
+	if s := d.MaintenanceStatus(); s.Active || s.State != "idle" {
+		t.Fatal("late cleanup overwrote abort", s)
+	}
+	d.BeginMaintenance("update_maintenance")
+	d.completeMaintenance(DisplayCleanupResult{}, errAgentExit)
+	failed := d.MaintenanceStatus()
+	if !failed.Active || failed.State != "failed" || !failed.LeaseReleased || !failed.DisplayRestored || !strings.Contains(failed.Error, "剪贴板") {
+		t.Fatal(failed)
+	}
+	if retry, err := d.BeginMaintenance("update_maintenance"); err != nil || retry != failed {
+		t.Fatal("duplicate begin erased failed cleanup", retry, err)
+	}
+}
+
+func TestVideoRecoveryWatchdog(t *testing.T) {
+	start := time.Unix(100, 0)
+	v := videoRecovery{verifiedAt: start}
+	v.lastRTPNano.Store(start.UnixNano())
+	requests := 0
+	pli := func(time.Duration) { requests++ }
+	check := func(at, timeout time.Duration, suppressed bool, needKey bool, want string, count int) {
+		t.Helper()
+		now := start.Add(at)
+		var resumeBy int64
+		if suppressed {
+			resumeBy = now.Add(time.Second).UnixNano()
+		}
+		if got := v.check(now, timeout, resumeBy, needKey, pli); got != want || requests != count {
+			t.Fatalf("at %s: reason=%q requests=%d, want %q and %d", at, got, requests, want, count)
+		}
+	}
+	check(500*time.Millisecond, defaultVideoRxTimeout, false, false, "", 1)
+	check(time.Second, defaultVideoRxTimeout, false, false, "", 2)
+	check(8*time.Second, defaultVideoRxTimeout, true, true, "", 2)
+	check(8*time.Second, defaultVideoRxTimeout, false, false, "video_recovery_timeout", 2)
+	// Unusable RTP cannot extend the deadline for the first complete IDR.
+	v.lastRTPNano.Store(start.Add(8 * time.Second).UnixNano())
+	check(8*time.Second, 10*time.Second, false, false, "", 3)
+	check(10*time.Second, 10*time.Second, false, false, "video_recovery_timeout", 3)
+	v.firstSampleAt.Store(v.lastRTPNano.Load())
+	check(11*time.Second, defaultVideoRxTimeout, false, false, "", 3)
+	check(12*time.Second, defaultVideoRxTimeout, false, true, "", 4)
+	check(15*time.Second, defaultVideoRxTimeout, true, true, "", 4)
+	check(15*time.Second, defaultVideoRxTimeout, false, false, "rtp_timeout", 4)
+}
+
+func TestVideoRecoveryResetsQtViewer(t *testing.T) {
+	p := newQtViewerPipe(nil, qtViewerSession{})
+	var cfg PairedVideoControllerConfig
+	p.configure(&cfg, t.TempDir())
+	cfg.OnConnected(1, videoPath{}, "desktop")
+	cfg.notifyTearDown("video_recovery_timeout")
+	if p.state.Phase != "reconnecting" || p.state.ControlAuthorized || !p.waitIDR {
+		t.Fatal("Qt did not reset stale video and control on first-frame timeout")
+	}
+	cfg.OnConnected(2, videoPath{}, "")
+	if p.epoch != 2 || p.state.Phase != "connected" || !p.state.ReadOnly {
+		t.Fatal("Qt failed to rebind the existing viewer read-only")
+	}
+}
+
+func TestEndpointWatcherSameIPRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		ep := endpoint{IP: netip.MustParseAddr("127.0.0.1"), Interface: "loopback", Index: 1}
+		current := ep
+		var sampleErr error
+		notify := make(chan struct{}, 1)
+		ready := make(chan struct{}, 1)
+		w := newEndpointWatcher(func(context.Context) (endpoint, error) { return current, sampleErr }, time.Second, time.Minute)
+		var previous, currentIP netip.Addr
+		w.onAvailable = func(old, next netip.Addr) {
+			previous, currentIP = old, next
+			pulse(ready)
+		}
+		go w.Run(ctx, ep, notify)
+		sample := func(e endpoint, err error, wait time.Duration) {
+			synctest.Wait()
+			current, sampleErr = e, err
+			pulse(notify)
+			time.Sleep(wait)
+			synctest.Wait()
+		}
+		sample(ep, errors.New("transient"), time.Millisecond)
+		sample(ep, nil, 2*time.Second)
+		for _, err := range []error{nil, errors.New("offline")} {
+			sample(endpoint{}, err, 2*time.Second)
+			if len(w.Changes()) != 0 || len(ready) != 0 {
+				t.Fatal("flap or invalid endpoint published")
+			}
+			sample(ep, nil, 2*time.Second)
+			if len(ready) != 1 || len(w.Changes()) != 1 || <-w.Changes() != ep {
+				t.Fatal("same-IP recovery did not wake signaling and media")
+			}
+			<-ready
+		}
+		sample(endpoint{}, errors.New("offline"), 2*time.Second)
+		next := ep
+		next.IP = ep.IP.Next()
+		sample(next, nil, 2*time.Second)
+		if len(ready) != 1 || previous != ep.IP || currentIP != next.IP {
+			t.Fatal("lost the previous address across a debounced outage")
+		}
+	})
+}
+
+type offlineVideoSignal struct {
+	*testSignal
+	waiting chan struct{}
+	ready   chan struct{}
+	once    sync.Once
+}
+
+func (s *offlineVideoSignal) ReconnectNow() { s.once.Do(func() { close(s.ready) }) }
+func (s *offlineVideoSignal) WaitConnected(ctx context.Context) error {
+	pulse(s.waiting)
+	select {
+	case <-s.ready:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestPairedVideoWakeWhileWaitingForSignalAndRejectStaleEndpoint(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	host, _ := rendezvous.NewEphemeralIdentity()
+	viewer, _ := rendezvous.NewEphemeralIdentity()
+	_, store := pairStores(t, host, viewer)
+	ep := loopEndpoint(t)
+	sig := &offlineVideoSignal{testSignal: newTestSignal(), waiting: make(chan struct{}, 1), ready: make(chan struct{})}
+	var state atomic.Int32
+	dial := make(chan endpoint, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- RunPairedVideoController(ctx, PairedVideoControllerConfig{
+			Identity: viewer, Store: store, PeerID: host.DeviceID, Client: sig,
+			PollInterval: 15 * time.Millisecond, DebounceWindow: 10 * time.Millisecond,
+			SampleEndpoint: func(context.Context) (endpoint, error) {
+				switch state.Load() {
+				case 1:
+					return ep, nil
+				case 2:
+					return ep, errors.New("reassociating")
+				default:
+					return endpoint{}, nil
+				}
+			},
+			NewPeer: func(e endpoint, _ ...func(*webrtc.API)) (*webrtc.PeerConnection, func(), error) {
+				select {
+				case dial <- e:
+				default:
+				}
+				return nil, nil, errors.New("stop after sampling")
+			},
+			RunSink: func(ctx context.Context, _ bool, _ <-chan winmedia.Sample, _ winmedia.SinkControl, _ winmedia.LogFunc) error {
+				<-ctx.Done()
+				return ctx.Err()
+			},
+		})
+	}()
+	defer func() { cancel(); <-done }()
+	simAwait(t, ctx, sig.waiting)
+	state.Store(1)
+	hello := simAwait(t, ctx, sig.out).Envelope
+	if hello.Kind != rendezvous.KindHello {
+		t.Fatal("endpoint recovery did not wake signaling")
+	}
+	state.Store(2)
+	ready, err := rendezvous.SignEnvelope(host, viewer.DeviceID, rendezvous.KindReady, hello.SessionID, 1, 0, rendezvous.VideoReadyPayload{}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig.in <- rendezvous.RelayMessage{From: host.DeviceID, Envelope: ready}
+	for _, sample := range []int32{2, 0} {
+		state.Store(sample)
+		select {
+		case <-dial:
+			t.Fatal("dialed with stale endpoint")
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
+	state.Store(1)
+	if got := simAwait(t, ctx, dial); got != ep {
+		t.Fatal("wrong recovered endpoint", got)
+	}
+}
+
+func TestPairedVideoHostAddressGap(t *testing.T) {
+	ep := loopEndpoint(t)
+	pc, closePeer, err := newVideoPeerWithFactory(loopbackVideoPeerFactory(), ep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closePeer()
+	if _, err := pc.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly}); err != nil {
+		t.Fatal(err)
+	}
+	offer, err := pc.CreateOffer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gathered := webrtc.GatheringCompletePromise(pc)
+	if err := pc.SetLocalDescription(offer); err != nil {
+		t.Fatal(err)
+	}
+	<-gathered
+	payload := rendezvous.SDPPayload{SDP: pc.LocalDescription().SDP}
+	for _, end := range []string{"maintenance", "mode mismatch", "revoked", "desktop unavailable"} {
+		t.Run(end, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			host, _ := rendezvous.NewEphemeralIdentity()
+			peer, _ := rendezvous.NewEphemeralIdentity()
+			hs, _ := pairStores(t, host, peer)
+			sig := newTestSignal()
+			d := newHostDaemon(host, hs, sig)
+			d.lanIP = testPrivateAddr(host, peer).String()
+			changes := make(chan endpoint, 1)
+			d.changes = changes
+			var offline, unavailable atomic.Bool
+			d.probeDesktop = func() string {
+				if unavailable.Load() {
+					return hostDesktopUnknown
+				}
+				return hostOrdinaryDesktop
+			}
+			go d.Run(ctx, PairedVideoHostConfig{
+				Policy: tempPolicy(t), Source: "pattern", PolicyPoll: time.Hour,
+				AllowLoopback: true, NewPeer: loopbackVideoPeerFactory(),
+				SampleEndpoint: func(context.Context) (endpoint, error) {
+					if offline.Load() {
+						return endpoint{}, errors.New("no adapter")
+					}
+					return ep, nil
+				},
+			})
+			defer func() { cancel(); <-d.done }()
+			exchange := func(kind string, epoch uint64, p any, want string) rendezvous.Envelope {
+				t.Helper()
+				e, err := rendezvous.SignEnvelope(peer, host.DeviceID, kind, "reserved", epoch, 1, p, time.Now())
+				if err != nil {
+					t.Fatal(err)
+				}
+				sig.in <- rendezvous.RelayMessage{From: peer.DeviceID, Envelope: e}
+				for {
+					r := simAwait(t, ctx, sig.out).Envelope
+					if r.Kind == rendezvous.KindHostStatus {
+						continue
+					}
+					if r.Kind != want || r.SessionID != e.SessionID || rendezvous.VerifyEnvelope(r, host.Public, host.DeviceID, peer.DeviceID, time.Now()) != nil {
+						t.Fatalf("epoch %d got %s (%s), want signed %s", epoch, r.Kind, parseHostVideoEnd(r.Payload), want)
+					}
+					return r
+				}
+			}
+			exchange(rendezvous.KindHello, 1, rendezvous.VideoHelloPayload{Video: true}, rendezvous.KindReady)
+			exchange(rendezvous.KindOffer, 1, payload, rendezvous.KindAnswer)
+			changes <- endpoint{}
+			simAwait(t, ctx, d.networkChanged)
+			// Keep the recovery notification withheld even after sampling succeeds.
+			if end == "maintenance" {
+				offline.Store(true)
+				if r := exchange(rendezvous.KindOffer, 2, payload, rendezvous.KindStale); r.Epoch != 2 || !d.Snapshot().Busy {
+					t.Fatal("temporary adapter loss ended reservation")
+				}
+				offline.Store(false)
+				exchange(rendezvous.KindOffer, 2, payload, rendezvous.KindStale)
+			}
+			if r := exchange(rendezvous.KindOffer, 3, payload, rendezvous.KindAnswer); r.Epoch != 3 || !d.Snapshot().Busy {
+				t.Fatal("lost reservation during recovery")
+			}
+			last := payload
+			want := hostVideoEnd(byeHostUnavailable)
+			switch end {
+			case "maintenance":
+				unlock, err := acquireMaintenanceAdmissionLock(filepath.Dir(hs.path))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer unlock()
+			case "mode mismatch":
+				last.ControlMode = "desktop"
+				want = rendezvous.ByeModeMismatch
+			case "revoked":
+				if _, err := hs.SetRevoked(peer.DeviceID, true, 4); err != nil {
+					t.Fatal(err)
+				}
+				want = rendezvous.ByeRevoked
+			case "desktop unavailable":
+				unavailable.Store(true)
+				want = byeDesktopUnavailable
+			}
+			if r := exchange(rendezvous.KindOffer, 4, last, rendezvous.KindBye); parseHostVideoEnd(r.Payload) != want {
+				t.Fatalf("wrong terminal reason %s", parseHostVideoEnd(r.Payload))
+			}
+			sharingWait(t, "release reservation", func() bool {
+				d.mu.RLock()
+				defer d.mu.RUnlock()
+				return !d.status.Busy && d.inboundState == ""
+			})
+			unlock, err := acquireExclusiveSessionGuard(filepath.Dir(hs.path))
+			if err != nil {
+				t.Fatal("terminal refusal kept session lease", err)
+			}
+			unlock()
+		})
+	}
+}
+
+func TestWorkbenchViewerRequiresSignedTimeoutToRepin(t *testing.T) {
+	for _, reason := range []string{rendezvous.ByeLocalClose, rendezvous.ByeRevoked, rendezvous.ByeModeMismatch, "forged", "other session", "late timeout", "grant upgrade"} {
+		t.Run(reason, func(t *testing.T) {
+			f := newWorkbenchFixture(t)
+			f.listen(t, testPipeUser)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			host, viewer := f.peer, f.r.host.id
+			route, release, err := openWorkbenchSignal(ctx, f.dial, host.DeviceID, cancel)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer release()
+			hello := func(id string) error {
+				env, err := rendezvous.SignEnvelope(viewer, host.DeviceID, rendezvous.KindHello, id, 1, 0, rendezvous.VideoHelloPayload{Video: true}, time.Now())
+				if err != nil {
+					t.Fatal(err)
+				}
+				return route.SendRelay(host.DeviceID, env)
+			}
+			if err := hello("original"); err != nil {
+				t.Fatal(err)
+			}
+			simAwait(t, ctx, f.signal.out)
+			deliver := func(kind, sid string, payload any) {
+				t.Helper()
+				env, err := rendezvous.SignEnvelope(host, viewer.DeviceID, kind, sid, 1, 0, payload, time.Now())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if reason == "forged" {
+					env.Payload, _ = json.Marshal(rendezvous.ByePayload{Reason: rendezvous.ByeReconnectTimeout})
+				}
+				f.signal.in <- rendezvous.RelayMessage{From: host.DeviceID, Envelope: env}
+				if sid == "original" {
+					simAwait(t, ctx, route.Incoming())
+				} else {
+					simAwait(t, ctx, f.r.router.host.Incoming())
+				}
+			}
+			timeout := rendezvous.ByePayload{Reason: rendezvous.ByeReconnectTimeout}
+			switch reason {
+			case "other session":
+				deliver(rendezvous.KindBye, "other", timeout)
+			case "late timeout":
+				deliver(rendezvous.KindBye, "original", rendezvous.ByePayload{Reason: rendezvous.ByeRevoked})
+				deliver(rendezvous.KindBye, "original", timeout)
+			case "grant upgrade":
+				// The host selected view-only. Repeating the original, more
+				// powerful request on a new SID must now fail.
+				deliver(rendezvous.KindReady, "original", rendezvous.VideoReadyPayload{})
+				deliver(rendezvous.KindBye, "original", timeout)
+			default:
+				deliver(rendezvous.KindBye, "original", rendezvous.ByePayload{Reason: reason})
+			}
+			if hello("replacement") == nil || len(f.signal.out) != 0 {
+				t.Fatal("unauthorized replacement HELLO reached the host")
+			}
+		})
+	}
+}
+
+// Real WebRTC loopback and a single workbench pipe. Lose verification of
+// the second transport, then either deliver or lose the resulting host BYE.
+func TestPairedVideoGraceExpiryReopensWorkbenchSession(t *testing.T) {
+	for _, name := range []string{"delivered", "lost", "revoked during teardown"} {
+		t.Run(name, func(t *testing.T) {
+			drop, revoke := name == "lost", name == "revoked during teardown"
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			f := newWorkbenchFixture(t)
+			host, viewer := f.peer, f.r.host.id
+			store, _ := pairStores(t, host, viewer)
+			ep := loopEndpoint(t)
+			var moved atomic.Bool
+			notify := make(chan struct{}, 1)
+			hostSignal := &workbenchTestSignal{testSignal: newTestSignal()}
+			hellos := make(chan rendezvous.Envelope, 8)
+			timeouts := make(chan rendezvous.Envelope, 8)
+			var lost atomic.Bool
+			hostSignal.send = func(_ string, e rendezvous.Envelope) error {
+				if e.Kind == rendezvous.KindBye && parseHostVideoEnd(e.Payload) == rendezvous.ByeReconnectTimeout {
+					timeouts <- e
+					if drop && !lost.Swap(true) {
+						return nil
+					}
+				}
+				f.signal.in <- rendezvous.RelayMessage{From: host.DeviceID, Envelope: e}
+				return nil
+			}
+			f.signal.send = func(_ string, e rendezvous.Envelope) error {
+				if e.Kind == rendezvous.KindHello {
+					hellos <- e
+				}
+				if e.Kind == rendezvous.KindVideoPath && e.Epoch == 2 {
+					return nil // the replacement path never verified
+				}
+				hostSignal.in <- rendezvous.RelayMessage{From: viewer.DeviceID, Envelope: e}
+				return nil
+			}
+			f.listen(t, testPipeUser)
+			route, release, err := openWorkbenchSignal(ctx, f.dial, host.DeviceID, cancel)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer release()
+			policy := tempPolicy(t)
+			// Exercise both viewer-requested and host-imposed read-only mode.
+			if err := policy.set(!drop && !revoke); err != nil {
+				t.Fatal(err)
+			}
+			hostDone, ctrlDone := make(chan error, 1), make(chan error, 1)
+			var starts, sinks atomic.Int32
+			go func() {
+				hostDone <- RunPairedVideoHost(ctx, PairedVideoHostConfig{
+					Identity: host, Store: store, Client: hostSignal, AllowLoopback: true,
+					NewPeer: loopbackVideoPeerFactory(), SampleEndpoint: func(context.Context) (endpoint, error) { return ep, nil },
+					DisableAudio: true, Source: "pattern", ControlMode: "desktop", Policy: policy,
+					Fixture:        &videoFixture{testRect: &input.Rect{Width: 640, Height: 480}, testDevice: new(inputtest.Memory)},
+					ReconnectGrace: 350 * time.Millisecond,
+					OnSourceStop: func() {
+						if revoke {
+							if err := policy.set(true); err != nil {
+								t.Error(err)
+							}
+						}
+					},
+					RunSource: func(ctx context.Context, _ string, _ *atomic.Bool, emit func(winmedia.Sample) error, _ winmedia.LogFunc, _ winmedia.SourceControl) error {
+						starts.Add(1)
+						if err := emit(winmedia.Sample{Data: pairedTestIDR(0x11)}); err != nil {
+							return err
+						}
+						<-ctx.Done()
+						return ctx.Err()
+					},
+				})
+			}()
+			connected := make(chan uint64, 8)
+			samples := make(chan winmedia.Sample, 8)
+			go func() {
+				ctrlDone <- RunPairedVideoController(ctx, PairedVideoControllerConfig{
+					Identity: viewer, Store: f.r.host.store, PeerID: host.DeviceID, Client: route, AllowLoopback: true,
+					NewPeer: loopbackVideoPeerFactory(), DisableAudio: true, ReadOnly: drop,
+					SampleEndpoint: func(context.Context) (endpoint, error) {
+						if moved.Load() {
+							return secondLoopEndpoint(ep), nil
+						}
+						return ep, nil
+					},
+					OSNotify: notify, PollInterval: 50 * time.Millisecond, DebounceWindow: 20 * time.Millisecond,
+					RetryBackoff: 25 * time.Millisecond, OfferTimeout: 2 * time.Second,
+					OnConnected: func(epoch uint64, _ videoPath, mode string) {
+						if (mode == "desktop") != revoke {
+							t.Errorf("unexpected control mode %q", mode)
+						}
+						connected <- epoch
+					},
+					RunSink: func(ctx context.Context, _ bool, q <-chan winmedia.Sample, _ winmedia.SinkControl, _ winmedia.LogFunc) error {
+						sinks.Add(1)
+						for {
+							select {
+							case <-ctx.Done():
+								return ctx.Err()
+							case sample := <-q:
+								samples <- sample
+							}
+						}
+					},
+				})
+			}()
+			waitController := sync.OnceValue(func() error { return <-ctrlDone })
+			defer func() {
+				cancel()
+				if err := waitController(); err != nil && !(revoke && err == hostVideoEnd(rendezvous.ByeRevoked)) {
+					t.Error(err)
+				}
+				if err := <-hostDone; err != nil {
+					t.Error(err)
+				}
+			}()
+			first := displayAwait(t, ctx, hellos, "first HELLO")
+			if displayAwait(t, ctx, connected, "first transport") != 1 || !winmedia.Keyframe(displayAwait(t, ctx, samples, "first IDR").Data) {
+				t.Fatal("missing initial verified video")
+			}
+			if err := policy.set(false); err != nil {
+				t.Fatal(err)
+			}
+			moved.Store(true)
+			pulse(notify)
+			if revoke {
+				err := waitController()
+				if err != hostVideoEnd(rendezvous.ByeRevoked) || len(hellos) != 0 || len(timeouts) != 0 {
+					t.Fatalf("revoked session was recoverable: %v", err)
+				}
+				return
+			}
+			wantTimeouts := 1
+			if drop {
+				wantTimeouts++
+			}
+			for range wantTimeouts {
+				bye := displayAwait(t, ctx, timeouts, "authenticated timeout")
+				if bye.SessionID != first.SessionID || rendezvous.VerifyEnvelope(bye, host.Public, host.DeviceID, viewer.DeviceID, time.Now()) != nil {
+					t.Fatal("wrong session or signature on timeout")
+				}
+			}
+			fresh := displayAwait(t, ctx, hellos, "replacement HELLO")
+			var hello rendezvous.VideoHelloPayload
+			if fresh.SessionID == first.SessionID || json.Unmarshal(fresh.Payload, &hello) != nil || !hello.ReadOnly {
+				t.Fatal("reused a closed session or upgraded permissions")
+			}
+			if displayAwait(t, ctx, connected, "reconnected transport") < 3 || !winmedia.Keyframe(displayAwait(t, ctx, samples, "recovered IDR").Data) {
+				t.Fatal("missing replacement video")
+			}
+			if starts.Load() != 2 || sinks.Load() != 1 {
+				t.Fatalf("source starts=%d viewer starts=%d", starts.Load(), sinks.Load())
+			}
+		})
+	}
+}
+
+func TestPairedVideoWorkbenchRecovery(t *testing.T) {
+	for _, scenario := range []string{"address gap", "restart viewer read-only", "restart host read-only", "restart control", "restart control withdrawn"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			f := newWorkbenchFixture(t)
+			host, viewer := f.peer, f.r.host.id
+			store, _ := pairStores(t, host, viewer)
+			policy := tempPolicy(t)
+			ep := loopEndpoint(t)
+			notify := make(chan struct{}, 1)
+			var moved, offline atomic.Bool
+			var timeouts atomic.Int32
+			hc := &workbenchTestSignal{testSignal: newTestSignal()}
+			hellos, offers := make(chan rendezvous.Envelope, 8), make(chan rendezvous.Envelope, 16)
+			hc.send = func(_ string, e rendezvous.Envelope) error {
+				if e.Kind == rendezvous.KindHostStatus || e.Kind == rendezvous.KindBye && parseHostVideoEnd(e.Payload) == rendezvous.ByeLocalClose {
+					return nil // simulate an abrupt process exit
+				}
+				if e.Kind == rendezvous.KindStale {
+					offline.Store(false) // sampleable again, with the address notification still withheld
+				}
+				if e.Kind == rendezvous.KindBye && parseHostVideoEnd(e.Payload) == rendezvous.ByeReconnectTimeout &&
+					timeouts.Add(1) == 1 && scenario == "restart control" {
+					return nil // require the restarted host to repeat a lost timeout
+				}
+				f.signal.in <- rendezvous.RelayMessage{From: host.DeviceID, Envelope: e}
+				return nil
+			}
+			f.signal.send = func(_ string, e rendezvous.Envelope) error {
+				switch e.Kind {
+				case rendezvous.KindHello:
+					hellos <- e
+				case rendezvous.KindOffer:
+					offers <- e
+				}
+				hc.in <- rendezvous.RelayMessage{From: viewer.DeviceID, Envelope: e}
+				return nil
+			}
+			f.listen(t, testPipeUser)
+			route, release, err := openWorkbenchSignal(ctx, f.dial, host.DeviceID, cancel)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer release()
+			verified := make(chan uint64, 4)
+			changes := make(chan endpoint, 1)
+			var networkChanged <-chan struct{}
+			startHost := func(readOnly bool) func() {
+				t.Helper()
+				if err := policy.set(readOnly); err != nil {
+					t.Fatal(err)
+				}
+				d := newHostDaemon(host, store, hc)
+				d.changes = changes
+				networkChanged = d.networkChanged
+				d.probeDesktop = func() string { return hostOrdinaryDesktop }
+				d.lanIP = testPrivateAddr(host, viewer).String()
+				hctx, stop := context.WithCancel(ctx)
+				display, _ := fakeMonitor(filepath.Dir(store.path))
+				share, _, _ := loopSharing(t)
+				go d.Run(hctx, PairedVideoHostConfig{
+					Policy: policy, ControlMode: "desktop", Source: "desktop", Display: display, Sharing: share,
+					AllowLoopback: true, NewPeer: loopbackVideoPeerFactory(),
+					SampleEndpoint: func(context.Context) (endpoint, error) {
+						if offline.Load() {
+							return endpoint{}, errors.New("adapter down")
+						}
+						return ep, nil
+					},
+					Fixture:    &videoFixture{testRect: &input.Rect{Width: 640, Height: 480}, testDevice: new(inputtest.Memory)},
+					OnVerified: func(epoch uint64, _ string, _ videoPath) { verified <- epoch },
+					AudioCapture: func(ctx context.Context, _ winaudio.LogFunc, _ func([]float32, bool) error) error {
+						<-ctx.Done()
+						return ctx.Err()
+					},
+					RunSource: func(ctx context.Context, _ string, _ *atomic.Bool, emit func(winmedia.Sample) error, _ winmedia.LogFunc, _ winmedia.SourceControl) error {
+						if err := emit(winmedia.Sample{Data: pairedTestIDR(0x11)}); err != nil {
+							return err
+						}
+						<-ctx.Done()
+						return ctx.Err()
+					},
+				})
+				return func() { stop(); <-d.done }
+			}
+			stop := startHost(scenario == "restart host read-only")
+			defer func() { stop() }()
+			share, _, _ := loopSharing(t)
+			done := make(chan error, 1)
+			connected := make(chan string, 4)
+			var sinks atomic.Int32
+			go func() {
+				done <- RunPairedVideoController(ctx, PairedVideoControllerConfig{
+					Identity: viewer, Store: f.r.host.store, Client: route, PeerID: host.DeviceID,
+					ReadOnly: scenario == "restart viewer read-only", Sharing: share,
+					AudioRender: func(context.Context, winaudio.LogFunc, func([]float32) bool) (*winaudio.RenderSink, error) {
+						return new(winaudio.RenderSink), nil
+					},
+					AllowLoopback: true, NewPeer: loopbackVideoPeerFactory(),
+					SampleEndpoint: func(context.Context) (endpoint, error) {
+						local := ep
+						if moved.Load() {
+							local.Index++
+						}
+						return local, nil
+					},
+					OSNotify: notify, PollInterval: 30 * time.Millisecond, DebounceWindow: 15 * time.Millisecond,
+					RetryBackoff: 25 * time.Millisecond, OfferTimeout: time.Second,
+					OnConnected: func(_ uint64, _ videoPath, mode string) { connected <- mode },
+					RunSink: func(ctx context.Context, _ bool, _ <-chan winmedia.Sample, _ winmedia.SinkControl, _ winmedia.LogFunc) error {
+						sinks.Add(1)
+						<-ctx.Done()
+						return ctx.Err()
+					},
+				})
+			}()
+			defer func() {
+				cancel()
+				if err := <-done; err != nil {
+					t.Error(err)
+				}
+			}()
+			first := simAwait(t, ctx, hellos)
+			initial := simAwait(t, ctx, offers)
+			control := scenario != "restart viewer read-only" && scenario != "restart host read-only"
+			if (simAwait(t, ctx, connected) == "desktop") != control || simAwait(t, ctx, verified) != initial.Epoch {
+				t.Fatal("unexpected original grant")
+			}
+			if scenario == "address gap" {
+				offline.Store(true)
+				changes <- endpoint{}
+				simAwait(t, ctx, networkChanged)
+			} else {
+				stop()
+				stop = startHost(scenario == "restart control withdrawn")
+			}
+			moved.Store(true)
+			pulse(notify)
+			retry := simAwait(t, ctx, offers)
+			if retry.SessionID != first.SessionID || retry.Epoch <= initial.Epoch {
+				t.Fatal("lost original reservation before restart was detected")
+			}
+			if scenario == "address gap" {
+				next := simAwait(t, ctx, offers)
+				if next.SessionID != first.SessionID || next.Epoch <= retry.Epoch || simAwait(t, ctx, connected) != "desktop" ||
+					simAwait(t, ctx, verified) != next.Epoch || len(hellos) != 0 || sinks.Load() != 1 || timeouts.Load() != 0 {
+					t.Fatal("adapter retry lost the original viewer or reservation")
+				}
+				return
+			}
+			var fresh rendezvous.Envelope
+			select {
+			case fresh = <-hellos:
+			case <-connected:
+				t.Fatal("reconnected without HELLO")
+			case <-ctx.Done():
+				t.Fatal("host did not request renegotiation")
+			}
+			var hello rendezvous.VideoHelloPayload
+			if fresh.SessionID == first.SessionID || json.Unmarshal(fresh.Payload, &hello) != nil ||
+				hello.ReadOnly == control || hello.Display != control || hello.Clipboard != control || hello.FileTransfer != control || !hello.Audio {
+				t.Fatal("replacement HELLO exceeded or lost original capabilities")
+			}
+			canControl := scenario == "restart control"
+			if canControl && timeouts.Load() < 2 {
+				t.Fatal("lost restart timeout was not repeated")
+			}
+			if mode := simAwait(t, ctx, connected); (mode == "desktop") != canControl || sinks.Load() != 1 {
+				t.Fatalf("replacement mode=%q sink starts=%d", mode, sinks.Load())
+			}
+			// ICE loss and the endpoint notification can both start attempts.
+			// Inspect the offer for the transport that actually verified.
+			epoch := simAwait(t, ctx, verified)
+			final := simAwait(t, ctx, offers)
+			for final.Epoch < epoch {
+				final = simAwait(t, ctx, offers)
+			}
+			var sdp rendezvous.SDPPayload
+			if final.SessionID != fresh.SessionID || final.Epoch != epoch || final.Epoch <= retry.Epoch || json.Unmarshal(final.Payload, &sdp) != nil ||
+				!sdp.Caps["audio"] || sdp.Caps["display"] != canControl || sdp.Caps["clipboard"] != canControl ||
+				sdp.Caps["file_transfer"] != canControl || strings.Contains(sdp.SDP, "m=application ") != canControl {
+				t.Fatalf("unexpected replacement epoch=%d caps=%v", final.Epoch, sdp.Caps)
+			}
+		})
+	}
+}
+
+func TestPairedVideoFirstRTPRecoveryAndSilentDecoderPLI(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	host, _ := rendezvous.NewEphemeralIdentity()
+	viewer, _ := rendezvous.NewEphemeralIdentity()
+	hs, vs := pairStores(t, host, viewer)
+	hc, vc := newTestSignal(), newTestSignal()
+	hc.out, vc.out = vc.in, hc.in
+	ep := loopEndpoint(t)
+	sample := func(context.Context) (endpoint, error) { return ep, nil }
+	type source struct {
+		force *atomic.Bool
+		emit  func(winmedia.Sample) error
+	}
+	sources := make(chan source, 4)
+	connected := make(chan uint64, 4)
+	verified := make(chan uint64, 4)
+	ended := make(chan string, 4)
+	request := make(chan func(), 1)
+	samples := make(chan winmedia.Sample, 4)
+	hostDone, viewerDone := make(chan error, 1), make(chan error, 1)
+	policy := tempPolicy(t)
+	go func() {
+		hostDone <- RunPairedVideoHost(ctx, PairedVideoHostConfig{
+			Identity: host, Store: hs, Client: hc, AllowLoopback: true, DisableAudio: true,
+			SampleEndpoint: sample, NewPeer: loopbackVideoPeerFactory(),
+			Source: "pattern", Fixture: &videoFixture{}, Policy: policy,
+			OnVerified: func(epoch uint64, _ string, _ videoPath) { verified <- epoch },
+			RunSource: func(ctx context.Context, _ string, force *atomic.Bool, emit func(winmedia.Sample) error, _ winmedia.LogFunc, _ winmedia.SourceControl) error {
+				force.Store(false) // ignore the initial host-side request
+				sources <- source{force, emit}
+				<-ctx.Done()
+				return ctx.Err()
+			},
+		})
+	}()
+	go func() {
+		viewerDone <- RunPairedVideoController(ctx, PairedVideoControllerConfig{
+			Identity: viewer, Store: vs, PeerID: host.DeviceID, Client: vc, AllowLoopback: true,
+			SampleEndpoint: sample, NewPeer: loopbackVideoPeerFactory(), DisableAudio: true,
+			OnConnected: func(epoch uint64, _ videoPath, _ string) { connected <- epoch },
+			OnTearDown:  func(reason string) { ended <- reason },
+			RunSink: func(ctx context.Context, _ bool, q <-chan winmedia.Sample, ctl winmedia.SinkControl, _ winmedia.LogFunc) error {
+				request <- ctl.RequestKey
+				for {
+					select {
+					case <-ctx.Done():
+						return ctx.Err()
+					case s := <-q:
+						samples <- s
+					}
+				}
+			},
+		})
+	}()
+	defer func() {
+		cancel()
+		if err := <-viewerDone; err != nil {
+			t.Error(err)
+		}
+		if err := <-hostDone; err != nil {
+			t.Error(err)
+		}
+	}()
+	if simAwait(t, ctx, connected) != 1 || simAwait(t, ctx, verified) != 1 {
+		t.Fatal("missing initial epoch")
+	}
+	src := simAwait(t, ctx, sources)
+	// No OnTrack, no ReadRTP and no decoder activity. The watchdog must
+	// still deliver repeated PLI to the negotiated video SSRC.
+	for range 2 {
+		sharingWait(t, "pre-RTP PLI", func() bool { return src.force.Swap(false) })
+	}
+	if reason := simAwait(t, ctx, ended); reason != "video_recovery_timeout" {
+		t.Fatalf("silent epoch ended with %q", reason)
+	}
+	if simAwait(t, ctx, connected) != 2 || simAwait(t, ctx, verified) != 2 {
+		t.Fatal("no replacement epoch")
+	}
+	if err := src.emit(winmedia.Sample{Data: pairedTestIDR(0x11)}); err != nil {
+		t.Fatal(err)
+	}
+	if !winmedia.Keyframe(simAwait(t, ctx, samples).Data) {
+		t.Fatal("replacement IDR lost")
+	}
+	src.force.Store(false)
+	simAwait(t, ctx, request)()
+	sharingWait(t, "decoder PLI without more RTP", func() bool { return src.force.Load() })
+}
+
+func TestAsyncVideoSender(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var active atomic.Pointer[videoTrack]
+		var force atomic.Bool
+		first, next := new(videoTrack), new(videoTrack)
+		active.Store(first)
+		s := asyncVideoSender{active: &active, forceKey: &force, wake: make(chan struct{}, 1)}
+		release := make(chan struct{}, 1)
+		var stamps []uint32
+		var logs []string
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			s.run(ctx, func(track *videoTrack, sample winmedia.Sample) error {
+				stamps = append(stamps, sample.Stamp)
+				if sample.Data[len(sample.Data)-1] != byte(sample.Stamp) {
+					t.Error("queued sample aliased the encoder buffer")
+				}
+				if sample.Stamp == 1 || sample.Stamp == 8 || sample.Stamp == 12 {
+					select {
+					case <-ctx.Done():
+					case <-release:
+					}
+				}
+				if sample.Stamp == 8 {
+					return errors.New("test write failed")
+				}
+				if sample.Stamp >= 10 && track != next {
+					t.Error("wrong epoch")
+				}
+				return nil
+			}, func(line string) { logs = append(logs, line) })
+		}()
+		put := func(stamp byte, key bool) {
+			data := []byte{0, 0, 1, 0x41, stamp}
+			if key {
+				data = pairedTestIDR(stamp)
+			}
+			_ = s.enqueue(winmedia.Sample{Data: data, Stamp: uint32(stamp)})
+			data[len(data)-1] = 0xff
+		}
+		put(1, true)
+		synctest.Wait()
+		put(2, true)
+		put(3, false)
+		put(4, false)
+		put(5, false)
+		if s.queueDrops.Load() != 3 || !force.Swap(false) {
+			t.Fatal("missing overflow recovery")
+		}
+		// The intact prefix survives. P4 and P5 cannot follow the lost P3.
+		put(6, true)
+		put(7, false)
+		release <- struct{}{}
+		synctest.Wait()
+		if !reflect.DeepEqual(stamps, []uint32{1, 2, 6, 7}) {
+			t.Fatal(stamps)
+		}
+		put(8, false)
+		synctest.Wait()
+		put(9, false)
+		active.Store(nil)
+		put(9, true)
+		active.Store(next)
+		put(10, true)
+		release <- struct{}{}
+		synctest.Wait()
+		// A late failure on the first track must not invalidate the new one.
+		put(11, false)
+		synctest.Wait()
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		if force.Load() || len(logs) != 1 || !strings.Contains(logs[0], "queueDrops=3 writeErrors=1") {
+			t.Fatal(logs, force.Load())
+		}
+		put(12, false)
+		synctest.Wait()
+		put(13, false)
+		cancel()
+		<-done
+		if !reflect.DeepEqual(stamps, []uint32{1, 2, 6, 7, 8, 10, 11, 12}) {
+			t.Fatal(stamps)
+		}
+	})
+}
+
+// End-to-end Phase 2 loopback test:
+//  1. Paired WSS video + P2A control ("sim") connects over direct UDP4 host/host.
+//  2. Decodes real Media Foundation H.264 frames + SEI receipts, injects held key & mouse button.
+//  3. Simulates controller physical IP change (127.0.0.1 -> 127.0.0.2) WHILE inputs are held:
+//     - Host releases held controls fail-closed (ReleaseAll) BEFORE Epoch 2.
+//     - Host SourceWithControl stays alive (sourceStarts == 1; never re-picks display).
+//     - Epoch 2 reconnects automatically, resumes advancing H.264 frames, auto-resyncs focus, and accepts input.
+//  4. Unpaired impostor is silently dropped without disturbing Epoch 2.
+//  5. Viewer-first close sends BYE(local_close), releases held controls, and Host exits cleanly (nil).
+func TestPairedVideoControlIPChangeReconnectAndFailClosedRelease(t *testing.T) {
+	wsURL, pin, _, stopSrv := startLocalRendezvous(t, "tok-p2-1")
+	defer stopSrv()
+
+	hostID, _ := rendezvous.NewEphemeralIdentity()
+	ctrlID, _ := rendezvous.NewEphemeralIdentity()
+	attackerID, _ := rendezvous.NewEphemeralIdentity()
+	hostStore, ctrlStore := pairStores(t, hostID, ctrlID)
+
+	baseEP := loopEndpoint(t)
+	ctrlEP1 := baseEP
+	ctrlEP2 := secondLoopEndpoint(baseEP)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	ctrlCtx, ctrlCancel := context.WithCancel(ctx)
+	defer ctrlCancel()
+
+	hostCli, err := rendezvous.StartClient(ctx, rendezvous.ClientConfig{URL: wsURL, CertPin: pin, Token: "tok-p2-1", Identity: hostID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hostCli.Close()
+	ctrlCli, err := rendezvous.StartClient(ctx, rendezvous.ClientConfig{URL: wsURL, CertPin: pin, Token: "tok-p2-1", Identity: ctrlID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctrlCli.Close()
+	attackerCli, err := rendezvous.StartClient(ctx, rendezvous.ClientConfig{URL: wsURL, CertPin: pin, Token: "tok-p2-1", Identity: attackerID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer attackerCli.Close()
+
+	var epMu sync.Mutex
+	curCtrlEP := ctrlEP1
+	sampleCtrl := func(context.Context) (endpoint, error) {
+		epMu.Lock()
+		defer epMu.Unlock()
+		return curCtrlEP, nil
+	}
+	osNotify := make(chan struct{}, 8)
+
+	dev := new(inputtest.Memory)
+	rect := input.Rect{X: 160, Y: 0, Width: 960, Height: 720}
+	policy := tempPolicy(t)
+
+	cursor := new(fakeCursor)
+	text := &input.CursorShape{Kind: input.CursorSystem, System: input.IBeam}
+	cursor.value.Store(text)
+	var showFrames atomic.Bool
+	sampled := make(chan struct{}, 1)
+	var sourceStarts atomic.Int32
+	var lastCounter atomic.Uint32
+	hostRejected := make(chan string, 16)
+	ctrlConnected := make(chan uint64, 8)
+	viewerInReady := make(chan *pairedViewerInput, 1)
+	var epPhase atomic.Uint64
+	receipt1 := make(chan struct{}, 16)
+	receipt2 := make(chan struct{}, 16)
+	edges := make(chan error, 32)
+
+	hostDone := make(chan error, 1)
+	go func() {
+		hostDone <- RunPairedVideoHost(ctx, PairedVideoHostConfig{DisableAudio: true,
+			Identity:        hostID,
+			Store:           hostStore,
+			Client:          hostCli,
+			SampleEndpoint:  func(context.Context) (endpoint, error) { return baseEP, nil },
+			NewPeer:         loopbackVideoPeerFactory(),
+			Source:          "pattern",
+			ControlMode:     "sim",
+			Policy:          policy,
+			AllowLoopback:   true,
+			ExitOnPeerClose: true,
+			PolicyPoll:      100 * time.Millisecond,
+			Out:             io.Discard,
+			OnVerified:      func(ep uint64, _ string, _ videoPath) { epPhase.Store(ep) },
+			OnSourceStart:   func() { sourceStarts.Add(1) },
+			OnRejected: func(reason string) {
+				select {
+				case hostRejected <- reason:
+				default:
+				}
+			},
+			Fixture: &videoFixture{
+				testRect:   &rect,
+				testDevice: dev,
+				cursor:     cursor,
+				observed: func(kind byte, err error) {
+					switch kind {
+					case inputwire.MsgPresented:
+						if err == nil {
+							ch := receipt1
+							if epPhase.Load() >= 2 {
+								ch = receipt2
+							}
+							select {
+							case ch <- struct{}{}:
+							default:
+							}
+						}
+					case inputwire.MsgInput:
+						edges <- err
+					}
+				},
+			},
+		})
+	}()
+
+	ctrlDone := make(chan error, 1)
+	go func() {
+		ctrlDone <- RunPairedVideoController(ctrlCtx, PairedVideoControllerConfig{
+			Identity:       ctrlID,
+			Store:          ctrlStore,
+			PeerID:         hostID.DeviceID,
+			Client:         ctrlCli,
+			SampleEndpoint: sampleCtrl,
+			OSNotify:       osNotify,
+			NewPeer:        loopbackVideoPeerFactory(),
+			Visible:        false,
+			AllowLoopback:  true,
+			DebounceWindow: 60 * time.Millisecond,
+			PollInterval:   100 * time.Millisecond,
+			RetryBackoff:   100 * time.Millisecond,
+			Out:            io.Discard,
+			OnConnected:    func(ep uint64, _ videoPath, _ string) { ctrlConnected <- ep },
+			OnViewerInput:  func(v *pairedViewerInput) { viewerInReady <- v },
+			Fixture: &videoFixture{
+				shown: func(raw []byte, _ bool, _ winmedia.FrameTag, tagged bool) bool {
+					if tagged && !showFrames.Load() {
+						select {
+						case sampled <- struct{}{}:
+						default:
+						}
+						return false
+					}
+					if c, ok := winmedia.ReadCounter(raw); ok {
+						lastCounter.Store(c)
+						return true
+					}
+					return false
+				},
+			},
+		})
+	}()
+
+	// Wait for Epoch 1 connection & viewer input router.
+	ep1 := simAwait(t, ctx, ctrlConnected)
+	if ep1 != 1 {
+		t.Fatalf("expected epoch 1, got %d", ep1)
+	}
+	vi := simAwait(t, ctx, viewerInReady)
+	if err := vi.event(winmedia.ViewerEvent{Focused: true}); err != nil {
+		t.Fatal(err)
+	}
+	simAwait(t, ctx, sampled)
+	if v := vi.cursorView(); v.Owner != 0 {
+		t.Fatal("activated before presentation", v)
+	}
+	showFrames.Store(true)
+	simAwait(t, ctx, receipt1)
+	waitCursor := func(want *input.CursorShape) input.CursorView {
+		t.Helper()
+		until := time.Now().Add(3 * time.Second)
+		for time.Now().Before(until) {
+			v := vi.cursorView()
+			if v.Owner == input.CursorSeparate && reflect.DeepEqual(v.Shape, want) {
+				return v
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("cursor did not reach %+v; snapshot=%+v", want, vi.cursorView())
+		return input.CursorView{}
+	}
+	firstCursor := waitCursor(text)
+	custom := &input.CursorShape{Kind: input.CursorRGBA, Width: 2, Height: 1, HotX: 1, RGBA: []byte{2, 3, 4, 255, 7, 8, 9, 121}}
+	cursor.value.Store(custom)
+	waitCursor(custom)
+	hidden := &input.CursorShape{}
+	cursor.value.Store(hidden)
+	waitCursor(hidden)
+
+	// Hold a key and left mouse button in Epoch 1.
+	key := input.Event{Kind: input.Key, Code: 0x2a, Down: true}
+	btn := input.Event{Kind: input.Button, Code: 1, Down: true, X: 300, Y: 360}
+	_ = vi.event(winmedia.ViewerEvent{Event: key})
+	if err := simAwait(t, ctx, edges); err != nil {
+		t.Fatalf("epoch 1 key down failed: %v", err)
+	}
+	_ = vi.event(winmedia.ViewerEvent{Event: btn})
+	if err := simAwait(t, ctx, edges); err != nil {
+		t.Fatalf("epoch 1 button down failed: %v", err)
+	}
+	beforeSwitch := dev.State()
+	if !beforeSwitch.Keys[key.Code] || !beforeSwitch.Buttons[1] {
+		t.Fatalf("expected held key+button before IP switch, got %+v", beforeSwitch)
+	}
+	counterBefore := lastCounter.Load()
+	cursor.value.Store(nil)
+
+	// Simulate Controller physical IP change while key & button are held!
+	epMu.Lock()
+	curCtrlEP = ctrlEP2
+	epMu.Unlock()
+	osNotify <- struct{}{}
+
+	// Wait for automatic Epoch 2 reconnect.
+	ep2 := simAwait(t, ctx, ctrlConnected)
+	if ep2 <= ep1 {
+		t.Fatalf("expected reconnect epoch > %d, got %d", ep1, ep2)
+	}
+	// Verify Host kept SourceWithControl alive (never re-created / re-picked!).
+	if got := sourceStarts.Load(); got != 1 {
+		t.Fatalf("host source restarted across reconnect: starts=%d want=1", got)
+	}
+	// Verify Epoch 1 held controls were released fail-closed BEFORE Epoch 2 input.
+	afterSwitch := dev.State()
+	if !afterSwitch.Neutral() || afterSwitch.Releases <= beforeSwitch.Releases {
+		t.Fatalf("expected fail-closed release across reconnect: before=%+v after=%+v", beforeSwitch, afterSwitch)
+	}
+	// Wait for fresh Epoch 2 receipt (auto-resynced focus!) & advancing H.264 frames.
+	simAwait(t, ctx, receipt2)
+	// A new separate-cursor policy must discard the old hidden shape. Until
+	// sampling succeeds, the renderer maps the absent shape to the system Arrow.
+	if v := waitCursor(nil); v.Epoch <= firstCursor.Epoch || v.Seq != 0 {
+		t.Fatalf("unavailable cursor after reconnect: %+v", v)
+	}
+	cursor.value.Store(hidden)
+	if v := waitCursor(hidden); v.Epoch <= firstCursor.Epoch || v.Seq != 1 {
+		t.Fatal("missing fresh reconnect snapshot", v)
+	}
+	deadline := time.Now().Add(4 * time.Second)
+	for lastCounter.Load() <= counterBefore && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if lastCounter.Load() <= counterBefore {
+		t.Fatalf("decoded H.264 counter did not advance after reconnect: before=%d after=%d", counterBefore, lastCounter.Load())
+	}
+
+	// Inject new input in Epoch 2 (focus stayed true automatically!).
+	_ = vi.event(winmedia.ViewerEvent{Event: key})
+	if err := simAwait(t, ctx, edges); err != nil {
+		t.Fatalf("epoch 2 key down failed after reconnect: %v", err)
+	}
+	if !dev.State().Keys[key.Code] {
+		t.Fatal("expected key held in epoch 2")
+	}
+
+	// Unpaired impostor attempts HELLO + OFFER; Host must silently drop without disturbing Epoch 2.
+	if err := attackerCli.WaitConnected(ctx); err != nil {
+		t.Fatal(err)
+	}
+	impHello, _ := rendezvous.SignEnvelope(attackerID, hostID.DeviceID, rendezvous.KindHello, "imp-sess", 1, 0, rendezvous.VideoHelloPayload{Video: true}, time.Now())
+	_ = attackerCli.SendRelay(hostID.DeviceID, impHello)
+	if reason := simAwait(t, ctx, hostRejected); reason != "peer_not_allowed" {
+		t.Fatalf("expected peer_not_allowed for impostor, got %q", reason)
+	}
+
+	// Viewer-first close: cancel controller -> sends BYE(local_close) -> Host releases held key & exits cleanly (nil).
+	beforeClose := dev.State()
+	ctrlCancel()
+	if err := simAwait(t, ctx, ctrlDone); err != nil {
+		t.Fatalf("controller clean close returned error: %v", err)
+	}
+	if err := simAwait(t, ctx, hostDone); err != nil {
+		t.Fatalf("host failed on viewer-first clean close: %v", err)
+	}
+	finalState := dev.State()
+	if !finalState.Neutral() || finalState.Releases <= beforeClose.Releases {
+		t.Fatalf("expected fail-closed release on viewer-first close: before=%+v final=%+v", beforeClose, finalState)
+	}
+}
+
+// Verify live `peers --revoke` on Host immediately releases held desktop SendInput keys,
+// stops capture, sends BYE(revoked), and forces Controller to exit without reconnecting.
+func TestPairedVideoPeerRevocationFailClosed(t *testing.T) {
+	wsURL, pin, _, stopSrv := startLocalRendezvous(t, "tok-p2-2")
+	defer stopSrv()
+
+	hostID, _ := rendezvous.NewEphemeralIdentity()
+	ctrlID, _ := rendezvous.NewEphemeralIdentity()
+	hostStore, ctrlStore := pairStores(t, hostID, ctrlID)
+	ep := loopEndpoint(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	hostCli, err := rendezvous.StartClient(ctx, rendezvous.ClientConfig{URL: wsURL, CertPin: pin, Token: "tok-p2-2", Identity: hostID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hostCli.Close()
+	ctrlCli, err := rendezvous.StartClient(ctx, rendezvous.ClientConfig{URL: wsURL, CertPin: pin, Token: "tok-p2-2", Identity: ctrlID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctrlCli.Close()
+
+	records := make(chan []wininput.Action, 8)
+	dev := wininput.NewSendInputWithSubmit(func(a []wininput.Action) error { records <- a; return nil })
+	rect := input.Rect{Width: 1280, Height: 720}
+	policy := tempPolicy(t)
+	viewerInReady := make(chan *pairedViewerInput, 1)
+	receipt := make(chan struct{}, 8)
+
+	hostDone := make(chan error, 1)
+	go func() {
+		hostDone <- RunPairedVideoHost(ctx, PairedVideoHostConfig{DisableAudio: true,
+			Identity:       hostID,
+			Store:          hostStore,
+			Client:         hostCli,
+			SampleEndpoint: func(context.Context) (endpoint, error) { return ep, nil },
+			NewPeer:        loopbackVideoPeerFactory(),
+			Source:         "pattern",
+			ControlMode:    "desktop",
+			Policy:         policy,
+			AllowLoopback:  true,
+			PolicyPoll:     80 * time.Millisecond,
+			Out:            io.Discard,
+			Fixture: &videoFixture{
+				testRect:   &rect,
+				testDevice: dev,
+				observed: func(k byte, e error) {
+					if k == inputwire.MsgPresented && e == nil {
+						select {
+						case receipt <- struct{}{}:
+						default:
+						}
+					}
+				},
+			},
+		})
+	}()
+
+	ctrlDone := make(chan error, 1)
+	go func() {
+		ctrlDone <- RunPairedVideoController(ctx, PairedVideoControllerConfig{
+			Identity:       ctrlID,
+			Store:          ctrlStore,
+			PeerID:         hostID.DeviceID,
+			Client:         ctrlCli,
+			SampleEndpoint: func(context.Context) (endpoint, error) { return ep, nil },
+			NewPeer:        loopbackVideoPeerFactory(),
+			Visible:        false,
+			AllowLoopback:  true,
+			RetryBackoff:   100 * time.Millisecond,
+			Out:            io.Discard,
+			OnViewerInput:  func(v *pairedViewerInput) { viewerInReady <- v },
+			Fixture: &videoFixture{
+				shown: func(b []byte, _ bool, _ winmedia.FrameTag, _ bool) bool {
+					_, ok := winmedia.ReadCounter(b)
+					return ok
+				},
+			},
+		})
+	}()
+
+	vi := simAwait(t, ctx, viewerInReady)
+	_ = vi.event(winmedia.ViewerEvent{Focused: true})
+	simAwait(t, ctx, receipt)
+
+	// Hold Right Ctrl (0xe4).
+	_ = vi.event(winmedia.ViewerEvent{Event: input.Event{Kind: input.Key, Code: 0xe4, Down: true}})
+	down := simAwait(t, ctx, records)
+	if len(down) != 1 || down[0] != (wininput.Action{Type: 1, Scan: 0x1d, Flags: 9}) {
+		t.Fatalf("unexpected key-down action: %+v", down)
+	}
+
+	// Revoke controller device in Host PeerStore (same as `landremote peers --revoke`).
+	if _, err := hostStore.SetRevoked(ctrlID.DeviceID, true, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	// Host must release Right Ctrl fail-closed immediately.
+	up := simAwait(t, ctx, records)
+	if len(up) != 1 || up[0] != (wininput.Action{Type: 1, Scan: 0x1d, Flags: 11}) {
+		t.Fatalf("expected fail-closed Right Ctrl release on peer revoke, got %+v", up)
+	}
+
+	// Controller must terminate fail-closed without auto-reconnecting.
+	ctrlErr := simAwait(t, ctx, ctrlDone)
+	if ctrlErr == nil || !strings.Contains(ctrlErr.Error(), "revoked") || !strings.Contains(ctrlErr.Error(), "auto-reconnect disabled") {
+		t.Fatalf("expected controller terminal revoked error, got: %v", ctrlErr)
+	}
+
+	cancel()
+	<-hostDone
+}
+
+// Verify Host local control-only revocation (sharing window "Revoke control" button)
+// releases held controls immediately, keeps video streaming read-only, AND remains
+// permanently read-only even after a subsequent IP-change reconnect!
+func TestPairedVideoLocalControlRevokeContinuesReadOnlyAcrossReconnect(t *testing.T) {
+	wsURL, pin, _, stopSrv := startLocalRendezvous(t, "tok-p2-3")
+	defer stopSrv()
+
+	hostID, _ := rendezvous.NewEphemeralIdentity()
+	ctrlID, _ := rendezvous.NewEphemeralIdentity()
+	hostStore, ctrlStore := pairStores(t, hostID, ctrlID)
+
+	baseEP := loopEndpoint(t)
+	ctrlEP2 := secondLoopEndpoint(baseEP)
+	var epMu sync.Mutex
+	curCtrlEP := baseEP
+	osNotify := make(chan struct{}, 4)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+
+	hostCli, err := rendezvous.StartClient(ctx, rendezvous.ClientConfig{URL: wsURL, CertPin: pin, Token: "tok-p2-3", Identity: hostID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hostCli.Close()
+	ctrlCli, err := rendezvous.StartClient(ctx, rendezvous.ClientConfig{URL: wsURL, CertPin: pin, Token: "tok-p2-3", Identity: ctrlID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctrlCli.Close()
+
+	dev := new(inputtest.Memory)
+	rect := input.Rect{Width: 1280, Height: 720}
+	policy := tempPolicy(t)
+
+	hostInReady := make(chan *pairedHostInput, 1)
+	viewerInReady := make(chan *pairedViewerInput, 1)
+	ctrlConnected := make(chan uint64, 4)
+	receipt := make(chan struct{}, 8)
+	edges := make(chan error, 16)
+	var lastCounter atomic.Uint32
+
+	hostDone := make(chan error, 1)
+	go func() {
+		hostDone <- RunPairedVideoHost(ctx, PairedVideoHostConfig{DisableAudio: true,
+			Identity:       hostID,
+			Store:          hostStore,
+			Client:         hostCli,
+			SampleEndpoint: func(context.Context) (endpoint, error) { return baseEP, nil },
+			NewPeer:        loopbackVideoPeerFactory(),
+			Source:         "pattern",
+			ControlMode:    "sim",
+			Policy:         policy,
+			AllowLoopback:  true,
+			Out:            io.Discard,
+			OnHostInput:    func(h *pairedHostInput) { hostInReady <- h },
+			Fixture: &videoFixture{
+				testRect:   &rect,
+				testDevice: dev,
+				observed: func(k byte, e error) {
+					if k == inputwire.MsgPresented && e == nil {
+						select {
+						case receipt <- struct{}{}:
+						default:
+						}
+					} else if k == inputwire.MsgInput {
+						edges <- e
+					}
+				},
+			},
+		})
+	}()
+
+	ctrlDone := make(chan error, 1)
+	go func() {
+		ctrlDone <- RunPairedVideoController(ctx, PairedVideoControllerConfig{
+			Identity:       ctrlID,
+			Store:          ctrlStore,
+			PeerID:         hostID.DeviceID,
+			Client:         ctrlCli,
+			SampleEndpoint: func(context.Context) (endpoint, error) { epMu.Lock(); defer epMu.Unlock(); return curCtrlEP, nil },
+			OSNotify:       osNotify,
+			NewPeer:        loopbackVideoPeerFactory(),
+			Visible:        false,
+			AllowLoopback:  true,
+			DebounceWindow: 60 * time.Millisecond,
+			PollInterval:   100 * time.Millisecond,
+			RetryBackoff:   100 * time.Millisecond,
+			Out:            io.Discard,
+			OnConnected:    func(ep uint64, _ videoPath, _ string) { ctrlConnected <- ep },
+			OnViewerInput:  func(v *pairedViewerInput) { viewerInReady <- v },
+			Fixture: &videoFixture{
+				shown: func(b []byte, _ bool, _ winmedia.FrameTag, _ bool) bool {
+					if c, ok := winmedia.ReadCounter(b); ok {
+						lastCounter.Store(c)
+						return true
+					}
+					return false
+				},
+			},
+		})
+	}()
+
+	simAwait(t, ctx, ctrlConnected)
+	hi := simAwait(t, ctx, hostInReady)
+	vi := simAwait(t, ctx, viewerInReady)
+	_ = vi.event(winmedia.ViewerEvent{Focused: true})
+	simAwait(t, ctx, receipt)
+	if !hi.inputActivity().IsZero() {
+		t.Fatal("focus or receipt counted as desktop input")
+	}
+
+	key := input.Event{Kind: input.Key, Code: 0x04, Down: true}
+	_ = vi.event(winmedia.ViewerEvent{Event: key})
+	if err := simAwait(t, ctx, edges); err != nil {
+		t.Fatal(err)
+	}
+	if hi.inputActivity().IsZero() {
+		t.Fatal("successful key injection did not advance capture activity")
+	}
+	beforeRevoke := dev.State()
+	if !beforeRevoke.Keys[key.Code] {
+		t.Fatal("expected key held before localRevoke")
+	}
+
+	// Click "Revoke control" on Host sharing window.
+	if err := hi.localRevoke(); err != nil {
+		t.Fatal(err)
+	}
+	if !dev.State().Neutral() || dev.State().Releases != beforeRevoke.Releases+1 {
+		t.Fatalf("expected immediate fail-closed release on localRevoke: %+v", dev.State())
+	}
+
+	// Trigger IP change reconnect to Epoch 2; video must resume while control STAYS revoked!
+	cBefore := lastCounter.Load()
+	epMu.Lock()
+	curCtrlEP = ctrlEP2
+	epMu.Unlock()
+	osNotify <- struct{}{}
+
+	ep2 := simAwait(t, ctx, ctrlConnected)
+	if ep2 < 2 {
+		t.Fatalf("expected epoch >= 2, got %d", ep2)
+	}
+	deadline := time.Now().Add(4 * time.Second)
+	for lastCounter.Load() <= cBefore && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if lastCounter.Load() <= cBefore {
+		t.Fatal("video did not continue after localRevoke + IP-change reconnect")
+	}
+	// Verify Host never re-granted control on Epoch 2 (issue returns false, input stays neutral).
+	if _, ok := hi.issue(); ok {
+		t.Fatal("host issued frame tag after local control revocation on reconnect epoch")
+	}
+	beforeTry := dev.State()
+	_ = vi.event(winmedia.ViewerEvent{Event: key})
+	time.Sleep(100 * time.Millisecond)
+	if dev.State() != beforeTry {
+		t.Fatalf("control was accepted on epoch 2 after local revocation: %+v", dev.State())
+	}
+
+	cancel()
+	<-ctrlDone
+	<-hostDone
+}
+
+// Verify read-only paired video refuses SCTP and seamlessly reconnects on IP change.
+func TestPairedVideoReadOnlyRefusesSCTPAndReconnects(t *testing.T) {
+	wsURL, pin, _, stopSrv := startLocalRendezvous(t, "tok-p2-4")
+	defer stopSrv()
+
+	hostID, _ := rendezvous.NewEphemeralIdentity()
+	ctrlID, _ := rendezvous.NewEphemeralIdentity()
+	hostStore, ctrlStore := pairStores(t, hostID, ctrlID)
+
+	baseEP := loopEndpoint(t)
+	ctrlEP2 := secondLoopEndpoint(baseEP)
+	var epMu sync.Mutex
+	curCtrlEP := baseEP
+	osNotify := make(chan struct{}, 4)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	hostCli, err := rendezvous.StartClient(ctx, rendezvous.ClientConfig{URL: wsURL, CertPin: pin, Token: "tok-p2-4", Identity: hostID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hostCli.Close()
+	ctrlCli, err := rendezvous.StartClient(ctx, rendezvous.ClientConfig{URL: wsURL, CertPin: pin, Token: "tok-p2-4", Identity: ctrlID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctrlCli.Close()
+
+	ctrlConnected := make(chan uint64, 4)
+	var readOnlyPeer atomic.Pointer[webrtc.PeerConnection]
+	hostRejected := make(chan string, 8)
+	var lastCounter atomic.Uint32
+
+	hostDone := make(chan error, 1)
+	go func() {
+		hostDone <- RunPairedVideoHost(ctx, PairedVideoHostConfig{DisableAudio: true,
+			Identity:       hostID,
+			Store:          hostStore,
+			Client:         hostCli,
+			SampleEndpoint: func(context.Context) (endpoint, error) { return baseEP, nil },
+			NewPeer:        loopbackVideoPeerFactory(),
+			Source:         "pattern",
+			ControlMode:    "",
+			Sharing:        &sharingBackend{},
+			Fixture:        &videoFixture{}, // synthetic source in a headless logon
+			AllowLoopback:  true,
+			Out:            io.Discard,
+			OnRejected: func(r string) {
+				select {
+				case hostRejected <- r:
+				default:
+				}
+			},
+		})
+	}()
+
+	ctrlDone := make(chan error, 1)
+	go func() {
+		ctrlDone <- RunPairedVideoController(ctx, PairedVideoControllerConfig{
+			Identity:       ctrlID,
+			Store:          ctrlStore,
+			PeerID:         hostID.DeviceID,
+			Client:         ctrlCli,
+			SampleEndpoint: func(context.Context) (endpoint, error) { epMu.Lock(); defer epMu.Unlock(); return curCtrlEP, nil },
+			OSNotify:       osNotify,
+			NewPeer:        loopbackVideoPeerFactory(),
+			Visible:        false,
+			AllowLoopback:  true,
+			DebounceWindow: 60 * time.Millisecond,
+			PollInterval:   100 * time.Millisecond,
+			RetryBackoff:   100 * time.Millisecond,
+			Out:            io.Discard,
+			Sharing:        &sharingBackend{}, OnEpochPeer: func(_ uint64, p *webrtc.PeerConnection) { readOnlyPeer.Store(p) },
+			OnConnected: func(ep uint64, _ videoPath, mode string) {
+				pc := readOnlyPeer.Load()
+				if pc == nil || pc.LocalDescription() == nil || strings.Contains(pc.LocalDescription().SDP, "m=application") {
+					t.Error("read-only epoch negotiated a data channel")
+				}
+				if mode != "" {
+					t.Errorf("expected read-only mode, got %q", mode)
+				}
+				ctrlConnected <- ep
+			},
+			Fixture: &videoFixture{
+				shown: func(b []byte, _ bool, _ winmedia.FrameTag, _ bool) bool {
+					if c, ok := winmedia.ReadCounter(b); ok {
+						lastCounter.Store(c)
+						return true
+					}
+					return false
+				},
+			},
+		})
+	}()
+
+	simAwait(t, ctx, ctrlConnected)
+	deadline := time.Now().Add(4 * time.Second)
+	for lastCounter.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if lastCounter.Load() == 0 {
+		t.Fatal("read-only epoch 1 decoded no counter frames")
+	}
+
+	// Send a rogue SCTP offer on a separate session; read-only Host must reject it.
+	rogueSDP := "v=0\r\na=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=candidate:1 1 udp 2122260223 127.0.0.1 50000 typ host\r\n"
+	rogueEnv, _ := rendezvous.SignEnvelope(ctrlID, hostID.DeviceID, rendezvous.KindOffer, "rogue-sctp-sess", 1, 1, rendezvous.SDPPayload{SDP: rogueSDP, ControlMode: ""}, time.Now())
+	_ = ctrlCli.SendRelay(hostID.DeviceID, rogueEnv)
+	if r := simAwait(t, ctx, hostRejected); r != "readonly_refused_sctp" {
+		t.Fatalf("expected readonly_refused_sctp, got %q", r)
+	}
+
+	// Trigger IP change reconnect to Epoch 2; video frames must keep advancing.
+	cBefore := lastCounter.Load()
+	epMu.Lock()
+	curCtrlEP = ctrlEP2
+	epMu.Unlock()
+	osNotify <- struct{}{}
+
+	ep2 := simAwait(t, ctx, ctrlConnected)
+	if ep2 < 2 {
+		t.Fatalf("expected epoch >= 2, got %d", ep2)
+	}
+	deadline = time.Now().Add(4 * time.Second)
+	for lastCounter.Load() <= cBefore && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if lastCounter.Load() <= cBefore {
+		t.Fatal("read-only video did not advance after IP-change reconnect")
+	}
+
+	cancel()
+	<-ctrlDone
+	<-hostDone
+}
+
+func TestDisplaySourceControlBackends(t *testing.T) {
+	policy := tempPolicy(t)
+	for _, source := range []string{"desktop", "picker"} {
+		for _, mode := range []string{"desktop", "sim"} {
+			dev := new(inputtest.Memory)
+			factory := func() input.Device { return dev }
+			h, err := newPairedHostInput(source, mode, policy, factory, nil, func(s string) { t.Log(s) })
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode == "desktop" && h.dev != dev || mode == "sim" && h.memory == nil {
+				t.Fatalf("%s/%s: wrong input device", source, mode)
+			}
+			h.close()
+			sh, err := streamHostInput(videoOptions{source: source, ControlMode: mode, policy: policy, liveDevice: factory, log: func(s string) { t.Log(s) }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sh.close()
+		}
+	}
+	if _, err := newPairedHostInput("pattern", "desktop", policy, nil, nil, nil); err != errControlSource {
+		t.Fatalf("pattern without fixture: %v", err)
+	}
+}
+
+func TestVideoV2ControlRequiresFrameProof(t *testing.T) {
+	caps := hevcTestCaps(true)
+	noProof := hevcTestCaps(false)
+	hello := rendezvous.BuildControllerVideoOffer(caps, "hevc", true, true)
+	if selectVideo(nil, caps, true, "legacy") != nil || selectedVideoFormat(nil) != rendezvous.BaselineH264VideoFormat() {
+		t.Fatal("legacy selection")
+	}
+	for _, end := range []string{"decode", "encode", "software"} {
+		offer, host := hello, caps
+		switch end {
+		case "decode":
+			offer = rendezvous.BuildControllerVideoOffer(noProof, "hevc", true, false)
+		case "encode":
+			host = noProof
+		case "software":
+			host = (&PairedVideoHostConfig{LocalEncodeCaps: &caps, EncoderMode: "software"}).encodeCaps()
+		}
+		got := selectVideo(&offer, host, true, "session")
+		if got == nil || got.Format != rendezvous.BaselineH264VideoFormat() {
+			t.Fatalf("%s: %+v", end, got)
+		}
+	}
+	ready := selectVideo(&hello, noProof, false, "read-only")
+	if ready.Format.FrameProof || ready.Format.Codec != "hevc" || validateVideoReady(&hello, ready, true) == nil {
+		t.Fatal("proofless upgrade")
+	}
+	ready.Format.FrameProof = true
+	ready.Format.MaxFPS++
+	ready.Digest = ready.Format.Digest()
+	if validateVideoReady(&hello, ready, true) == nil {
+		t.Fatal("accepted widened limits")
+	}
+}
+
+func TestPairedVideoV2SignedLoopback(t *testing.T) {
+	for _, scenario := range []string{"legacy", "HEVC control", "offer digest", "answer selection", "answer codec"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+			defer cancel()
+			host, _ := rendezvous.NewEphemeralIdentity()
+			viewer, _ := rendezvous.NewEphemeralIdentity()
+			hs, vs := pairStores(t, host, viewer)
+			hc := &workbenchTestSignal{testSignal: newTestSignal()}
+			vc := &workbenchTestSignal{testSignal: newTestSignal()}
+			legacy := scenario == "legacy"
+			tamper := !legacy && scenario != "HEVC control"
+			// Re-sign altered payloads as the paired endpoint: envelope integrity
+			// alone must not authorize a different media format.
+			var changed atomic.Bool
+			var selection atomic.Pointer[rendezvous.VideoReadyV2]
+			relay := func(from, to *rendezvous.Identity, dst *testSignal) func(string, rendezvous.Envelope) error {
+				return func(_ string, e rendezvous.Envelope) error {
+					if err := rendezvous.VerifyEnvelope(e, from.Public, from.DeviceID, to.DeviceID, time.Now()); err != nil {
+						t.Error(err)
+						return err
+					}
+					var rewrite any
+					switch e.Kind {
+					case rendezvous.KindHello:
+						var hello rendezvous.VideoHelloPayload
+						if json.Unmarshal(e.Payload, &hello) != nil || hello.VideoV2 == nil {
+							t.Error("missing controller capabilities")
+						}
+						if legacy {
+							// Simulate the old controller's wire Hello. The new viewer also
+							// exercises its legacy-host path by receiving a v1 Ready.
+							hello.VideoV2 = nil
+							rewrite = hello
+						}
+					case rendezvous.KindReady:
+						var ready rendezvous.VideoReadyPayload
+						if json.Unmarshal(e.Payload, &ready) != nil || (ready.VideoV2 == nil) != legacy {
+							t.Error("incorrect Ready extension")
+						}
+						selection.Store(ready.VideoV2)
+					case rendezvous.KindOffer, rendezvous.KindAnswer:
+						var payload rendezvous.SDPPayload
+						if json.Unmarshal(e.Payload, &payload) != nil || rendezvous.VerifyVideoSDPAgreement(selection.Load(), payload.VideoV2) != nil {
+							t.Error("missing or mismatched echo")
+						}
+						if e.Kind == rendezvous.KindOffer && scenario == "offer digest" && payload.VideoV2 != nil {
+							payload.VideoV2.Digest = "invalid"
+							rewrite = payload
+						}
+						if e.Kind == rendezvous.KindAnswer {
+							if scenario == "answer selection" && payload.VideoV2 != nil {
+								payload.VideoV2.SelectionID += "other"
+								rewrite = payload
+							}
+							if scenario == "answer codec" {
+								payload.SDP = strings.Replace(payload.SDP, "H265/90000", "H264/90000", 1)
+								rewrite = payload
+							}
+						}
+					}
+					if rewrite != nil {
+						var err error
+						e, err = rendezvous.SignEnvelope(from, to.DeviceID, e.Kind, e.SessionID, e.Epoch, e.Attempt, rewrite, time.Now())
+						if err != nil {
+							return err
+						}
+						changed.Store(true)
+					}
+					dst.in <- rendezvous.RelayMessage{From: e.From, Envelope: e}
+					return nil
+				}
+			}
+			hc.send = relay(host, viewer, vc.testSignal)
+			vc.send = relay(viewer, host, hc.testSignal)
+			ep := loopEndpoint(t)
+			sample := func(context.Context) (endpoint, error) { return ep, nil }
+			caps := hevcTestCaps(true)
+			policy := tempPolicy(t)
+			received := make(chan error, 1)
+			fixture := &videoFixture{testRect: &input.Rect{Width: 960, Height: 720}, testDevice: new(inputtest.Memory),
+				observed: func(kind byte, err error) {
+					if kind == inputwire.MsgPresented {
+						select {
+						case received <- err:
+						default:
+						}
+					}
+				}}
+			hostDone, viewerDone := make(chan error, 1), make(chan error, 1)
+			var negotiated atomic.Pointer[rendezvous.VideoFormat]
+			go func() {
+				hostDone <- RunPairedVideoHost(ctx, PairedVideoHostConfig{
+					Identity: host, Store: hs, Client: hc, Policy: policy, Source: "pattern", ControlMode: "sim", Fixture: fixture,
+					NewPeer: loopbackVideoPeerFactory(), SampleEndpoint: sample, AllowLoopback: true, DisableAudio: true, LocalEncodeCaps: &caps,
+					RunSource: func(ctx context.Context, _ string, _ *atomic.Bool, emit func(winmedia.Sample) error, _ winmedia.LogFunc, ctl winmedia.SourceControl) error {
+						want := selectedVideoFormat(selection.Load())
+						if ctl.VideoCodec != want.Codec || ctl.Chroma444 != (want.Chroma == rendezvous.Chroma444) || (ctl.MaxH264Level != 0) != legacy || ctl.OnCaptureDamage == nil {
+							t.Error("source format mismatch")
+						}
+						tick := time.NewTicker(50 * time.Millisecond)
+						defer tick.Stop()
+						var stamp uint32
+						for {
+							select {
+							case <-ctx.Done():
+								return ctx.Err()
+							case <-tick.C:
+								tag, ok := ctl.Issue()
+								if !ok {
+									continue
+								}
+								au := hevcTestKey(19, 3*videoMTU)
+								if legacy {
+									au = pairedTestIDR(0x33)
+								}
+								// The first HEVC AU is independent but belongs to a stale transport.
+								if !legacy && stamp == 0 {
+									tag.Epoch -= 1 << 32
+								}
+								data, err := winmedia.AttachFrameTagForCodec(ctl.VideoCodec, au, tag)
+								if err != nil {
+									return err
+								}
+								stamp += 4500
+								if err := emit(winmedia.Sample{Data: data, Stamp: stamp}); err != nil {
+									return err
+								}
+							}
+						}
+					},
+				})
+			}()
+			go func() {
+				viewerDone <- RunPairedVideoController(ctx, PairedVideoControllerConfig{
+					Identity: viewer, Store: vs, PeerID: host.DeviceID, Client: vc, AllowLoopback: true, DisableAudio: true,
+					NewPeer: loopbackVideoPeerFactory(), SampleEndpoint: sample, LocalDecodeCaps: &caps, VideoCodec: "hevc", Chroma444: true,
+					Fixture: &videoFixture{shown: func([]byte, bool, winmedia.FrameTag, bool) bool { return true }},
+					OnNegotiatedFormat: func(epoch uint64, f rendezvous.VideoFormat) {
+						if epoch != 1 || f != selectedVideoFormat(selection.Load()) || !f.FrameProof || (!legacy && (f.Codec != "hevc" || f.Profile != "main_444" || f.Chroma != rendezvous.Chroma444)) {
+							t.Errorf("wrong epoch %d format %+v", epoch, f)
+						}
+						negotiated.Store(&f)
+					},
+					RunSink: func(ctx context.Context, _ bool, q <-chan winmedia.Sample, ctl winmedia.SinkControl, _ winmedia.LogFunc) error {
+						if err := ctl.Event(winmedia.ViewerEvent{Focused: true}); err != nil {
+							return err
+						}
+						for {
+							select {
+							case <-ctx.Done():
+								return ctx.Err()
+							case sample := <-q:
+								format := negotiated.Load()
+								if format == nil {
+									return errors.New("received AU before format")
+								}
+								clean, tag, ok, err := winmedia.ExtractFrameTagForCodec(format.Codec, sample.Data)
+								if err != nil || !ok || tag.Epoch>>32 != 1 || !usableKeyFrame(format.Codec, clean) {
+									return errors.New("invalid tagged keyframe")
+								}
+								if err := ctl.Frame(nil, true, tag, true); err != nil {
+									return err
+								}
+							}
+						}
+					},
+				})
+			}()
+			defer func() { cancel(); <-hostDone }()
+			if tamper {
+				err := simAwait(t, ctx, viewerDone)
+				if err == nil || !changed.Load() || negotiated.Load() != nil {
+					t.Fatalf("accepted alteration: %v", err)
+				}
+				return
+			}
+			select {
+			case err := <-viewerDone:
+				t.Fatalf("viewer ended before a valid receipt: %v", err)
+			case err := <-received:
+				cancel()
+				<-viewerDone
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-ctx.Done():
+				<-viewerDone
+				t.Fatal("no presentation receipt")
+			}
+		})
+	}
+}

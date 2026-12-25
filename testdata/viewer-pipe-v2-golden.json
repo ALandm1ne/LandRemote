@@ -1,0 +1,160 @@
+{
+  "protocolVersion": 2,
+  "messageIds": {
+    "hello": 1,
+    "videoConfig": 30,
+    "videoAU2": 31,
+    "configAck": 32,
+    "present2": 33,
+    "pathStats": 34
+  },
+  "cases": {
+    "videoConfig_hevc_444": {
+      "type": 30,
+      "json": "{\"configId\":7,\"epoch\":\"9007199254740999\",\"codec\":\"hevc\",\"profile\":\"main_444\",\"level\":52,\"tier\":\"high\",\"framing\":\"annexb\",\"codedW\":0,\"codedH\":0,\"visibleX\":0,\"visibleY\":0,\"visibleW\":0,\"visibleH\":0,\"chroma\":\"4:4:4\",\"bitDepth\":8,\"primaries\":\"bt709\",\"transfer\":\"bt709\",\"matrix\":\"bt709\",\"range\":\"limited\",\"maxAU\":4194304}",
+      "expected": {
+        "configId": 7,
+        "epoch": "9007199254740999",
+        "codec": "hevc",
+        "profile": "main_444",
+        "level": 52,
+        "tier": "high",
+        "framing": "annexb",
+        "codedW": 0,
+        "codedH": 0,
+        "visibleX": 0,
+        "visibleY": 0,
+        "visibleW": 0,
+        "visibleH": 0,
+        "chroma": "4:4:4",
+        "bitDepth": 8,
+        "primaries": "bt709",
+        "transfer": "bt709",
+        "matrix": "bt709",
+        "range": "limited",
+        "maxAU": 4194304
+      },
+      "wireBase64": "OwEAAB4AAAB7ImNvbmZpZ0lkIjo3LCJlcG9jaCI6IjkwMDcxOTkyNTQ3NDA5OTkiLCJjb2RlYyI6ImhldmMiLCJwcm9maWxlIjoibWFpbl80NDQiLCJsZXZlbCI6NTIsInRpZXIiOiJoaWdoIiwiZnJhbWluZyI6ImFubmV4YiIsImNvZGVkVyI6MCwiY29kZWRIIjowLCJ2aXNpYmxlWCI6MCwidmlzaWJsZVkiOjAsInZpc2libGVXIjowLCJ2aXNpYmxlSCI6MCwiY2hyb21hIjoiNDo0OjQiLCJiaXREZXB0aCI6OCwicHJpbWFyaWVzIjoiYnQ3MDkiLCJ0cmFuc2ZlciI6ImJ0NzA5IiwibWF0cml4IjoiYnQ3MDkiLCJyYW5nZSI6ImxpbWl0ZWQiLCJtYXhBVSI6NDE5NDMwNH0="
+    },
+    "videoAU2_hevc_keyframe": {
+      "type": 31,
+      "expected": {
+        "captureNs": "1734864000123456789",
+        "receivedNs": "1734864000223456789",
+        "seq": "9007199254740995",
+        "flags": 3,
+        "codec": 2,
+        "prefixBytes": 48,
+        "configId": 7,
+        "epoch": "9007199254740999",
+        "rtpTimestamp90k": 321654987,
+        "auBytes": 105,
+        "auHex": "0000000140010c01ffff2408000003009e0800000300009c959809000000014201012408000003009e0800000300009c90041020b2cacd24995e02d4040404100000030010000003001080000000014401c172860c42240000012801af1380e669af0fff3cfc7f6cf0"
+      },
+      "wireBase64": "mQAAAB8AAAAVzfjMnXkTGBWu7tKdeRMYAwAAAAAAIAADAjAABwAAAAcAAAAAACAAyxAsE2kAAAAAAAABQAEMAf//JAgAAAMAnggAAAMAAJyVmAkAAAABQgEBJAgAAAMAnggAAAMAAJyQBBAgssrNJJleAtQEBAQQAAADABAAAAMAEIAAAAABRAHBcoYMQiQAAAEoAa8TgOZprw//PPx/bPA="
+    },
+    "configAck_ok": {
+      "type": 32,
+      "json": "{\"configId\":7,\"epoch\":\"9007199254740999\",\"ok\":true,\"reason\":\"\"}",
+      "expected": {
+        "configId": 7,
+        "epoch": "9007199254740999",
+        "ok": true,
+        "reason": ""
+      },
+      "wireBase64": "PwAAACAAAAB7ImNvbmZpZ0lkIjo3LCJlcG9jaCI6IjkwMDcxOTkyNTQ3NDA5OTkiLCJvayI6dHJ1ZSwicmVhc29uIjoiIn0="
+    },
+    "configAck_rejected": {
+      "type": 32,
+      "json": "{\"configId\":7,\"epoch\":\"9007199254740999\",\"ok\":false,\"reason\":\"unsupported_format\"}",
+      "expected": {
+        "configId": 7,
+        "epoch": "9007199254740999",
+        "ok": false,
+        "reason": "unsupported_format"
+      },
+      "wireBase64": "UgAAACAAAAB7ImNvbmZpZ0lkIjo3LCJlcG9jaCI6IjkwMDcxOTkyNTQ3NDA5OTkiLCJvayI6ZmFsc2UsInJlYXNvbiI6InVuc3VwcG9ydGVkX2Zvcm1hdCJ9"
+    },
+    "present2_lossless_64bit": {
+      "type": 33,
+      "json": "{\"shown\":true,\"active\":true,\"tagged\":true,\"width\":64,\"height\":64,\"seq\":\"9007199254740995\",\"captureNs\":\"1734864000123456789\",\"receivedNs\":\"1734864000223456789\",\"epoch\":\"9007199254740999\",\"configId\":7}",
+      "expected": {
+        "shown": true,
+        "active": true,
+        "tagged": true,
+        "width": 64,
+        "height": 64,
+        "seq": "9007199254740995",
+        "captureNs": "1734864000123456789",
+        "receivedNs": "1734864000223456789",
+        "epoch": "9007199254740999",
+        "configId": 7
+      },
+      "wireBase64": "xwAAACEAAAB7InNob3duIjp0cnVlLCJhY3RpdmUiOnRydWUsInRhZ2dlZCI6dHJ1ZSwid2lkdGgiOjY0LCJoZWlnaHQiOjY0LCJzZXEiOiI5MDA3MTk5MjU0NzQwOTk1IiwiY2FwdHVyZU5zIjoiMTczNDg2NDAwMDEyMzQ1Njc4OSIsInJlY2VpdmVkTnMiOiIxNzM0ODY0MDAwMjIzNDU2Nzg5IiwiZXBvY2giOiI5MDA3MTk5MjU0NzQwOTk5IiwiY29uZmlnSWQiOjd9"
+    },
+    "pathStats_lan": {
+      "type": 34,
+      "json": "{\"epoch\":\"9007199254740999\",\"route\":\"lan\",\"family\":\"ipv4\",\"relayProtocol\":\"\",\"rttKnown\":true,\"rttMs\":2.5,\"videoKbps\":6500,\"rxKbps\":null,\"txKbps\":null,\"lossPct\":null,\"jitterMs\":null}",
+      "expected": {
+        "epoch": "9007199254740999",
+        "route": "lan",
+        "family": "ipv4",
+        "relayProtocol": "",
+        "rttKnown": true,
+        "rttMs": 2.5,
+        "videoKbps": 6500,
+        "rxKbps": null,
+        "txKbps": null,
+        "lossPct": null,
+        "jitterMs": null
+      },
+      "wireBase64": "tQAAACIAAAB7ImVwb2NoIjoiOTAwNzE5OTI1NDc0MDk5OSIsInJvdXRlIjoibGFuIiwiZmFtaWx5IjoiaXB2NCIsInJlbGF5UHJvdG9jb2wiOiIiLCJydHRLbm93biI6dHJ1ZSwicnR0TXMiOjIuNSwidmlkZW9LYnBzIjo2NTAwLCJyeEticHMiOm51bGwsInR4S2JwcyI6bnVsbCwibG9zc1BjdCI6bnVsbCwiaml0dGVyTXMiOm51bGx9"
+    }
+  },
+  "invalidFrames": [
+    {
+      "name": "reserved_header",
+      "wireBase64": "mQAAAB8AAQAVzfjMnXkTGBWu7tKdeRMYAwAAAAAAIAADAjAABwAAAAcAAAAAACAAyxAsE2kAAAAAAAABQAEMAf//JAgAAAMAnggAAAMAAJyVmAkAAAABQgEBJAgAAAMAnggAAAMAAJyQBBAgssrNJJleAtQEBAQQAAADABAAAAMAEIAAAAABRAHBcoYMQiQAAAEoAa8TgOZprw//PPx/bPA="
+    },
+    {
+      "name": "prefix_bytes",
+      "wireBase64": "mQAAAB8AAAAVzfjMnXkTGBWu7tKdeRMYAwAAAAAAIAADAi8ABwAAAAcAAAAAACAAyxAsE2kAAAAAAAABQAEMAf//JAgAAAMAnggAAAMAAJyVmAkAAAABQgEBJAgAAAMAnggAAAMAAJyQBBAgssrNJJleAtQEBAQQAAADABAAAAMAEIAAAAABRAHBcoYMQiQAAAEoAa8TgOZprw//PPx/bPA="
+    },
+    {
+      "name": "flags",
+      "wireBase64": "mQAAAB8AAAAVzfjMnXkTGBWu7tKdeRMYAwAAAAAAIAAHAjAABwAAAAcAAAAAACAAyxAsE2kAAAAAAAABQAEMAf//JAgAAAMAnggAAAMAAJyVmAkAAAABQgEBJAgAAAMAnggAAAMAAJyQBBAgssrNJJleAtQEBAQQAAADABAAAAMAEIAAAAABRAHBcoYMQiQAAAEoAa8TgOZprw//PPx/bPA="
+    },
+    {
+      "name": "au_length",
+      "wireBase64": "mQAAAB8AAAAVzfjMnXkTGBWu7tKdeRMYAwAAAAAAIAADAjAABwAAAAcAAAAAACAAyxAsE2gAAAAAAAABQAEMAf//JAgAAAMAnggAAAMAAJyVmAkAAAABQgEBJAgAAAMAnggAAAMAAJyQBBAgssrNJJleAtQEBAQQAAADABAAAAMAEIAAAAABRAHBcoYMQiQAAAEoAa8TgOZprw//PPx/bPA="
+    },
+    {
+      "name": "codec",
+      "wireBase64": "mQAAAB8AAAAVzfjMnXkTGBWu7tKdeRMYAwAAAAAAIAADBDAABwAAAAcAAAAAACAAyxAsE2kAAAAAAAABQAEMAf//JAgAAAMAnggAAAMAAJyVmAkAAAABQgEBJAgAAAMAnggAAAMAAJyQBBAgssrNJJleAtQEBAQQAAADABAAAAMAEIAAAAABRAHBcoYMQiQAAAEoAa8TgOZprw//PPx/bPA="
+    },
+    {
+      "name": "numeric_seq",
+      "wireBase64": "xQAAACEAAAB7InNob3duIjp0cnVlLCJhY3RpdmUiOnRydWUsInRhZ2dlZCI6dHJ1ZSwid2lkdGgiOjY0LCJoZWlnaHQiOjY0LCJzZXEiOjkwMDcxOTkyNTQ3NDA5OTUsImNhcHR1cmVOcyI6IjE3MzQ4NjQwMDAxMjM0NTY3ODkiLCJyZWNlaXZlZE5zIjoiMTczNDg2NDAwMDIyMzQ1Njc4OSIsImVwb2NoIjoiOTAwNzE5OTI1NDc0MDk5OSIsImNvbmZpZ0lkIjo3fQ=="
+    },
+    {
+      "name": "numeric_capture",
+      "wireBase64": "xQAAACEAAAB7InNob3duIjp0cnVlLCJhY3RpdmUiOnRydWUsInRhZ2dlZCI6dHJ1ZSwid2lkdGgiOjY0LCJoZWlnaHQiOjY0LCJzZXEiOiI5MDA3MTk5MjU0NzQwOTk1IiwiY2FwdHVyZU5zIjoxNzM0ODY0MDAwMTIzNDU2Nzg5LCJyZWNlaXZlZE5zIjoiMTczNDg2NDAwMDIyMzQ1Njc4OSIsImVwb2NoIjoiOTAwNzE5OTI1NDc0MDk5OSIsImNvbmZpZ0lkIjo3fQ=="
+    },
+    {
+      "name": "seq_overflow",
+      "wireBase64": "ywAAACEAAAB7InNob3duIjp0cnVlLCJhY3RpdmUiOnRydWUsInRhZ2dlZCI6dHJ1ZSwid2lkdGgiOjY0LCJoZWlnaHQiOjY0LCJzZXEiOiIxODQ0Njc0NDA3MzcwOTU1MTYxNiIsImNhcHR1cmVOcyI6IjE3MzQ4NjQwMDAxMjM0NTY3ODkiLCJyZWNlaXZlZE5zIjoiMTczNDg2NDAwMDIyMzQ1Njc4OSIsImVwb2NoIjoiOTAwNzE5OTI1NDc0MDk5OSIsImNvbmZpZ0lkIjo3fQ=="
+    },
+    {
+      "name": "epoch_overflow",
+      "wireBase64": "ywAAACEAAAB7InNob3duIjp0cnVlLCJhY3RpdmUiOnRydWUsInRhZ2dlZCI6dHJ1ZSwid2lkdGgiOjY0LCJoZWlnaHQiOjY0LCJzZXEiOiI5MDA3MTk5MjU0NzQwOTk1IiwiY2FwdHVyZU5zIjoiMTczNDg2NDAwMDEyMzQ1Njc4OSIsInJlY2VpdmVkTnMiOiIxNzM0ODY0MDAwMjIzNDU2Nzg5IiwiZXBvY2giOiIxODQ0Njc0NDA3MzcwOTU1MTYxNiIsImNvbmZpZ0lkIjo3fQ=="
+    },
+    {
+      "name": "received_overflow",
+      "wireBase64": "xwAAACEAAAB7InNob3duIjp0cnVlLCJhY3RpdmUiOnRydWUsInRhZ2dlZCI6dHJ1ZSwid2lkdGgiOjY0LCJoZWlnaHQiOjY0LCJzZXEiOiI5MDA3MTk5MjU0NzQwOTk1IiwiY2FwdHVyZU5zIjoiMTczNDg2NDAwMDEyMzQ1Njc4OSIsInJlY2VpdmVkTnMiOiI5MjIzMzcyMDM2ODU0Nzc1ODA4IiwiZXBvY2giOiI5MDA3MTk5MjU0NzQwOTk5IiwiY29uZmlnSWQiOjd9"
+    },
+    {
+      "name": "capture_underflow",
+      "wireBase64": "yAAAACEAAAB7InNob3duIjp0cnVlLCJhY3RpdmUiOnRydWUsInRhZ2dlZCI6dHJ1ZSwid2lkdGgiOjY0LCJoZWlnaHQiOjY0LCJzZXEiOiI5MDA3MTk5MjU0NzQwOTk1IiwiY2FwdHVyZU5zIjoiLTkyMjMzNzIwMzY4NTQ3NzU4MDkiLCJyZWNlaXZlZE5zIjoiMTczNDg2NDAwMDIyMzQ1Njc4OSIsImVwb2NoIjoiOTAwNzE5OTI1NDc0MDk5OSIsImNvbmZpZ0lkIjo3fQ=="
+    }
+  ]
+}

@@ -1,0 +1,68 @@
+#pragma once
+#pragma push_macro("emit")
+#pragma push_macro("slots")
+#undef emit
+#undef slots
+#include "viewer_keyboard.hpp"
+#pragma pop_macro("slots")
+#pragma pop_macro("emit")
+#include <QAbstractNativeEventFilter>
+#include <QJsonObject>
+#include <QPointer>
+#include <QQuickWindow>
+#include <QVector>
+#include <QSettings>
+#include <QTimer>
+#include <functional>
+#include <imm.h>
+
+class RemoteViewerWin final : public QAbstractNativeEventFilter {
+public:
+    explicit RemoteViewerWin(QQuickWindow *window, QQuickItem *canvas = nullptr);
+    ~RemoteViewerWin();
+    void setCapture(bool enable);
+    void refreshHook();
+    void setCanvasCursor(bool enable);
+    void setLocalCursorOverlay(bool enabled);
+    void updateCursor(const QJsonObject &shape);
+    static QSettings viewerSettings();
+    static QRect initialWindowBounds(QRect workAreaPx, QSize remotePx, QSize minimumLogical,
+                                     qreal titleHeightLogical, qreal dpr, QRect savedPx = {});
+    void sizeToWorkArea(QSize remotePx = {});
+    void saveWindowBounds();
+    QJsonObject monitor() const;
+    bool foreground() const;
+    std::function<void(unsigned,bool,int)> key;
+    std::function<void(Shortcut)> shortcutAction;
+    bool audioAvailable = false;
+    void syncLocks();
+private:
+    HCURSOR effectiveCursor() const;
+    bool insideCanvas(POINT screenPos) const;
+    bool refreshCanvasCursor();
+    void reapRetiredCursors();
+    bool nativeEventFilter(const QByteArray &, void *, qintptr *) override;
+    static LRESULT CALLBACK keyboardProc(int code, WPARAM msg, LPARAM data);
+    static void installHook();
+    static void uninstallHook();
+    void rescanKeys();
+    // A low-level callback receives no hook identifier. Share one hook per
+    // GUI thread and dispatch only to the viewer with an active capture lease.
+    static thread_local HHOOK hook_;
+    static thread_local unsigned viewers_;
+    static thread_local RemoteViewerWin *owner;
+    HWND hwnd_;
+    QQuickWindow *window_;
+    QPointer<QQuickItem> canvas_;
+    QRect provisionalBoundsPx_;
+    bool captureActive_ = false;
+    HIMC ime_{};
+    KeyboardRoute route_;
+    HCURSOR cursor_{}, owned_{};
+    QVector<HCURSOR> retiredCursors_;
+    bool canvasCursor_ = false;
+    bool cursorInVideo_ = false;
+    bool localCursorOverlay_ = false;
+    int locks_ = -1;
+    QTimer lockSync_;
+};

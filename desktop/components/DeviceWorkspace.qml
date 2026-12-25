@@ -1,0 +1,544 @@
+pragma ComponentBehavior: Bound
+import QtQuick
+import QtQuick.Controls.Basic
+import QtQuick.Layouts
+import "../qt/ui" as Icons
+Pane {
+    id: page
+
+    // Snapshots come from the shell. Selecting a row never starts a connection.
+    property var devices: []
+    property string selectedId: ""
+    property string viewerDeviceId: ""
+    property string viewerMode: ""
+    property Component sidebarFooter: null
+    property Component canvasFooter: null
+    property Component managedContent: null
+    property bool actionsEnabled: true
+    property bool settingsEnabled: true
+    property bool refreshEnabled: actionsEnabled
+    property bool refreshing: false
+    signal refreshRequested()
+    signal pairRequested()
+    signal settingsRequested()
+    signal selectionRequested(string deviceId)
+    signal startRequested(string deviceId)
+    signal readOnlyRequested(string deviceId)
+    signal revealViewerRequested(string deviceId)
+    signal clipboardRequested(bool value)
+    signal fileTransferRequested(bool value)
+    signal superScreenRequested(bool value)
+    signal mediaRequested()
+    signal sendFilesRequested()
+    signal fileManagerRequested()
+
+    readonly property int selectedIndex: selectedId && devices
+        ? devices.findIndex(row => row && row.deviceId === selectedId) : -1
+    readonly property var device: selectedIndex >= 0 ? devices[selectedIndex] : null
+    readonly property string phase: device && device.phase ? device.phase : "unknown"
+    readonly property var prefs: device && device.mediaPrefs ? device.mediaPrefs : ({})
+    readonly property bool horizontalList: availableWidth < 720
+    readonly property int gutter: pane.width < 400 ? 14 : pane.width < 720 ? 24 : 28
+    property int sidebarWidth: 204
+
+    // Coalesce the list and capability changes from a single snapshot. The shell
+    // remains the source of truth for every action, including the first selection.
+    function ensureSelection() {
+        if (managedContent || device) return
+        const first = devices && devices.length ? devices[0].deviceId : ""
+        if (first !== selectedId) selectionRequested(first)
+    }
+    onDevicesChanged: Qt.callLater(ensureSelection)
+    onManagedContentChanged: Qt.callLater(ensureSelection)
+    onSelectedIdChanged: {
+        if (!selectedId) Qt.callLater(ensureSelection)
+    }
+
+    function phaseName(row) {
+        switch (row.phase) {
+        case "offline": return qsTr("离线")
+        case "waiting": return qsTr("等待就绪")
+        case "connecting": return qsTr("正在连接")
+        case "reconnecting": return qsTr("重连中")
+        case "ready": return qsTr("在线就绪")
+        case "connected":
+            if (row.deviceId === viewerDeviceId) {
+                if (viewerMode === "reconnecting") return qsTr("重连中")
+                if (viewerMode === "control") return qsTr("控制中")
+                if (viewerMode === "readOnly") return qsTr("只读观察")
+            }
+            return qsTr("已连接")
+        default: return qsTr("状态未知")
+        }
+    }
+    function phaseTone(row) {
+        if (row.phase === "waiting" || row.phase === "connecting" || row.phase === "reconnecting"
+            || (row.phase === "connected" && row.deviceId === viewerDeviceId && viewerMode === "reconnecting"))
+            return "warning"
+        return row.phase === "ready" || row.phase === "connected" ? "online" : "neutral"
+    }
+    function resolution(w, h) {
+        return Number.isSafeInteger(w) && w > 0 && Number.isSafeInteger(h) && h > 0
+                ? w + " × " + h : ""
+    }
+    readonly property string metadata: device
+        ? [resolution(device.pixelWidth, device.pixelHeight), (device.detail || "").trim()].filter(Boolean).join(" · ") : ""
+    readonly property string mediaSummary: [
+        prefs.bitrateMbps ? prefs.bitrateMbps + " Mbps" : qsTr("自动画质"),
+        prefs.fpsCap ? prefs.fpsCap + " fps" : qsTr("匹配本机"),
+        prefs.audioJitterMode === "low" ? qsTr("低延迟") : prefs.audioJitterMode === "smooth" ? qsTr("抗抖") : qsTr("均衡")
+    ].join(" · ")
+
+    component Hairline: Rectangle {
+        Layout.fillWidth: true
+        implicitHeight: 1
+        color: Theme.line
+    }
+    component Preference: KleinSwitch {
+        Layout.fillWidth: true
+        Layout.preferredHeight: 42
+        trailingIndicator: true
+    }
+
+    implicitWidth: 940
+    implicitHeight: 520
+    padding: 0
+    background: Rectangle { color: Theme.canvas }
+    contentItem: Item {
+        Loader {
+            id: status
+            anchors.left: parent.left; anchors.right: parent.right
+            anchors.bottom: parent.bottom
+            sourceComponent: page.canvasFooter
+        }
+        Rectangle {
+            id: sidebar
+            objectName: "deviceSidebar"
+            width: page.horizontalList ? parent.width : page.sidebarWidth
+            height: page.horizontalList ? (list.count ? 62 : page.managedContent ? 0 : 40) : status.y
+            visible: height > 0
+            color: Theme.sidebar
+
+            RowLayout {
+                visible: !page.horizontalList || !list.count
+                x: 16; height: 40; spacing: 8
+                PlainLabel {
+                    text: qsTr("我的设备")
+                    font.weight: Font.DemiBold; font.pixelSize: Theme.compact
+                    color: Theme.secondary
+                }
+                PlainLabel {
+                    objectName: "deviceCount"
+                    visible: !page.managedContent
+                    text: list.count
+                    color: Theme.secondary; font.pixelSize: Theme.caption
+                }
+            }
+            ViewButton {
+                id: addDevice
+                objectName: "addDeviceButton"
+                anchors.right: refresh.left; anchors.rightMargin: 2
+                y: refresh.y; width: 28; height: 28
+                horizontalPadding: 0
+                variant: "quiet"
+                contentItem: Item {
+                    Icons.UtilityIcon { anchors.centerIn: parent; glyph: "plus"; ink: addDevice.foreground }
+                }
+                visible: !page.managedContent
+                enabled: page.actionsEnabled
+                Accessible.name: qsTr("配对新设备")
+                ToolTip.visible: hovered || visualFocus
+                ToolTip.text: Accessible.name
+                ToolTip.delay: 500
+                onClicked: page.pairRequested()
+            }
+            ViewButton {
+                id: refresh
+                objectName: "refreshDevices"
+                anchors.right: parent.right; anchors.rightMargin: 8
+                y: page.horizontalList && list.count ? 17 : 6
+                width: 28; height: 28
+                padding: 0; leftPadding: 0; rightPadding: 0
+                variant: "quiet"
+                visible: !page.managedContent
+                enabled: page.refreshEnabled
+                text: page.refreshing ? qsTr("正在刷新设备…") : qsTr("刷新设备")
+                Accessible.name: text
+                ToolTip.visible: hovered || visualFocus
+                ToolTip.delay: 500
+                ToolTip.text: text
+                contentItem: Item {
+                    Icons.UtilityIcon {
+                        glyph: "refresh"
+                        id: refreshIcon
+                        objectName: "refreshIcon"
+                        anchors.centerIn: parent
+                        width: 18; height: 18
+                        antialiasing: true
+                        transformOrigin: Item.Center
+                        scale: refresh.down ? 0.88 : 1
+                        Behavior on scale {
+                            NumberAnimation { duration: Theme.motion; easing.type: Easing.OutCubic }
+                        }
+
+                        property bool spinning: false
+                        ink: spinning ? Theme.accent
+                            : !refresh.enabled ? Theme.muted
+                            : refresh.hovered || refresh.visualFocus ? Theme.ink : Theme.secondary
+                        Behavior on ink { ColorAnimation { duration: Theme.motion } }
+                        function normalizedAngle() {
+                            return ((rotation % 360) + 360) % 360
+                        }
+                        function finishTurn() {
+                            spinLoop.stop()
+                            const angle = normalizedAngle()
+                            rotation = angle
+                            spinFinish.from = angle
+                            spinFinish.duration = Math.max(Theme.refreshMinFinish,
+                                Math.round((360 - angle) / 360 * Theme.refreshFinish))
+                            spinning = true
+                            spinFinish.restart()
+                        }
+                        readonly property bool loading: visible && page.refreshing
+                        onLoadingChanged: {
+                            if (loading) {
+                                spinFinish.stop()
+                                const angle = normalizedAngle()
+                                rotation = angle
+                                spinLoop.from = angle
+                                spinLoop.to = angle + 360
+                                spinning = true
+                                spinLoop.restart()
+                            } else if (visible && spinning) {
+                                finishTurn()
+                            }
+                        }
+                        onVisibleChanged: {
+                            if (!visible) {
+                                spinLoop.stop()
+                                spinFinish.stop()
+                                rotation = 0
+                                spinning = false
+                            }
+                        }
+                        NumberAnimation {
+                            id: spinLoop
+                            target: refreshIcon; property: "rotation"
+                            duration: Theme.refreshPeriod
+                            easing.type: Easing.Linear
+                            loops: Animation.Infinite
+                        }
+                        NumberAnimation {
+                            id: spinFinish
+                            target: refreshIcon; property: "rotation"
+                            to: 360
+                            easing.type: Easing.OutCubic
+                            onFinished: {
+                                refreshIcon.rotation = 0
+                                refreshIcon.spinning = false
+                            }
+                        }
+                    }
+                }
+                onClicked: {
+                    page.refreshRequested()
+                    if (visible && !page.refreshing && !refreshIcon.spinning)
+                        refreshIcon.finishTurn()
+                }
+            }
+            PlainLabel {
+                visible: !page.horizontalList && !list.count
+                x: 16; y: 48; color: Theme.secondary; font.pixelSize: Theme.compact
+                text: page.managedContent ? qsTr("设备由系统服务管理") : qsTr("暂无已配对设备")
+            }
+            Loader {
+                id: toolbar
+                anchors.left: parent.left; anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                active: !page.horizontalList
+                sourceComponent: page.sidebarFooter
+            }
+            ListView {
+                id: list
+                objectName: "deviceList"
+                x: 8; y: page.horizontalList ? 6 : 40
+                width: page.horizontalList ? addDevice.x - x - 4 : sidebar.width - 16
+                // An inactive footer Loader can retain its last height after a resize.
+                height: Math.max(0, page.horizontalList ? sidebar.height - 2 * y : toolbar.y - y - 8)
+                orientation: page.horizontalList ? ListView.Horizontal : ListView.Vertical
+                clip: true; spacing: 4
+                // Fit whole rows in the narrow switcher. At 540 px four peers still fit.
+                readonly property int stripSlots: Math.max(1, Math.min(count, Math.floor((width + spacing) / (112 + spacing))))
+                readonly property int stripWidth: Math.min(150, Math.floor((width + spacing) / stripSlots) - spacing)
+                enabled: page.actionsEnabled
+                model: page.devices || []
+                currentIndex: page.selectedIndex
+                function showSelection() {
+                    if (currentIndex >= 0) positionViewAtIndex(currentIndex, ListView.Contain)
+                }
+                onOrientationChanged: Qt.callLater(showSelection)
+                onCurrentIndexChanged: Qt.callLater(showSelection)
+                ScrollBar.vertical: ScrollBar { policy: page.horizontalList ? ScrollBar.AlwaysOff : ScrollBar.AsNeeded }
+                ScrollBar.horizontal: ScrollBar { policy: page.horizontalList ? ScrollBar.AsNeeded : ScrollBar.AlwaysOff }
+                delegate: ViewButton {
+                    id: row
+                    required property var modelData
+                    width: page.horizontalList ? list.stripWidth : list.width
+                    height: 50
+                    padding: 0; leftPadding: 14; rightPadding: 10
+                    selected: modelData.deviceId === page.selectedId
+                    enabled: !!modelData.deviceId
+                    text: modelData.name || qsTr("未命名设备")
+                    Accessible.name: text + "，" + page.phaseName(modelData)
+                    Accessible.checkable: true; Accessible.checked: selected
+                    background: Rectangle {
+                        radius: Theme.radius
+                        color: row.down ? Theme.pressedSurface : row.selected ? Theme.rowSelected
+                            : row.hovered ? Theme.hoverSurface : "transparent"
+                        border.color: row.visualFocus ? Theme.accent : "transparent"
+                        Rectangle {
+                            objectName: "selectionIndicator"
+                            visible: row.selected
+                            width: 3; height: 26; radius: 1.5
+                            anchors.verticalCenter: parent.verticalCenter
+                            color: Theme.indicator
+                        }
+                    }
+                    contentItem: ColumnLayout {
+                        spacing: 0
+                        PlainLabel {
+                            Layout.fillWidth: true; Layout.minimumWidth: 0
+                            Layout.alignment: Qt.AlignBottom
+                            text: row.text; font.weight: Font.DemiBold
+                        }
+                        StatusBadge {
+                            Layout.alignment: Qt.AlignTop
+                            selected: row.selected
+                            text: page.phaseName(row.modelData)
+                            tone: page.phaseTone(row.modelData)
+                        }
+                    }
+                    onClicked: page.selectionRequested(modelData.deviceId)
+                }
+            }
+            Rectangle {
+                anchors.right: parent.right; anchors.bottom: parent.bottom
+                width: page.horizontalList ? parent.width : 1
+                height: page.horizontalList ? 1 : parent.height
+                color: splitter.containsMouse || splitter.pressed ? Theme.lineStrong : Theme.line
+            }
+        }
+
+        // The hit area straddles the hairline, leaving all spare width to the detail pane.
+        MouseArea {
+            id: splitter
+            objectName: "deviceSplitter"
+            visible: !page.horizontalList
+            x: sidebar.width - 4; z: 1
+            width: 8; height: sidebar.height
+            hoverEnabled: true
+            cursorShape: Qt.SplitHCursor
+            property real grabOffset
+            onPressed: mouse => grabOffset = mouse.x
+            onPositionChanged: mouse => {
+                if (pressed) page.sidebarWidth = Math.min(280, Math.max(176, Math.round(x + mouse.x + 4 - grabOffset)))
+            }
+        }
+
+        Rectangle {
+            id: pane
+            objectName: "devicePane"
+            color: Theme.surface
+            x: page.horizontalList ? 0 : sidebar.width
+            y: page.horizontalList ? sidebar.height : 0
+            width: parent.width - x; height: Math.max(0, status.y - y)
+
+            Loader {
+                anchors.fill: parent
+                sourceComponent: page.managedContent
+            }
+            ColumnLayout {
+                visible: !page.device && !page.managedContent
+                anchors.centerIn: parent
+                width: Math.max(0, Math.min(parent.width - 32, 360)); spacing: 8
+                PlainLabel {
+                    objectName: "emptyStateTitle"
+                    Layout.alignment: Qt.AlignHCenter
+                    font.pixelSize: Theme.heading; font.weight: Font.DemiBold
+                    text: page.managedContent ? "" : list.count ? qsTr("选择一台设备") : qsTr("等待设备配对")
+                }
+                PlainLabel {
+                    Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.Wrap; color: Theme.secondary
+                    text: list.count ? qsTr("选择设备后即可进入桌面或只读观察。")
+                                     : qsTr("输入主机的配对码，或生成配对码让其他设备连接本机。")
+                }
+                RowLayout {
+                    visible: !list.count
+                    Layout.alignment: Qt.AlignHCenter; Layout.topMargin: 12
+                    spacing: 8
+                    ViewButton {
+                        objectName: "emptyPairButton"
+                        primary: true; text: qsTr("配对新设备")
+                        enabled: page.actionsEnabled
+                        onClicked: page.pairRequested()
+                    }
+                    ViewButton {
+                        objectName: "emptyRefresh"
+                        text: qsTr("刷新设备")
+                        enabled: page.refreshEnabled
+                        onClicked: page.refreshRequested()
+                    }
+                    ViewButton {
+                        text: qsTr("打开设置")
+                        onClicked: page.settingsRequested()
+                    }
+                }
+            }
+            ScrollView {
+                id: details
+                visible: !!page.device && !page.managedContent
+                enabled: page.actionsEnabled
+                anchors.fill: parent
+                clip: true; contentWidth: availableWidth
+                ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+                Connections {
+                    target: page
+                    function onSelectedIdChanged() { details.contentItem.contentY = 0 }
+                }
+                ColumnLayout {
+                    x: page.gutter
+                    width: Math.max(0, Math.min(760, details.availableWidth - 2 * page.gutter))
+                    spacing: 0
+                    RowLayout {
+                        Layout.fillWidth: true; Layout.minimumWidth: 0
+                    Layout.preferredHeight: 84
+                        spacing: 8
+                        ColumnLayout {
+                            Layout.fillWidth: true; Layout.minimumWidth: 0
+                            spacing: 4
+                            PlainLabel {
+                                objectName: "detailName"
+                                Layout.fillWidth: true; Layout.minimumWidth: 0
+                                font.pixelSize: Theme.heading; font.weight: Font.DemiBold
+                                text: page.device ? page.device.name || qsTr("未命名设备") : qsTr("未选择设备")
+                            }
+                            RowLayout {
+                                Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 10
+                                StatusBadge {
+                                    objectName: "deviceStatus"
+                                    tone: page.device ? page.phaseTone(page.device) : "neutral"
+                                    text: page.device ? page.phaseName(page.device) : ""
+                                }
+                                PlainLabel {
+                                    id: deviceMetadata
+                                    objectName: "resolution"
+                                    Layout.fillWidth: true; Layout.minimumWidth: 0
+                                    visible: !!text
+                                    font.pixelSize: Theme.compact; color: Theme.secondary
+                                    text: page.metadata
+                                    HoverHandler { id: metadataHover }
+                                    ToolTip {
+                                        visible: deviceMetadata.truncated && metadataHover.hovered
+                                        delay: 500
+                                        width: Math.min(implicitWidth, page.width - 32)
+                                        text: deviceMetadata.text
+                                        contentItem: PlainLabel { text: page.metadata; wrapMode: Text.Wrap }
+                                        background: Rectangle {
+                                            color: Theme.inset; radius: Theme.smallRadius; border.color: Theme.line
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ViewButton {
+                            objectName: "deviceAction"
+                            Layout.minimumWidth: 96; Layout.preferredHeight: 34
+                            visible: !!page.device
+                            variant: "primary"
+                            enabled: visible && (page.phase === "ready" || page.phase === "connected")
+                            text: page.phase === "ready" ? qsTr("进入桌面") : page.phase === "connected" ? qsTr("显示窗口")
+                                : page.phase === "waiting" ? qsTr("等待设备就绪") : page.phase === "offline" ? qsTr("设备离线")
+                                : page.phase === "connecting" ? qsTr("正在连接") : page.phase === "reconnecting" ? qsTr("重连中") : qsTr("暂不可用")
+                            onClicked: {
+                                if (page.phase === "ready") page.startRequested(page.selectedId)
+                                else if (page.phase === "connected") page.revealViewerRequested(page.selectedId)
+                            }
+                        }
+                        ViewButton {
+                            objectName: "readOnlyAction"
+                            visible: page.phase === "ready"
+                            Layout.preferredHeight: 34
+                            text: qsTr("只读观察")
+                            onClicked: page.readOnlyRequested(page.selectedId)
+                        }
+                        ViewButton {
+                            objectName: "sendFiles"
+                            visible: page.phase === "connected" && !!page.device
+                                && !!page.device.fileTransfer && !!page.device.canSendFiles
+                            enabled: page.settingsEnabled
+                            Layout.preferredHeight: 34
+                            text: qsTr("发送文件…")
+                            onClicked: page.sendFilesRequested()
+                        }
+                        ViewButton {
+                            objectName: "openFileManagerBtn"
+                            visible: page.phase === "connected" && !!page.device && !!page.device.canFileManager
+                            enabled: page.settingsEnabled
+                            Layout.preferredHeight: 34
+                            text: qsTr("文件管理")
+                            onClicked: page.fileManagerRequested()
+                        }
+                    }
+                KleinGroup {
+                    title: qsTr("连接偏好")
+                    Layout.minimumWidth: 0
+                    enabled: page.settingsEnabled
+                        Preference {
+                            objectName: "clipboardSync"; text: qsTr("图文剪贴板同步")
+                            checked: !!page.device && !!page.device.clipboardSync
+                            onClicked: page.clipboardRequested(checked)
+                        }
+                        Hairline {}
+                        Preference {
+                            objectName: "fileTransfer"; text: qsTr("文件剪贴板 / 文件传输")
+                            checked: !!page.device && !!page.device.fileTransfer
+                            onClicked: page.fileTransferRequested(checked)
+                        }
+                        Hairline {}
+                        Preference {
+                            objectName: "superScreenOnConnect"; text: qsTr("连接时默认开启超级屏")
+                            checked: !!page.device && !!page.device.superScreenOnConnect
+                            onClicked: page.superScreenRequested(checked)
+                        }
+                        Hairline {}
+                        ViewButton {
+                            id: media
+                            objectName: "deviceMediaSettings"
+                        Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.preferredHeight: 42
+                        Layout.leftMargin: -8; Layout.rightMargin: -8
+                            leftPadding: 8; rightPadding: 8
+                            variant: "quiet"; text: qsTr("画质与音频")
+                            Accessible.description: page.mediaSummary
+                            contentItem: RowLayout {
+                                spacing: 10
+                                PlainLabel { text: media.text; color: media.enabled ? Theme.ink : Theme.muted }
+                                PlainLabel {
+                                    Layout.fillWidth: true; Layout.minimumWidth: 0
+                                    horizontalAlignment: Text.AlignRight
+                                    text: page.mediaSummary
+                                    font.family: Theme.fontFamily
+                                    font.features: ({ "tnum": 1 })
+                                    color: media.enabled ? Theme.secondary : Theme.muted
+                                    font.pixelSize: Theme.compact
+                                }
+                            Icons.UtilityIcon { glyph: "chevronRight"; ink: Theme.secondary; implicitWidth: 16; implicitHeight: 16 }
+                            }
+                            onClicked: page.mediaRequested()
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

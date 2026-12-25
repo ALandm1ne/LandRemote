@@ -1,0 +1,35 @@
+{
+  "tag_name": "v0.1.16",
+  "name": "LandRemote v0.1.16",
+  "published_at": "2026-12-22T00:00:00Z",
+  "body": "Synthetic signed release for the mirror contract test.",
+  "html_url": "",
+  "repo_public": false,
+  "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "installer_name": "LandRemote-Setup-0.1.16-x64.exe",
+  "installer_size": 52428800,
+  "assets": [
+    {
+      "id": 1,
+      "name": "LandRemote-Setup-0.1.16-x64.exe",
+      "url": "https://mirror.example.invalid/releases/v0.1.16/LandRemote-Setup-0.1.16-x64.exe",
+      "browser_download_url": "https://mirror.example.invalid/releases/v0.1.16/LandRemote-Setup-0.1.16-x64.exe",
+      "size": 52428800,
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    },
+    {
+      "id": 2,
+      "name": "SHA256SUMS.txt",
+      "url": "https://mirror.example.invalid/releases/v0.1.16/SHA256SUMS.txt",
+      "browser_download_url": "https://mirror.example.invalid/releases/v0.1.16/SHA256SUMS.txt",
+      "size": 98
+    },
+    {
+      "id": 3,
+      "name": "SHA256SUMS.txt.sig",
+      "url": "https://mirror.example.invalid/releases/v0.1.16/SHA256SUMS.txt.sig",
+      "browser_download_url": "https://mirror.example.invalid/releases/v0.1.16/SHA256SUMS.txt.sig",
+      "size": 384
+    }
+  ]
+}

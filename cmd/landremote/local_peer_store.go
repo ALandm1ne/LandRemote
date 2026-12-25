@@ -1,0 +1,213 @@
+package main
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+
+	"landremote/internal/rendezvous"
+)
+
+// Bump under the writer lease, before publication. This also invalidates other
+// handles in this process on same-size writes within one filesystem clock tick.
+var accessWrites atomic.Uint64
+
+type accessFileVersion struct {
+	info   os.FileInfo
+	writes uint64
+}
+
+func accessVersion(path string) (accessFileVersion, error) {
+	info, err := os.Stat(path)
+	return accessFileVersion{info, accessWrites.Load()}, err
+}
+
+func (v accessFileVersion) unchanged(path string) bool {
+	if v.info == nil || !v.info.Mode().IsRegular() {
+		return false
+	}
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular() && info.Size() == v.info.Size() && info.ModTime().Equal(v.info.ModTime())
+}
+
+func (v accessFileVersion) current(path string) bool {
+	return v.unchanged(path) && v.writes == accessWrites.Load()
+}
+
+// Separate CLI and resident processes share the JSON peer store. A Go file
+// reader on Windows denies delete sharing. Take the writer lease on actual
+// reads, but allow the last verified peer to be checked with just a stat.
+type localPeerStore struct {
+	raw     *rendezvous.PeerStore
+	path    string
+	pathErr error
+	allowed atomic.Pointer[allowedPeer]
+}
+
+type allowedPeer struct {
+	version accessFileVersion
+	record  rendezvous.PeerRecord
+	key     ed25519.PublicKey
+}
+
+func (p *allowedPeer) copy() (rendezvous.PeerRecord, ed25519.PublicKey, error) {
+	// Never expose mutable fields of the shared snapshot.
+	r := p.record
+	r.Revoked = new(bool) // only allowed records are cached
+	return r, append(ed25519.PublicKey(nil), p.key...), nil
+}
+
+func openPeerStore(dir string) *localPeerStore {
+	if dir == "" {
+		dir = rendezvous.DefaultStateDir
+	}
+	// Resolve once so a hot input check reads and locks the same pinned file.
+	path, err := canonicalStorePath(filepath.Join(dir, "paired-peers.json"))
+	if err != nil {
+		return &localPeerStore{pathErr: err}
+	}
+	return &localPeerStore{raw: rendezvous.NewPeerStore(filepath.Dir(path)), path: path}
+}
+
+func (s *localPeerStore) lock() (func(), error) {
+	if s.pathErr != nil {
+		return nil, s.pathErr
+	}
+	return lockStore(s.path)
+}
+
+func (s *localPeerStore) Get(id string) (rendezvous.PeerRecord, error) {
+	release, err := s.lock()
+	if err != nil {
+		return rendezvous.PeerRecord{}, err
+	}
+	defer release()
+	return s.raw.Get(id)
+}
+
+func (s *localPeerStore) List() ([]rendezvous.PeerRecord, error) {
+	release, err := s.lock()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	return s.raw.List()
+}
+
+func (s *localPeerStore) CheckAllowed(id string) (rendezvous.PeerRecord, ed25519.PublicKey, error) {
+	if p := s.allowed.Load(); p != nil && p.record.DeviceID == id {
+		if p.version.current(s.path) {
+			return p.copy()
+		}
+		s.allowed.CompareAndSwap(p, nil)
+	}
+	release, err := s.lock()
+	if err != nil {
+		return rendezvous.PeerRecord{}, nil, err
+	}
+	defer release()
+	version, statErr := accessVersion(s.path)
+	record, key, err := s.raw.CheckAllowed(id)
+	if err != nil {
+		return record, nil, err
+	}
+	if statErr != nil || !version.unchanged(s.path) {
+		return rendezvous.PeerRecord{}, nil, rendezvous.ErrStoreCorrupt
+	}
+	p := &allowedPeer{version, record, key}
+	s.allowed.Store(p)
+	return p.copy()
+}
+
+func samePair(original, current rendezvous.PeerRecord) bool {
+	return original.DeviceID == current.DeviceID && original.Role == current.Role &&
+		original.PairedAt == current.PairedAt && original.RevokedEpoch == current.RevokedEpoch
+}
+
+func (s *localPeerStore) updateHint(verified rendezvous.PeerRecord, ip string) error {
+	release, err := s.lock()
+	if err != nil {
+		return err
+	}
+	defer release()
+	current, _, err := s.raw.CheckAllowed(verified.DeviceID)
+	if err != nil {
+		return err
+	}
+	if !samePair(verified, current) {
+		return errors.New("peer pairing changed before address update")
+	}
+	if current.LastLANIP == ip {
+		return nil
+	}
+	accessWrites.Add(1)
+	return s.raw.UpdateLastLANIP(verified.DeviceID, ip)
+}
+
+var errPeerEpochExhausted = errors.New("peer revocation revision exhausted; peer remains revoked")
+
+// Upsert installs a new pairing, including an explicit re-pair of a known
+// key. A new record has a fresh marker even after same-second remove/re-pair.
+func (s *localPeerStore) Upsert(r rendezvous.PeerRecord) error {
+	release, err := s.lock()
+	if err != nil {
+		return err
+	}
+	defer release()
+	accessWrites.Add(1)
+	old, err := s.raw.Get(r.DeviceID)
+	switch {
+	case errors.Is(err, rendezvous.ErrPeerUnknown):
+		var seed [8]byte
+		rand.Read(seed[:])
+		r.RevokedEpoch = binary.LittleEndian.Uint64(seed[:])>>1 | 1
+	case err != nil:
+		return err
+	case old.RevokedEpoch == ^uint64(0):
+		if _, err := s.raw.SetRevoked(old.DeviceID, true, old.RevokedEpoch); err != nil {
+			return err
+		}
+		return errPeerEpochExhausted
+	default:
+		r.RevokedEpoch = old.RevokedEpoch + 1
+	}
+	return s.raw.Upsert(r)
+}
+
+func (s *localPeerStore) SetRevoked(id string, revoke bool, epoch uint64) (rendezvous.PeerRecord, error) {
+	release, err := s.lock()
+	if err != nil {
+		return rendezvous.PeerRecord{}, err
+	}
+	defer release()
+	accessWrites.Add(1)
+	r, err := s.raw.Get(id)
+	if err != nil {
+		return r, err
+	}
+	if r.RevokedEpoch == ^uint64(0) {
+		r, err = s.raw.SetRevoked(r.DeviceID, true, r.RevokedEpoch)
+		if err != nil {
+			return r, err
+		}
+		return r, errPeerEpochExhausted
+	}
+	if revoke {
+		epoch = max(epoch, r.RevokedEpoch+1)
+	}
+	return s.raw.SetRevoked(r.DeviceID, revoke, epoch)
+}
+
+func (s *localPeerStore) Remove(id string) (rendezvous.PeerRecord, error) {
+	release, err := s.lock()
+	if err != nil {
+		return rendezvous.PeerRecord{}, err
+	}
+	defer release()
+	accessWrites.Add(1)
+	return s.raw.Remove(id)
+}

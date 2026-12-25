@@ -1,0 +1,355 @@
+#include "remote_video_decoder.h"
+#include <QtTest>
+#include <appmodel.h>
+#include <array>
+#include <mfapi.h>
+#include <mferror.h>
+
+using namespace landremote::decoder;
+using Microsoft::WRL::ComPtr;
+
+namespace landremote::render {
+class SurfaceFeedTestAccess {
+public:
+    // Configuring a decoder only clears the feed. No window or frames needed.
+    static auto closedFeed() {
+        return std::shared_ptr<D3D11SurfaceFeed>(new D3D11SurfaceFeed(nullptr));
+    }
+};
+}
+
+namespace {
+// 64x64 yuv444p, Y=126, alternating columns U=80/176, V=176/80.
+// One Annex B IDR from libx265 (BT.709 limited, zerolatency, qp=1, info=0).
+// Verified by decoding back to identical raw YUV. A 4:2:0 round trip would
+// average adjacent columns to gray even with perfect luma reconstruction.
+const auto stripes = QByteArray::fromHex(
+    "0000000140010c01ffff0408000003009e0800000300001e928090000000014201010408000003009e080000"
+    "0300001e90041020b2c9524995cd404040410000030001000003001908000000014401c17030621120000001"
+    "2801af06b83373f9a09fe8fc1fd22b6db432fc1f2a375450952794e6d4b00922d5e244b3dbb83fdbd17185e2"
+    "879d8bf4f5a88d053f1493a0e7ad78f7b81f485f67f242a0e8855ecb3f848eadea1f19fdb3c709e743dab401"
+    "adefaf593e55e83ee7becf1b861eaddcfe8ffc52f919dd07b2cceaa544187f6cd4d94f3cf2c5f1a4a15e6e9f"
+    "5f9a038e3b53f40e3f42f29cda97f5fc9fdd7fa7b05a08af60ccc05d31cb37d51a747c0876c60c46199c45d9"
+    "e79e8080168e113f5bf9be6ea5b8130bd871fda670be49d6cec71aa5131742ee257b91563a566de399cec73e"
+    "70df5a0bbcf47ea68c6db6dc2e4a5365c68b20");
+
+void verifyStripes(ID3D11Device *device, ID3D11Texture2D *texture)
+{
+    D3D11_TEXTURE2D_DESC desc{};
+    texture->GetDesc(&desc);
+    QCOMPARE(desc.Format, DXGI_FORMAT_R8G8B8A8_UNORM);
+    QCOMPARE(desc.Width, 64u);
+    QCOMPARE(desc.Height, 64u);
+    QCOMPARE(desc.ArraySize, 1u);
+    QCOMPARE(desc.Usage, D3D11_USAGE_DEFAULT);
+    desc.BindFlags = 0;
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ComPtr<ID3D11Texture2D> staging;
+    QVERIFY(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &staging)));
+    ComPtr<ID3D11DeviceContext> ctx;
+    device->GetImmediateContext(&ctx);
+    ctx->CopyResource(staging.Get(), texture);
+    D3D11_MAPPED_SUBRESOURCE map{};
+    QVERIFY(SUCCEEDED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &map)));
+    const auto unmap = qScopeGuard([&] { ctx->Unmap(staging.Get(), 0); });
+    for (int y = 0; y < 64; ++y) {
+        const auto *p = static_cast<const uint8_t *>(map.pData) + y * map.RowPitch;
+        for (int x = 0; x < 64; ++x, p += 4) {
+            QVERIFY(qAbs(p[0] - (x % 2 ? 42 : 214)) <= 2);
+            QVERIFY(qAbs(p[1] - (x % 2 ? 143 : 113)) <= 2);
+            QVERIFY(qAbs(p[2] - (x % 2 ? 229 : 27)) <= 2);
+            QCOMPARE(p[3], 255);
+        }
+    }
+}
+}
+
+class PresenterFormatsTest : public QObject {
+    Q_OBJECT
+private slots:
+    void alignment()
+    {
+        ViewportRequest request;
+        request.mode = landremote::render::ScaleMode::Actual1To1;
+        request.canvas = {320, 240};
+        request.pan = landremote::render::FPoint{3, 5};
+        const auto nv12 = planNv12Blit(request, {640, 480}, DXGI_FORMAT_NV12);
+        const auto ayuv = planNv12Blit(request, {640, 480}, DXGI_FORMAT_AYUV);
+        const auto rgba = planNv12Blit(request, {640, 480}, DXGI_FORMAT_R8G8B8A8_UNORM);
+        QVERIFY(nv12 && ayuv && rgba);
+        QCOMPARE(nv12->sourceRectPx.x % 2, 0);
+        QCOMPARE(nv12->sourceRectPx.y % 2, 0);
+        QCOMPARE(ayuv->sourceRectPx.x, 3);
+        QCOMPARE(ayuv->sourceRectPx.y, 5);
+        QCOMPARE(rgba->sourceRectPx.x, 3);
+        QCOMPARE(rgba->sourceRectPx.y, 5);
+        QVERIFY(!planNv12Blit({}, {641,481}, DXGI_FORMAT_NV12));
+        QVERIFY(!planNv12Blit({}, {640,480}, DXGI_FORMAT_P010));
+        const auto odd = planNv12Blit({}, {641,481}, DXGI_FORMAT_AYUV);
+        QVERIFY(odd);
+        QCOMPARE(odd->output, QSize(641,481));
+        const auto rgbOdd = planNv12Blit({}, {641,481}, DXGI_FORMAT_R8G8B8A8_UNORM);
+        QVERIFY(rgbOdd);
+        QCOMPARE(rgbOdd->output, QSize(641,481));
+        QCOMPARE(resolveSourceColorSpace(LR_COLOR_MATRIX_RGB, LR_COLOR_RANGE_FULL),
+                 DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+    }
+
+    void ayuvPrimariesAndAperture()
+    {
+        // Red, green, blue in V,U,Y order. Rounding the primaries to 8-bit
+        // YUV can shift a reconstructed channel by one. Check exact bytes.
+        struct Case {
+            LRColorMatrix matrix;
+            LRColorRange range;
+            uint8_t source[3][3], expected[3][3];
+        };
+        const Case cases[] = {
+            {LR_COLOR_MATRIX_BT709, LR_COLOR_RANGE_LIMITED,
+             {{240,102,63},{26,42,173},{118,240,32}}, {{255,1,0},{0,255,1},{1,0,255}}},
+            {LR_COLOR_MATRIX_BT709, LR_COLOR_RANGE_FULL,
+             {{255,99,54},{12,30,182},{116,255,18}}, {{254,0,0},{0,255,0},{0,0,254}}},
+            {LR_COLOR_MATRIX_BT601, LR_COLOR_RANGE_LIMITED,
+             {{240,90,81},{34,54,145},{110,240,41}}, {{254,0,0},{0,255,1},{0,0,255}}},
+            {LR_COLOR_MATRIX_BT601, LR_COLOR_RANGE_FULL,
+             {{255,85,76},{21,44,150},{107,255,29}}, {{254,0,0},{0,255,1},{0,0,254}}},
+            {LR_COLOR_MATRIX_BT2020, LR_COLOR_RANGE_LIMITED,
+             {{240,97,74},{25,47,164},{119,240,29}}, {{255,0,1},{0,254,0},{0,0,255}}},
+            {LR_COLOR_MATRIX_BT2020, LR_COLOR_RANGE_FULL,
+             {{255,92,67},{11,36,173},{118,255,15}}, {{254,0,0},{0,255,0},{0,0,254}}},
+            {LR_COLOR_MATRIX_UNKNOWN, LR_COLOR_RANGE_UNKNOWN,
+             {{240,102,63},{26,42,173},{118,240,32}}, {{255,1,0},{0,255,1},{1,0,255}}},
+        };
+        for (const auto &test : cases) {
+            const bool full = test.range == LR_COLOR_RANGE_FULL;
+            constexpr int pitch = 36;
+            uint8_t rows[4 * pitch]{};
+            uint8_t expected[40]{}, rgba[40]{};
+            for (int row = 0; row < 2; ++row) {
+                for (int x = 0; x < 5; ++x) {
+                    const int i = row ? 4 - x : x;
+                    auto *src = rows + (row + 1) * pitch + 4 * (x + 1);
+                    auto *dst = expected + row * 20 + 4 * x;
+                    if (i < 3) {
+                        memcpy(src, test.source[i], 3);
+                        memcpy(dst, test.expected[i], 3);
+                    } else {
+                        src[0] = src[1] = 128;
+                        src[2] = i == 3 ? (full ? 255 : 235) : (full ? 0 : 16);
+                        dst[0] = dst[1] = dst[2] = i == 3 ? 255 : 0;
+                    }
+                    src[3] = i * 20;
+                    dst[3] = 255;
+                }
+            }
+            convertAyuvToRgba(rows, pitch, 1, 1, 5, 2, test.matrix, test.range, rgba);
+            QCOMPARE(memcmp(rgba, expected, 40), 0);
+            convertAyuvToRgba(rows + 3 * pitch, -pitch, 1, 1, 5, 2, test.matrix, test.range, rgba);
+            QCOMPARE(memcmp(rgba, expected + 20, 20), 0);
+            QCOMPARE(memcmp(rgba + 20, expected, 20), 0);
+        }
+    }
+
+    void rgbaConversion_data()
+    {
+        QTest::addColumn<bool>("native2D");
+        QTest::newRow("padded system memory") << false;
+        QTest::newRow("native 2D buffer") << true;
+    }
+
+    void rgbaConversion()
+    {
+        QFETCH(bool, native2D);
+        QCOMPARE(lr_start(), S_OK);
+        const auto stop = qScopeGuard([] { lr_stop(); });
+        ComPtr<ID3D11Device> device;
+        ComPtr<ID3D11DeviceContext> context;
+        if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                                    nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context)))
+            QSKIP("D3D11 video unavailable");
+        const auto platform = GetModuleHandleW(L"mfplat.dll");
+        const auto memory = reinterpret_cast<decltype(&MFCreateMemoryBuffer)>(GetProcAddress(platform, "MFCreateMemoryBuffer"));
+        const auto twoD = reinterpret_cast<decltype(&MFCreate2DMediaBuffer)>(GetProcAddress(platform, "MFCreate2DMediaBuffer"));
+        QVERIFY(memory && twoD);
+        const AyuvLayout layout{66, 66, 288, 1, 1, 64, 64, LR_COLOR_MATRIX_BT709, LR_COLOR_RANGE_LIMITED};
+        const DWORD size = layout.pitch * layout.codedH;
+        ComPtr<IMFMediaBuffer> buffer;
+        ComPtr<IMF2DBuffer> plane;
+        LONG pitch = layout.pitch;
+        BYTE *scan0 = nullptr;
+        if (native2D) {
+            QCOMPARE(twoD(66, 66, MFVideoFormat_AYUV.Data1, FALSE, &buffer), S_OK);
+            QCOMPARE(buffer.As(&plane), S_OK);
+            QCOMPARE(plane->Lock2D(&scan0, &pitch), S_OK);
+        } else {
+            QCOMPARE(memory(size, &buffer), S_OK);
+            QCOMPARE(buffer->Lock(&scan0, nullptr, nullptr), S_OK);
+        }
+        for (int row = 1; row <= 64; ++row) {
+            auto *p = scan0 + row * pitch + 4;
+            for (int x = 0; x < 64; x += 2, p += 8) {
+                const uint8_t pair[] = {176,80,126,0,80,176,126,0};
+                memcpy(p, pair, 8);
+            }
+        }
+        AyuvUploader pool;
+        std::array<SurfaceLease, 6> held;
+        auto upload = [&](LRDecodedSurface &frame) {
+            return pool.upload(context.Get(), buffer.Get(), layout, 123, &frame);
+        };
+        if (plane) {
+            QCOMPARE(plane->Unlock2D(), S_OK);
+        } else {
+            QCOMPARE(buffer->Unlock(), S_OK);
+            QCOMPARE(buffer->SetCurrentLength(20), S_OK);
+            QCOMPARE(upload(held[0].frame), MF_E_INVALIDMEDIATYPE);
+            QCOMPARE(buffer->SetCurrentLength(size), S_OK);
+        }
+        for (auto &lease : held) {
+            QCOMPARE(upload(lease.frame), S_OK);
+            for (const auto &other : held)
+                if (&other != &lease) QVERIFY(other.frame.texture != lease.frame.texture);
+        }
+        SurfaceLease next;
+        QCOMPARE(upload(next.frame), DXGI_ERROR_WAS_STILL_DRAWING);
+        auto *released = held[3].frame.texture;
+        lr_release_surface(&held[3].frame);
+        QCOMPARE(upload(next.frame), S_OK);
+        QCOMPARE(next.frame.texture, released);
+        QCOMPARE(next.frame.time_100ns, 123);
+        QCOMPARE(next.frame.x, 0);
+        QCOMPARE(next.frame.y, 0);
+        verifyStripes(device.Get(), held[0].frame.texture);
+        Nv12Presenter presenter(device.Get());
+        QVERIFY(SUCCEEDED(presenter.checkConversion(DXGI_FORMAT_R8G8B8A8_UNORM)));
+        auto source = std::make_shared<SurfaceLease>();
+        std::swap(source->frame, next.frame);
+        landremote::render::SurfaceFrame output;
+        QCOMPARE(presenter.prepare(std::move(source), {}, output), S_OK);
+        // Only the presenter's blit fence still holds that upload.
+        QCOMPARE(upload(next.frame), DXGI_ERROR_WAS_STILL_DRAWING);
+        verifyStripes(device.Get(), output.texture.Get());
+        QCOMPARE(presenter.retireCompletedBlits(), S_OK);
+        QCOMPARE(upload(next.frame), S_OK);
+        QCOMPARE(next.frame.texture, released);
+    }
+
+    void softwareHevc444()
+    {
+        QCOMPARE(lr_start(), S_OK);
+        const auto stop = qScopeGuard([] { lr_stop(); });
+        ComPtr<ID3D11Device> device;
+        if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
+                                    D3D11_SDK_VERSION, &device, nullptr, nullptr)))
+            QVERIFY(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
+                                               D3D11_SDK_VERSION, &device, nullptr, nullptr)));
+        LRCodec *raw = nullptr;
+        char name[600]{};
+        const HRESULT open = lr_open_software_hevc444_decoder(device.Get(), &raw, name, sizeof(name));
+        std::unique_ptr<LRCodec, decltype(&lr_free_codec)> codec(raw, lr_free_codec);
+        if (open == MF_E_TOPO_CODEC_NOT_FOUND) {
+            UINT32 count = 0, length = 0;
+            const LONG status = GetPackagesByPackageFamily(L"Microsoft.HEVCVideoExtension_8wekyb3d8bbwe",
+                                                           &count, nullptr, &length, nullptr);
+            if (status == ERROR_SUCCESS && !count) QSKIP("Microsoft.HEVCVideoExtension absent");
+        }
+        QCOMPARE(open, S_OK);
+        QVERIFY(codec && !lr_codec_is_hardware(raw));
+        QVERIFY(QByteArrayView(name).startsWith("software MFT:"));
+        SurfaceLease lease;
+        QElapsedTimer timer;
+        timer.start();
+        int sent = 0;
+        while (!lease.frame.texture && timer.elapsed() < 5000) {
+            if (sent < 20) {
+                int32_t force = 0;
+                const auto hr = lr_push(raw, reinterpret_cast<const uint8_t *>(stripes.constData()),
+                                        int(stripes.size()), sent * 166667LL, 1, &force);
+                QVERIFY(hr == S_OK || hr == LR_NO_CREDIT || hr == LR_NOT_ACCEPTING);
+                if (hr == S_OK) ++sent;
+            }
+            const auto hr = lr_pop_surface(raw, &lease.frame);
+            if (hr == S_FALSE) { QTest::qSleep(1); continue; }
+            QCOMPARE(hr, S_OK);
+        }
+        const auto &frame = lease.frame;
+        QVERIFY(frame.texture && frame.upload);
+        QCOMPARE(frame.time_100ns, 0);
+        QCOMPARE(frame.width, 64);
+        QCOMPARE(frame.height, 64);
+        QCOMPARE(frame.matrix, LR_COLOR_MATRIX_RGB);
+        QCOMPARE(frame.range, LR_COLOR_RANGE_FULL);
+        LRDecodeTransfers transfers{};
+        lr_decode_transfers(raw, &transfers);
+        QCOMPARE(transfers.leased_frames, 0u);
+        QCOMPARE(transfers.uploaded_frames, 1u);
+        verifyStripes(device.Get(), frame.texture);
+    }
+
+    void localProbeMetadata()
+    {
+        ComPtr<ID3D11Device> device;
+        if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
+                                    D3D11_SDK_VERSION, &device, nullptr, nullptr)))
+            QSKIP("D3D11 hardware unavailable");
+        QVERIFY(quickHevc444Support(device.Get()).isEmpty());
+        const auto caps = probeQuickDecodeCaps(device.Get());
+        const auto mode = quickHevc444Support(device.Get());
+        QVERIFY(mode == "hardware" || mode == "software" || mode == "unsupported");
+        const auto hevc = caps.value("hevc").toObject();
+        QVERIFY(hevc.value("nv12").isBool());
+        const QJsonObject expected{{"h264", QJsonObject{{"nv12", true}}},
+                                   {"hevc", QJsonObject{{"nv12", hevc.value("nv12")}, {"yuv444", mode != "unsupported"}}}};
+        QCOMPARE(caps, expected);
+        RemoteVideoDecoder worker(device.Get(), landremote::render::SurfaceFeedTestAccess::closedFeed(),
+                                  [] {}, [](HRESULT, DecoderFailure) {});
+        VideoStreamConfig cfg;
+        cfg.configId = 1; cfg.epoch = 1; cfg.bitDepth = 8; cfg.framing = "annexb"; cfg.maxAU = 4194304;
+        cfg.codec = "hevc"; cfg.profile = "main_444"; cfg.chroma = "4:4:4";
+        QCOMPARE(worker.hevc444Support(), mode);
+        QCOMPARE(worker.configure(cfg, nullptr), mode != "unsupported");
+        QCOMPARE(worker.activeDecoderMode(), mode == "unsupported" ? QString{} : mode);
+        ++cfg.configId;
+        cfg.profile = "main"; cfg.chroma = "4:2:0";
+        QCOMPARE(worker.configure(cfg, nullptr), hevc.value("nv12").toBool());
+        QCOMPARE(worker.activeDecoderMode(), hevc.value("nv12").toBool() ? QStringLiteral("hardware") : QString{});
+        worker.reset();
+        QVERIFY(worker.activeDecoderMode().isEmpty());
+        QCOMPARE(lr_start(), S_OK);
+        const auto stop = qScopeGuard([] { lr_stop(); });
+        for (int id : {LR_VIDEO_CODEC_H264, LR_VIDEO_CODEC_HEVC}) {
+            LRCodec *raw = nullptr;
+            char name[600]{};
+            const auto open = openQuickSurfaceDecoderEx(device.Get(), id, LR_CHROMA_420, &raw, name, sizeof(name));
+            std::unique_ptr<LRCodec, decltype(&lr_free_codec)> codec(raw, lr_free_codec);
+            if (SUCCEEDED(open)) QVERIFY(codec && lr_codec_is_hardware(raw));
+        }
+    }
+
+    void hardwareConversion()
+    {
+        Microsoft::WRL::ComPtr<ID3D11Device> device;
+        if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                                    nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, nullptr)))
+            QSKIP("D3D11 video unavailable");
+        Nv12Presenter presenter(device.Get());
+        for (auto format : {DXGI_FORMAT_NV12, DXGI_FORMAT_AYUV, DXGI_FORMAT_NV12}) {
+            if (FAILED(presenter.checkConversion(format))) QSKIP("GPU does not support both conversions");
+            D3D11_TEXTURE2D_DESC d{};
+            d.Width = 1280; d.Height = 720;
+            d.MipLevels = d.ArraySize = d.SampleDesc.Count = 1;
+            d.Format = format;
+            d.BindFlags = D3D11_BIND_DECODER;
+            landremote::render::Texture2D source, output;
+            QVERIFY(SUCCEEDED(device->CreateTexture2D(&d, nullptr, &source)));
+            QVERIFY(SUCCEEDED(presenter.convert(source.Get(), 0, {0,0,1280,720}, output)));
+            output->GetDesc(&d);
+            QCOMPARE(d.Format, DXGI_FORMAT_R8G8B8A8_UNORM);
+        }
+        QCOMPARE(presenter.blits(), 3u);
+    }
+};
+
+QTEST_GUILESS_MAIN(PresenterFormatsTest)
+#include "presenter_formats_test.moc"

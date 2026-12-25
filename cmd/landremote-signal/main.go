@@ -1,0 +1,124 @@
+// landremote-signal is a lightweight, zero-database WSS rendezvous and presence
+// server. It routes opaque end-to-end signed signaling envelopes and never relays
+// media, input, or pairing secrets.
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"flag"
+	"fmt"
+	"net/http"
+	"os"
+	ossignal "os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"landremote/internal/rendezvous"
+)
+
+func main() {
+	listenAddr := flag.String("listen", ":8443", "TLS listen address (e.g. :8443)")
+	certPath := flag.String("cert", "server.crt", "TLS certificate PEM path")
+	keyPath := flag.String("key", "server.key", "TLS private key PEM path")
+	genCert := flag.Bool("gen-cert", false, "generate a self-signed Ed25519 TLS certificate if missing and print its pin")
+	sanList := flag.String("san", "", "comma-separated IP/DNS SANs for --gen-cert (optional with cert pinning)")
+	printPin := flag.Bool("print-pin", false, "print the SHA-256 certificate pin and exit")
+	tokenFile := flag.String("token-file", "", "path to file containing enrollment token (or use LANDREMOTE_SIGNAL_TOKEN)")
+	maxConns := flag.Int("max-conns", 64, "maximum concurrent WebSocket connections")
+	ratePerMin := flag.Int("rate-per-min", 60, "per-IP connection rate limit per minute")
+	flag.Parse()
+
+	if *genCert {
+		if _, err := os.Stat(*certPath); errors.Is(err, os.ErrNotExist) {
+			var hosts []string
+			for _, h := range strings.Split(*sanList, ",") {
+				if h = strings.TrimSpace(h); h != "" {
+					hosts = append(hosts, h)
+				}
+			}
+			pin, err := rendezvous.GenerateSelfSignedCert(*certPath, *keyPath, hosts)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "FAIL: generate cert:", err)
+				os.Exit(1)
+			}
+			fmt.Println("generated TLS certificate; pin:", pin)
+		}
+	}
+
+	pin, err := rendezvous.LoadCertFingerprint(*certPath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "FAIL: load cert:", err)
+		os.Exit(1)
+	}
+	if *printPin {
+		fmt.Println(pin)
+		return
+	}
+
+	token := strings.TrimSpace(os.Getenv("LANDREMOTE_SIGNAL_TOKEN"))
+	if *tokenFile != "" {
+		raw, err := os.ReadFile(*tokenFile)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "FAIL: read token file:", err)
+			os.Exit(1)
+		}
+		token = strings.TrimSpace(string(raw))
+	}
+	if token == "" {
+		fmt.Fprintln(os.Stderr, "WARN: running without enrollment token; set LANDREMOTE_SIGNAL_TOKEN or --token-file in production")
+	}
+
+	tlsCfg, err := rendezvous.ServerTLSConfig(*certPath, *keyPath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "FAIL: load TLS keypair:", err)
+		os.Exit(1)
+	}
+
+	srv := rendezvous.NewServer(rendezvous.ServerConfig{
+		EnrollmentToken: token,
+		MaxConns:        *maxConns,
+		RatePerMin:      *ratePerMin,
+		Log:             os.Stdout,
+	})
+	hs := &http.Server{
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	ln, err := tls.Listen("tcp", *listenAddr, tlsCfg)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "FAIL: listen:", err)
+		os.Exit(1)
+	}
+
+	fmt.Printf("landremote-signal listening on %s (TLS 1.3)\n", *listenAddr)
+	fmt.Printf("cert-pin: %s\n", pin)
+
+	ctx, stop := ossignal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	errCh := make(chan error, 1)
+	go func() {
+		if err := hs.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case <-ctx.Done():
+		srv.CloseAll()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = hs.Shutdown(shutCtx)
+	case err := <-errCh:
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "FAIL:", err)
+			os.Exit(1)
+		}
+	}
+}

@@ -1,0 +1,642 @@
+// Test-only peer. Refuse to run without a fixture marker in the explicit state directory.
+#include <QCoreApplication>
+#include <QDir>
+#include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QThread>
+#include <iostream>
+
+static QJsonObject idleUpdate(const QString &repo, bool hasToken, const QString &version)
+{
+    return {{"state", "idle"}, {"repo", repo}, {"hasToken", hasToken}, {"currentVersion", version},
+            {"source", "github"}, {"mirrorUrl", ""}, {"defaultMirrorUrl", ""},
+            {"latestVersion", ""}, {"releaseName", ""}, {"releaseNotes", ""}, {"releaseUrl", ""},
+            {"assetName", ""}, {"assetSize", 0}, {"downloadedBytes", 0}, {"progress", 0},
+            {"downloadMode", ""}, {"activeWorkers", 0}, {"bytesPerSecond", 0}, {"handoffCommitted", false},
+            {"message", ""}, {"checkedAt", ""}};
+}
+
+static void setRelease(QJsonObject &update, bool ready)
+{
+    update["state"] = ready ? "ready" : "available";
+    update["message"] = ready ? "下载完成" : "发现新版本";
+    update["latestVersion"] = "1.3.0";
+    update["releaseName"] = "LandRemote 1.3";
+    update["releaseNotes"] = "改进远程画面与文件传输。\n\n合成测试内容 <b>纯文本</b>";
+    update["releaseUrl"] = update["source"] == "mirror" ? "" : "https://example.invalid/release";
+    update["assetName"] = "LandRemote-1.3.0-Setup.exe";
+    update["assetSize"] = 67108864;
+    update["downloadedBytes"] = ready ? 67108864 : 0;
+    update["progress"] = ready ? 100 : 0;
+    update["downloadMode"] = "";
+    update["activeWorkers"] = 0;
+    update["bytesPerSecond"] = 0;
+}
+
+// Deterministic progress advances on the GUI's next poll. Never run a real updater.
+static void handleUpdate(const QJsonObject &req, QJsonObject &update, QJsonObject &reply,
+                         const QByteArray &scenario, bool outbound, int &attempts)
+{
+    const auto op = req["op"].toString();
+    const bool inbound = reply["canDisconnect"].toBool();
+    const bool blocked = scenario == "resident";
+    if (op == "set-update-config") {
+        if (req["repo"] == "test/error") {
+            reply["ok"] = false;
+            reply["code"] = "update_launching"; // A failed reply must never close the GUI.
+            reply["action"] = "update_launching";
+            update["state"] = "error";
+            update["message"] = "无法保存更新源";
+        } else {
+            const bool keep = update["hasToken"].toBool() || !req["token"].toString().isEmpty();
+            const auto source = req["source"].toString(update["source"].toString());
+            const auto defaultMirror = update["defaultMirrorUrl"].toString();
+            const auto mirrorUrl = req["mirrorUrl"].toString(update["mirrorUrl"].toString());
+            update = idleUpdate(req["repo"].toString(), keep && !req["clearToken"].toBool(), update["currentVersion"].toString());
+            update["source"] = source;
+            update["defaultMirrorUrl"] = defaultMirror;
+            update["mirrorUrl"] = mirrorUrl.isEmpty() ? defaultMirror : mirrorUrl;
+            update["message"] = "更新源已保存";
+        }
+    } else if (op == "check-update") {
+        update["state"] = "checking";
+        update["message"] = "正在检查";
+    } else if (op == "snapshot" && update["state"] == "checking") {
+        update["checkedAt"] = "2026-12-18T12:00:00Z";
+        if (update["repo"] == "test/current") {
+            update["state"] = "up_to_date";
+            update["latestVersion"] = update["currentVersion"];
+            update["message"] = "已是最新版本";
+        } else setRelease(update, false);
+    } else if (op == "download-update" && update["state"] == "available") {
+        update["state"] = "downloading";
+        update["message"] = "正在下载";
+        update["downloadedBytes"] = 33554432;
+        update["progress"] = 50;
+        const bool single = scenario == "empty";
+        update["downloadMode"] = single ? "single" : "parallel";
+        update["activeWorkers"] = single ? 1 : 4;
+        update["bytesPerSecond"] = single ? 820 * 1024 : 13002342;
+    } else if (op == "cancel-update" && update["state"] == "downloading") {
+        setRelease(update, false);
+        update["message"] = "已取消下载";
+    } else if (op == "snapshot" && update["state"] == "downloading") {
+        if (update["progress"].toInt() < 99) {
+            update["downloadedBytes"] = update["assetSize"];
+            update["progress"] = 99;
+            update["activeWorkers"] = 0;
+            update["bytesPerSecond"] = 0;
+        } else setRelease(update, true);
+    } else if (op == "prepare-update" && update["state"] == "ready") {
+        QJsonObject preflight{
+            {"needsConfirmation", inbound || outbound}, {"inboundActive", inbound}, {"outboundActive", outbound},
+            {"superScreenActive", outbound}, {"canDisconnectInbound", inbound && !blocked},
+            {"canStopOutbound", outbound}, {"serviceManaged", reply["serviceRunning"].toBool()},
+            {"blocked", blocked}, {"blockReason", blocked ? "其他用户的远程会话正在使用本机，请稍后重试。" : ""},
+            {"sessionSummary", outbound ? "正在控制远程设备" : inbound ? "本机屏幕正在共享" : ""},
+            {"token", "preflight-secret"} // Must not escape the bridge allowlist.
+        };
+        if (scenario == "update-invalid") preflight["needsConfirmation"] = "false";
+        reply["updatePreflight"] = preflight;
+    } else if (op == "apply-update" && update["state"] == "ready") {
+        if (blocked || ((inbound || outbound) && !req["allowDisconnect"].toBool())) {
+            reply["ok"] = false;
+            reply["code"] = "session-active";
+            update["message"] = "无法断开远程会话";
+        } else if (scenario == "update-legacy") {
+            update["state"] = "applying";
+            reply["action"] = "update_launching";
+        } else if (scenario == "update-committed") {
+            update["state"] = "launching";
+            reply["handoffCommitted"] = true;
+        } else {
+            ++attempts;
+            update["state"] = "authorizing";
+            update["message"] = "正在请求管理员授权";
+        }
+    } else if (op == "snapshot" && update["state"] == "authorizing") {
+        if (scenario == "update-retry" && attempts == 1) {
+            update["state"] = "ready";
+            update["message"] = "已取消管理员授权";
+        } else {
+            update["state"] = "draining";
+            update["message"] = "正在断开连接";
+        }
+    } else if (op == "snapshot" && update["state"] == "draining") {
+        if (scenario == "update-retry" && attempts == 2) {
+            update["state"] = "ready";
+            update["message"] = "无法断开远程会话";
+        } else {
+            update["state"] = "launching";
+            update["message"] = "正在启动安装程序";
+            reply["code"] = "update_launching"; // A status code alone does not commit the handoff.
+        }
+    } else if (op == "snapshot" && update["state"] == "launching") {
+        update["handoffCommitted"] = true;
+    }
+    reply["appVersion"] = update["currentVersion"];
+    reply["appCommit"] = "abc1234";
+    reply["update"] = update;
+    if (op == "set-update-config") {
+        auto unexpected = update;
+        unexpected["token"] = req["token"];
+        unexpected["pat"] = req["token"];
+        if (!reply["ok"].toBool()) unexpected["message"] = "rejected " + req["token"].toString();
+        reply["update"] = unexpected;
+    }
+}
+
+class FileManagerFixture {
+public:
+    static constexpr qint64 uploadId = 9007199254740993LL;
+    static constexpr qint64 downloadId = 9007199254740994LL;
+
+    void reply(const QJsonObject &request, bool available, QJsonObject &response)
+    {
+        const auto op = request["op"].toString();
+        const auto device = request["deviceId"].toString();
+        if (op == "snapshot") {
+            if (uploadState == "running") {
+                uploadBytes = qMin(uploadBytes + 128 * 1024, resumed ? total : total / 2);
+                if (uploadBytes == total) uploadState = "complete";
+            }
+            if (!pending.isEmpty()) {
+                const auto result = pending.takeFirst();
+                response["fileManagerResult"] = result.first;
+                if (!result.second.isEmpty()) response["fileManagerDir"] = result.second;
+            }
+        } else if (op == "file-manager-list-local") {
+            finishLater(response, op, {});
+            const auto path = request["path"].toString();
+            const bool computer = path == "computer";
+            QJsonArray entries = computer ? drives() : QJsonArray{entry("local.txt", false)};
+            if (!computer && downloadState == "complete") entries.append(entry("remote.txt", false));
+            pending.last().second = {{"side", "local"}, {"path", path.isEmpty() ? "C:/QA" : path},
+                {"parent", computer ? "computer" : "C:/"}, {"entries", entries}, {"truncated", false},
+                {"quickRoots", roots("C:/QA")}};
+        } else if (op.startsWith("file-manager-")) {
+            if (!available || device != "synthetic-id") {
+                response["ok"] = false;
+                response["code"] = "file-manager-unavailable";
+                response["message"] = "文件管理不可用";
+            } else if (op == "file-manager-list-remote") {
+                finishLater(response, op, device);
+                const auto path = request["path"].toString();
+                QJsonArray entries;
+                if (path == "computer") {
+                    entries = drives();
+                } else if (path == "D:") {
+                    entries.append(entry("Projects", true));
+                } else if (path.isEmpty()) {
+                    entries = {entry("Documents", true), entry("remote.txt", false)};
+                    if (uploadState == "complete") entries.append(entry("local.txt", false));
+                    if (!createdFolder.isEmpty()) entries.append(entry(createdFolder, true));
+                } else if (path == "Documents") {
+                    entries.append(entry("notes.txt", false));
+                }
+                pending.last().second = {{"side", "remote"}, {"path", path}, {"entries", entries},
+                    {"parent", path == "D:" ? "computer" : ""}, {"quickRoots", roots("")},
+                    {"truncated", false}, {"deviceId", device}};
+            } else if (op == "file-manager-mkdir" || op == "file-manager-rename" || op == "file-manager-delete") {
+                finishLater(response, op, device);
+                if (op == "file-manager-mkdir") createdFolder = request["path"].toString();
+                else if (op == "file-manager-rename") createdFolder = request["destination"].toString();
+                else createdFolder.clear();
+            } else if (op == "file-manager-upload") {
+                uploadState = "running";
+                uploadBytes = 0;
+                resumed = false;
+            } else if (op == "file-manager-download") {
+                downloadState = "running";
+            } else if (op == "file-manager-task-action") {
+                const auto action = request["action"].toString();
+                const auto id = request["transferId"].toInteger();
+                if (id == uploadId && action == "pause") uploadState = "paused";
+                else if (id == uploadId && action == "resume") {
+                    resumed = true;
+                    uploadState = "running";
+                } else if (id == downloadId && action == "pause") {
+                    downloadState = "paused";
+                } else if (id == downloadId && action == "resume") {
+                    downloadState = "complete";
+                } else if (id == downloadId && action == "cancel") {
+                    downloadState = "cancelled";
+                } else {
+                    response["ok"] = false;
+                    response["code"] = "invalid-request";
+                    response["message"] = "无效的任务操作";
+                }
+            } else if (op == "file-manager-clear-tasks") {
+                if (uploadState == "complete") uploadState.clear();
+                if (downloadState == "cancelled" || downloadState == "complete") downloadState.clear();
+            }
+        }
+        QJsonArray tasks;
+        if (!uploadState.isEmpty())
+            tasks.append(task(uploadId, "upload", "local.txt", uploadState, uploadBytes));
+        if (!downloadState.isEmpty())
+            tasks.append(task(downloadId, "download", "remote.txt", downloadState, downloadState == "complete" ? total : 128 * 1024));
+        response["fileManager"] = QJsonObject{{"available", available}, {"deviceId", "synthetic-id"}, {"tasks", tasks}};
+    }
+
+private:
+    static constexpr int total = 512 * 1024;
+    int uploadBytes = 0;
+    bool resumed = false;
+    QString uploadState, downloadState, createdFolder;
+    QList<QPair<QJsonObject, QJsonObject>> pending;
+
+    static QJsonArray drives() { return {entry("C:", true), entry("D:", true)}; }
+    static QJsonArray roots(const QString &home) {
+        const auto prefix = home.isEmpty() ? QString{} : home + "/";
+        return {QJsonObject{{"name", "此电脑"}, {"path", "computer"}},
+                QJsonObject{{"name", "用户目录"}, {"path", home}},
+                QJsonObject{{"name", "桌面"}, {"path", prefix + "Desktop"}},
+                QJsonObject{{"name", "下载"}, {"path", prefix + "Downloads"}},
+                QJsonObject{{"name", "文档"}, {"path", prefix + "Documents"}}};
+    }
+    static QJsonObject entry(const QString &name, bool directory)
+    {
+        return {{"name", name}, {"isDir", directory}, {"size", directory ? 0 : total},
+                {"modTime", "2026-12-21T00:00:00Z"}, {"readOnly", false}};
+    }
+
+    static QJsonObject task(qint64 id, const QString &direction, const QString &name, const QString &state, int bytes)
+    {
+        return {{"id", QString::number(id)}, {"direction", direction}, {"fileName", name}, {"state", state},
+                {"bytesTotal", total}, {"bytesTransferred", bytes}, {"bytesPerSecond", state == "running" ? 256 * 1024 : 0}};
+    }
+
+    void finishLater(QJsonObject &response, const QString &op, const QString &device)
+    {
+        response["code"] = "file-manager-pending";
+        QJsonObject result{{"op", op}, {"ok", true}};
+        if (!device.isEmpty()) result["deviceId"] = device;
+        pending.append({result, {}});
+    }
+};
+
+int main(int argc, char **argv)
+{
+    QCoreApplication app(argc, argv);
+    const auto args = app.arguments();
+    if (args.size() != 4 || args[1] != "desktop-bridge" || args[2] != "--state-dir") return 2;
+    QDir dir(args[3]);
+    QFile config(dir.filePath("synthetic.fixture"));
+    if (!config.open(QIODevice::ReadOnly)) return 3;
+    const auto scenario = config.readAll();
+    QFile log(dir.filePath("synthetic.trace"));
+    if (!log.open(QIODevice::WriteOnly | QIODevice::Append)) return 4;
+    auto record = [&](QByteArray line) { log.write(line + '\n'); log.flush(); };
+    record("opened");
+    const auto hostWindow = qgetenv("LANDREMOTE_HOST_WINDOW");
+    if (!hostWindow.isEmpty()) record("host-window:" + hostWindow);
+    std::cerr << "PRIVATE-STDERR" << std::endl;
+    const bool service = scenario == "service-controller" || scenario == "restart" || scenario == "unconfigured";
+    const bool managedMirror = scenario == "managed-mirror";
+    const bool resident = scenario == "resident" || scenario == "managed" || managedMirror || scenario == "resident-denied-clipboard";
+    bool rejectClipboard = scenario.endsWith("denied-clipboard");
+    bool hostClipboardAllowed = !rejectClipboard;
+    const bool workbench = scenario == "workbench" || scenario == "dark" || scenario.startsWith("matrix");
+    const bool showcase = workbench || scenario == "managed" || managedMirror;
+    QString phase = "ready", mode = "hide", policy = "allowed";
+    QString theme = scenario == "dark" ? "dark" : "light";
+    bool configured = scenario == "empty" || scenario == "denied-start";
+    bool superScreenOnConnect = false;
+    bool muted = false, clipboard = true, files = true, transfer = false;
+    QString outputId;
+    int volume = scenario == "media" ? 37 : 100;
+    bool experimental = false;
+    bool hud = scenario != "media";
+    QJsonObject formatPrefs;
+    QJsonObject media{{"bitrateMbps",14},{"fpsCap",30},{"encoderMode","software"},
+                      {"audioBitrateKbps",96},{"audioJitterMode","low"}};
+    int count = 0, attempts = 0;
+    auto update = idleUpdate("test/desktop", false, showcase ? "0.1.1" : "1.2.3");
+    if (managedMirror) {
+        update["hasToken"] = true;
+        update["defaultMirrorUrl"] = "https://updates.example.com/latest.json";
+        update["mirrorUrl"] = update["defaultMirrorUrl"];
+    }
+    const bool readyUpdate = scenario.startsWith("update-");
+    if (readyUpdate) setRelease(update, true);
+    bool inbound = scenario != "empty" && !showcase && !readyUpdate; // independent of the outbound viewer
+    if (scenario == "matrix-inbound") inbound = true;
+    QJsonObject home{{"id","home"},{"name","家庭"},{"mode","signal_server"},{"url","wss://home.invalid/v1/ws"},
+        {"tls_policy","system_ca"},{"token_required",true},{"hasToken",true},{"tokenRef","unexpected-secret"}};
+    QJsonArray profiles{home};
+    QString defaultId = "home";
+    int revision = 1, polls = 0;
+    QJsonObject probe;
+    FileManagerFixture fileManager;
+    const QJsonObject idlePair{{"active",false},{"phase","idle"},{"role",""},{"transport",""},
+        {"code",""},{"directEndpoints",QJsonArray{}},{"expiresInSec",0},{"sas",""},{"peerId",""},
+        {"peerName",""},{"error",""},{"canPairServer",!service && scenario != "empty"},
+        {"canPairDirect",true},{"serviceManaged",service},
+        {"notice",service ? "系统服务正在管理信令连接。请在两端选择直连地址配对，无需停止服务。"
+            : scenario == "empty" ? "可直接配对。使用服务器配对前，请在设置中配置默认信令服务器。" : ""}};
+    auto pairing = idlePair;
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        auto req = QJsonDocument::fromJson(QByteArray::fromStdString(line)).object();
+        auto op = req.value("op").toString();
+        if (req.value("v") != QJsonValue(1)) return 5;
+        const bool updateOp = op == "set-update-config" || op == "check-update" || op == "download-update"
+            || op == "cancel-update" || op == "prepare-update" || op == "apply-update";
+        const bool signaling = op.contains("signal");
+        if (signaling || op.endsWith("-pair")) {
+            record(QJsonDocument(QJsonObject{{"op",op}}).toJson(QJsonDocument::Compact));
+        } else if (op == "set-update-config") {
+            const bool hasSource = req.contains("source");
+            const bool hasMirrorUrl = req.contains("mirrorUrl");
+            if (req.size() != 5 + hasSource + hasMirrorUrl || !req["repo"].isString() ||
+                !req["token"].isString() || !req["clearToken"].isBool()) return 7;
+            if (hasSource && req["source"] != "mirror" && req["source"] != "github" && req["source"] != "") return 7;
+            if (hasMirrorUrl && !req["mirrorUrl"].isString()) return 7;
+            auto redacted = req;
+            redacted["token"] = "";
+            record(QJsonDocument(redacted).toJson(QJsonDocument::Compact));
+        } else {
+            if (req.contains("token")) return 7;
+            if (op == "apply-update") {
+                if (req.size() != 4 || !req["allowDisconnect"].isBool() || req["clientPid"].toInteger() <= 0) return 7;
+            } else if (updateOp && req.size() != 2) return 7;
+            record(QByteArray::fromStdString(line));
+        }
+        ++count;
+        if (scenario == "hang") QThread::sleep(20);
+        if (scenario == "slow" || (scenario == "stale" && count == 2)) QThread::msleep(300);
+        if (scenario == "crash" && count == 2) return 6;
+        if (scenario == "bad-json") { std::cout << "PRIVATE-INVALID\n" << std::flush; continue; }
+        if (scenario == "jumbo") { std::cout << std::string(1048577, 'x') << std::flush; continue; }
+        if (scenario == "partial-exit") { std::cout << "{" << std::flush; return 0; }
+        if (op == "start" && scenario != "denied-start") phase = "connected";
+        if (op == "disconnect") inbound = false;
+        if (op == "start-pair") {
+            pairing = idlePair;
+            pairing["role"] = req["role"];
+            pairing["transport"] = req["transport"];
+            if (req["role"] == "host") {
+                if (req.contains("code") || req.contains("directAddr")) return 7;
+                pairing["active"] = true;
+                pairing["phase"] = "waiting";
+                pairing["code"] = "ABCD-EFGH-JKLM-NPQR";
+                pairing["expiresInSec"] = 119;
+                if (req["transport"] == "direct")
+                    pairing["directEndpoints"] = QJsonArray{"studio.local:19443", "studio.mesh:19443"};
+            } else {
+                if (req["code"] != "ABCDEFGHJKLMNPQR" || (req["transport"] == "direct" && req["directAddr"] != "studio.local:19443")) return 7;
+                pairing["phase"] = "paired";
+                pairing["sas"] = "024681";
+                pairing["peerName"] = "工作站";
+                pairing["peerId"] = "0123456789ab";
+            }
+        } else if (op == "cancel-pair") {
+            pairing = idlePair;
+            pairing["phase"] = "cancelled";
+            pairing["role"] = "host";
+            pairing["transport"] = "direct";
+        } else if (op == "reset-pair") pairing = idlePair;
+        if (op == "stop-viewer") phase = "ready";
+        if (scenario == "file-manager" && op == "refresh") phase = "offline";
+        if (op == "set-audio-mute") muted = req.value("mode") == "muted";
+        if (op == "set-control") {
+            const auto target = req.value("mode").toString();
+            if (target != "read-only" && target != "allowed") return 7;
+            policy = target; // does not start, disconnect or renegotiate the synthetic session
+        }
+        const bool sharedPreference = op == "set-close-mode" || op == "set-theme-mode"
+            || op == "set-audio-output" || op == "set-audio-volume" || op == "set-experimental-features" || op == "set-hud-visible" || op == "set-host-clipboard-allowed";
+        if (sharedPreference && req.size() != 3) return 7;
+        const bool clipboardFailure = op == "set-host-clipboard-allowed" && rejectClipboard;
+        if (op == "set-host-clipboard-allowed") {
+            if (!req["enabled"].isBool()) return 7;
+            if (!clipboardFailure) hostClipboardAllowed = req["enabled"].toBool();
+            rejectClipboard = false; // Allow the same draft to be retried.
+        }
+        if (op == "set-close-mode" && scenario != "denied-setting") {
+            const auto choice = req.value("mode").toString();
+            if (choice != "hide" && choice != "exit" && choice != "ask") return 7;
+            configured = choice != "ask";
+            if (configured) mode = choice;
+        }
+        if (op == "set-theme-mode") {
+            theme = req.value("mode").toString();
+            if (theme != "light" && theme != "dark") return 7;
+        }
+        if (op == "list-audio-outputs" && req.size() != 2) return 7;
+        if (op == "set-audio-output") {
+            if (!req["audioOutputDeviceId"].isString()) return 7;
+            outputId = req["audioOutputDeviceId"].toString();
+        }
+        if (op == "set-audio-volume") {
+            volume = req["volume"].toInt(-1);
+            if (volume < 0 || volume > 100) return 7;
+        }
+        if (op == "set-experimental-features") {
+            if (!req["enabled"].isBool() || req.size() != 3) return 7;
+            experimental = req["enabled"].toBool();
+        }
+        if (op == "set-hud-visible") {
+            if (!req["visible"].isBool()) return 7;
+            hud = req["visible"].toBool();
+        }
+        if (scenario == "stale" && count >= 2) { phase = "offline"; inbound = false; }
+        if (op == "set-super-screen-on-connect") {
+            if (req["peer"] != "synthetic-id" || !req["enabled"].isBool()) return 7;
+            superScreenOnConnect = req["enabled"].toBool();
+        }
+        if (op == "set-clipboard-sync") clipboard = req.value("mode") == "on";
+        if (op == "set-file-transfer") files = req.value("mode") == "on";
+        if (op == "send-files") transfer = true;
+        if (op == "cancel-transfer") transfer = false;
+        QJsonObject row{{"name", showcase ? "设计工作站" : "合成工作站 <QA-01>"}, {"phase", phase}, {"deviceId", "synthetic-id"}};
+        row["superScreenOnConnect"] = superScreenOnConnect;
+        if (scenario == "media") {
+            if (op == "set-media-prefs") {
+                for (auto key : {"videoCodec","chroma444"})
+                    if (req.contains(key)) formatPrefs[key] = req.value(key);
+                for (auto it = media.begin(); it != media.end(); ++it)
+                    if (req.contains(it.key())) it.value() = req.value(it.key());
+                if (req.contains("audioOutputDeviceId")) {
+                    if (req["audioOutputDeviceId"].isNull()) media.remove("audioOutputDeviceId");
+                    else if (req["audioOutputDeviceId"].isString()) media["audioOutputDeviceId"] = req["audioOutputDeviceId"];
+                    else return 7;
+                }
+            }
+            row["mediaPrefs"] = media;
+            for (auto it = formatPrefs.begin(); it != formatPrefs.end(); ++it) row[it.key()] = it.value();
+        }
+        if (scenario == "file-manager") row["canFileManager"] = files && phase == "connected";
+        if (scenario == "transfer" || scenario == "file-manager" || service) {
+            row["clipboardSync"] = clipboard; row["fileTransfer"] = files; row["canSendFiles"] = files && phase == "connected";
+        }
+        bool busy = resident && !updateOp && !sharedPreference, transient = scenario == "retry" && count == 1;
+        QJsonObject reply{{"v", 1}, {"ok", !busy && !transient}, {"code", busy ? "resident-in-use" : transient ? "unavailable" : "ok"},
+            {"devices", scenario == "empty" ? QJsonArray{} : QJsonArray{row}}, {"host", "测试主机"}, {"message", busy ? "已有管理者" : transient ? "稍后再试" : "测试快照"},
+            {"canDisconnect", inbound}, {"closeMode", mode}};
+        if (op == "get-diag-config")
+            reply["diagConfig"] = QJsonObject{{"uploadUrl",""},{"hasToken",false},{"defaultExportDir","C:/Downloads"}};
+        if (scenario == "matrix-four") {
+            reply["devices"] = QJsonArray{row,
+                QJsonObject{{"name","客厅电脑"},{"phase","ready"},{"deviceId","living"}},
+                QJsonObject{{"name","开发主机"},{"phase","reconnecting"},{"deviceId","dev"}},
+                QJsonObject{{"name","旅行笔记本"},{"phase","offline"},{"deviceId","travel"}}};
+        }
+        if (scenario == "bad-pair") pairing["code"] = "ABCD-EFGH-JKLM-NPQR";
+        if (scenario != "legacy") reply["pairState"] = pairing;
+        if (showcase) {
+            reply["host"] = "工作笔记本";
+            reply["message"] = resident ? "系统服务正在运行" : "本机已就绪";
+        }
+        if (scenario != "legacy") {
+            reply["serviceInstalled"] = resident || service || workbench || scenario == "ok";
+            reply["serviceRunning"] = resident || service;
+            if (service || scenario == "managed" || managedMirror) {
+                const bool ready = service && scenario != "unconfigured" && !(scenario == "restart" && count == 2);
+                reply["mode"] = "service-controller";
+                for (auto key : {"controllerAvailable", "hostObservable", "hostManageable"})
+                    reply[key] = ready;
+                if (!ready) {
+                    reply["code"] = "service-unavailable";
+                    reply["message"] = scenario == "unconfigured"
+                        ? "尚未配置信令服务器。请用 landremote signal-config --url 指定服务器地址，再完成设备配对。"
+                        : "正在连接后台系统服务…";
+                }
+            }
+            handleUpdate(req, update, reply, scenario, phase == "connected", attempts);
+            reply["themeMode"] = theme;
+            reply["closeModeConfigured"] = configured;
+            reply["audioOutputDeviceId"] = outputId;
+            reply["audioOutputsSupported"] = true;
+            reply["audioOutputs"] = QJsonArray{
+                QJsonObject{{"id","speakers"},{"name","扬声器"},{"active",true},{"isDefault",true}},
+                QJsonObject{{"id","headset"},{"name","耳机"},{"active",true},{"isDefault",false}}};
+            reply["audioOutputState"] = QJsonObject{{"requestedId",outputId},{"activeId",""},{"activeName",""},
+                {"status","idle"},{"fallbacks",0},{"error",""}};
+            reply["audioVolume"] = volume;
+            reply["experimentalFeatures"] = experimental;
+            reply["hudVisible"] = hud;
+            reply["hostClipboardAllowed"] = hostClipboardAllowed;
+        }
+        if (scenario == "viewer-warning") {
+            reply["devices"] = QJsonArray{row, QJsonObject{{"name","Other"},{"phase","offline"},{"deviceId","other-id"}}};
+            reply["controllerAvailable"] = true;
+            reply["ok"] = false;
+            reply["code"] = "setting-failed";
+            reply["message"] = "other-id media preferences invalid";
+        }
+        if ((scenario == "viewer" || scenario == "viewer-warning" || scenario == "wait-for-eof")
+            && phase == "connected" && (op == "start" || op == "snapshot"))
+            reply["viewerSession"] = QJsonObject{{"sessionId","fixture-session"},{"deviceId","synthetic-id"},
+                {"deviceName","QA"},{"state","connecting"},{"readOnly",true},{"token",QString(64,'a')},
+                {"pipeName",QStringLiteral("\\\\.\\pipe\\landremote-qt-viewer-")+QString::number(QCoreApplication::applicationPid())}};
+        if (scenario == "file-manager") fileManager.reply(req, files && phase == "connected", reply);
+        if (transfer) reply["transfer"] = QJsonObject{{"active", true}, {"state", "sending"},
+            {"bytesTransferred", 12}, {"bytesTotal", 24}, {"currentFile", "样本.txt"}};
+        if (scenario != "legacy") reply["audioMuted"] = muted;
+        if (scenario != "legacy") reply["controlPolicy"] = scenario == "unknown-policy" ? "future-mode" : scenario == "unavailable" ? "unavailable" : policy;
+        if (scenario == "policy-loss" && count >= 2) reply["controlPolicy"] = "unavailable";
+        if (resident) {
+            for (const auto *field : {"devices", "host", "canDisconnect", "controlPolicy", "audioMuted"}) reply.remove(field);
+        }
+        if (clipboardFailure || (scenario == "denied-setting" && op == "set-close-mode")) {
+            reply["ok"] = false; reply["code"] = "setting-failed";
+        }
+        if (scenario == "denied-reveal" && op == "reveal") {
+            reply["ok"] = false; reply["code"] = "no-viewer";
+        }
+        if (scenario == "denied-start" && op == "start") {
+            reply["ok"] = false; reply["code"] = "not-ready"; reply["message"] = "not ready";
+        }
+        if (scenario == "foreground-denied" && op == "reveal") {
+            reply["ok"] = false; reply["code"] = "not-foreground"; reply["message"] = "see taskbar";
+        }
+        if (scenario == "bad-type") reply["canDisconnect"] = "true";
+        if (scenario == "bad-theme") reply["themeMode"] = "auto";
+        if (scenario == "bad-close-configured") reply["closeModeConfigured"] = "false";
+        if (scenario == "bad-volume") reply["audioVolume"] = 101;
+        if (scenario == "bad-hud") reply["hudVisible"] = 1;
+        if (scenario == "bad-host-clipboard") reply["hostClipboardAllowed"] = "false";
+        if (scenario == "duplicate-id") reply["devices"] = QJsonArray{row, row};
+        if (signaling) {
+            const bool managed = service || resident;
+            reply["ok"] = true;
+            if (op == "set-signal-config") {
+                if (managed || req["revision"].toString() != QString::number(revision)) return 8;
+                const auto config = req["bundle"].toObject();
+                profiles = config["profiles"].toArray();
+                defaultId = config["default_profile_id"].toString();
+                ++revision;
+                for (int i = 0; i < profiles.size(); ++i) {
+                    auto p = profiles[i].toObject();
+                    const auto edit = req["tokens"].toObject()[p["id"].toString()].toObject();
+                    if (p.contains("token") || p.contains("hasToken")) return 9;
+                    p["hasToken"] = !edit["clear"].toBool() && (p["id"] == "home" || !edit["token"].toString().isEmpty());
+                    p["token"] = edit["token"]; // simulate an incompatible peer
+                    auto servers = p["ice_servers"].toArray();
+                    const auto credentials = req["iceCredentials"].toObject()[p["id"].toString()].toObject();
+                    for (int j = 0; j < servers.size(); ++j) {
+                        auto server = servers[j].toObject();
+                        if (server.contains("credential") || server.contains("hasCredential")) return 9;
+                        const auto value = credentials[QString::number(j)].toObject();
+                        server["hasCredential"] = !value["clear"].toBool() && !value["credential"].toString().isEmpty();
+                        server["credential"] = "unexpected-secret";
+                        servers[j] = server;
+                    }
+                    if (!servers.isEmpty()) p["ice_servers"] = servers;
+                    profiles[i] = p;
+                }
+            }
+            if (op == "get-signal-config" || op == "set-signal-config") {
+                reply["signalConfig"] = QJsonObject{{"revision",QString::number(revision)},{"editable",!managed},
+                    {"scope",managed ? "service-managed" : "user"},{"source","profiles"},{"profiles",profiles},
+                    {"defaultProfileId",defaultId},{"token","unexpected-secret"},
+                    {"notice",managed ? "当前信令由 LandRemoteService 管理。仍可自检与导出。" : ""}};
+            } else if (op == "probe-signal") {
+                polls = 0;
+                const auto draft = req["draft"].toObject();
+                if (draft["mode"] != "signal_server" && (req.contains("token") || req.contains("clearToken"))) return 9;
+                probe = {{"probeId",1},{"profileId",req["draft"].toObject()["id"]},{"running",true},
+                         {"stage","tcp"},{"dns_ms",8},{"token","unexpected-secret"}};
+                probe["finalStage"] = draft["mode"] == "signal_server" ? "auth"
+                    : draft["endpoints"].toArray().first().toObject()["transport"] == "tcp" ? "tcp" : "tls";
+            } else if (op == "cancel-signal-probe") {
+                probe["running"] = false;
+                probe["cancelled"] = true;
+                probe["code"] = "canceled";
+            } else if (op == "signal-probe-status" && ++polls == 4) {
+                probe["running"] = false;
+                probe["stage"] = probe["finalStage"];
+                probe["ok"] = true;
+                probe["auth_ms"] = 13;
+                if (probe["stage"] != "tcp") probe["observed_pin"] = "sha256:" + QString(64, 'a');
+            } else if (op == "preview-signal-import") {
+                const auto parsed = QJsonDocument::fromJson(req["jsonText"].toString().toUtf8()).object();
+                reply["signalPreview"] = QJsonObject{{"profiles",parsed["profiles"]},
+                    {"defaultProfileId",parsed["default_profile_id"]},{"missingTokenProfileIds",QJsonArray{"imported"}}};
+            } else if (op == "export-signal-config") {
+                QJsonObject bundle{{"version",1},{"profiles",profiles},{"default_profile_id",defaultId},
+                    {"token_refs","unexpected-secret"}};
+                reply["signalExport"] = QString::fromUtf8(QJsonDocument(bundle).toJson());
+            }
+            reply["signal"] = QJsonObject{{"probe",probe}};
+        }
+        auto bytes = QJsonDocument(reply).toJson(QJsonDocument::Compact);
+        if (scenario == "extra-line") bytes += "\n{}";
+        std::cout << bytes.left(6).toStdString() << std::flush;
+        QThread::msleep(15);
+        std::cout << bytes.mid(6).toStdString() << '\n' << std::flush;
+        if (op == "quit") {
+            if (scenario == "wait-for-eof") {
+                if (std::getline(std::cin, line) || !std::cin.eof()) return 8;
+                record("eof");
+                QThread::msleep(150);
+            }
+            break;
+        }
+    }
+    record("closed");
+}

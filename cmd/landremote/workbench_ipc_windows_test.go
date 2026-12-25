@@ -1,0 +1,749 @@
+//go:build windows
+
+package main
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+
+	"landremote/internal/rendezvous"
+	"landremote/internal/winclipboard"
+	"landremote/internal/winservice"
+)
+
+func TestMaintenanceClipboardAgentProcessExit(t *testing.T) {
+	const child = "LANDREMOTE_TEST_CLIPBOARD_EXIT"
+	if os.Getenv(child) == "1" {
+		// Model an agent that stays alive until the parent closes the pipe.
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		return
+	}
+	for _, tc := range []struct {
+		name     string
+		grace    time.Duration
+		exitCode int
+	}{{"normal", 5 * time.Second, 0}, {"stuck", 25 * time.Millisecond, 1}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestMaintenanceClipboardAgentProcessExit$")
+			cmd.Env = append(os.Environ(), child+"=1")
+			pipe, err := cmd.StdinPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				_ = pipe.Close()
+				if cmd.ProcessState == nil {
+					_ = cmd.Wait()
+				}
+			}()
+			pid := uint32(cmd.Process.Pid)
+			observer, err := windows.OpenProcess(windows.SYNCHRONIZE, false, pid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer windows.CloseHandle(observer)
+			process, err := windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_TERMINATE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.exitCode == 0 {
+				_ = pipe.Close()
+			}
+			if err := waitClipboardAgentExit(process, tc.grace); err != nil {
+				t.Fatal(err)
+			}
+			if id, _ := windows.GetProcessId(process); id == pid {
+				_ = windows.CloseHandle(process)
+				t.Error("retained child handle")
+			}
+			if status, err := windows.WaitForSingleObject(observer, 0); err != nil || status != windows.WAIT_OBJECT_0 {
+				t.Fatal("returned before process exit", status, err)
+			}
+			_ = cmd.Wait()
+			if got := cmd.ProcessState.ExitCode(); got != tc.exitCode {
+				t.Fatalf("exit code %d, want %d", got, tc.exitCode)
+			}
+		})
+	}
+}
+
+func TestMaintenanceClipboardProxyWaitsForExit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	ctx, exitErr := trackClipboardAgentExits(ctx)
+	p, _ := agentPair(t)
+	waiting, resume := make(chan struct{}), make(chan struct{})
+	proxy := &agentProxy{agentPipe: p, ctx: ctx, done: make(chan struct{}), waitExit: func() error {
+		close(waiting)
+		select {
+		case <-resume:
+		case <-ctx.Done():
+		}
+		return errAgentExit
+	}}
+	go proxy.receive(winclipboard.Options{}, false, nil)
+	closed := make(chan error, 2)
+	for range 2 {
+		go func() { closed <- proxy.Close() }()
+	}
+	simAwait(t, ctx, waiting)
+	select {
+	case <-proxy.Done():
+		t.Fatal("Done signaled before process wait completed")
+	case <-closed:
+		t.Fatal("Close returned before process wait completed")
+	default:
+	}
+	close(resume)
+	for range 2 {
+		if err := simAwait(t, ctx, closed); !errors.Is(err, errAgentExit) {
+			t.Fatal("missing exit failure", err)
+		}
+	}
+	_ = recordClipboardAgentExit(ctx, nil)
+	if !errors.Is(exitErr(), errAgentExit) {
+		t.Fatal("a later successful exit masked the unverified child")
+	}
+}
+
+type workbenchTestSignal struct {
+	*testSignal
+	send func(string, rendezvous.Envelope) error
+}
+
+func (s *workbenchTestSignal) SendRelay(to string, e rendezvous.Envelope) error {
+	if s.send != nil {
+		return s.send(to, e)
+	}
+	return s.testSignal.SendRelay(to, e)
+}
+
+type workbenchFixture struct {
+	dir    string
+	r      *residentRun
+	peer   *rendezvous.Identity
+	signal *workbenchTestSignal
+	dial   workbenchDialer
+}
+
+func testPipeUser(windows.Handle) bool { return true }
+func newWorkbenchFixture(t *testing.T) *workbenchFixture {
+	t.Helper()
+	ctx := t.Context()
+	dir := t.TempDir()
+	id, err := rendezvous.LoadOrCreateIdentity(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer, err := rendezvous.NewEphemeralIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := openPeerStore(dir)
+	if err = store.Upsert(rendezvous.PeerRecord{DeviceID: peer.DeviceID, PubKey: base64.StdEncoding.EncodeToString(peer.Public), Role: rendezvous.RoleHost, Label: "paired"}); err != nil {
+		t.Fatal(err)
+	}
+	signal := &workbenchTestSignal{testSignal: newTestSignal()}
+	router := newSignalRouter(ctx, signal)
+	go router.Run(ctx)
+	d := newHostDaemon(id, store, router.host)
+	d.status.Busy = true
+	d.status.SessionState = hostOrdinaryDesktop
+	d.observedAt = time.Now()
+	tr := newPeerStatusTracker(id, store, router.status)
+	tr.rows[peer.DeviceID] = PeerStatus{ID: peer.DeviceID, Label: "paired", PresenceKnown: true, Online: true, expires: time.Now().Add(time.Minute), HostStatusPayload: rendezvous.HostStatusPayload{UpdatedAt: 1, Ready: true, SessionState: hostOrdinaryDesktop}}
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case ack := <-tr.reloadRequest:
+				tr.mu.Lock()
+				p := tr.rows[peer.DeviceID]
+				p.Label = "refreshed"
+				tr.rows[peer.DeviceID] = p
+				tr.mu.Unlock()
+				ack <- nil
+			case cmd := <-d.commands:
+				switch cmd.kind {
+				case hostSetPolicy:
+					d.configuredControl.Store(cmd.allow)
+					d.blockControl.Store(!cmd.allow)
+				case hostDisconnect:
+					d.mu.Lock()
+					d.status.Busy = false
+					d.mu.Unlock()
+				default:
+					cmd.reply <- errors.New("unexpected command")
+					continue
+				}
+				cmd.reply <- nil
+			}
+		}
+	}()
+	r := &residentRun{host: d, tracker: tr, router: router, client: &rendezvous.Client{}, ctx: ctx}
+	return &workbenchFixture{dir, r, peer, signal, workbenchDial(dir, testPipeUser)}
+}
+func (f *workbenchFixture) listen(t *testing.T, verify pipeVerifier) func() {
+	t.Helper()
+	stop, err := listenWorkbench(t.Context(), f.dir, f.r, verify)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(stop)
+	return stop
+}
+func (f *workbenchFixture) waitReleased(t *testing.T) {
+	sharingWait(t, "route release", func() bool { f.r.router.mu.Lock(); defer f.r.router.mu.Unlock(); return f.r.router.viewer == nil })
+}
+func TestWorkbenchAuthentication(t *testing.T) {
+	f := newWorkbenchFixture(t)
+	if workbenchAccess&windows.FILE_APPEND_DATA != 0 {
+		t.Fatal("client can create pipe instances")
+	}
+	stop := f.listen(t, func(windows.Handle) bool { return false })
+	if workerActivity(t.Context(), f.dial) != sessionUnknown {
+		t.Fatal("unauthorized client received state")
+	}
+	stop()
+	f.listen(t, testPipeUser)
+	if u, err := windows.GetCurrentProcessToken().GetTokenUser(); err == nil && !u.User.Sid.IsWellKnown(windows.WinLocalSystemSid) {
+		if workerActivity(t.Context(), workbenchDial(f.dir, systemServer)) != sessionUnknown {
+			t.Fatal("accepted a non-SYSTEM pipe owner")
+		}
+	}
+	if stop, err := listenWorkbench(t.Context(), f.dir, f.r, testPipeUser); err == nil {
+		stop()
+		t.Fatal("second listener acquired pipe")
+	}
+	bad := workbenchDial(f.dir, func(windows.Handle) bool { return false })
+	if workerActivity(t.Context(), bad) != sessionUnknown {
+		t.Fatal("untrusted server accepted")
+	}
+	if workerActivity(t.Context(), f.dial) != sessionActive {
+		t.Fatal("authorized client denied")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if err := waitWorker(ctx, f.dial); err != nil {
+		t.Fatal(err)
+	}
+	for _, op := range []string{"sas", "set-control", "quit", "send-files"} {
+		if _, c, err := requestWorkbench(ctx, f.dial, workbenchRequest{Op: op}); err == nil {
+			c.Close()
+			t.Fatal(op)
+		}
+	}
+}
+
+func TestWorkbenchIPCMaintenanceAuthorization(t *testing.T) {
+	f := newWorkbenchFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	// Authorized at accept, no longer the console user after sending the request.
+	var calls atomic.Int32
+	stop := f.listen(t, func(windows.Handle) bool { return calls.Add(1) == 1 })
+	w := &workbenchBackend{ctx: ctx, dial: f.dial}
+	if s, err := w.beginMaintenance(); err == nil || s.State != "failed" || f.r.host.MaintenanceStatus().Active {
+		t.Fatal("changed console identity accepted", s, err)
+	}
+	stop()
+	f.listen(t, testPipeUser)
+	badServer := &workbenchBackend{ctx: ctx, dial: workbenchDial(f.dir, func(windows.Handle) bool { return false })}
+	if _, err := badServer.beginMaintenance(); err == nil {
+		t.Fatal("untrusted worker accepted")
+	}
+	for _, extra := range []string{"Peer", "Allowed", "Installer", "URL", "Command", "Reason"} {
+		c, err := f.dial(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var value any = "unexpected"
+		if extra == "Allowed" {
+			value = true
+		}
+		if err := writeWorkbench(c, map[string]any{"Version": 1, "Op": "begin-maintenance", extra: value}); err != nil {
+			c.Close()
+			t.Fatal(err)
+		}
+		_ = c.SetReadDeadline(time.Now().Add(time.Second))
+		var reply workbenchReply
+		err = readWorkbench(c, &reply, 1<<20)
+		c.Close()
+		if err == nil || f.r.host.MaintenanceStatus().Active {
+			t.Fatal("unexpected maintenance argument accepted", extra)
+		}
+	}
+}
+
+func TestWorkbenchIPCMaintenance(t *testing.T) {
+	f := newWorkbenchFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	d := f.r.host
+	d.probeDesktop = func() string { return hostOrdinaryDesktop }
+	d.lanIP = loopEndpoint(t).IP.String()
+	entered, resume := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	policy := tempPolicy(t)
+	go d.Run(ctx, PairedVideoHostConfig{Source: "pattern", Policy: policy, OnSessionState: func(string) {
+		once.Do(func() {
+			close(entered)
+			select {
+			case <-resume:
+			case <-ctx.Done():
+			}
+		})
+	}})
+	defer func() { cancel(); <-d.done }()
+	stop := f.listen(t, testPipeUser)
+	sharingWait(t, "initial readiness", func() bool { return d.Snapshot().Ready })
+	w := &workbenchBackend{ctx: ctx, dial: f.dial}
+	m := initTrayModel(ctx, residentOptions{dir: f.dir}, d.id, w)
+	defer m.close()
+	if s := m.MaintenanceStatus(); s.State != "idle" || s.Active {
+		t.Fatal(s)
+	}
+	// Keep a foreign route reserved. Its owner must still be able to send BYE.
+	route, release, err := f.r.router.openViewer(ctx, f.peer.DeviceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	s, err := m.BeginMaintenance("update_maintenance")
+	if err != nil || !s.Active || s.State != "draining" || d.Snapshot().Ready {
+		t.Fatal(s, err)
+	}
+	simAwait(t, ctx, entered)
+	if again, err := m.BeginMaintenance("update_maintenance"); err != nil || again != s {
+		t.Fatal("duplicate begin", again, err)
+	}
+	if got, a, err := w.maintenanceStatus(); err != nil || got != s || a.Busy || !a.SessionBusy || a.OutboundState == "" || a.CanStopOutbound {
+		t.Fatal("blocked host or misattributed viewer", got, a, err)
+	}
+	if err := route.SendRelay(f.peer.DeviceID, rendezvous.Envelope{Kind: rendezvous.KindOffer}); !errors.Is(err, errUpdateMaintenanceActive) {
+		t.Fatal("reconnect accepted", err)
+	}
+	if err := route.SendRelay(f.peer.DeviceID, rendezvous.Envelope{Kind: rendezvous.KindBye}); err != nil {
+		t.Fatal("close blocked", err)
+	}
+	release()
+	if _, unlock, err := openWorkbenchSignal(ctx, f.dial, f.peer.DeviceID, cancel); err == nil {
+		unlock()
+		t.Fatal("new route during maintenance")
+	}
+	close(resume)
+	sharingWait(t, "IPC drain", func() bool { return m.MaintenanceStatus().State == "drained" })
+	if s, a, err := w.maintenanceStatus(); err != nil || !s.Active || !s.DisplayRestored || !s.LeaseReleased ||
+		a.Busy || a.SessionBusy || a.ActiveSessions != 0 || d.Snapshot().Ready {
+		t.Fatal(s, a, err)
+	}
+	if s, err := m.BeginMaintenance("update_maintenance"); err != nil || s.State != "drained" {
+		t.Fatal(s, err)
+	}
+	if s := m.AbortMaintenance(); s.Active || s.State != "idle" {
+		t.Fatal(s)
+	}
+	sharingWait(t, "readiness after abort", func() bool { return d.Snapshot().Ready })
+	if _, unlock, err := f.r.router.openViewer(ctx, f.peer.DeviceID); err != nil {
+		t.Fatal("stuck route gate", err)
+	} else {
+		unlock()
+	}
+	stop()
+	if s := m.MaintenanceStatus(); s.State != "failed" || s.Error == "" {
+		t.Fatal("stale observation after worker loss", s)
+	}
+}
+
+func TestTrayModelMaintenanceOutbound(t *testing.T) {
+	f := newWorkbenchFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	m := initTrayModel(ctx, residentOptions{dir: f.dir}, f.r.host.id, nil)
+	m.r = f.r
+	m.r.ctx = ctx
+	defer func() { cancel(); m.workers.Wait() }()
+	config := make(chan PairedVideoControllerConfig, 1)
+	unwind, finish := make(chan struct{}), make(chan struct{})
+	m.runController = func(view context.Context, cfg PairedVideoControllerConfig) error {
+		config <- cfg
+		<-view.Done()
+		close(unwind)
+		select {
+		case <-finish:
+		case <-ctx.Done():
+		}
+		return nil
+	}
+	if code := m.view(f.peer.DeviceID, "auto"); code != "ok" {
+		t.Fatal(code)
+	}
+	cfg := simAwait(t, ctx, config)
+	check := func(phase string, super bool) {
+		t.Helper()
+		a, err := m.SessionActivity()
+		if err != nil || !a.Busy || !a.CanDisconnectInbound || !a.SessionBusy || a.OutboundState != phase ||
+			a.CanStopOutbound != (phase != "") || a.SuperScreenActive != super {
+			t.Fatal(phase, a, err)
+		}
+	}
+	check("connecting", false)
+	cfg.OnConnected(1, videoPath{}, "desktop")
+	cfg.OnDisplayState(displayWireState{SuperScreenActive: true})
+	check("connected", true)
+	cfg.OnTearDown("link_lost")
+	check("reconnecting", true)
+	m.mu.Lock()
+	done := m.viewer.done
+	m.mu.Unlock()
+	if _, err := m.BeginMaintenance("update_maintenance"); err != nil {
+		t.Fatal(err)
+	}
+	simAwait(t, ctx, unwind)
+	short, end := context.WithCancel(ctx)
+	end()
+	if err := m.StopOutbound(short); !errors.Is(err, context.Canceled) {
+		t.Fatal("stop returned before controller finished", err)
+	}
+	assertGuard(t, f.dir, sessionActive)
+	close(finish)
+	simAwait(t, ctx, done)
+	assertGuard(t, f.dir, sessionIdle)
+	if err := m.StopOutbound(ctx); err != nil {
+		t.Fatal(err)
+	}
+	check("", false)
+	if code := m.view(f.peer.DeviceID, "auto"); code != "viewer-unavailable" {
+		t.Fatal("admitted viewer during maintenance", code)
+	}
+	if s := m.AbortMaintenance(); s.State != "idle" {
+		t.Fatal(s)
+	}
+}
+
+func TestTrayModelMaintenanceUnknownOwner(t *testing.T) {
+	var m *trayModel
+	if _, err := m.SessionActivity(); !errors.Is(err, errMaintenanceOwner) {
+		t.Fatal(err)
+	}
+	if _, err := m.BeginMaintenance("update_maintenance"); !errors.Is(err, errMaintenanceOwner) {
+		t.Fatal(err)
+	}
+	if m.MaintenanceStatus().State != "failed" || m.AbortMaintenance().State != "failed" || m.StopOutbound(t.Context()) == nil {
+		t.Fatal("assumed ownership of an unrelated resident")
+	}
+}
+
+func TestWorkbenchPolicyWriterLimitedAccess(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "policy.json")
+	name, err := windows.UTF16PtrFromString(`Global\LandRemotePolicyWriter-` + stateHash(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sd, err := windows.SecurityDescriptorFromString("D:P(A;;0x100001;;;WD)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sa := windows.SecurityAttributes{SecurityDescriptor: sd}
+	sa.Length = uint32(unsafe.Sizeof(sa))
+	h, err := windows.CreateMutex(&sa, false, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(h)
+	unlock, err := lockStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+}
+
+func TestWorkbenchStalledViewerDoesNotBlockHost(t *testing.T) {
+	f := newWorkbenchFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	peer := f.peer.DeviceID
+	v, release, err := f.r.router.reserveViewer(ctx, peer, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if err = v.SendRelay(peer, rendezvous.Envelope{Kind: rendezvous.KindHello, SessionID: "viewer"}); err != nil {
+		t.Fatal(err)
+	}
+	for range cap(v.in) + 1 {
+		select {
+		case f.signal.in <- rendezvous.RelayMessage{From: peer, Envelope: rendezvous.Envelope{Kind: rendezvous.KindReady, SessionID: "viewer"}}:
+		case <-ctx.Done():
+			t.Fatal("router stalled")
+		}
+	}
+	f.signal.in <- rendezvous.RelayMessage{From: peer, Envelope: rendezvous.Envelope{Kind: rendezvous.KindHello, SessionID: "incoming"}}
+	if simAwait(t, ctx, f.r.router.host.in).Envelope.SessionID != "incoming" || v.ctx.Err() == nil {
+		t.Fatal("viewer backpressured host")
+	}
+}
+
+func TestWorkbenchViewerRelayRetry(t *testing.T) {
+	f := newWorkbenchFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	attempt := 0
+	f.signal.send = func(to string, e rendezvous.Envelope) error {
+		attempt++
+		switch attempt {
+		case 1:
+			// Exceed both the old 2.5s ack and 4s heartbeat read deadlines.
+			select {
+			case <-time.After(4500 * time.Millisecond):
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		case 2:
+			return errors.New("temporary signaling failure")
+		}
+		return f.signal.testSignal.SendRelay(to, e)
+	}
+	f.listen(t, testPipeUser)
+	peer := f.peer.DeviceID
+	v, release, err := openWorkbenchSignal(ctx, f.dial, peer, cancel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	for i, want := range []error{nil, errRelaySend, nil} {
+		hello, err := rendezvous.SignEnvelope(f.r.host.id, peer, rendezvous.KindHello, "session", 1, 0, struct{}{}, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := v.SendRelay(peer, hello); !errors.Is(err, want) {
+			t.Fatalf("send %d: got %v, want %v", i+1, err, want)
+		}
+		if want == nil && simAwait(t, ctx, f.signal.out).Envelope.Sig != hello.Sig {
+			t.Fatal("unexpected relay")
+		}
+	}
+}
+
+func TestWorkbenchViewer(t *testing.T) {
+	f := newWorkbenchFixture(t)
+	stop := f.listen(t, testPipeUser)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	peer := f.peer.DeviceID
+	open := func(id string) (signalTransport, func(), error) {
+		child, end := context.WithCancel(ctx)
+		v, release, err := openWorkbenchSignal(child, f.dial, id, end)
+		if err != nil {
+			end()
+		}
+		return v, release, err
+	}
+	if _, _, err := open(peer[:8]); err == nil {
+		t.Fatal("prefix accepted")
+	}
+	v, release, err := open(peer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = open(peer); err == nil {
+		t.Fatal("second viewer")
+	}
+	if !v.Connected() || !v.PeerOnline(peer) || v.WaitConnected(ctx) != nil {
+		t.Fatal("presence")
+	}
+	hello, err := rendezvous.SignEnvelope(f.r.host.id, peer, rendezvous.KindHello, "session", 1, 0, struct{}{}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.SendRelay("wrong", hello) == nil {
+		t.Fatal("unrestricted relay")
+	}
+	if err = v.SendRelay(peer, hello); err != nil {
+		t.Fatal(err)
+	}
+	if simAwait(t, ctx, f.signal.out).Envelope.Sig != hello.Sig {
+		t.Fatal("relay changed")
+	}
+	f.signal.in <- rendezvous.RelayMessage{From: peer, Envelope: rendezvous.Envelope{Kind: rendezvous.KindReady, SessionID: "session"}}
+	if simAwait(t, ctx, v.Incoming()).Envelope.Kind != rendezvous.KindReady {
+		t.Fatal("missing answer")
+	}
+	release()
+	f.waitReleased(t)
+	child, end := context.WithCancel(ctx)
+	_, release, err = openWorkbenchSignal(child, f.dial, peer, end)
+	if err != nil {
+		t.Fatal(err)
+	}
+	end()
+	f.waitReleased(t)
+	release()
+	v, release, err = open(peer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	invalid, _ := rendezvous.SignEnvelope(f.r.host.id, peer, rendezvous.KindHostStatus, "session", 1, 0, struct{}{}, time.Now())
+	if v.SendRelay(peer, invalid) == nil {
+		t.Fatal("host traffic relayed")
+	}
+	release()
+	f.waitReleased(t)
+	if _, err = f.r.host.store.SetRevoked(peer, true, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = open(peer); err == nil {
+		t.Fatal("revoked peer accepted")
+	}
+	rec, err := f.r.host.store.Get(peer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.Role = rendezvous.RoleController
+	if err = f.r.host.store.Upsert(rec); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = open(peer); err == nil {
+		t.Fatal("controller peer accepted as host")
+	}
+	stop()
+}
+func TestWorkbenchServiceController(t *testing.T) {
+	f := newWorkbenchFixture(t)
+	ctx := t.Context()
+	b := newServiceBridge(ctx, residentOptions{dir: f.dir}, f.dial)
+	defer b.Close()
+	b.serviceStatus = func() (bool, bool) { return true, true }
+	b.model.qtViewers = false
+	peer := f.peer.DeviceID
+	started := make(chan bool, 2)
+	b.model.runController = func(ctx context.Context, cfg PairedVideoControllerConfig) error {
+		cfg.OnViewerWindow(func(context.Context) bool { return true })
+		cfg.OnConnected(1, videoPath{}, "desktop")
+		started <- cfg.Identity.DeviceID == f.r.host.id.DeviceID && cfg.DisplayConfig.SuperScreenOnConnect
+		<-ctx.Done()
+		return nil
+	}
+	call := func(op string) desktopReply {
+		media := defaultPeerMediaConfig()
+		media.BitrateMbps = 14
+		mode := "off"
+		if op == "set-control" {
+			mode = "allowed"
+		}
+		return b.handle(ctx, desktopRequest{Op: op, DeviceID: peer, Enabled: true, Mode: mode, MediaPrefs: media})
+	}
+	unavailable := func(r desktopReply) {
+		t.Helper()
+		if r.Mode != "service-controller" || r.ControllerAvailable || r.HostManageable || r.HostObservable || len(r.Devices) != 0 || r.CanDisconnect || r.ControlPolicy != "unavailable" {
+			t.Fatal(r)
+		}
+	}
+	unavailable(call("snapshot"))
+	stop := f.listen(t, testPipeUser)
+	if r := call("snapshot"); !r.OK || !r.ServiceRunning || !r.ControllerAvailable || !r.HostManageable || !r.HostObservable || !r.CanDisconnect || r.Host == "" || len(r.Devices) != 1 || r.Devices[0].Phase != "ready" {
+		t.Fatal(r)
+	}
+	if r := call("refresh"); !r.OK || r.Devices[0].Name != "refreshed" {
+		t.Fatal(r)
+	}
+	for _, op := range []string{"set-control", "set-host-clipboard-allowed", "set-super-screen-on-connect", "set-media-prefs", "set-clipboard-sync", "set-file-transfer"} {
+		if r := call(op); !r.OK {
+			t.Fatal(op, r)
+		}
+	}
+	r := call("snapshot")
+	p := r.Devices[0]
+	if r.ControlPolicy != "allowed" || !r.HostClipboardAllowed || !p.SuperScreenOnConnect || p.MediaPrefs.BitrateMbps != 14 || p.ClipboardSync || p.FileTransfer {
+		t.Fatal(r)
+	}
+	start := func() {
+		t.Helper()
+		if r := call("start"); !r.OK {
+			t.Fatal(r)
+		}
+		wait, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		if !simAwait(t, wait, started) {
+			t.Fatal("viewer context")
+		}
+	}
+	start()
+	if r := call("reveal"); !r.OK || r.Devices[0].Phase != "connected" {
+		t.Fatal(r)
+	}
+	if r := call("disconnect"); !r.OK || r.CanDisconnect || r.Devices[0].Phase != "connected" {
+		t.Fatal(r)
+	}
+	if r := call("disconnect"); r.OK || r.Code != "not-controlled" || !r.ControllerAvailable {
+		t.Fatal(r)
+	}
+	if r := call("stop-viewer"); !r.OK || r.Devices[0].Phase != "ready" {
+		t.Fatal(r)
+	}
+	f.waitReleased(t)
+	start()
+	stop()
+	f.waitReleased(t)
+	sharingWait(t, "cancel on worker exit", func() bool { b.model.mu.Lock(); defer b.model.mu.Unlock(); return b.model.viewer == nil })
+	unavailable(call("snapshot"))
+	f.listen(t, testPipeUser)
+	if r := call("refresh"); !r.ControllerAvailable || r.Devices[0].Phase != "ready" {
+		t.Fatal(r)
+	}
+	if b.model.r != nil {
+		t.Fatal("started another resident")
+	}
+	if !call("quit").OK {
+		t.Fatal("quit")
+	}
+	b.Close()
+	if workerActivity(ctx, f.dial) != sessionIdle {
+		t.Fatal("worker stopped")
+	}
+}
+
+func TestWorkbenchServiceOwnership(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state dir")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	info := winservice.ServiceStatusInfo{Installed: true, State: "start-pending", BinaryPath: windows.ComposeCommandLine([]string{"test.exe", "service-run", "--state-dir", dir})}
+	if !matchingWorker(info, strings.ToUpper(dir)) || matchingWorker(info, t.TempDir()) {
+		t.Fatal("state mismatch")
+	}
+	info.State = "stopped"
+	if matchingWorker(info, dir) {
+		t.Fatal("stopped worker")
+	}
+	prior := desktopWorker
+	defer func() { desktopWorker = prior }()
+	desktopWorker = func(dir string) workbenchDialer { return workbenchDial(dir, testPipeUser) }
+	var out strings.Builder
+	if err := runDesktopBridge(t.Context(), residentOptions{dir: dir}, io.NopCloser(strings.NewReader(`{"v":1,"op":"snapshot"}`)), &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), `"mode":"service-controller"`) {
+		t.Fatal(out.String())
+	}
+	if _, err := os.Stat(filepath.Join(dir, "device-key.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("created key")
+	}
+}

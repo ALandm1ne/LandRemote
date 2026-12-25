@@ -1,0 +1,256 @@
+#pragma once
+#include <QJsonObject>
+#include <QProcess>
+#include <QQueue>
+#include <QTimer>
+#include <QVariantList>
+#include <QPointer>
+#include <QWindow>
+#include <functional>
+
+// One child for the lifetime of the shell. No reconnect/replay on failure.
+class Bridge final : public QObject {
+    Q_OBJECT
+    Q_PROPERTY(QVariantList devices READ devices NOTIFY devicesChanged)
+    Q_PROPERTY(QVariantMap pairState READ pairState NOTIFY changed)
+    Q_PROPERTY(QVariantMap transfer READ transfer NOTIFY changed)
+    Q_PROPERTY(QVariantMap fileManager READ fileManager NOTIFY changed)
+    Q_PROPERTY(QString appVersion READ appVersion CONSTANT)
+    Q_PROPERTY(QString appCommit READ appCommit NOTIFY changed)
+    Q_PROPERTY(bool serviceInstalled READ serviceInstalled NOTIFY changed)
+    Q_PROPERTY(bool serviceRunning READ serviceRunning NOTIFY changed)
+    Q_PROPERTY(QVariantMap diagConfig READ diagConfig NOTIFY changed)
+    Q_PROPERTY(QVariantMap diagState READ diagState NOTIFY changed)
+    Q_PROPERTY(QVariantMap signalConfig READ signalConfig NOTIFY changed)
+    Q_PROPERTY(QVariantMap signalProbe READ signalProbe NOTIFY changed)
+    Q_PROPERTY(QVariantMap update READ update NOTIFY changed)
+    Q_PROPERTY(bool updateEnabled READ updateEnabled NOTIFY changed)
+    Q_PROPERTY(bool updateHandoffCommitted READ updateHandoffCommitted NOTIFY updateLaunching)
+    Q_PROPERTY(bool preferencesAvailable READ preferencesAvailable NOTIFY changed)
+    Q_PROPERTY(QString mode READ bridgeMode NOTIFY changed)
+    Q_PROPERTY(bool controllerAvailable READ controllerAvailable NOTIFY changed)
+    Q_PROPERTY(bool hostObservable READ hostObservable NOTIFY changed)
+    Q_PROPERTY(bool hostManageable READ hostManageable NOTIFY changed)
+    Q_PROPERTY(bool ownedHostAvailable READ ownedHostAvailable NOTIFY changed)
+    Q_PROPERTY(QString host READ host NOTIFY changed)
+    Q_PROPERTY(QString message READ message NOTIFY changed)
+    Q_PROPERTY(QString closeMode READ closeMode NOTIFY changed)
+    Q_PROPERTY(bool closeModeConfigured READ closeModeConfigured NOTIFY changed)
+    Q_PROPERTY(QString themeMode READ themeMode NOTIFY changed)
+    Q_PROPERTY(bool hostClipboardAllowed READ hostClipboardAllowed NOTIFY stateChanged)
+    Q_PROPERTY(QString audioOutputDeviceId READ audioOutputDeviceId NOTIFY changed)
+    Q_PROPERTY(bool audioOutputsSupported READ audioOutputsSupported NOTIFY changed)
+    Q_PROPERTY(QVariantList audioOutputs READ audioOutputs NOTIFY changed)
+    Q_PROPERTY(QString audioOutputError READ audioOutputError NOTIFY changed)
+    Q_PROPERTY(QVariantMap audioOutputState READ audioOutputState NOTIFY changed)
+    Q_PROPERTY(int audioVolume READ audioVolume NOTIFY changed)
+    Q_PROPERTY(bool experimentalFeatures READ experimentalFeatures NOTIFY changed)
+    Q_PROPERTY(bool hudVisible READ hudVisible NOTIFY changed)
+    Q_PROPERTY(bool audioMuted READ audioMuted NOTIFY changed)
+    Q_PROPERTY(bool available READ available NOTIFY changed)
+    Q_PROPERTY(bool busy READ busy NOTIFY changed)
+    Q_PROPERTY(bool refreshing READ refreshing NOTIFY changed)
+    Q_PROPERTY(bool canDisconnect READ canDisconnect NOTIFY changed)
+    Q_PROPERTY(bool canRevokeControl READ canRevokeControl NOTIFY changed)
+    Q_PROPERTY(QString controlPolicy READ controlPolicy NOTIFY changed)
+    Q_PROPERTY(QString inboundStatus READ inboundStatus NOTIFY changed)
+public:
+    // Match winservice.HostTeardownBudget (25 s) plus the worker's exit margin.
+    static constexpr int shutdownGraceMs = 30000;
+    explicit Bridge(QObject *parent = nullptr, int requestTimeoutMs = 60000,
+                    int shutdownTimeoutMs = shutdownGraceMs);
+    QVariantMap transfer() const { return transferInfo; }
+    QVariantMap fileManager() const {
+        if (fileManagerInfo.isEmpty()) return {{"available", false}, {"tasks", QVariantList{}}};
+        return fileManagerInfo;
+    }
+    QString appVersion() const { return version; }
+    QString appCommit() const { return commit; }
+    bool serviceInstalled() const { return installed; }
+    bool serviceRunning() const { return running; }
+    QVariantMap signalConfig() const { return signalInfo; }
+    QVariantMap pairState() const { return pairInfo; }
+    Q_INVOKABLE void startPair(const QVariantMap &params);
+    Q_INVOKABLE void cancelPair();
+    Q_INVOKABLE void resetPair();
+    QVariantMap signalProbe() const { return probeInfo; }
+    QVariantMap diagConfig() const { return diagInfo; }
+    QVariantMap diagState() const;
+    Q_INVOKABLE void getDiagConfig();
+    Q_INVOKABLE void setDiagConfig(const QString &url, const QString &token, bool clearToken);
+    Q_INVOKABLE void exportDiagnostics();
+    Q_INVOKABLE void uploadDiagnostics();
+    Q_INVOKABLE void revealDiagFile(const QString &path);
+    Q_INVOKABLE void copyDiagReference();
+    Q_INVOKABLE void getSignalConfig();
+    Q_INVOKABLE void setSignalConfig(const QVariantMap &payload);
+    Q_INVOKABLE void previewSignalImport(const QString &jsonText);
+    Q_INVOKABLE void exportSignalConfig();
+    Q_INVOKABLE void probeSignal(const QVariantMap &payload);
+    Q_INVOKABLE void cancelSignalProbe();
+    QVariantMap update() const { return updateInfo; }
+    bool updateEnabled() const { return !failed && !stopping && child.state() == QProcess::Running; }
+    bool updateHandoffCommitted() const { return handoffCommitted; }
+    Q_INVOKABLE void setUpdateConfig(const QString &repo, const QString &token, bool clearToken);
+    Q_INVOKABLE void setUpdateConfig(const QVariant &source, const QVariant &mirrorUrl,
+                                     const QString &repo, const QString &token, bool clearToken);
+    Q_INVOKABLE QString updateMirrorHost(const QString &url) const;
+    Q_INVOKABLE void checkUpdate();
+    Q_INVOKABLE void downloadUpdate();
+    Q_INVOKABLE void cancelUpdate();
+    Q_INVOKABLE void prepareUpdate();
+    Q_INVOKABLE void applyUpdate(bool allowDisconnect = false);
+    Q_INVOKABLE void setSuperScreenOnConnect(const QString &peerId, bool enabled);
+    Q_INVOKABLE void setClipboardSync(const QString &id, bool enabled);
+    Q_INVOKABLE void setFileTransfer(const QString &id, bool enabled);
+    Q_INVOKABLE void sendFiles(const QString &id, const QStringList &paths, const QString &destDir);
+    Q_INVOKABLE QStringList pickFiles();
+    void setDialogOwner(QWindow *owner) { dialogOwner = owner; }
+    void setForegroundGrant(std::function<void(quint32)> grant) { grantForeground = std::move(grant); }
+    Q_INVOKABLE void cancelTransfer();
+    Q_INVOKABLE void listLocalDir(const QString &path);
+    Q_INVOKABLE void listRemoteDir(const QString &deviceId, const QString &path);
+    Q_INVOKABLE void remoteMkdir(const QString &deviceId, const QString &path);
+    Q_INVOKABLE void remoteRename(const QString &deviceId, const QString &path, const QString &destination,
+                                  const QString &conflictPolicy);
+    Q_INVOKABLE void remoteDelete(const QString &deviceId, const QString &path, bool recursive);
+    Q_INVOKABLE void uploadFilesV2(const QString &deviceId, const QStringList &localPaths,
+                                   const QString &remoteDir, const QString &conflictPolicy);
+    Q_INVOKABLE void downloadFilesV2(const QString &deviceId, const QStringList &remotePaths,
+                                     const QString &localDir, const QString &conflictPolicy);
+    Q_INVOKABLE void fileManagerTaskAction(const QString &deviceId, const QString &transferId, const QString &action);
+    Q_INVOKABLE void clearFileManagerTasks(const QString &deviceId);
+    Q_INVOKABLE void setFileManagerOpen(bool open);
+    void open(const QString &stateDir, quintptr hostWindow = 0);
+    void shutdown();
+    bool waitForShutdown(int timeoutMs = shutdownGraceMs);
+    QVariantList devices() const { return rows; }
+    QString host() const { return hostObservable() ? hostText : QString{}; }
+    QString message() const { return statusText; }
+    QString closeMode() const { return mode; }
+    bool closeModeConfigured() const { return configured; }
+    QString themeMode() const { return theme; }
+    bool hostClipboardAllowed() const { return hostClipboardAllowed_; }
+    QString audioOutputDeviceId() const { return outputId_; }
+    bool audioOutputsSupported() const { return outputsSupported_; }
+    QVariantList audioOutputs() const { return outputs_; }
+    QString audioOutputError() const { return outputError_; }
+    QVariantMap audioOutputState() const { return outputState_; }
+    int audioVolume() const { return volume_; }
+    bool experimentalFeatures() const { return experimentalFeatures_; }
+    bool hudVisible() const { return hudVisible_; }
+    bool audioMuted() const { return muted; }
+    QString bridgeMode() const { return backendMode; }
+    bool controllerAvailable() const { return valid && updateEnabled(); }
+    bool available() const { return controllerAvailable(); }
+    bool hostObservable() const { return observable && updateEnabled(); }
+    bool hostManageable() const { return manageable && updateEnabled(); }
+    bool ownedHostAvailable() const { return backendMode == "resident" && hostManageable(); }
+    bool preferencesAvailable() const { return prefsReady && updateEnabled(); }
+    bool hideOnWindowClose() const { return preferencesAvailable() && configured && mode == "hide"; }
+    bool busy() const;
+    bool refreshing() const;
+    bool hasActiveViewer() const { return !viewerId.isEmpty() || pending == "start"; }
+    bool canDisconnect() const { return hostManageable() && disconnectAllowed; }
+    bool canRevokeControl() const { return canDisconnect() && policy == "allowed"; }
+    QString controlPolicy() const { return hostManageable() ? policy : QStringLiteral("unavailable"); }
+    QString inboundStatus() const;
+    Q_INVOKABLE void setControlPolicy(const QString &value);
+    Q_INVOKABLE void setDefaultControlPolicy(const QString &value);
+    Q_INVOKABLE void refresh();
+    Q_INVOKABLE void startDevice(const QString &id, bool readOnly = false);
+    Q_INVOKABLE void stopViewer();
+    Q_INVOKABLE void revealDevice(const QString &id);
+    Q_INVOKABLE void disconnectSession();
+    Q_INVOKABLE void setMediaPrefs(QString deviceId, QVariantMap prefs);
+    Q_INVOKABLE void listAudioOutputs();
+    Q_INVOKABLE void setAudioOutput(const QString &deviceId);
+    Q_INVOKABLE void setAudioVolume(int volume);
+    Q_INVOKABLE void setExperimentalFeatures(bool enabled);
+    Q_INVOKABLE void setHudVisible(bool visible);
+    Q_INVOKABLE void setAudioMuted(bool muted);
+    Q_INVOKABLE void setCloseMode(const QString &value);
+    Q_INVOKABLE void setThemeMode(const QString &value);
+    Q_INVOKABLE void setHostClipboardAllowed(bool enabled);
+signals:
+    void viewerSessionStarted(QVariantMap descriptor);
+    void viewerSessionEnded();
+    void changed();
+    void stateChanged();
+    void signalImportPreviewed(bool ok, const QVariantMap &preview, const QString &error);
+    void signalConfigExported(bool ok, const QString &jsonText, const QString &error);
+    void signalOperationFailed(const QString &error);
+    void preferenceFinished(const QString &op, bool ok);
+    void devicesChanged();
+    void fileManagerDirReady(QVariantMap listing);
+    void fileManagerOpFinished(QString op, bool ok, QString message);
+    void updatePreflightReady(QVariantMap preflight);
+    void updateLaunching();
+    void shutdownComplete();
+private:
+    void action(QJsonObject req, bool requireInbound = false);
+    void fileManagerAction(QJsonObject req);
+    void flushFileManagerQueue();
+    void publishFileManagerResult(const QJsonObject &reply, const QString &finished);
+    void updatePollInterval();
+    bool allowed(const QJsonObject &req) const;
+    void writeRequest(QJsonObject req);
+    void readReply();
+    bool applyReply(const QJsonObject &reply, bool committing);
+    bool applyAppInfo(const QJsonObject &reply);
+    void fail(const QString &message);
+    void ended();
+    void forceStop();
+    void finishShutdown();
+    QProcess child;
+    QPointer<QWindow> dialogOwner;
+    std::function<void(quint32)> grantForeground;
+    QTimer poll, deadline, reap;
+    bool forced = false;
+    QByteArray buffer;
+    QString pending, viewerId, stopId;
+    QString configSecret; // only until the config reply has been filtered
+    QJsonObject queued, deferredClose;
+    bool queuedRequiresInbound = false;
+    QVariantList rows;
+    QVariantMap transferInfo;
+    QVariantMap fileManagerInfo;
+    QQueue<QJsonObject> fileManagerQueue;
+    bool fileManagerOpen = false;
+    const QString version = QStringLiteral(LANDREMOTE_VERSION);
+    QString commit = QStringLiteral(LANDREMOTE_COMMIT);
+    bool installed = false, running = false;
+    QVariantMap updateInfo;
+    QVariantMap diagInfo;
+    QVariantMap diagResult{{"lastExportPath", QString{}}, {"lastUploadRef", QString{}},
+                           {"sizeBytes", 0}, {"message", QString{}}, {"error", QString{}}};
+    bool getDiagPending = false;
+    bool diagUploading = false;
+    bool finishDiagUpload(const QJsonObject &reply);
+    bool applyDiag(const QJsonObject &reply);
+    QVariantMap signalInfo, probeInfo;
+    QVariantMap pairInfo;
+    bool cancelPairPending = false;
+    QTimer probePoll;
+    bool cancelProbePending = false, getSignalPending = false;
+    void applySignal(const QJsonObject &reply);
+    void signalFailure(const QString &op, const QString &error);
+    bool handoffCommitted = false;
+    QString outputId_, outputError_;
+    bool outputsSupported_ = false, outputRefreshPending_ = false;
+    QVariantList outputs_;
+    QVariantMap outputState_;
+    int volume_ = 100;
+    bool experimentalFeatures_ = false;
+    bool hudVisible_ = true;
+    bool hostClipboardAllowed_ = true;
+    bool muted = false;
+    QString hostText, statusText = tr("正在启动本地服务…"), mode = QStringLiteral("exit");
+    QString theme = QStringLiteral("light");
+    bool configured = false, prefsReady = false;
+    QString policy = QStringLiteral("unavailable");
+    int timeout;
+    bool opened = false, valid = false, failed = false, stopping = false, completed = false;
+    QString backendMode;
+    bool disconnectAllowed = false, observable = false, manageable = false;
+};

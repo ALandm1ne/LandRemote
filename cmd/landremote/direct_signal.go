@@ -1,0 +1,543 @@
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"flag"
+	"fmt"
+	"net"
+	"net/netip"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"landremote/internal/rendezvous"
+)
+
+type signalClient interface {
+	signalTransport
+	Close()
+	EndpointAvailable(netip.Addr, netip.Addr)
+}
+
+type directOptions struct{ listen, cert, key string }
+
+func (o *directOptions) bind(f *flag.FlagSet) {
+	f.StringVar(&o.listen, "direct-listen", "", "direct signaling bind address (host:port or :port)")
+	f.StringVar(&o.cert, "direct-cert", "", "TLS listener certificate chain (PEM)")
+	f.StringVar(&o.key, "direct-key", "", "TLS listener private key (PEM)")
+}
+
+func directMode(p rendezvous.SignalProfile) bool {
+	return p.Mode == rendezvous.ModeDirectEndpoint || p.Mode == rendezvous.ModeVirtualMesh
+}
+
+func peerProfile(cfg rendezvous.ProfileConfig, peer string) rendezvous.SignalProfile {
+	if p := findSignal(cfg, cfg.PeerPolicies[peer].BoundProfileID); p.ID != "" {
+		return p
+	}
+	return findSignal(cfg, cfg.DefaultProfileID)
+}
+
+type directKey struct{ peer, session string }
+
+type directSignalClient struct {
+	ctx      context.Context
+	cancel   context.CancelFunc
+	cfg      rendezvous.ProfileConfig
+	id       *rendezvous.Identity
+	store    *localPeerStore
+	listener *rendezvous.DirectListener
+	dialer   *rendezvous.DirectDialer
+	in       chan rendezvous.RelayMessage
+	events   chan rendezvous.ClientEvent
+	changed  chan struct{}
+	workers  sync.WaitGroup
+	mu       sync.Mutex
+	conns    map[directKey]*rendezvous.DirectConn
+	dialing  map[directKey]chan struct{}
+	presence map[string]rendezvous.PeerPresence
+	probing  map[string]bool
+	clocks   map[string]statusClock
+}
+
+var (
+	errDirectDial   = errors.New("direct: no authenticated endpoint available")
+	errDirectListen = errors.New("直连监听失败，请检查端口占用和绑定地址")
+	errDirectTLS    = errors.New("直连 TLS 监听需要有效的 direct.crt 和 direct.key，或指定 --direct-cert 和 --direct-key")
+)
+
+func newDirectSignalClient(parent context.Context, id *rendezvous.Identity, store *localPeerStore, cfg rendezvous.ProfileConfig, ln net.Listener) (*directSignalClient, error) {
+	config := func(role string) rendezvous.DirectConfig {
+		return rendezvous.DirectConfig{Identity: id, HandshakeTimeout: 4 * time.Second, IOTimeout: 2 * time.Second, ReadTimeout: 24 * time.Hour,
+			AuthorizePeer: func(peer string) bool {
+				rec, _, err := store.CheckAllowed(peer)
+				return err == nil && rec.DeviceID == peer && rec.Role == role
+			}}
+	}
+	dialer, err := rendezvous.NewDirectDialer(config(rendezvous.RoleHost))
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithCancel(parent)
+	c := &directSignalClient{ctx: ctx, cancel: cancel, id: id, store: store, cfg: cfg, dialer: dialer,
+		in: make(chan rendezvous.RelayMessage, 64), events: make(chan rendezvous.ClientEvent, 32), changed: make(chan struct{}, 1),
+		conns: make(map[directKey]*rendezvous.DirectConn), dialing: make(map[directKey]chan struct{}),
+		presence: make(map[string]rendezvous.PeerPresence), probing: make(map[string]bool), clocks: make(map[string]statusClock)}
+	if ln != nil {
+		c.listener, err = rendezvous.NewDirectListener(ln, config(rendezvous.RoleController))
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+		c.workers.Go(func() { c.accept(ln) })
+	}
+	c.workers.Go(func() {
+		<-ctx.Done()
+		if c.listener != nil {
+			c.listener.Close()
+		}
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		for _, dc := range c.conns {
+			dc.Close()
+		}
+	})
+	return c, nil
+}
+
+func (c *directSignalClient) accept(ln net.Listener) {
+	slots := make(chan struct{}, 32)
+	for {
+		raw, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		select {
+		case slots <- struct{}{}:
+			c.workers.Go(func() {
+				defer func() { <-slots }()
+				dc, err := c.listener.Handshake(c.ctx, raw)
+				if err == nil {
+					c.install(dc)
+				}
+			})
+		default:
+			raw.Close()
+		}
+	}
+}
+
+// Only a successfully authenticated stream can replace a session. A late
+// reader from the old stream cannot remove its replacement or publish status.
+func (c *directSignalClient) install(dc *rendezvous.DirectConn) bool {
+	k := directKey{dc.PeerDeviceID(), dc.SessionID()}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	old := c.conns[k]
+	if c.ctx.Err() != nil || old != nil && old.Epoch() >= dc.Epoch() || old == nil && len(c.conns) >= 128 {
+		dc.Close()
+		return false
+	}
+	if old != nil {
+		old.Close()
+	}
+	c.conns[k] = dc
+	if k.session == statusSession && old != nil {
+		c.markLocked(k.peer, false)
+	}
+	c.workers.Go(func() { c.read(k, dc) })
+	return true
+}
+
+func (c *directSignalClient) markLocked(peer string, online bool) {
+	p := c.presence[peer]
+	if !online && p.Known && !p.Online {
+		return
+	}
+	// Odd versions distinguish direct status from a fallback WSS subscription.
+	p.Version = (p.Version + 1) | 1
+	p.Known, p.Online = true, online
+	c.presence[peer] = p
+	pulse(c.changed)
+	kind := rendezvous.EventPeerOffline
+	if online {
+		kind = rendezvous.EventPeerOnline
+	}
+	select {
+	case c.events <- rendezvous.ClientEvent{Type: kind, Peer: peer}:
+	default:
+	}
+}
+
+func (c *directSignalClient) read(k directKey, dc *rendezvous.DirectConn) {
+	defer func() {
+		dc.Close()
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.conns[k] == dc {
+			delete(c.conns, k)
+			if k.session == statusSession {
+				c.markLocked(k.peer, false)
+			}
+		}
+	}()
+	// Media streams may be quiet for a long period. A status stream must
+	// keep receiving signed replies within the renewal window.
+	var idle *time.Timer
+	if k.session == statusSession {
+		idle = time.AfterFunc(peerStatusLease+5*time.Second, func() { dc.Close() })
+		defer idle.Stop()
+	}
+	for {
+		env, err := dc.ReadEnvelope()
+		if err != nil {
+			return
+		}
+		if (k.session == statusSession) != (env.Kind == rendezvous.KindStatusReq || env.Kind == rendezvous.KindHostStatus) {
+			return
+		}
+		c.mu.Lock()
+		current := c.conns[k] == dc
+		if current && idle != nil {
+			idle.Reset(peerStatusLease + 5*time.Second)
+			if env.Epoch <= uint64(time.Now().Add(rendezvous.MaxClockSkew).UnixNano()) {
+				c.clocks[k.peer] = max(c.clocks[k.peer], statusClock(env.Epoch))
+			}
+			if !c.presence[k.peer].Online {
+				c.markLocked(k.peer, true)
+			}
+		}
+		version := c.presence[k.peer].Version
+		c.mu.Unlock()
+		if !current {
+			return
+		}
+		select {
+		case c.in <- rendezvous.RelayMessage{From: k.peer, Envelope: env, PresenceVersion: version}:
+		case <-c.ctx.Done():
+			return
+		}
+		if env.Kind == rendezvous.KindBye {
+			return
+		}
+	}
+}
+
+func (c *directSignalClient) connection(k directKey) *rendezvous.DirectConn {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.conns[k]
+}
+
+func (c *directSignalClient) connect(k directKey, epoch uint64) (*rendezvous.DirectConn, error) {
+	c.mu.Lock()
+	if dc := c.conns[k]; dc != nil {
+		c.mu.Unlock()
+		return dc, nil
+	}
+	if pending := c.dialing[k]; pending != nil {
+		c.mu.Unlock()
+		select {
+		case <-pending:
+		case <-c.ctx.Done():
+			return nil, c.ctx.Err()
+		}
+		if dc := c.connection(k); dc != nil {
+			return dc, nil
+		}
+		return nil, errDirectDial
+	}
+	pending := make(chan struct{})
+	c.dialing[k] = pending
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		delete(c.dialing, k)
+		close(pending)
+		if k.session == statusSession && c.conns[k] == nil {
+			c.markLocked(k.peer, false)
+		}
+		c.mu.Unlock()
+	}()
+	endpoints := peerProfile(c.cfg, k.peer).Endpoints
+	deadline := time.Now().Add(4 * time.Second)
+	for i, ep := range endpoints {
+		ctx, cancel := context.WithTimeout(c.ctx, time.Until(deadline)/time.Duration(len(endpoints)-i))
+		dc, err := c.dialer.Dial(ctx, ep, k.peer, k.session, epoch)
+		cancel()
+		if err == nil && c.install(dc) {
+			return dc, nil
+		}
+		if c.ctx.Err() != nil {
+			return nil, c.ctx.Err()
+		}
+	}
+	return nil, errDirectDial
+}
+
+func (c *directSignalClient) SendRelay(peer string, env rendezvous.Envelope) error {
+	k := directKey{peer, env.SessionID}
+	dc := c.connection(k)
+	if dc == nil {
+		switch env.Kind {
+		case rendezvous.KindHello, rendezvous.KindOffer, rendezvous.KindStatusReq:
+			var err error
+			dc, err = c.connect(k, env.Epoch)
+			if err != nil {
+				return err
+			}
+		default:
+			return errDirectDial
+		}
+	}
+	err := dc.WriteEnvelope(env)
+	if env.Kind == rendezvous.KindBye {
+		dc.Close()
+	}
+	return err
+}
+
+// Both sides of a direct handshake share a replay floor. Carry the last
+// authenticated status epoch forward on reconnect even with clock skew.
+func (c *directSignalClient) nextStatus(peer string) uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	clock := c.clocks[peer]
+	epoch := clock.next()
+	c.clocks[peer] = clock
+	return epoch
+}
+
+func statusEpoch(c signalTransport, peer string, clock *statusClock) uint64 {
+	if r, ok := c.(*signalRoute); ok {
+		c = r.signalTransport
+	}
+	if direct, ok := c.(interface{ nextStatus(string) uint64 }); ok {
+		return direct.nextStatus(peer)
+	}
+	return clock.next()
+}
+
+func (c *directSignalClient) Watch(peer string) {
+	if !directMode(peerProfile(c.cfg, peer)) {
+		return
+	}
+	rec, _, err := c.store.CheckAllowed(peer)
+	if err != nil || rec.Role != rendezvous.RoleHost {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ctx.Err() != nil || c.probing[peer] || c.conns[directKey{peer, statusSession}] != nil {
+		return
+	}
+	c.probing[peer] = true
+	c.workers.Go(func() {
+		defer func() { c.mu.Lock(); delete(c.probing, peer); c.mu.Unlock() }()
+		env, err := rendezvous.SignEnvelope(c.id, peer, rendezvous.KindStatusReq, statusSession, c.nextStatus(peer), 0, rendezvous.StatusReqPayload{}, time.Now())
+		if err == nil {
+			_ = c.SendRelay(peer, env)
+		}
+	})
+}
+func (c *directSignalClient) Incoming() <-chan rendezvous.RelayMessage { return c.in }
+func (c *directSignalClient) Events() <-chan rendezvous.ClientEvent    { return c.events }
+func (c *directSignalClient) Connected() bool                          { return c.ctx.Err() == nil }
+func (c *directSignalClient) WaitConnected(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return c.ctx.Err()
+}
+func (c *directSignalClient) PeerOnline(peer string) bool { return c.PeerPresence(peer).Online }
+func (c *directSignalClient) PeerPresence(peer string) rendezvous.PeerPresence {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.presence[peer]
+}
+func (c *directSignalClient) PresenceChanged() <-chan struct{} { return c.changed }
+func (c *directSignalClient) EndpointAvailable(previous, current netip.Addr) {
+	if previous == current {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k, dc := range c.conns {
+		if k.session == statusSession {
+			dc.Close()
+		}
+	}
+}
+func (c *directSignalClient) Close() { c.cancel(); c.workers.Wait() }
+func (c *directSignalClient) signalProfile(peer string) rendezvous.SignalProfile {
+	return peerProfile(c.cfg, peer)
+}
+
+type runtimeSignal struct {
+	rendezvous.ClientConfig
+	profiles rendezvous.ProfileConfig
+	direct   directOptions
+	dir      string
+}
+
+func (o residentOptions) resolveRuntime(id *rendezvous.Identity) (runtimeSignal, error) {
+	cfg, err := rendezvous.NewProfileStore(o.dir).Load()
+	if err != nil {
+		return runtimeSignal{}, errSignalConfig
+	}
+	url, pin, token, err := resolveProfileSettings(cfg, o.dir, o.signal, o.pin, o.tokenFile)
+	if errors.Is(err, errMissingSignal) && o.direct.listen != "" {
+		err = nil
+	}
+	if err != nil {
+		return runtimeSignal{}, err
+	}
+	if strings.TrimSpace(o.signal) != "" || len(cfg.Profiles) == 0 {
+		cfg = rendezvous.ProfileConfig{}
+		if url != "" {
+			cfg.DefaultProfileID = "override"
+			cfg.Profiles = []rendezvous.SignalProfile{{ID: "override", Mode: rendezvous.ModeSignalServer, URL: url}}
+		}
+	}
+	return runtimeSignal{ClientConfig: rendezvous.ClientConfig{URL: url, CertPin: pin, Token: token, Identity: id}, profiles: cfg, dir: o.dir, direct: o.direct}, nil
+}
+
+func (r runtimeSignal) listen(store *localPeerStore) (net.Listener, error) {
+	p := peerProfile(r.profiles, "")
+	address := r.direct.listen
+	// A controller-only installation must not bind a remote host's public
+	// forwarding port or require a local copy of its TLS private key.
+	if address == "" && p.ListenPort != 0 {
+		address = ":" + strconv.Itoa(p.ListenPort)
+	}
+	if address == "" {
+		peers, err := store.List()
+		if err != nil {
+			return nil, err
+		}
+		for _, rec := range peers {
+			if rec.Role != rendezvous.RoleController || rec.IsRevoked() {
+				continue
+			}
+			if bound := peerProfile(r.profiles, rec.DeviceID); directMode(bound) {
+				p = bound
+				port := p.ListenPort
+				if port == 0 {
+					port = p.Endpoints[0].Port
+				}
+				address = ":" + strconv.Itoa(port)
+				break
+			}
+		}
+	}
+	if address == "" {
+		return nil, nil
+	}
+	var config *tls.Config
+	if directMode(p) && p.Endpoints[0].Transport == rendezvous.TransportTCPTLS || r.direct.cert != "" || r.direct.key != "" {
+		cert, key := r.direct.cert, r.direct.key
+		if cert == "" && key == "" {
+			cert = filepath.Join(r.dir, "direct.crt")
+			key = filepath.Join(r.dir, "direct.key")
+		}
+		var err error
+		config, err = rendezvous.ServerTLSConfig(cert, key)
+		if err != nil {
+			return nil, errDirectTLS
+		}
+	}
+	ln, err := net.Listen("tcp", address)
+	if err != nil {
+		_, port, _ := net.SplitHostPort(address)
+		if n, parseErr := strconv.ParseUint(port, 10, 16); parseErr == nil {
+			return nil, fmt.Errorf("%w (%d)", errDirectListen, n)
+		}
+		return nil, errDirectListen
+	}
+	if config != nil {
+		ln = tls.NewListener(ln, config)
+	}
+	return ln, nil
+}
+
+// Resolve exactly the profiles used for current bindings and opt-in fallback.
+func runtimeProfiles(cfg rendezvous.ProfileConfig) (string, map[string]bool) {
+	primary := peerProfile(cfg, "")
+	var fallback string
+	if primary.Mode == rendezvous.ModeSignalServer {
+		fallback = primary.ID
+	}
+	for _, p := range cfg.Profiles {
+		if p.Mode == rendezvous.ModeSignalServer && fallback == "" {
+			fallback = p.ID
+		}
+	}
+	required := map[string]bool{primary.ID: true}
+	for peer, policy := range cfg.PeerPolicies {
+		p := peerProfile(cfg, peer)
+		required[p.ID] = true
+		if directMode(p) && policy.AllowFallback {
+			required[fallback] = true
+		}
+	}
+	return fallback, required
+}
+
+func (r runtimeSignal) start(ctx context.Context, store *localPeerStore, inbound bool) (signalClient, error) {
+	primary := peerProfile(r.profiles, "")
+	if primary.Mode == rendezvous.ModeSignalServer && len(r.profiles.PeerPolicies) == 0 && r.direct.listen == "" && !extendedCandidates(primary) {
+		return rendezvous.StartClient(ctx, r.ClientConfig)
+	}
+	var ln net.Listener
+	var err error
+	if inbound || r.direct.listen != "" {
+		ln, err = r.listen(store)
+		if err != nil {
+			return nil, err
+		}
+	}
+	c, err := newDirectSignalClient(ctx, r.Identity, store, r.profiles, ln)
+	if err != nil {
+		if ln != nil {
+			ln.Close()
+		}
+		return nil, err
+	}
+	m := &multiSignalClient{directSignalClient: c, servers: make(map[string]*rendezvous.Client), viaServer: make(map[string]string)}
+	fallback, required := runtimeProfiles(r.profiles)
+	m.fallback = fallback
+	for _, p := range r.profiles.Profiles {
+		if p.Mode != rendezvous.ModeSignalServer || !required[p.ID] {
+			continue
+		}
+		cfg := r.ClientConfig
+		if p.ID != primary.ID {
+			cfg = rendezvous.ClientConfig{URL: p.URL, CertPin: p.CertPinSHA256, Identity: r.Identity}
+			var err error
+			if p.TokenRef != "" {
+				cfg.Token, err = readSignalToken(r.dir, p)
+			}
+			if err != nil || p.TokenRequired && cfg.Token == "" {
+				// Missing optional credentials cannot disable a working direct route.
+				continue
+			}
+		}
+		server, e := rendezvous.StartClient(c.ctx, cfg)
+		if e != nil {
+			m.Close()
+			return nil, e
+		}
+		m.servers[p.ID] = server
+	}
+	if len(m.servers) == 0 {
+		return c, nil
+	}
+	for _, server := range m.servers {
+		c.workers.Go(func() { m.forward(server) })
+	}
+	return m, nil
+}

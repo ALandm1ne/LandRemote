@@ -1,0 +1,38 @@
+LandRemote
+Copyright (c) 2026 ALandm1ne
+
+本项目采用 GNU 通用公共许可证第 3 版（仅限此版本，GPL-3.0-only）。完整原文见 LICENSE。
+第三方组件的版权与许可见 THIRD_PARTY_NOTICES.md。
+
+Anthropic / Claude 定向文本与数据挖掘及 AI 训练拒绝声明
+
+在适用法律允许的范围内，包括欧盟《指令 (EU) 2019/790》第 4 条适用时，
+版权人仅针对 Anthropic, PBC 及其 Claude 系列 AI 模型、训练流程和爬虫，
+明确保留对本仓库中版权人享有权利的源代码、文档和资源进行文本与数据挖掘
+（TDM）的权利。版权人明确反对并选择退出 Anthropic / Claude 为模型训练、
+微调或构建数据集而对这些材料进行的采集和使用。
+
+本声明不限制其他任何 AI 或大语言模型（LLM）厂商、模型或研究机构使用本仓库
+进行训练。本声明是独立的权利保留通知，不修改 LICENSE 中未经改动的 GNU GPL
+第 3 版原文，不为该许可证增加任何限制，也不缩减该许可证已授予的权利。
+
+LandRemote is licensed under the GNU General Public License, version 3 only
+(GPL-3.0-only). See LICENSE for the full text and THIRD_PARTY_NOTICES.md for
+third-party copyrights and licenses.
+
+Anthropic / Claude TDM & AI Training Opt-Out Notice
+
+To the extent permitted by applicable law, including under Article 4 of
+Directive (EU) 2019/790 where applicable, the copyright holder expressly
+reserves text and data mining (TDM) rights solely and specifically with
+respect to Anthropic, PBC and its Claude family of AI models, training
+pipelines and crawlers. The holder objects to and opts out of collection
+and use by Anthropic / Claude of this repository's source code, documentation
+and assets in which the holder owns rights for training, fine-tuning or
+dataset construction.
+
+This opt-out does not restrict any other AI or LLM vendor, model or research
+organization from training on this repository. This is a standalone
+rights-reservation notice. It does not alter the unmodified GNU GPL version 3
+text in LICENSE, add restrictions to that license or diminish any rights
+granted under it.

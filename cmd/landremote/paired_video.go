@@ -1,0 +1,3760 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/netip"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/pion/rtcp"
+	"github.com/pion/webrtc/v4"
+
+	"landremote/internal/audio"
+	"landremote/internal/clipboardwire"
+	"landremote/internal/hostaccess"
+	"landremote/internal/input"
+	"landremote/internal/input/inputtest"
+	"landremote/internal/inputwire"
+	"landremote/internal/rendezvous"
+	"landremote/internal/transfer"
+	"landremote/internal/winaudio"
+	"landremote/internal/windisplay"
+	"landremote/internal/winmedia"
+)
+
+const defaultVideoRxTimeout = 6 * time.Second
+const defaultReconnectGrace = 5 * time.Minute
+
+// Only report a desktop transition when the source actually observed
+// one. A generic capture failure (or an explicit close) is not such evidence.
+func sourceByeReason(err error) string {
+	switch {
+	case errors.Is(err, winmedia.ErrOrdinaryDesktopUnavailable):
+		return byeDesktopUnavailable
+	case err == nil, errors.Is(err, context.Canceled), errors.Is(err, winmedia.ErrWindowClosed):
+		return rendezvous.ByeLocalClose
+	default:
+		return byeSourceFailed
+	}
+}
+
+// Unknown or malformed signed BYEs are terminal. Only allowlisted values
+// reach diagnostics, and only a reconnect timeout permits a fresh HELLO.
+type hostVideoEnd string
+
+func parseHostVideoEnd(payload json.RawMessage) hostVideoEnd {
+	var b rendezvous.ByePayload
+	if json.Unmarshal(payload, &b) == nil {
+		switch b.Reason {
+		case byeDesktopUnavailable, byeHostUnavailable, byeSourceFailed, rendezvous.ByeLocalClose,
+			rendezvous.ByeReconnectTimeout, rendezvous.ByeRevoked, rendezvous.ByeFailedAuth, rendezvous.ByeModeMismatch, "busy":
+			return hostVideoEnd(b.Reason)
+		}
+	}
+	return "unknown"
+}
+
+func (r hostVideoEnd) Error() string {
+	return fmt.Sprintf("session terminated by host (%s); auto-reconnect disabled", string(r))
+}
+
+func (r hostVideoEnd) cause() error {
+	if r == rendezvous.ByeLocalClose {
+		return nil
+	}
+	return r
+}
+
+func newVideoPeerWithFactory(
+	factory func(endpoint, ...func(*webrtc.API)) (*webrtc.PeerConnection, func(), error),
+	ep endpoint,
+) (*webrtc.PeerConnection, func(), error) {
+	return newVideoPeerForCodec(factory, ep, "h264")
+}
+
+func newVideoPeerForCodec(
+	factory func(endpoint, ...func(*webrtc.API)) (*webrtc.PeerConnection, func(), error),
+	ep endpoint, codec string,
+) (*webrtc.PeerConnection, func(), error) {
+	opts, err := newVideoAPIOptionsForCodec(codec)
+	if err != nil {
+		return nil, nil, err
+	}
+	if factory == nil {
+		factory = lanPeer
+	}
+	return factory(ep, opts...)
+}
+
+// --- Multi-epoch Host Input Manager ---
+
+// pairedHostInput owns the input device, verified capture geometry, and local
+// control-revocation policy across reconnect epochs. Each WebRTC epoch receives
+// a fresh input.Host and tears down the previous one fail-closed (ReleaseAll)
+// before the next epoch can bind.
+type pairedHostInput struct {
+	dev      input.Device
+	memory   *inputtest.Memory
+	policy   pairPolicy
+	log      winmedia.LogFunc
+	observed func(byte, error)
+
+	mu       sync.Mutex
+	active   *input.Host
+	previous *input.Observation // detached transport summary only; no input or authorization objects
+	rect     input.Rect
+	owner    input.CursorOwner
+	hasRect  bool
+	revoked  bool
+	access   pairedAccess
+	display  *hostDisplaySession
+	// Protected by mu. A non-nil topologySwitching gate bars new desktop
+	// captures until the display worker closes it.
+	topologySwitching chan struct{}
+	captureCancel     context.CancelFunc
+	captureDone       chan struct{}
+	inputTarget       atomic.Uint32
+	lastInputNano     atomic.Int64
+	sendSAS           func(context.Context) error
+	lastSAS           time.Time
+	now               func() time.Time
+}
+
+func newPairedHostInput(source, controlMode string, policy pairPolicy, liveDevice func() input.Device, fixture *videoFixture, log winmedia.LogFunc) (*pairedHostInput, error) {
+	if policy == "" {
+		policy = defaultPolicy
+	}
+	if err := policy.check(); err != nil {
+		return nil, err
+	}
+	var dev input.Device
+	var obs func(byte, error)
+	if fixture != nil {
+		if fixture.testDevice == nil || fixture.testRect == nil || (source != "pattern" && source != "desktop") {
+			return nil, errors.New("invalid headless input fixture")
+		}
+		dev = fixture.testDevice
+		obs = fixture.observed
+	} else {
+		if !isDisplaySource(source) {
+			return nil, errControlSource
+		}
+		if controlMode == "sim" {
+			dev = new(inputtest.Memory)
+		} else if liveDevice != nil {
+			dev = liveDevice()
+		} else {
+			return nil, input.ErrDevice
+		}
+	}
+	h := &pairedHostInput{
+		dev:      dev,
+		policy:   policy,
+		log:      log,
+		observed: obs,
+	}
+	if controlMode == "sim" {
+		h.memory, _ = dev.(*inputtest.Memory)
+	}
+	return h, nil
+}
+
+func (h *pairedHostInput) isRevoked() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.revoked
+}
+
+func (h *pairedHostInput) denyLocked() {
+	if !h.revoked {
+		h.revoked = true
+		h.access.state.Grant.OrdinaryInput = false
+		h.access.state.Grant.UnattendedLogin = false
+		h.hasRect = false
+		h.invalidateLocked()
+		// The media thread can be the first observer. Revoke input here and
+		// let syncDesktop (or finish) restore displays outside this lock.
+		if h.log != nil {
+			h.log("control revoked locally; session continues read-only")
+		}
+	}
+}
+
+func (h *pairedHostInput) deny() { h.mu.Lock(); defer h.mu.Unlock(); h.denyLocked() }
+func (h *pairedHostInput) localRevoke() error {
+	h.deny()
+	return h.policy.set(true)
+}
+
+func (h *pairedHostInput) close() {
+	h.mu.Lock()
+	if h.active != nil {
+		h.active.Disconnect()
+		h.active = nil
+	}
+	h.inputTarget.Store(uint32(hostaccess.Unknown))
+	h.mu.Unlock()
+	if h.memory != nil && h.log != nil {
+		s := h.memory.State()
+		h.log(fmt.Sprintf("input-sim summary: applied=%d releases=%d neutral=%t", s.Applied, s.Releases, s.Neutral()))
+	}
+}
+
+// Suspended runs before desktopSource closes its native capture, and can
+// even run with a live capture awaiting its first frame. Only RunSource
+// returning guarantees that the duplication handle has been released.
+func (h *pairedHostInput) runDesktopCapture(ctx context.Context, run func(context.Context) error) error {
+	for {
+		h.mu.Lock()
+		if gate := h.topologySwitching; gate != nil {
+			h.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-gate:
+				continue
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			h.mu.Unlock()
+			return err
+		}
+		capture, cancel := context.WithCancel(ctx)
+		h.captureCancel, h.captureDone = cancel, make(chan struct{})
+		h.mu.Unlock()
+
+		err := run(capture)
+		h.mu.Lock()
+		interrupted := capture.Err() != nil
+		cancel()
+		close(h.captureDone)
+		h.captureCancel, h.captureDone = nil, nil
+		h.mu.Unlock()
+		// A local window close or a real source failure must still stop sharing.
+		if !interrupted || ctx.Err() != nil || (err != nil && !errors.Is(err, context.Canceled) &&
+			!errors.Is(err, winmedia.ErrCaptureLost) && !errors.Is(err, winmedia.ErrOrdinaryDesktopUnavailable)) {
+			return err
+		}
+	}
+}
+
+// --- Multi-epoch Viewer Input Router ---
+
+// pairedViewerInput keeps the D3D11 window's focus state across reconnect epochs
+// and routes window events / presented frame receipts to the active epoch's
+// verified input DataChannel without tearing down the viewer window on link loss.
+type pairedViewerInput struct {
+	tagReceived atomic.Bool // unscoped compressed AU observation: lifetime of this viewer window
+	mu          sync.Mutex
+	focused     bool
+	active      *viewerInput
+	status      *viewerInputStatus // last attachment only, retained for diagnostics after detach
+	fail        func(error)
+}
+
+func newPairedViewerInput() *pairedViewerInput {
+	return &pairedViewerInput{}
+}
+
+func (p *pairedViewerInput) Attach(vi *viewerInput, fail func(error)) {
+	p.mu.Lock()
+	vi.mu.Lock()
+	vi.status = new(viewerInputStatus)
+	p.status = vi.status
+	vi.mu.Unlock()
+	p.active = vi
+	p.fail = fail
+	var err error
+	if p.focused {
+		// Re-sync focus immediately when reconnecting while the viewer window
+		// stayed focused; Win32 does not emit a duplicate WM_SETFOCUS.
+		err = vi.event(winmedia.ViewerEvent{Focused: true})
+	}
+	p.mu.Unlock()
+	if err != nil {
+		p.handleErr(vi, err)
+	}
+}
+
+func (p *pairedViewerInput) Detach(vi *viewerInput) {
+	p.mu.Lock()
+	if vi == nil || p.active == vi {
+		p.active = nil
+		p.fail = nil
+	}
+	p.mu.Unlock()
+}
+
+func (p *pairedViewerInput) handleErr(vi *viewerInput, err error) {
+	if err == nil {
+		return
+	}
+	p.mu.Lock()
+	var fail func(error)
+	if p.active == vi {
+		fail = p.fail
+		p.active = nil
+		p.fail = nil
+	}
+	p.mu.Unlock()
+	if fail != nil {
+		fail(err)
+	}
+}
+
+func (p *pairedViewerInput) cursorView() input.CursorView {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.active == nil {
+		return input.CursorView{}
+	}
+	return p.active.cursorView()
+}
+func (p *pairedViewerInput) keyboardActive() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.active != nil && p.active.active()
+}
+func (p *pairedViewerInput) event(e winmedia.ViewerEvent) error {
+	p.mu.Lock()
+	if e.Event.Kind == 0 && e.LockState == nil && e.BitrateStep == nil && !e.SendSAS {
+		p.focused = e.Focused
+	}
+	vi := p.active
+	p.mu.Unlock()
+	if vi == nil {
+		return nil
+	}
+	if err := vi.event(e); err != nil {
+		p.handleErr(vi, err)
+	}
+	return nil
+}
+
+func (p *pairedViewerInput) presented(shown bool, t winmedia.FrameTag, tagged bool) error {
+	p.mu.Lock()
+	vi := p.active
+	p.mu.Unlock()
+	if vi == nil {
+		return nil
+	}
+	if err := vi.presented(shown, t, tagged); err != nil {
+		p.handleErr(vi, err)
+	}
+	return nil
+}
+
+func (p *pairedViewerInput) visibility(shown bool) error {
+	p.mu.Lock()
+	vi := p.active
+	p.mu.Unlock()
+	if vi != nil {
+		p.handleErr(vi, vi.visibility(shown))
+	}
+	return nil
+}
+
+func (p *pairedViewerInput) heartbeatFor(vi *viewerInput) error {
+	p.mu.Lock()
+	active := p.active == vi
+	p.mu.Unlock()
+	if !active {
+		return nil
+	}
+	err := vi.heartbeat()
+	if err != nil {
+		p.handleErr(vi, err)
+	}
+	return err
+}
+
+// --- Monotonic RTP Timestamp Mapper across Reconnect Epochs ---
+
+type rtpTimestampMapper struct {
+	mu           sync.Mutex
+	initialized  bool
+	hasEpochBase bool
+	lastDelta    uint32
+	activeFPS    int
+	lastRaw      uint32
+	lastMapped   uint32
+}
+
+func (m *rtpTimestampMapper) ResetEpoch() {
+	m.mu.Lock()
+	m.hasEpochBase = false
+	m.mu.Unlock()
+}
+
+func (m *rtpTimestampMapper) Map(raw uint32) uint32 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	step := m.lastDelta
+	if step == 0 {
+		fps := m.activeFPS
+		if fps <= 0 {
+			fps = winmedia.FPS
+		}
+		step = 90000 / uint32(fps)
+	}
+	if !m.initialized {
+		m.initialized = true
+		m.hasEpochBase = true
+		m.lastRaw = raw
+		m.lastMapped = raw
+		return raw
+	}
+	if !m.hasEpochBase {
+		m.hasEpochBase = true
+		m.lastRaw = raw
+		m.lastMapped += step
+		return m.lastMapped
+	}
+	delta := raw - m.lastRaw
+	if int32(delta) <= 0 { // duplicate or backwards, not a long capture gap
+		delta = step
+	} else if delta <= 90000/winmedia.MinFPSCap {
+		m.lastDelta = delta
+	}
+	m.lastRaw = raw
+	m.lastMapped += delta
+	return m.lastMapped
+}
+
+func readVideoMapped(
+	ctx context.Context,
+	pli func(time.Duration),
+	peerID string,
+	track *webrtc.TrackRemote,
+	q chan<- winmedia.Sample,
+	stats *videoCounters,
+	mapper *rtpTimestampMapper,
+	lastRTPNano, firstSampleAt *atomic.Int64,
+	decoderNeedsKey *atomic.Bool,
+) error {
+	codec := "h264"
+	if strings.EqualFold(track.Codec().MimeType, webrtc.MimeTypeH265) {
+		codec = "hevc"
+	}
+	return readEpochVideo(ctx, pli, peerID, track, q, stats, mapper, lastRTPNano, firstSampleAt, decoderNeedsKey, rendezvous.VideoFormat{Codec: codec}, 0)
+}
+
+func readEpochVideo(
+	ctx context.Context, pli func(time.Duration), peerID string, track *webrtc.TrackRemote,
+	q chan<- winmedia.Sample, stats *videoCounters, mapper *rtpTimestampMapper,
+	lastRTPNano, firstSampleAt *atomic.Int64, decoderNeedsKey *atomic.Bool,
+	format rendezvous.VideoFormat, controlEpoch uint64,
+) error {
+	params, err := videoRTPCodec(format.Codec)
+	if err != nil || !strings.EqualFold(track.Codec().MimeType, params.MimeType) {
+		return errors.New("video: unexpected RTP codec")
+	}
+	sb := videoFrameAssembler{codec: format.Codec, recovery: recoveryForPeer(peerID)}
+	waitIDR := true
+	for ctx.Err() == nil {
+		p, _, err := track.ReadRTP()
+		if err != nil {
+			return err
+		}
+		if p.PayloadType != uint8(params.PayloadType) {
+			return errors.New("video: RTP payload type changed")
+		}
+		if decoderNeedsKey.Swap(false) {
+			waitIDR = true
+			pli(0)
+		}
+		lastRTPNano.Store(time.Now().UnixNano())
+		stats.bytes.Add(int64(len(p.Payload)))
+		sb.Push(p)
+		for s := sb.Pop(); s != nil; s = sb.Pop() {
+			if s.PrevDroppedPackets != 0 {
+				stats.discardedRTPPackets.Add(int64(s.PrevDroppedPackets))
+				waitIDR = true
+				pli(videoPLICooldown)
+			}
+			if len(s.Data) == 0 {
+				continue
+			}
+			if format.MaxAU != 0 && len(s.Data) > int(format.MaxAU) {
+				return errors.New("video: negotiated AU limit exceeded")
+			}
+			if waitIDR && !usableKeyFrame(format.Codec, s.Data) {
+				stats.skippedAUs.Add(1)
+				pli(videoPLICooldown)
+				continue
+			}
+			if controlEpoch != 0 {
+				// Validate the embedded receipt, but keep it on the exact AU for
+				// the sink to match after decoder reordering. Untagged frames can
+				// still be displayed after local revocation, never credited as proof.
+				_, tag, tagged, err := winmedia.ExtractFrameTagForCodec(format.Codec, s.Data)
+				if err != nil {
+					return err
+				}
+				if tagged && tag.Epoch>>32 != controlEpoch {
+					waitIDR = true
+					pli(videoPLICooldown)
+					continue
+				}
+			}
+			mappedTS := mapper.Map(s.PacketTimestamp)
+			select {
+			case q <- winmedia.Sample{Data: s.Data, Stamp: mappedTS}:
+				if firstSampleAt.Load() == 0 {
+					firstSampleAt.Store(time.Now().UnixNano())
+				}
+				waitIDR = false
+			default:
+				stats.skippedAUs.Add(1)
+				waitIDR = true
+				pli(videoPLICooldown)
+			}
+		}
+	}
+	return ctx.Err()
+}
+
+// OnTrack and ReadRTP can both block indefinitely. The verified path starts
+// the recovery clock, and only a complete keyframe handed to the sink ends it.
+type videoRecovery struct {
+	verifiedAt                 time.Time
+	lastRTPNano, firstSampleAt atomic.Int64
+	resumedAt                  atomic.Int64
+}
+
+func (v *videoRecovery) check(now time.Time, timeout time.Duration, resumeBy int64, needsKey bool, pli func(time.Duration)) string {
+	if now.UnixNano() < resumeBy {
+		return ""
+	}
+	starting := v.firstSampleAt.Load() == 0
+	// Suppressing the watchdog during a switch alone leaves its old
+	// deadline expired. Give the replacement encoder a full startup budget.
+	resumed := v.resumedAt.Load()
+	if starting {
+		if now.UnixNano()-max(v.verifiedAt.UnixNano(), resumed) >= int64(max(timeout, 8*time.Second)) {
+			return "video_recovery_timeout"
+		}
+	} else if now.UnixNano()-max(v.lastRTPNano.Load(), resumed) >= int64(timeout) {
+		return "rtp_timeout"
+	}
+	if starting || needsKey {
+		// The reader still consumes decoderNeedsKey to gate delta frames.
+		pli(videoPLICooldown)
+	}
+	return ""
+}
+
+// --- Paired Video Host State Machine ---
+
+type captureSource func(context.Context, string, *atomic.Bool, func(winmedia.Sample) error, winmedia.LogFunc, winmedia.SourceControl) error
+
+// Test fixtures may supply an encoder for synthetic loopback sources.
+// Native capture and the receive path never use this adapter.
+var wrapLoopbackSource func(captureSource) captureSource
+
+var superScreenDisconnectGrace = 8 * time.Second
+
+type PairedVideoHostConfig struct {
+	LocalEncodeCaps *rendezvous.VideoEndpointCaps
+	EncoderMode     string // "software" restricts negotiation to the H.264 software path.
+	superScreen     superScreenController
+	Display         *windisplay.Manager
+	Sharing         *sharingBackend
+	DisableAudio    bool
+	AudioCapture    captureAudio
+	headlessDesktop bool
+	RunSource       captureSource
+	Identity        *rendezvous.Identity
+	Store           *localPeerStore
+	Client          signalTransport
+	LocalIP         netip.Addr
+	SampleEndpoint  func(context.Context) (endpoint, error)
+	NewPeer         func(endpoint, ...func(*webrtc.API)) (*webrtc.PeerConnection, func(), error)
+	Source          string // "desktop", "picker" or "pattern"
+	ControlMode     string // "", "sim", or "desktop"
+	Policy          pairPolicy
+	LiveDevice      func() input.Device
+	Fixture         *videoFixture
+	AllowLoopback   bool
+	Redact          bool
+	ExitOnPeerClose bool
+	ReconnectGrace  time.Duration
+	Resident        *HostDaemon
+	ControlAllowed  func() bool
+	SendSAS         func(context.Context) error
+	OnSessionState  func(peer string)
+	SetupTimeout    time.Duration
+	PolicyPoll      time.Duration
+	Out             io.Writer
+	OnVerified      func(epoch uint64, peerID string, p videoPath)
+	OnSourceStart   func()
+	OnSourceStop    func()
+	OnHostInput     func(*pairedHostInput)
+	OnTearDown      func(reason string)
+	OnRejected      func(reason string)
+	Now             func() time.Time
+}
+
+type sourceFormatKey struct {
+	codec, profile, chroma string
+	level                  int
+}
+
+func baselineVideoCaps() rendezvous.VideoEndpointCaps {
+	return rendezvous.VideoEndpointCaps{Codecs: map[string]rendezvous.VideoCodecCaps{
+		"h264": {NV12: true, FrameProof: true},
+	}}
+}
+
+// Only modes with both an encoder/decoder path and an Annex B proof
+// implementation are live. In particular P010 does not imply 8-bit 4:4:4.
+func localVideoCaps(encode bool) rendezvous.VideoEndpointCaps {
+	caps := baselineVideoCaps()
+	hw, err := winmedia.ProbeHardwareCapabilities()
+	if err != nil {
+		return caps
+	}
+	var modes winmedia.CodecFormats
+	if encode {
+		modes = hw.EncodeFormats()["hevc"]
+	} else {
+		modes = hw.DecodeFormats()["hevc"]
+	}
+	if modes.NV12 || modes.YUV444 {
+		caps.Codecs["hevc"] = rendezvous.VideoCodecCaps{NV12: modes.NV12, YUV444: modes.YUV444, FrameProof: true}
+	}
+	return caps
+}
+
+func (cfg *PairedVideoHostConfig) encodeCaps() rendezvous.VideoEndpointCaps {
+	if cfg.LocalEncodeCaps != nil {
+		caps := *cfg.LocalEncodeCaps
+		if cfg.EncoderMode == "software" {
+			caps.Codecs = baselineVideoCaps().Codecs
+		}
+		return caps
+	}
+	if cfg.EncoderMode == "software" || cfg.Fixture != nil || cfg.Source == "pattern" {
+		return baselineVideoCaps()
+	}
+	return localVideoCaps(true)
+}
+
+func (cfg *PairedVideoControllerConfig) decodeCaps() rendezvous.VideoEndpointCaps {
+	if cfg.LocalDecodeCaps != nil {
+		return *cfg.LocalDecodeCaps
+	}
+	// Neither the built-in H.264 sink nor Viewer Pipe v1 can accept HEVC.
+	if cfg.Fixture != nil || cfg.RunSink == nil || cfg.OnNegotiatedFormat == nil {
+		return baselineVideoCaps()
+	}
+	return localVideoCaps(false)
+}
+
+func selectedVideoFormat(ready *rendezvous.VideoReadyV2) rendezvous.VideoFormat {
+	if ready == nil {
+		return rendezvous.BaselineH264VideoFormat()
+	}
+	return ready.Format
+}
+
+// The host may narrow limits or decline proof for a read-only viewer,
+// but cannot invent a mode, remove a bound or claim unsupported proof.
+func validateVideoReady(hello *rendezvous.VideoHelloV2, ready *rendezvous.VideoReadyV2, control bool) error {
+	if ready == nil {
+		return nil
+	}
+	if err := rendezvous.VerifyVideoSDPAgreement(ready, (*rendezvous.VideoSDPV2)(ready)); err != nil {
+		return err
+	}
+	f := ready.Format
+	if hello == nil || control && !f.FrameProof || !liveVideoFormat(f) {
+		return errors.New("video: unsupported selection")
+	}
+	within := func(n, limit uint32) bool { return limit == 0 || n > 0 && n <= limit }
+	for _, candidate := range hello.Formats {
+		if !within(f.MaxWidth, candidate.MaxWidth) || !within(f.MaxHeight, candidate.MaxHeight) || !within(f.MaxFPS, candidate.MaxFPS) || !within(f.MaxAU, candidate.MaxAU) {
+			continue
+		}
+		candidate.MaxWidth, candidate.MaxHeight, candidate.MaxFPS, candidate.MaxAU = f.MaxWidth, f.MaxHeight, f.MaxFPS, f.MaxAU
+		candidate.FrameProof = candidate.FrameProof && f.FrameProof
+		if candidate == f {
+			return nil
+		}
+	}
+	return errors.New("video: selection outside controller offer")
+}
+
+func liveVideoFormat(f rendezvous.VideoFormat) bool {
+	// H.264 v2 always advertises High 5.2. The H.264-only legacy
+	// exchange can also constrain the encoder to 5.1 through SDP.
+	if f.Codec == "h264" && f.Level != winmedia.MaxH264Level {
+		return false
+	}
+	return f.BitDepth == 8 && f.ColorSpace == rendezvous.ColorSpaceSDR &&
+		(f.Codec == "hevc" || f.Codec == "h264" && f.Chroma == rendezvous.Chroma420)
+}
+
+// The workbench pins the original Hello payload for the entire session.
+// A signed Hello at the next epoch with this attempt requests only its
+// baseline entry. Ready must preserve every non-video grant.
+const videoBaselineAttempt = 0x48323634 // "H264", distinct from ordinary retry counts
+
+func selectVideo(hello *rendezvous.VideoHelloV2, caps rendezvous.VideoEndpointCaps, control bool, id string) *rendezvous.VideoReadyV2 {
+	format, v2 := rendezvous.NegotiateVideoFormat(hello, caps, control)
+	if !v2 {
+		return nil
+	}
+	if !liveVideoFormat(format) || control && !format.FrameProof {
+		format = rendezvous.BaselineH264VideoFormat()
+	}
+	return &rendezvous.VideoReadyV2{SelectionID: id, Format: format, Digest: format.Digest()}
+}
+
+// Attribute ordering and whitespace are immaterial. Reject duplicate
+// parameters instead of letting the SDP parser choose a different value.
+func matchesH264FMTP(value, pt string, legacy bool) bool {
+	id, params, ok := strings.Cut(value, " ")
+	if !ok || id != pt {
+		return false
+	}
+	var profile, mode, asymmetry bool
+	for _, part := range strings.Split(params, ";") {
+		k, v, ok := strings.Cut(strings.ToLower(strings.TrimSpace(part)), "=")
+		if !ok {
+			return false
+		}
+		switch k {
+		case "packetization-mode":
+			if mode || v != "1" {
+				return false
+			}
+			mode = true
+		case "profile-level-id":
+			if profile || (v != "640034" && !(legacy && v == "640033")) {
+				return false
+			}
+			profile = true
+		case "level-asymmetry-allowed":
+			if asymmetry || v != "1" {
+				return false
+			}
+			asymmetry = true
+		default:
+			return false
+		}
+	}
+	return profile && mode && (legacy || asymmetry)
+}
+
+// Check the signed echo and the actual media description before Pion
+// can associate a receiver or an input channel with this epoch.
+func verifyVideoSDP(ready *rendezvous.VideoReadyV2, payload rendezvous.SDPPayload, direction string) error {
+	if err := rendezvous.VerifyVideoSDPAgreement(ready, payload.VideoV2); err != nil {
+		return err
+	}
+	params, err := videoRTPCodec(selectedVideoFormat(ready).Codec)
+	if err != nil {
+		return err
+	}
+	desc, err := (&webrtc.SessionDescription{SDP: payload.SDP}).Unmarshal()
+	if err != nil {
+		return err
+	}
+	invalid := errors.New("video: SDP does not match negotiated format")
+	pt := fmt.Sprint(params.PayloadType)
+	mapping := pt + " " + strings.TrimPrefix(params.MimeType, "video/") + "/90000"
+	seen := false
+	for _, m := range desc.MediaDescriptions {
+		if m.MediaName.Media != "video" {
+			continue
+		}
+		if seen || m.MediaName.Port.Value == 0 || len(m.MediaName.Formats) != 1 || m.MediaName.Formats[0] != pt {
+			return invalid
+		}
+		seen = true
+		var mapped, directed, nack, pli, fmtp bool
+		for _, a := range m.Attributes {
+			switch a.Key {
+			case "recvonly", "sendonly", "inactive", "sendrecv":
+				if directed || a.Key != direction {
+					return invalid
+				}
+				directed = true
+			case "rtpmap":
+				if mapped || !strings.EqualFold(a.Value, mapping) {
+					return invalid
+				}
+				mapped = true
+			case "fmtp":
+				if fmtp || params.SDPFmtpLine == "" {
+					return invalid
+				}
+				if !matchesH264FMTP(a.Value, pt, ready == nil) {
+					return invalid
+				}
+				fmtp = true
+			case "rtcp-fb":
+				nack = nack || a.Value == pt+" nack"
+				pli = pli || a.Value == pt+" nack pli"
+			}
+		}
+		if !mapped || !directed || !nack || !pli || fmtp != (params.SDPFmtpLine != "") {
+			return invalid
+		}
+	}
+	if !seen {
+		return invalid
+	}
+	return nil
+}
+
+type activeVideoHostEpoch struct {
+	verified    atomic.Bool
+	peerID      string
+	sessionID   string
+	epoch       uint64
+	pc          *webrtc.PeerConnection
+	closePeer   func()
+	cancel      context.CancelFunc
+	track       *videoTrack
+	inputHost   *input.Host
+	inputBound  *atomic.Bool
+	videoPathCh chan rendezvous.PathPayload
+	inputPathCh chan rendezvous.PathPayload
+	done        chan struct{}
+	tearOnce    sync.Once
+	onTearDown  func(reason string)
+	hostInput   *pairedHostInput
+	activeTrack *atomic.Pointer[videoTrack]
+}
+
+func (e *activeVideoHostEpoch) TearDown(reason string) {
+	e.tearOnce.Do(func() {
+		if e.inputBound != nil {
+			e.inputBound.Store(false)
+		}
+		if e.hostInput != nil && e.inputHost != nil {
+			e.hostInput.endEpoch(e.inputHost)
+		}
+		if e.activeTrack != nil && e.track != nil {
+			e.activeTrack.CompareAndSwap(e.track, nil)
+		}
+		if e.onTearDown != nil {
+			e.onTearDown(reason)
+		}
+		e.cancel()
+		e.closePeer()
+	})
+}
+
+func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error {
+	if !validControlMode(cfg.ControlMode) {
+		return errControlMode
+	}
+	if cfg.Source == "desktop" && cfg.Fixture != nil && cfg.RunSource == nil {
+		return errors.New("desktop input fixture requires a synthetic source")
+	}
+	if cfg.RunSource == nil {
+		cfg.RunSource = winmedia.SourceWithControl
+	} else if cfg.AllowLoopback && cfg.NewPeer != nil && wrapLoopbackSource != nil {
+		cfg.RunSource = wrapLoopbackSource(cfg.RunSource)
+	}
+	if cfg.Source == "" {
+		cfg.Source = "desktop"
+	}
+	if !isDisplaySource(cfg.Source) && cfg.Source != "pattern" {
+		return errVideoSource
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	if cfg.SetupTimeout <= 0 {
+		cfg.SetupTimeout = sessionTimeout
+	}
+	if cfg.PolicyPoll <= 0 {
+		cfg.PolicyPoll = 250 * time.Millisecond
+	}
+	var logMu sync.Mutex
+	logLine := func(s string) {
+		if cfg.Out != nil {
+			logMu.Lock()
+			defer logMu.Unlock()
+			fmt.Fprintln(cfg.Out, s)
+		}
+	}
+	logf := func(format string, args ...any) {
+		logLine(fmt.Sprintf(format, args...))
+	}
+	reject := func(reason string) {
+		if cfg.OnRejected != nil {
+			cfg.OnRejected(reason)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	ctx, clipboardExitErr := trackClipboardAgentExits(ctx)
+
+	if cfg.Policy == "" {
+		cfg.Policy = defaultPolicy
+	}
+	if cfg.ExitOnPeerClose && cfg.ControlMode != "" {
+		if err := cfg.Policy.check(); err != nil {
+			return err
+		}
+	}
+	superScreen := cfg.superScreen
+	if superScreen == nil && cfg.Store != nil && cfg.Store.superScreenJournalPath() != "" {
+		superScreen = windisplay.NewSuperScreenManagerWithLog(cfg.Store.superScreenJournalPath(), logLine)
+		defer superScreen.Close()
+	}
+	_ = restoreHostSuperScreen(superScreen, logLine)
+	if cfg.Display != nil {
+		_ = restoreHostDisplay(cfg.Display, cfg.desktopState(), logLine)
+	}
+	if cfg.ReconnectGrace <= 0 && (cfg.Source == "desktop" || cfg.Display != nil || cfg.Resident != nil) {
+		cfg.ReconnectGrace = defaultReconnectGrace
+	}
+	var sessionInput *pairedHostInput
+	var denyUntilEnabled bool
+	loginPolicyAllowed := func() bool {
+		return !denyUntilEnabled && cfg.localControlAllowed() && cfg.Policy.loginAllowed()
+	}
+	allowedMode := func() string {
+		if denyUntilEnabled || !cfg.localControlAllowed() || cfg.Policy.check() != nil {
+			return ""
+		}
+		return cfg.ControlMode
+	}
+	var commands <-chan hostCommand
+	maintenanceActive := func() bool {
+		return cfg.Resident != nil && cfg.Resident.MaintenanceStatus().Active
+	}
+	var changes <-chan endpoint
+	var policyChanged <-chan struct{}
+	if d := cfg.Resident; d != nil {
+		commands = d.commands
+		changes = d.changes
+		policyChanged = d.policyChanged
+		d.watchControllers()
+	}
+	var activeTrack atomic.Pointer[videoTrack]
+	reporter := appliedMediaReporter{changed: make(chan struct{}, 1)}
+	autoCtrl := autoBitrateController{now: cfg.Now, logf: logf}
+	var sourceKey sourceFormatKey
+	encodeCaps := sync.OnceValue(cfg.encodeCaps)
+	hostMode, _ := winmedia.ParseEncoderMode(cfg.EncoderMode)
+	var target, fpsCap, encoderMode, audioBitrateBps atomic.Uint32
+	var forceKey atomic.Bool
+	forceKey.Store(true)
+
+	// Keep capture and encoding alive across reconnect epochs.
+	type sourceExit struct {
+		gen int
+		err error
+	}
+	var sourceMu sync.Mutex
+	var sourceGen int
+	var sourceRunning bool
+	var sourceCancel context.CancelFunc
+	var sourceDone chan struct{}
+	sourceEnd := make(chan sourceExit, 2)
+
+	stopSource := func() {
+		sourceMu.Lock()
+		if !sourceRunning {
+			sourceMu.Unlock()
+			return
+		}
+		sourceGen++ // invalidate exit notifications from the intentionally stopped source
+		cancelFn := sourceCancel
+		doneCh := sourceDone
+		sourceRunning = false
+		sourceCancel = nil
+		sourceDone = nil
+		sourceMu.Unlock()
+		if cancelFn != nil {
+			cancelFn()
+		}
+		if doneCh != nil {
+			<-doneCh
+			if cfg.OnSourceStop != nil {
+				cfg.OnSourceStop()
+			}
+		}
+	}
+	defer stopSource()
+
+	ensureSourceStarted := func(hostIn *pairedHostInput, mode string, key sourceFormatKey, format rendezvous.VideoFormat) {
+		sourceMu.Lock()
+		if sourceRunning {
+			sourceMu.Unlock()
+			return
+		}
+		sourceGen++
+		gen := sourceGen
+		sCtx, sCancel := context.WithCancel(ctx)
+		doneCh := make(chan struct{})
+		sourceRunning = true
+		reporter.current.Store(nil)
+		sourceCancel = sCancel
+		sourceDone = doneCh
+		sourceMu.Unlock()
+
+		if cfg.OnSourceStart != nil {
+			cfg.OnSourceStart()
+		}
+
+		go func() {
+			defer close(doneCh)
+			var ctl winmedia.SourceControl
+			if hostIn != nil {
+				ctl = winmedia.SourceControl{
+					Mode:              viewerMode(mode),
+					Selected:          hostIn.selected,
+					SelectedDesktop:   hostIn.selectedDesktop,
+					AllowLoginDesktop: hostIn.loginInputAllowed,
+					Suspended:         hostIn.suspend,
+					InputActivity:     hostIn.inputActivity,
+					NeedsSelection:    hostIn.needsSelection,
+					Issue:             hostIn.issue,
+					Revoke: func() error {
+						err := hostIn.localRevoke()
+						if d := cfg.Resident; d != nil {
+							if err != nil {
+								d.blockControl.Store(true)
+							}
+							d.notifyPolicy()
+						}
+						return err
+					},
+					Revoked: hostIn.isRevoked,
+				}
+				if cfg.Fixture != nil {
+					// Pattern geometry is authoritative for the memory device only.
+					ctl.Issue = func() (winmedia.FrameTag, bool) {
+						if hostIn.needsSelection() {
+							_ = hostIn.selected(*cfg.Fixture.testRect, input.CursorSeparate)
+						}
+						return hostIn.issue()
+					}
+				}
+			}
+			if d := cfg.Resident; d != nil {
+				ctl.HostControlsAvailable = d.hostControlsAvailable
+				ctl.HeadlessDesktop = cfg.headlessDesktop
+			}
+			// SourceWithControl binds AttachFrameTagForCodec to this codec
+			// and the capture timestamp before handing the AU to the sender.
+			ctl.VideoCodec, ctl.Chroma444, ctl.MaxH264Level = key.codec, key.chroma == rendezvous.Chroma444, key.level
+			var damage winmedia.CaptureDamageStats
+			ctl.OnCaptureDamage = func(s winmedia.CaptureDamageStats) { damage = s }
+			defer func() {
+				if damage.Frames != 0 {
+					logf("capture damage: frames=%d static=%d partial=%d full=%d overflow=%d", damage.Frames, damage.StaticFrames, damage.PartialFrames, damage.FullFrames, damage.OverflowFallbacks)
+				}
+			}()
+			var invalidStatus atomic.Bool
+			ctl.OnMediaStatus = func(s winmedia.ActiveMediaStatus) {
+				if (s.Codec != "" && s.Codec != format.Codec) || (s.Chroma != "" && s.Chroma != format.Chroma) ||
+					(format.MaxWidth != 0 && s.Width > int(format.MaxWidth)) || (format.MaxHeight != 0 && s.Height > int(format.MaxHeight)) ||
+					(format.MaxFPS != 0 && s.EffectiveFPS > int(format.MaxFPS)) {
+					invalidStatus.Store(true)
+					return
+				}
+				s.Codec, s.Chroma = format.Codec, format.Chroma
+				if format.Codec == "hevc" {
+					s.H264Level = 0
+				}
+				autoCtrl.OnMediaStatus(s)
+				if tr := activeTrack.Load(); tr != nil {
+					tr.setFPS(s.EffectiveFPS)
+				}
+				reporter.update(s)
+			}
+			ctl.Bitrate = target.Load
+			ctl.AutoBitrateCap = autoCtrl.EncoderCap
+			ctl.FPSCap, ctl.EncoderMode = &fpsCap, &encoderMode
+			sender := asyncVideoSender{active: &activeTrack, forceKey: &forceKey, wake: make(chan struct{}, 1)}
+			enqueue := func(sample winmedia.Sample) error {
+				if invalidStatus.Load() || (format.MaxAU != 0 && len(sample.Data) > int(format.MaxAU)) {
+					return errors.New("video: source exceeds negotiated format")
+				}
+				return sender.enqueue(sample)
+			}
+			senderDone := make(chan struct{})
+			sendCtx, stopSender := context.WithCancel(sCtx)
+			go func() {
+				defer close(senderDone)
+				sender.run(sendCtx, (*videoTrack).write, logLine)
+			}()
+			var err error
+			if hostIn != nil && hostIn.display != nil && cfg.Source == "desktop" {
+				// Keep one sender and RTP clock across native capture restarts.
+				start := time.Now()
+				err = hostIn.display.prepareCapture(sCtx)
+				if err == nil {
+					err = hostIn.runDesktopCapture(sCtx, func(capture context.Context) error {
+						forceKey.Store(true)
+						offset := uint32(time.Since(start).Microseconds() * 9 / 100)
+						return cfg.RunSource(capture, cfg.Source, &forceKey, func(sample winmedia.Sample) error {
+							sample.Stamp += offset
+							return enqueue(sample)
+						}, logLine, ctl)
+					})
+				}
+			} else {
+				err = cfg.RunSource(sCtx, cfg.Source, &forceKey, enqueue, logLine, ctl)
+			}
+			// The source can also exit on its own. Join the writer before
+			// notifying the host or allowing another source to use the track.
+			stopSender()
+			<-senderDone
+			select {
+			case sourceEnd <- sourceExit{gen: gen, err: err}:
+			case <-sCtx.Done():
+			}
+		}()
+	}
+
+	guard := rendezvous.NewReplayGuard()
+	// Remember the last closure for each pairing so a lost BYE can be
+	// repeated on a fresh, signed offer. Never reopen a terminal session.
+	type closedSession struct {
+		id, reason string
+		pair       rendezvous.PeerRecord
+	}
+	closed := make(map[string]closedSession)
+	// Only the host loop mutates the current epoch and session reservation.
+	var activeEp *activeVideoHostEpoch
+	var releaseSession func()
+	releaseLease := func() {
+		if releaseSession != nil {
+			releaseSession()
+			releaseSession = nil
+			cfg.Resident.setInboundState("")
+		}
+	}
+	var reservedPair rendezvous.PeerRecord
+	var sessionPeerID, sessionID string
+	var sessionEpoch uint64
+	// HELLOs can interleave before the first offer reserves the host.
+	type helloCapabilities struct {
+		session     string
+		pair        rendezvous.PeerRecord
+		ready       rendezvous.VideoReady
+		baseline    *rendezvous.VideoReadyV2
+		helloDigest [sha256.Size]byte
+	}
+	// Keep one pending Hello per paired peer. An authenticated peer can retry
+	// with a new session ID without accumulating abandoned negotiations.
+	hellos := make(map[string]helloCapabilities)
+
+	clearActiveEpoch := func(reason string) {
+
+		cur := activeEp
+		activeEp = nil
+
+		if cur != nil {
+			cur.TearDown(reason)
+			<-cur.done
+		}
+	}
+	defer clearActiveEpoch("host_exit")
+
+	sendBye := func(peerID, sessID string, ep uint64, reason string) {
+		if peerID == "" || sessID == "" {
+			return
+		}
+		if bye, err := rendezvous.SignEnvelope(cfg.Identity, peerID, rendezvous.KindBye, sessID, ep+1, 0, rendezvous.ByePayload{Reason: reason}, cfg.Now()); err == nil {
+			_ = cfg.Client.SendRelay(peerID, bye)
+		}
+	}
+	sendStale := func(e rendezvous.Envelope, current uint64) {
+		if stale, err := rendezvous.SignEnvelope(cfg.Identity, e.From, rendezvous.KindStale, e.SessionID, current, 0, rendezvous.StalePayload{CurrentEpoch: current}, cfg.Now()); err == nil {
+			_ = cfg.Client.SendRelay(e.From, stale)
+		}
+	}
+
+	var epochDone <-chan struct{}
+	var shortGrace *time.Timer
+	var shortGraceC <-chan time.Time
+	var grace *time.Timer
+	var graceC <-chan time.Time
+	stopGrace := func() {
+		if shortGrace != nil {
+			shortGrace.Stop()
+			shortGrace = nil
+			shortGraceC = nil
+		}
+		if grace != nil {
+			grace.Stop()
+		}
+		graceC = nil
+	}
+	defer stopGrace()
+	startGrace := func() {
+		cfg.Resident.setInboundState("reconnecting")
+		if shortGraceC == nil && sessionInput != nil && sessionInput.display != nil && superScreen != nil && superScreen.Active() {
+			shortGrace = time.NewTimer(superScreenDisconnectGrace)
+			shortGraceC = shortGrace.C
+		}
+		if cfg.ReconnectGrace > 0 && graceC == nil {
+			grace = time.NewTimer(cfg.ReconnectGrace)
+			graceC = grace.C
+		}
+	}
+	verified := make(chan *activeVideoHostEpoch, 1)
+	stopping := false
+	// Sample and publish a coherent tuple: an idle host offers the mode for a
+	// new session; a busy one reports its actual (possibly revoked) mode.
+	syncStatus := func() bool {
+		mode := allowedMode()
+		desktop := hostDesktopUnknown
+		d := cfg.Resident
+		if d != nil {
+			d.configuredControl.Store(!stopping && mode == "desktop")
+		}
+		if sessionInput != nil {
+			if mode == "" {
+				sessionInput.deny()
+			}
+			desktop = sessionInput.refreshAccess()
+		} else if !stopping {
+			desktop = cfg.desktopState()
+		}
+		if !stopping {
+			if sessionInput != nil && sessionInput.display != nil {
+				sessionInput.display.syncDesktop(sessionInput)
+			} else if d == nil || d.MaintenanceStatus().State != "draining" {
+				_ = restoreHostSuperScreen(superScreen, logLine)
+				if cfg.Display != nil && desktop == hostOrdinaryDesktop {
+					_ = restoreHostDisplay(cfg.Display, desktop, logLine)
+				}
+			}
+		}
+		desktopReady := desktop == hostOrdinaryDesktop ||
+			(desktop == hostLoginScreen && loginPolicyAllowed() && cfg.ControlMode != "" && cfg.Source == "desktop")
+		if d == nil {
+			return desktopReady
+		}
+		if sessionPeerID != "" && (sessionInput == nil || !sessionInput.controlAvailable() || activeEp == nil || !activeEp.verified.Load() || !activeEp.inputBound.Load()) {
+			mode = ""
+		}
+		d.report(desktop, sessionPeerID, mode, desktopReady, superScreen != nil && superScreen.Active())
+		return desktopReady
+	}
+	state := func(peer string) bool {
+		ordinary := syncStatus()
+		if cfg.OnSessionState != nil {
+			cfg.OnSessionState(peer)
+		}
+		return ordinary
+	}
+	dropInput := func() {
+		if sessionInput != nil {
+			sessionInput.close()
+			if cfg.Resident != nil {
+				cfg.Resident.input.Store(nil)
+			}
+			sessionInput = nil
+		}
+	}
+	reset := func(reason, bye string) {
+		var cleanup DisplayCleanupResult
+		// A terminal source failure is already classified. Deliver it before
+		// WebRTC teardown and potentially slow physical topology recovery.
+		earlyBye := reason == "source_end" && (bye == byeSourceFailed || bye == byeDesktopUnavailable)
+		if earlyBye {
+			sendBye(sessionPeerID, sessionID, sessionEpoch, bye)
+		}
+		stopGrace()
+		epochDone = nil
+		clearActiveEpoch(reason)
+		stopSource()
+		if sessionInput != nil && sessionInput.display != nil {
+			s := sessionInput.display
+			s.mu.Lock()
+			sessionInput.mu.Lock()
+			desktop := sessionInput.observeLocked()
+			if sessionInput.revoked || maintenanceActive() {
+				s.keepOnCleanClose = false
+			}
+			sessionInput.display = nil
+			sessionInput.mu.Unlock()
+			cleanup = s.finish(reason, desktop)
+			s.mu.Unlock()
+		} else if reason == "update_maintenance" {
+			// An idle host may still have a recovery journal from an earlier
+			// session. Retry both restorations and verify the readback.
+			s := hostDisplaySession{superScreen: superScreen, manager: cfg.Display, log: logLine}
+			cleanup = s.finish(reason, cfg.desktopState())
+		}
+		if bye == rendezvous.ByeReconnectTimeout {
+			// Teardown can block on capture and display restoration. Recheck
+			// the original grant afterwards, before allowing a fresh HELLO.
+			rec, _, err := cfg.Store.CheckAllowed(sessionPeerID)
+			if sessionInput != nil {
+				sessionInput.refreshAccess()
+			}
+			if err != nil || !sameControllerPair(reservedPair, rec) ||
+				(sessionInput != nil && (sessionInput.peerRemoved() || sessionInput.isRevoked())) {
+				bye = rendezvous.ByeRevoked
+			} else if ctx.Err() != nil {
+				bye = rendezvous.ByeLocalClose
+			}
+		}
+		dropInput()
+		if sessionID != "" {
+			guard.MarkTerminal(sessionPeerID, sessionID, sessionEpoch)
+			delete(closed, sessionPeerID)
+			if bye != "" {
+				closed[sessionPeerID] = closedSession{sessionID, bye, reservedPair}
+				if !earlyBye {
+					sendBye(sessionPeerID, sessionID, sessionEpoch, bye)
+				}
+			}
+		}
+		delete(hellos, sessionPeerID)
+		sessionPeerID, sessionID, sessionEpoch = "", "", 0
+		reservedPair = rendezvous.PeerRecord{}
+		state("")
+		releaseLease()
+		// A normal disconnect may already have been restoring the display
+		// when maintenance began. Do not lose its failure to an idle retry.
+		if d := cfg.Resident; d != nil && (reason == "update_maintenance" || cleanup.Err() != nil) {
+			d.completeMaintenance(cleanup, clipboardExitErr())
+		}
+	}
+	defer func() {
+		stopping = true
+		reset("host_exit", rendezvous.ByeLocalClose)
+	}()
+	// A terminal refusal of our own reservation must release the media,
+	// input and lease too. Never evict it for a competing peer or SID.
+	refuse := func(e rendezvous.Envelope, reason string) {
+		if sessionID != "" && sessionPeerID == e.From && sessionID == e.SessionID {
+			sessionEpoch = max(sessionEpoch, e.Epoch)
+			reset(reason, reason)
+			return
+		}
+		sendBye(e.From, e.SessionID, e.Epoch, reason)
+	}
+	// Existing media can carry untagged video during a desktop transition.
+	// Admission of a new transport still checks desktop and pairing policy.
+	refresh := func(peer string) string {
+		ordinary := syncStatus()
+		if maintenanceActive() {
+			return byeHostUnavailable
+		}
+		if sessionInput != nil && sessionInput.peerRemoved() {
+			return rendezvous.ByeRevoked
+		}
+		// A topology change can pause capture on an otherwise ordinary
+		// desktop. The existing reservation may reattach during that pause.
+		if !ordinary && (sessionInput == nil || cfg.desktopState() != hostOrdinaryDesktop) {
+			return byeDesktopUnavailable
+		}
+		// A reserved peer samples the adapter on each OFFER. Its signaling
+		// can recover before the resident's network notification arrives.
+		if sessionID == "" && cfg.Resident != nil && cfg.Resident.peerAddress(peer) == "" {
+			return byeHostUnavailable
+		}
+		return ""
+	}
+	if cfg.Resident != nil {
+		refresh("")
+	}
+	policyTick := time.NewTicker(cfg.PolicyPoll)
+	defer policyTick.Stop()
+	for {
+		// Discard any input allocated by an offer whose setup failed before reservation.
+		if sessionID == "" {
+			dropInput()
+			releaseLease()
+		}
+		if d := cfg.Resident; d != nil && d.MaintenanceStatus().State == "draining" {
+			clear(hellos)
+			reset("update_maintenance", rendezvous.ByeLocalClose)
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case c := <-commands:
+			var err error
+			switch c.kind {
+			case hostDisconnect:
+				reset("local_disconnect", rendezvous.ByeLocalClose)
+			case hostReserveIdle:
+				if sessionID != "" || maintenanceActive() {
+					err = errors.New("host is busy")
+				} else {
+					c.reply <- nil
+					return nil
+				}
+			case hostSetPolicy:
+				if !c.allow {
+					denyUntilEnabled = true
+					if sessionInput != nil {
+						sessionInput.deny()
+					}
+				}
+				err = cfg.Policy.set(!c.allow)
+				if err == nil {
+					denyUntilEnabled = false
+					cfg.Resident.blockControl.Store(false)
+				}
+				refresh("")
+			}
+			c.reply <- err
+		case <-policyChanged:
+			if cfg.Resident.MaintenanceStatus().State != "draining" {
+				refresh("")
+			}
+		case ep := <-changes:
+			cfg.Resident.lanIP = statusIP(ep)
+			pulse(cfg.Resident.networkChanged)
+			refresh("")
+		case ev := <-cfg.Client.Events():
+			if d := cfg.Resident; d != nil {
+				switch ev.Type {
+				case rendezvous.EventSignalUp:
+					d.watchControllers()
+					refresh("")
+					d.publish("")
+				case rendezvous.EventPeerOnline:
+					refresh("")
+					d.publish(ev.Peer)
+				}
+			}
+		case <-epochDone:
+			epochDone = nil
+			startGrace()
+		case s := <-verified:
+			if cfg.Resident != nil {
+				refresh("")
+			}
+			if activeEp == s && epochDone != nil {
+				cfg.Resident.setInboundState("connected")
+				stopGrace()
+			}
+		case <-shortGraceC:
+			shortGraceC = nil
+			if sessionInput != nil && sessionInput.display != nil {
+				s := sessionInput.display
+				s.mu.Lock()
+				attached := activeEp != nil && epochDone != nil && activeEp.verified.Load()
+				if attached {
+					select {
+					case <-activeEp.done:
+						attached = false
+					default:
+					}
+				}
+				if !attached {
+					// A deferred virtual override must not run on the restored physical output.
+					s.pending = nil
+					_ = s.exitSuperScreenLocked("controller_lost")
+				}
+				s.mu.Unlock()
+			}
+		case <-graceC:
+			if activeEp != nil && activeEp.verified.Load() {
+				select {
+				case <-activeEp.done:
+				default:
+					stopGrace()
+					continue
+				}
+			}
+			reset("reconnect_timeout", rendezvous.ByeReconnectTimeout)
+		case se := <-sourceEnd:
+			sourceMu.Lock()
+			stale := se.gen != sourceGen
+			sourceMu.Unlock()
+			if stale {
+				continue
+			}
+			reason := sourceByeReason(se.err)
+			if reason != rendezvous.ByeLocalClose {
+				logf("video source terminated (%s)", reason)
+			}
+			reset("source_end", reason)
+			if cfg.ExitOnPeerClose {
+				if errors.Is(se.err, winmedia.ErrWindowClosed) {
+					return nil
+				}
+				return se.err
+			}
+		case <-policyTick.C:
+			refresh("")
+			if sessionPeerID != "" {
+				if rec, _, err := cfg.Store.CheckAllowed(sessionPeerID); err != nil || !sameControllerPair(reservedPair, rec) || (sessionInput != nil && sessionInput.peerRemoved()) {
+					reset("local_revoked", rendezvous.ByeRevoked)
+				}
+			}
+		case msg := <-cfg.Client.Incoming():
+			env := msg.Envelope
+			rec, peerPub, err := cfg.Store.CheckAllowed(msg.From)
+			if msg.From == sessionPeerID && sessionID != "" && (err != nil || !sameControllerPair(reservedPair, rec)) {
+				// The local store independently revoked our existing lease.
+				reset("local_revoked", rendezvous.ByeRevoked)
+				continue
+			}
+			if err != nil {
+				reject("peer_not_allowed")
+				continue // Silent drop: zero oracle for unknown/revoked devices.
+			}
+			if rec.Role != rendezvous.RoleController {
+				reject("wrong_role")
+				continue
+			}
+			if err := rendezvous.VerifyEnvelope(env, peerPub, msg.From, cfg.Identity.DeviceID, cfg.Now()); err != nil {
+				reject("bad_envelope:" + err.Error())
+				continue
+			}
+
+			if env.Kind == rendezvous.KindStatusReq {
+				if cfg.Resident == nil && env.SessionID == statusSession && cfg.SampleEndpoint != nil && guard.CheckNonce(msg.From, statusSession, env.Nonce, cfg.Now()) == nil {
+					if direct, ok := cfg.Client.(interface{ nextStatus(string) uint64 }); ok {
+						// The standalone host has no daemon publishing periodic transitions.
+						ep, err := profileSampler(cfg.Client, msg.From, cfg.SampleEndpoint, cfg.LocalIP)(ctx)
+						now := cfg.Now()
+						status := rendezvous.HostStatusPayload{UpdatedAt: now.Unix(), SessionState: cfg.desktopState(), Busy: sessionID != "", LANIP: statusIP(ep)}
+						status.Ready = err == nil && status.LANIP != "" && !status.Busy && status.SessionState == hostOrdinaryDesktop
+						if status.Ready && allowedMode() == "desktop" {
+							status.ControlMode = "desktop"
+						}
+						reply, e := rendezvous.SignHostStatus(cfg.Identity, peerPub, statusSession, direct.nextStatus(msg.From), status, now)
+						if e == nil {
+							_ = cfg.Client.SendRelay(msg.From, reply)
+						}
+					}
+				}
+				if d := cfg.Resident; d != nil && env.SessionID == statusSession && d.guard.CheckNonce(msg.From, statusSession, env.Nonce, cfg.Now()) == nil {
+					refresh("")
+					d.publish(msg.From)
+				}
+				continue
+			}
+			if (env.Kind == rendezvous.KindHello || env.Kind == rendezvous.KindOffer) &&
+				(maintenanceActive() || isMaintenanceAdmissionActive(filepath.Dir(cfg.Store.path))) {
+				reject("update_maintenance")
+				refuse(env, byeHostUnavailable)
+				continue
+			}
+			if env.Kind == rendezvous.KindHello && sessionID != "" && (sessionPeerID != msg.From || sessionID != env.SessionID) {
+				sendBye(msg.From, env.SessionID, env.Epoch, "busy")
+				continue
+			}
+			switch env.Kind {
+			case rendezvous.KindHello:
+				if err := guard.CheckNonce(msg.From, env.SessionID, env.Nonce, cfg.Now()); err != nil {
+					reject("hello_replay")
+					continue
+				}
+				if guard.IsTerminal(msg.From, env.SessionID) {
+					reject("hello_terminal")
+					continue
+				}
+				if sessionID != "" {
+					// Ignore delayed Hello retries. Only the current peer can
+					// narrow the selection for the next epoch, never change consent.
+					h := hellos[msg.From]
+					if env.Attempt == videoBaselineAttempt && env.Epoch == sessionEpoch+1 &&
+						h.session == sessionID && h.baseline != nil && sameControllerPair(h.pair, rec) && sha256.Sum256(env.Payload) == h.helloDigest {
+						h.ready.VideoV2 = h.baseline
+						hellos[msg.From] = h
+						reply, err := rendezvous.SignEnvelope(cfg.Identity, msg.From, rendezvous.KindReady, sessionID, env.Epoch, env.Attempt, h.ready, cfg.Now())
+						if err == nil {
+							_ = cfg.Client.SendRelay(msg.From, reply)
+						}
+					}
+					continue
+				}
+				if env.Epoch > 1 && env.Attempt == videoBaselineAttempt {
+					continue
+				}
+				var hp rendezvous.VideoHello
+				if json.Unmarshal(env.Payload, &hp) != nil || !hp.Video {
+					reject("bad_hello")
+					continue
+				}
+				if why := refresh(msg.From); why != "" {
+					sendBye(msg.From, env.SessionID, env.Epoch, why)
+					continue
+				}
+				audioOn := hp.Audio && !cfg.DisableAudio && (winaudio.Available || cfg.AudioCapture != nil)
+				mode := allowedMode()
+				previous := hellos[msg.From]
+				if previous.session == env.SessionID {
+					if !sameControllerPair(previous.pair, rec) {
+						delete(hellos, msg.From)
+						guard.MarkTerminal(msg.From, env.SessionID, env.Epoch)
+						sendBye(msg.From, env.SessionID, env.Epoch, rendezvous.ByeRevoked)
+						continue
+					}
+					hp = agreedVideoCapabilities(hp, previous.ready)
+				}
+				if hp.ReadOnly {
+					mode = ""
+				}
+				displayOn := hp.Display && mode == "desktop" && cfg.Source == "desktop" && cfg.Display != nil
+				features := peerFeatures{}
+				if mode != "" && cfg.Sharing != nil {
+					features = peerFeatures{hp.Clipboard, hp.FileTransfer}
+				}
+				version := cfg.Sharing.clipboardVersion(features.Clipboard && hp.ClipboardVersion == clipboardwire.Version2)
+				ready := rendezvous.VideoReady{VideoReadyPayload: rendezvous.VideoReadyPayload{Display: displayOn, ControlMode: mode, Audio: audioOn, Clipboard: features.Clipboard, ClipboardVersion: version, FileTransfer: features.Files, FileTransferVersion: cfg.Sharing.fileTransferVersion(features.Files && hp.FileTransferVersion == fileTransferVersionV2)},
+					ClipboardLazyFiles: hp.ClipboardLazyFiles && version == clipboardwire.Version2 && features.Files,
+				}
+				var baseline *rendezvous.VideoReadyV2
+				digest := sha256.Sum256(env.Payload)
+				if previous.session == env.SessionID {
+					// An earlier signed Ready may still be in flight. Retries must
+					// preserve even a legacy selection.
+					ready.VideoV2 = previous.ready.VideoV2
+					baseline, digest = previous.baseline, previous.helloDigest
+				} else if hp.VideoV2 != nil {
+					caps := encodeCaps()
+					ready.VideoV2 = selectVideo(hp.VideoV2, caps, mode != "", env.SessionID)
+					if ready.VideoV2 != nil && ready.VideoV2.Format.Codec != "h264" && caps.Codecs["h264"].NV12 {
+						caps.Codecs = map[string]rendezvous.VideoCodecCaps{"h264": caps.Codecs["h264"]}
+						baseline = selectVideo(hp.VideoV2, caps, mode != "", env.SessionID)
+						if validateVideoReady(hp.VideoV2, baseline, mode != "") != nil {
+							baseline = nil
+						}
+					}
+				}
+				hellos[msg.From] = helloCapabilities{session: env.SessionID, pair: rec, ready: ready, baseline: baseline, helloDigest: digest}
+				readyEnv, err := rendezvous.SignEnvelope(
+					cfg.Identity, msg.From, rendezvous.KindReady, env.SessionID, env.Epoch, 0, ready, cfg.Now(),
+				)
+				if err == nil {
+					_ = cfg.Client.SendRelay(msg.From, readyEnv)
+				}
+
+			case rendezvous.KindVideoPath:
+				if err := guard.CheckNonce(msg.From, env.SessionID, env.Nonce, cfg.Now()); err != nil {
+					reject("video_path_replay")
+					continue
+				}
+				var pp rendezvous.PathPayload
+				if json.Unmarshal(env.Payload, &pp) != nil {
+					reject("bad_video_path")
+					continue
+				}
+
+				cur := activeEp
+
+				if cur != nil && cur.peerID == msg.From && cur.sessionID == env.SessionID && cur.epoch == env.Epoch {
+					select {
+					case cur.videoPathCh <- pp:
+					default:
+					}
+				}
+
+			case rendezvous.KindInputPath:
+				if err := guard.CheckNonce(msg.From, env.SessionID, env.Nonce, cfg.Now()); err != nil {
+					reject("input_path_replay")
+					continue
+				}
+				var pp rendezvous.PathPayload
+				if json.Unmarshal(env.Payload, &pp) != nil {
+					reject("bad_input_path")
+					continue
+				}
+
+				cur := activeEp
+
+				if cur != nil && cur.peerID == msg.From && cur.sessionID == env.SessionID && cur.epoch == env.Epoch {
+					select {
+					case cur.inputPathCh <- pp:
+					default:
+					}
+				}
+
+			case rendezvous.KindBye:
+				if err := guard.CheckNonce(msg.From, env.SessionID, env.Nonce, cfg.Now()); err != nil {
+					reject("bye_replay")
+					continue
+				}
+				var bp rendezvous.ByePayload
+				_ = json.Unmarshal(env.Payload, &bp)
+				guard.MarkTerminal(msg.From, env.SessionID, env.Epoch)
+				if closed[msg.From].id == env.SessionID {
+					delete(closed, msg.From)
+				}
+				if hellos[msg.From].session == env.SessionID {
+					delete(hellos, msg.From)
+				}
+
+				match := sessionPeerID == msg.From && sessionID == env.SessionID
+
+				if match {
+					reset("peer_bye_"+bp.Reason, "")
+					logLine("host video session closed by peer")
+					if cfg.ExitOnPeerClose {
+						if bp.Reason == byeRenderError {
+							return errors.New("session ended: peer viewer render error")
+						}
+						return nil
+					}
+				}
+
+			case rendezvous.KindOffer:
+				curEpoch, err := guard.AcceptOffer(msg.From, env.SessionID, env.Epoch, env.Nonce, cfg.Now())
+				if err != nil {
+					if last := closed[msg.From]; errors.Is(err, rendezvous.ErrSessionClosed) &&
+						last.id == env.SessionID && sameControllerPair(last.pair, rec) &&
+						guard.CheckNonce(msg.From, env.SessionID, env.Nonce, cfg.Now()) == nil {
+						sendBye(msg.From, env.SessionID, env.Epoch, last.reason)
+					}
+					if errors.Is(err, rendezvous.ErrStaleEpoch) {
+						sendStale(env, curEpoch)
+					}
+					reject("offer_" + err.Error())
+					continue
+				}
+				// Offers are independently authenticated; a previous Ready is not a lease.
+				if why := refresh(msg.From); why != "" {
+					refuse(env, why)
+					continue
+				}
+				var payload rendezvous.SDPPayload
+				if json.Unmarshal(env.Payload, &payload) != nil || payload.SDP == "" {
+					reject("empty_sdp")
+					continue
+				}
+				hello := hellos[msg.From]
+				readOnly := payload.ControlMode == "" || (hello.session == env.SessionID && hello.ready.ControlMode == "")
+				if readOnly && strings.Contains("\n"+payload.SDP, "\nm=application ") {
+					reject("readonly_refused_sctp")
+					refuse(env, rendezvous.ByeModeMismatch)
+					continue
+				}
+				if sessionID != "" && (sessionPeerID != msg.From || sessionID != env.SessionID) {
+					sendBye(msg.From, env.SessionID, env.Epoch, "busy")
+					continue
+				}
+				if !validControlMode(payload.ControlMode) {
+					reject("mode_mismatch")
+					refuse(env, rendezvous.ByeModeMismatch)
+					continue
+				}
+				if hello.session != env.SessionID {
+					// A restarted host still knows the pairing but has no record
+					// of the viewer's consent. Retire this SID just as on grace
+					// expiry, including replay of a lost BYE on the next OFFER.
+					guard.MarkTerminal(msg.From, env.SessionID, env.Epoch)
+					closed[msg.From] = closedSession{env.SessionID, rendezvous.ByeReconnectTimeout, rec}
+					refuse(env, rendezvous.ByeReconnectTimeout)
+					continue
+				}
+				if !sameControllerPair(hello.pair, rec) {
+					delete(hellos, msg.From)
+					guard.MarkTerminal(msg.From, env.SessionID, env.Epoch)
+					refuse(env, rendezvous.ByeRevoked)
+					continue
+				}
+				// Preserve the agreed SDP shape across reconnects. Revoked
+				// input stays denied by the existing sessionInput.
+				mode := hello.ready.ControlMode
+				if mode != "" && env.Epoch > uint64(^uint32(0)) {
+					reject("input_epoch_exhausted")
+					refuse(env, rendezvous.ByeModeMismatch)
+					continue
+				}
+				if payload.ControlMode != mode || sessionID == "" && mode != "" && allowedMode() != mode {
+					reject("mode_mismatch")
+					refuse(env, rendezvous.ByeModeMismatch)
+					continue
+				}
+				// The signed Ready already intersects the two lazy capabilities.
+				// A missing channel must not silently select eager file staging.
+				if !validLazyChannels(hello.ready, payload.Caps) {
+					reject("clipboard_mode_mismatch")
+					refuse(env, rendezvous.ByeModeMismatch)
+					continue
+				}
+				format := selectedVideoFormat(hello.ready.VideoV2)
+				if (mode != "" && !format.FrameProof) || verifyVideoSDP(hello.ready.VideoV2, payload, "recvonly") != nil {
+					reject("video_format_mismatch")
+					refuse(env, rendezvous.ByeModeMismatch)
+					continue
+				}
+				localEP, err := sampleHostEndpoint(ctx, cfg.Client, msg.From, cfg.SampleEndpoint, cfg.LocalIP, cfg.AllowLoopback)
+				if err != nil || (!localEP.IP.Is4() && localEP.candidates == nil) || !localEP.IP.IsValid() || localEP.IP.IsUnspecified() {
+					reject("local_adapter")
+					if sessionID != "" {
+						// AcceptOffer consumed this epoch. Release held input and
+						// bound retries by the original grace deadline.
+						clearActiveEpoch("epoch_preempt")
+						epochDone = nil
+						sessionEpoch = env.Epoch
+						startGrace()
+						sendStale(env, env.Epoch)
+					}
+					continue
+				}
+				peerIP, err := localEP.verifiedPeer(payload.SDP, cfg.AllowLoopback)
+				if err != nil {
+					reject("bad_candidate:" + err.Error())
+					continue
+				}
+
+				dir := filepath.Dir(cfg.Store.path)
+				if maintenanceActive() {
+					err = errUpdateMaintenanceActive
+				} else if releaseSession == nil {
+					releaseSession, err = acquireSessionLease(dir)
+					if err == nil {
+						cfg.Resident.setInboundState("connecting")
+					}
+				} else {
+					// A reconnect keeps byte 0, but must pass byte 1 again.
+					var admit func()
+					admit, err = acquireSessionAdmission(dir)
+					if err == nil {
+						admit()
+					}
+				}
+				if err != nil {
+					reject("session_lease_unavailable")
+					refuse(env, byeHostUnavailable)
+					continue
+				}
+				// Fail-closed: tear down previous epoch & release all held input BEFORE starting new epoch.
+				clearActiveEpoch("epoch_preempt")
+				epochDone = nil
+				if sessionID != "" {
+					startGrace()
+				}
+				if mode != "" && sessionInput == nil {
+					sessionInput, err = newPairedHostInput(cfg.Source, mode, cfg.Policy, cfg.LiveDevice, cfg.Fixture, logLine)
+					if err != nil {
+						reject("control_unavailable")
+						continue
+					}
+					sessionInput.sendSAS, sessionInput.now = cfg.SendSAS, cfg.Now
+					sessionInput.configureAccess(cfg, rec)
+					if hello.ready.Display && mode == "desktop" {
+						h := sessionInput
+						h.display = &hostDisplaySession{
+							startup: make(chan struct{}), startupOpened: make(chan struct{}),
+							host: h, manager: cfg.Display, journal: cfg.Store.displayJournal(), log: logLine, superScreen: superScreen,
+							onBeforeTopologyChange: h.invalidateCaptureLocked,
+						}
+					}
+					if d := cfg.Resident; d != nil {
+						d.input.Store(sessionInput)
+						if d.blockControl.Load() {
+							sessionInput.deny()
+						}
+					}
+					if cfg.OnHostInput != nil {
+						cfg.OnHostInput(sessionInput)
+					}
+				}
+				hostIn := sessionInput
+				if mode == "" {
+					hostIn = nil
+				}
+
+				localEP.bindICEStore(filepath.Dir(cfg.Store.path))
+				pc, closePeer, err := newVideoPeerForCodec(cfg.NewPeer, localEP, format.Codec)
+				if err != nil {
+					reject("peer_init:" + err.Error())
+					continue
+				}
+				track, err := newVideoTrackForCodec(format.Codec)
+				if err != nil {
+					closePeer()
+					reject("track_init:" + err.Error())
+					continue
+				}
+				tr, err := pc.AddTransceiverFromTrack(track, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionSendonly})
+				if err != nil {
+					closePeer()
+					reject("transceiver_init:" + err.Error())
+					continue
+				}
+				tx := tr.Sender()
+				var aTrack *audioTrack
+				var audioTx *webrtc.RTPSender
+				if hello.ready.Audio && payload.Caps["audio"] && strings.Contains("\n"+payload.SDP, "\nm=audio ") {
+					t, err := newAudioTrack()
+					if err == nil {
+						var at *webrtc.RTPTransceiver
+						at, err = pc.AddTransceiverFromTrack(t, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionSendonly})
+						if err == nil {
+							aTrack = t
+							audioTx = at.Sender()
+						}
+					}
+					if err != nil {
+						logLine("audio: sender unavailable")
+					}
+				}
+
+				epCtx, epCancel := context.WithCancel(ctx)
+				var inputBound atomic.Bool
+				var epochIH *input.Host
+				inputOpenCh := make(chan *webrtc.DataChannel, 1)
+				epFail := make(chan error, 1)
+				failEp := func(e error) {
+					select {
+					case epFail <- e:
+					default:
+					}
+				}
+				var pathVerified atomic.Bool
+				connected := make(chan struct{})
+				var connOnce sync.Once
+				pc.OnConnectionStateChange(func(st webrtc.PeerConnectionState) {
+					switch st {
+					case webrtc.PeerConnectionStateConnected:
+						connOnce.Do(func() { close(connected) })
+					case webrtc.PeerConnectionStateFailed, webrtc.PeerConnectionStateDisconnected:
+						if hostIn != nil && epochIH != nil {
+							hostIn.endEpoch(epochIH)
+						}
+						failEp(connectionFailure(st, pc.ICEConnectionState(), pathVerified.Load()))
+					}
+				})
+
+				var display *displayChannel
+				if hostIn != nil && hostIn.display != nil && hello.ready.Display && payload.Caps["display"] {
+					display = newDisplayChannel()
+				}
+				var share *sharingEpoch
+				clipOn, filesOn := hello.ready.Clipboard && payload.Caps["clipboard"], hello.ready.FileTransfer && payload.Caps["file_transfer"]
+				if hostIn != nil && (clipOn || filesOn) {
+					share = newSharingEpoch(epCtx, cfg.Sharing, preferencesFor(filepath.Dir(cfg.Store.path), msg.From), func() uint64 {
+						if !inputBound.Load() {
+							return 0
+						}
+						return hostIn.sharingRevision(cfg.Sharing.interactiveStation)
+					}, clipOn, filesOn, false)
+					share.v2 = clipOn && hello.ready.ClipboardVersion == clipboardwire.Version2 && payload.Caps["clipboard_v2"]
+					share.lazyFiles = share.v2 && filesOn && hello.ready.ClipboardLazyFiles
+					share.filesV2 = filesOn && hello.ready.FileTransferVersion == fileTransferVersionV2 && payload.Caps["file_transfer_v2"]
+					share.hostDir = filepath.Dir(cfg.Store.path)
+					share.localGeometry = func() dropGeometry {
+						hostIn.mu.Lock()
+						defer hostIn.mu.Unlock()
+						if !hostIn.hasRect || hostIn.authorizedDesktop() != hostaccess.UserDesktop {
+							return dropGeometry{}
+						}
+						if cfg.Fixture != nil {
+							return dropGeometry{hostIn.rect, hostIn.rect.Width, hostIn.rect.Height}
+						}
+						w, h := winmedia.PrimaryPixels()
+						return dropGeometry{hostIn.rect, w, h}
+					}
+					baseClose := closePeer
+					closePeer = sync.OnceFunc(func() { share.close(); baseClose() })
+				}
+				if hostIn != nil {
+					epochIH = input.NewHostAt(hostIn.dev, nil, env.Epoch<<32)
+					var claimed atomic.Bool
+					pc.OnDataChannel(func(d *webrtc.DataChannel) {
+						if d.Label() != inputwire.Label {
+							if display != nil && display.bind(epCtx, d) {
+								return
+							}
+							if share == nil || d.Transport() != pc.SCTP() || !share.bind(d) {
+								_ = d.Close()
+							}
+							return
+						}
+						if !orderedInput(d) || !claimed.CompareAndSwap(false, true) {
+							_ = d.Close()
+							return
+						}
+						d.OnMessage(func(m webrtc.DataChannelMessage) {
+							err := hostIn.dispatch(epochIH, inputBound.Load(), m)
+							if len(m.Data) > 0 {
+								if m.Data[0] == inputwire.MsgSAS {
+									logLine(sasDispatchResult(err))
+								}
+								if hostIn.observed != nil {
+									hostIn.observed(m.Data[0], err)
+								}
+							}
+						})
+						d.OnClose(func() {
+							inputBound.Store(false)
+							hostIn.endEpoch(epochIH)
+							if epCtx.Err() == nil {
+								failEp(errInputChannelClosed)
+							}
+						})
+						d.OnOpen(func() {
+							select {
+							case inputOpenCh <- d:
+							default:
+							}
+						})
+					})
+				}
+
+				if err := pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: payload.SDP}); err != nil {
+					if hostIn != nil && epochIH != nil {
+						hostIn.endEpoch(epochIH)
+					}
+					epCancel()
+					closePeer()
+					reject("set_remote:" + err.Error())
+					continue
+				}
+				ans, err := pc.CreateAnswer(nil)
+				if err != nil {
+					if hostIn != nil && epochIH != nil {
+						hostIn.endEpoch(epochIH)
+					}
+					epCancel()
+					closePeer()
+					continue
+				}
+				gatherDone := webrtc.GatheringCompletePromise(pc)
+				if err := pc.SetLocalDescription(ans); err != nil {
+					if hostIn != nil && epochIH != nil {
+						hostIn.endEpoch(epochIH)
+					}
+					epCancel()
+					closePeer()
+					continue
+				}
+				select {
+				case <-ctx.Done():
+					if hostIn != nil && epochIH != nil {
+						hostIn.endEpoch(epochIH)
+					}
+					epCancel()
+					closePeer()
+					return nil
+				case <-gatherDone:
+				}
+				full := pc.LocalDescription()
+				if full == nil || localEP.checkLocal(full.SDP) != nil || maintenanceActive() || isMaintenanceAdmissionActive(dir) {
+					if hostIn != nil && epochIH != nil {
+						hostIn.endEpoch(epochIH)
+					}
+					epCancel()
+					closePeer()
+					continue
+				}
+
+				epSess := &activeVideoHostEpoch{
+					peerID:      msg.From,
+					sessionID:   env.SessionID,
+					epoch:       env.Epoch,
+					pc:          pc,
+					closePeer:   closePeer,
+					cancel:      epCancel,
+					track:       track,
+					inputHost:   epochIH,
+					inputBound:  &inputBound,
+					videoPathCh: make(chan rendezvous.PathPayload, 1),
+					inputPathCh: make(chan rendezvous.PathPayload, 1),
+					done:        make(chan struct{}),
+					onTearDown:  cfg.OnTearDown,
+					hostInput:   hostIn,
+					activeTrack: &activeTrack,
+				}
+
+				activeEp = epSess
+				epochDone = epSess.done
+				if sessionID == "" {
+					reservedPair = rec
+					delete(closed, msg.From)
+				}
+				sessionPeerID = msg.From
+				sessionID = env.SessionID
+				sessionEpoch = env.Epoch
+
+				state(msg.From)
+				ansEnv, err := rendezvous.SignEnvelope(
+					cfg.Identity, msg.From, rendezvous.KindAnswer, env.SessionID, env.Epoch, env.Attempt,
+					rendezvous.SDPPayload{SDP: full.SDP, ControlMode: mode, VideoV2: (*rendezvous.VideoSDPV2)(hello.ready.VideoV2)}, cfg.Now(),
+				)
+				if err != nil || cfg.Client.SendRelay(msg.From, ansEnv) != nil {
+					close(epSess.done)
+					clearActiveEpoch("send_answer_failed")
+					startGrace()
+					continue
+				}
+
+				go func(s *activeVideoHostEpoch, lEP endpoint, pIP netip.Addr, sender *webrtc.RTPSender) {
+					defer func() {
+						s.TearDown("epoch_exit")
+
+						close(s.done)
+					}()
+
+					var epochWorkers sync.WaitGroup
+					defer func() { s.cancel(); epochWorkers.Wait() }()
+					setupCtx, stopSetup := context.WithTimeout(epCtx, cfg.SetupTimeout)
+					defer stopSetup()
+
+					select {
+					case <-setupCtx.Done():
+						return
+					case <-epFail:
+						return
+					case <-connected:
+					}
+
+					obs, err := observeTransport(sender.Transport(), lEP, pIP)
+					if err != nil {
+						return
+					}
+					ownPath := obs.video()
+
+					var otherPP rendezvous.PathPayload
+					select {
+					case <-setupCtx.Done():
+						return
+					case <-epFail:
+						return
+					case otherPP = <-s.videoPathCh:
+					}
+					if !verifyPathPayload(lEP, ownPath, otherPP) || !ownPath.pinPair(sender.Transport(), failEp) {
+						reject("video_path_mismatch")
+						return
+					}
+					vpEnv, err := rendezvous.SignEnvelope(cfg.Identity, s.peerID, rendezvous.KindVideoPath, s.sessionID, s.epoch, 0, makePathPayload(ownPath), cfg.Now())
+					if err != nil || cfg.Client.SendRelay(s.peerID, vpEnv) != nil {
+						return
+					}
+
+					var verifiedSCTP *webrtc.SCTPTransport
+					if hostIn != nil {
+						var d *webrtc.DataChannel
+						select {
+						case <-setupCtx.Done():
+							return
+						case <-epFail:
+							return
+						case d = <-inputOpenCh:
+						}
+						if !orderedInput(d) || d.Transport() == nil {
+							reject("input_bad_channel")
+							return
+						}
+						ioObs, err := observeTransport(d.Transport().Transport(), lEP, pIP)
+						if err != nil || ioObs.video() != ownPath || d.Transport() != pc.SCTP() || d.Transport().Transport() != sender.Transport() {
+							reject("input_path_mismatch")
+							return
+						}
+						var otherIP rendezvous.PathPayload
+						select {
+						case <-setupCtx.Done():
+							return
+						case <-epFail:
+							return
+						case otherIP = <-s.inputPathCh:
+						}
+						if otherIP != otherPP || d.ReadyState() != webrtc.DataChannelStateOpen {
+							reject("input_peer_path_mismatch")
+							return
+						}
+						verifiedSCTP = d.Transport()
+						hostIn.activateEpoch(s.inputHost)
+						s.inputBound.Store(true)
+						ipEnv, err := rendezvous.SignEnvelope(cfg.Identity, s.peerID, rendezvous.KindInputPath, s.sessionID, s.epoch, 0, makePathPayload(ownPath), cfg.Now())
+						if err != nil || cfg.Client.SendRelay(s.peerID, ipEnv) != nil {
+							s.inputBound.Store(false)
+							return
+						}
+						epochWorkers.Add(1)
+						go func() {
+							defer epochWorkers.Done()
+							publishCursors(epCtx, s.inputHost, d, s.inputBound.Load, mode, cfg.Fixture, failEp)
+						}()
+					}
+
+					stopSetup()
+					pathVerified.Store(true)
+					s.verified.Store(true)
+					if display != nil {
+						ds := hostIn.display
+						epochWorkers.Add(1)
+						go func() {
+							defer epochWorkers.Done()
+							display.run(epCtx, verifiedSCTP, lEP, pIP, ownPath,
+								func(dc *webrtc.DataChannel) { ds.opened(hostIn, s.inputHost, s.inputBound, dc) },
+								func(dc *webrtc.DataChannel, msg displayWireMessage) { ds.handle(hostIn, dc, msg) })
+						}()
+					}
+					if share != nil {
+						share.activate()
+					}
+					// Install active track BEFORE requesting IDR so the next frame is a keyframe on the new track.
+					var videoSSRC uint32
+					encodings := sender.GetParameters().Encodings
+					if len(encodings) > 0 {
+						videoSSRC = uint32(encodings[0].SSRC)
+					}
+					target.Store(0)
+					autoCtrl.SetManual(false)
+					autoCtrl.ResetEpoch(cfg.Now(), videoSSRC)
+					fpsCap.Store(limitVideoFPS(0, format.MaxFPS))
+					encoderMode.Store(hostMode)
+					audioBitrateBps.Store(audio.DefaultBitrate)
+					key := sourceFormatKey{codec: format.Codec, profile: format.Profile, chroma: format.Chroma}
+					if format.Codec == "h264" {
+						key.level = negotiatedH264Level(pc.RemoteDescription())
+					}
+					if sourceKey != key {
+						stopSource()
+						sourceKey = key
+					}
+					activeTrack.Store(s.track)
+					forceKey.Store(true)
+					ensureSourceStarted(hostIn, mode, key, format)
+					if len(encodings) > 0 {
+						epochWorkers.Add(1)
+						go func() { defer epochWorkers.Done(); reporter.send(epCtx, pc, videoSSRC, s.track) }()
+					}
+					if aTrack != nil {
+						epochWorkers.Add(2)
+						go func() {
+							defer epochWorkers.Done()
+							sendEpochAudio(epCtx, aTrack, cfg.AudioCapture, &audioBitrateBps, logLine)
+						}()
+						go func() {
+							defer epochWorkers.Done()
+							for {
+								if _, _, err := audioTx.ReadRTCP(); err != nil {
+									return
+								}
+							}
+						}()
+					}
+					select {
+					case verified <- s:
+					case <-epCtx.Done():
+						return
+					}
+
+					_ = cfg.Store.updateHint(rec, ownPath.Remote.Addr().String())
+					modeLabel := mode
+					if modeLabel == "" {
+						modeLabel = "read-only"
+					}
+					logf("host video verified epoch=%d | %s %s/%s | mode=%s", s.epoch, strings.ToUpper(obs.Protocol), ownPath.LocalType, ownPath.RemoteType, modeLabel)
+					if cfg.OnVerified != nil {
+						cfg.OnVerified(s.epoch, s.peerID, ownPath.verified(otherPP))
+					}
+
+					// Keyframe recovery stays active even in manual mode or during startup grace.
+					rtcpDone := make(chan struct{})
+					go func() {
+						defer close(rtcpDone)
+						var seq, mediaSeq uint32
+						for {
+							packets, _, err := sender.ReadRTCP()
+							if err != nil {
+								return
+							}
+							for _, pkt := range packets {
+								if applyBitratePacket(pkt, &seq, &target) {
+									autoCtrl.SetManual(target.Load() != 0)
+								}
+								autoCtrl.OnRTCP(cfg.Now(), pkt)
+								applyEpochMediaPacket(pkt, &mediaSeq, &fpsCap, &encoderMode, &audioBitrateBps, format, hostMode)
+								switch pkt.(type) {
+								case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
+									forceKey.Store(true)
+								}
+							}
+						}
+					}()
+
+					var endErr error
+					select {
+					case <-epCtx.Done():
+					case endErr = <-epFail:
+					}
+					if endErr != nil && ctx.Err() == nil && epCtx.Err() == nil {
+						logf("host video epoch=%d link lost (keeping capture alive; waiting for reconnect)", s.epoch)
+					}
+					s.TearDown("link_lost")
+					<-rtcpDone
+				}(epSess, localEP, peerIP, tx)
+
+			default:
+				reject("unexpected_kind")
+			}
+		}
+	}
+}
+
+// --- Paired Video Controller State Machine ---
+
+type viewerMediaControls struct {
+	setOutputDevice func(outputRequest)
+	setMedia        func(peerMediaConfig)
+	setVolume       func(int)
+}
+
+type PairedVideoControllerConfig struct {
+	VideoCodec      string
+	Chroma444       bool
+	LocalDecodeCaps *rendezvous.VideoEndpointCaps
+	formatRejected  <-chan uint64
+	// Called after path verification, before the first AU or applied status.
+	OnNegotiatedFormat func(epoch uint64, format rendezvous.VideoFormat)
+	// BindMedia applies the latest saved settings before the sink starts and registers live updates.
+	BindMedia         func(*viewerMediaControls)
+	OnOutputState     func(uint64, audioOutputState)
+	bindRefresh       func(func(uint32))
+	onApplied         func(winmedia.ActiveMediaStatus)
+	ReadOnly          bool
+	DisplayConfig     peerDisplayConfig
+	DisplayList       bool
+	LocalDisplay      func() (windisplay.Snapshot, error)
+	OnDisplayResult   func(displayWireResult)
+	OnDisplayState    func(displayWireState)
+	OnDisplayClient   func(*controllerDisplayClient)
+	Sharing           *sharingBackend
+	OnSharing         func(*sharingEpoch)
+	onClipboardChange func()
+	DisableAudio      bool
+	AudioMuted        *atomic.Bool
+	AudioRender       renderAudio
+	OnAudioStats      func(audio.JitterStats)
+	Bitrate           uint32
+	CaptureKeyboard   bool
+
+	Identity       *rendezvous.Identity
+	Store          *localPeerStore
+	PeerID         string
+	Client         signalTransport
+	LocalIP        netip.Addr
+	SampleEndpoint func(context.Context) (endpoint, error)
+	OSNotify       <-chan struct{}
+	NewPeer        func(endpoint, ...func(*webrtc.API)) (*webrtc.PeerConnection, func(), error)
+	Visible        bool
+	Fixture        *videoFixture
+	Frame          winmedia.FrameFunc
+	AllowLoopback  bool
+	Redact         bool
+	DebounceWindow time.Duration
+	PollInterval   time.Duration
+	OfferTimeout   time.Duration
+	RetryBackoff   time.Duration
+	VideoRxTimeout time.Duration
+	Out            io.Writer
+	OnConnected    func(epoch uint64, p videoPath, controlMode string)
+	OnViewerInput  func(*pairedViewerInput)
+	RunSink        func(context.Context, bool, <-chan winmedia.Sample, winmedia.SinkControl, winmedia.LogFunc) error
+	OnViewerWindow func(winmedia.RevealViewer) // local window lifetime, independent of RTP epochs
+	OnEpochPeer    func(epoch uint64, pc *webrtc.PeerConnection)
+	OnTearDown     func(reason string)
+	OnVideoMetrics func(bytes, dropped int64, rttMs float64)
+	Now            func() time.Time
+
+	presentationStalled           func(epoch uint64, now time.Time) bool
+	discardQueuedVideoOnReconnect bool // the sink resets its decoder at each transport boundary
+}
+
+func (cfg *PairedVideoControllerConfig) notifyTearDown(reason string) {
+	if cfg.OnTearDown == nil {
+		return
+	}
+	// The Qt pipe only recognizes the existing RTP timeout transition.
+	// It must clear queued frames, presentation history and control state
+	// for decoder and presentation stalls too. Keep the precise reason in diagnostics.
+	if cfg.discardQueuedVideoOnReconnect && (reason == "video_recovery_timeout" || reason == "presentation_timeout") {
+		reason = "rtp_timeout"
+	}
+	cfg.OnTearDown(reason)
+}
+
+func validLazyChannels(ready rendezvous.VideoReady, caps map[string]bool) bool {
+	return !ready.ClipboardLazyFiles || (caps["clipboard"] && caps["clipboard_v2"] && caps["file_transfer"])
+}
+
+func agreedVideoCapabilities(hello rendezvous.VideoHello, ready rendezvous.VideoReady) rendezvous.VideoHello {
+	hello.VideoHelloPayload = agreedVideoHello(hello.VideoHelloPayload, ready.VideoReadyPayload)
+	hello.ClipboardLazyFiles = hello.ClipboardVersion == clipboardwire.Version2 && hello.FileTransfer &&
+		hello.ClipboardLazyFiles && ready.ClipboardLazyFiles
+	return hello
+}
+
+// The next HELLO may request only the intersection of the viewer's consent
+// and the host's signed READY. Both ends of the workbench pipe enforce it.
+func agreedVideoHello(hello rendezvous.VideoHelloPayload, ready rendezvous.VideoReadyPayload) rendezvous.VideoHelloPayload {
+	hello.ReadOnly = hello.ReadOnly || ready.ControlMode == ""
+	hello.Audio = hello.Audio && ready.Audio
+	hello.Display = !hello.ReadOnly && ready.ControlMode == "desktop" && hello.Display && ready.Display
+	hello.Clipboard = !hello.ReadOnly && hello.Clipboard && ready.Clipboard
+	hello.FileTransfer = !hello.ReadOnly && hello.FileTransfer && ready.FileTransfer
+	if !hello.Clipboard || hello.ClipboardVersion != clipboardwire.Version2 || ready.ClipboardVersion != clipboardwire.Version2 {
+		hello.ClipboardVersion = 0
+	}
+	if !hello.FileTransfer || hello.FileTransferVersion != fileTransferVersionV2 || ready.FileTransferVersion != fileTransferVersionV2 {
+		hello.FileTransferVersion = 0
+	}
+	return hello
+}
+
+// negotiateVideo retries HELLO on the same logical session until the paired
+// host authenticates its capabilities. The local sink outlives this exchange.
+func negotiateVideo(ctx context.Context, cfg *PairedVideoControllerConfig, rec rendezvous.PeerRecord,
+	guard *rendezvous.ReplayGuard, changes <-chan endpoint, sessionID string, hello rendezvous.VideoHello, helloEpoch uint64,
+) (rendezvous.VideoReady, error) {
+	var empty rendezvous.VideoReady
+	for {
+		if err := cfg.Client.WaitConnected(ctx); err != nil {
+			return empty, err
+		}
+		current, pub, err := cfg.Store.CheckAllowed(rec.DeviceID)
+		if err != nil {
+			return empty, err
+		}
+		if !samePair(rec, current) {
+			return empty, hostVideoEnd(rendezvous.ByeRevoked)
+		}
+		var attempt uint32
+		if helloEpoch > 1 {
+			attempt = videoBaselineAttempt
+		}
+		request, err := rendezvous.SignEnvelope(cfg.Identity, rec.DeviceID, rendezvous.KindHello, sessionID, helloEpoch, attempt, hello, cfg.Now())
+		if err != nil {
+			return empty, err
+		}
+		if isMaintenanceAdmissionActive(filepath.Dir(cfg.Store.path)) {
+			return empty, errUpdateMaintenanceActive
+		}
+		if err := cfg.Client.SendRelay(rec.DeviceID, request); err != nil {
+			if !sleepContext(ctx, cfg.RetryBackoff) {
+				return empty, ctx.Err()
+			}
+			continue
+		}
+		timer := time.NewTimer(cfg.OfferTimeout)
+	wait:
+		for {
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return empty, ctx.Err()
+			case <-changes:
+				timer.Stop()
+				break wait
+			case <-timer.C:
+				break wait
+			case msg := <-cfg.Client.Incoming():
+				env := msg.Envelope
+				if msg.From != rec.DeviceID || env.SessionID != sessionID ||
+					rendezvous.VerifyEnvelope(env, pub, rec.DeviceID, cfg.Identity.DeviceID, cfg.Now()) != nil ||
+					guard.CheckNonce(rec.DeviceID, sessionID, env.Nonce, cfg.Now()) != nil {
+					continue
+				}
+				switch env.Kind {
+				case rendezvous.KindBye:
+					timer.Stop()
+					guard.MarkTerminal(rec.DeviceID, sessionID, env.Epoch)
+					return empty, parseHostVideoEnd(env.Payload)
+				case rendezvous.KindReady:
+					var ready rendezvous.VideoReady
+					if env.Epoch != request.Epoch || helloEpoch > 1 && env.Attempt != request.Attempt || json.Unmarshal(env.Payload, &ready) != nil || !validControlMode(ready.ControlMode) {
+						continue
+					}
+					timer.Stop()
+					if hello.ReadOnly && ready.ControlMode != "" {
+						return empty, errors.New("host did not accept read-only session")
+					}
+					if err := validateVideoReady(hello.VideoV2, ready.VideoV2, ready.ControlMode != ""); err != nil {
+						return empty, err
+					}
+					return ready, nil
+				}
+			}
+		}
+	}
+}
+
+func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerConfig) error {
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	if cfg.OfferTimeout <= 0 {
+		cfg.OfferTimeout = defaultOfferTimeout
+	}
+	if cfg.RetryBackoff <= 0 {
+		cfg.RetryBackoff = 1 * time.Second
+	}
+	if cfg.VideoRxTimeout <= 0 {
+		cfg.VideoRxTimeout = defaultVideoRxTimeout
+	}
+	var logMu sync.Mutex
+	logLine := func(s string) {
+		if cfg.Out != nil {
+			logMu.Lock()
+			defer logMu.Unlock()
+			fmt.Fprintln(cfg.Out, s)
+		}
+	}
+	logf := func(format string, args ...any) {
+		logLine(fmt.Sprintf(format, args...))
+	}
+
+	rec, peerPub, err := cfg.Store.CheckAllowed(cfg.PeerID)
+	if err != nil {
+		return err
+	}
+	if rec.Role != rendezvous.RoleHost {
+		return fmt.Errorf("paired peer %s has role %q, expected host", rendezvous.ShortID(rec.DeviceID), rec.Role)
+	}
+	if !cfg.AllowLoopback {
+		cfg.SampleEndpoint = profileSampler(cfg.Client, rec.DeviceID, cfg.SampleEndpoint, cfg.LocalIP)
+	}
+	cfg.Client.Watch(rec.DeviceID)
+
+	var sessionID string
+	initialEP, err := cfg.SampleEndpoint(parent)
+	if err != nil {
+		initialEP = endpoint{}
+	}
+
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+
+	watcher := newEndpointWatcher(cfg.SampleEndpoint, cfg.DebounceWindow, cfg.PollInterval)
+	if client, ok := cfg.Client.(interface{ EndpointAvailable(netip.Addr, netip.Addr) }); ok {
+		watcher.onAvailable = client.EndpointAvailable
+	} else if client, ok := cfg.Client.(interface{ ReconnectNow() }); ok {
+		watcher.onAvailable = func(_, _ netip.Addr) { client.ReconnectNow() }
+	}
+	go watcher.Run(ctx, initialEP, cfg.OSNotify)
+
+	guard := rendezvous.NewReplayGuard()
+	var epoch uint64
+	sendBye := func(reason string) {
+		if bye, err := rendezvous.SignEnvelope(cfg.Identity, rec.DeviceID, rendezvous.KindBye, sessionID, epoch+1, 0, rendezvous.ByePayload{Reason: reason}, cfg.Now()); err == nil {
+			_ = cfg.Client.SendRelay(rec.DeviceID, bye)
+		}
+	}
+
+	// Called only after peer, signature, session and nonce validation below.
+	acceptHostBye := func(env rendezvous.Envelope) hostVideoEnd {
+		guard.MarkTerminal(rec.DeviceID, sessionID, env.Epoch)
+		return parseHostVideoEnd(env.Payload)
+	}
+
+	// Step 1: Discover host's authoritative ControlMode via E2E-signed HELLO/READY.
+	var controlMode string
+	if cfg.DisplayConfig.ResolutionMode == "" && cfg.DisplayConfig.DPIMode == "" {
+		cfg.DisplayConfig.ResolutionMode = "keep"
+		cfg.DisplayConfig.DPIMode = "keep"
+	}
+	if err := cfg.DisplayConfig.validate(); err != nil {
+		return err
+	}
+	displayClient := controllerDisplayClient{config: cfg.DisplayConfig, saved: cfg.DisplayConfig, list: cfg.DisplayList, local: cfg.LocalDisplay, log: logLine, onState: cfg.OnDisplayState, onResult: cfg.OnDisplayResult}
+	var clipOn, clipV2, lazyFiles, filesOn, filesV2, displayOn bool
+	var currentSharing atomic.Pointer[sharingEpoch]
+	requestAudio := !cfg.DisableAudio && (winaudio.Available || cfg.AudioRender != nil)
+	var audioOn bool
+	sharing := !cfg.ReadOnly && cfg.Sharing != nil
+	if cfg.AudioMuted == nil {
+		cfg.AudioMuted = new(atomic.Bool)
+	}
+	playout := pairedPlayout{muted: cfg.AudioMuted}
+	if requestAudio {
+		playout.jitter = audio.NewJitterBuffer(audio.JitterConfig{})
+		if cfg.BindMedia != nil || cfg.OnOutputState != nil {
+			playout.output = newOutputWorker(cfg.OnOutputState)
+			playout.output.logLine = logLine
+		}
+	}
+	pref := newVideoPreference(cfg.Bitrate, nil)
+	if cfg.Visible {
+		pref.report = logLine // use the configured diagnostic sink; stdout may carry the desktop RPC
+	}
+	if cfg.bindRefresh != nil {
+		cfg.bindRefresh(pref.setRefresh)
+		defer cfg.bindRefresh(nil)
+	}
+	if cfg.BindMedia != nil {
+		controls := &viewerMediaControls{
+			setMedia: func(c peerMediaConfig) {
+				pref.setMedia(c)
+				playout.SetJitterMode(c.AudioJitterMode)
+			},
+			setVolume: playout.SetVolume,
+		}
+		if playout.output != nil {
+			controls.setOutputDevice = playout.output.request
+		}
+		cfg.BindMedia(controls)
+		defer cfg.BindMedia(nil)
+	}
+	decodeCaps := cfg.decodeCaps()
+	var selection *rendezvous.VideoReadyV2
+	var originalHello rendezvous.VideoHello
+	var originalReady rendezvous.VideoReady
+	forceBaseline := false
+	hello := rendezvous.VideoHello{VideoHelloPayload: rendezvous.VideoHelloPayload{
+		Video: true, ReadOnly: cfg.ReadOnly, Display: !cfg.ReadOnly, Audio: requestAudio,
+		Clipboard: sharing, ClipboardVersion: cfg.Sharing.clipboardVersion(sharing), FileTransfer: sharing, FileTransferVersion: cfg.Sharing.fileTransferVersion(sharing),
+	}}
+	hello.ClipboardLazyFiles = hello.ClipboardVersion == clipboardwire.Version2 && hello.FileTransfer
+	startSession := func(dialCtx context.Context) error {
+		for {
+			id, err := rendezvous.RandomHex(16)
+			if err != nil {
+				return err
+			}
+			sessionID = id
+			// With a bound editor the current gated preference supersedes
+			// the pipe snapshot, including when the user has turned it off.
+			offer := pref.videoOffer(decodeCaps, cfg.VideoCodec, cfg.BindMedia == nil && cfg.Chroma444, !hello.ReadOnly)
+			if forceBaseline {
+				offer = rendezvous.BuildControllerVideoOffer(decodeCaps, "h264", false, !hello.ReadOnly)
+			}
+			hello.VideoV2 = &offer
+			originalHello = hello
+			ready, err := negotiateVideo(dialCtx, &cfg, rec, guard, watcher.Changes(), sessionID, hello, 1)
+			if err == hostVideoEnd(rendezvous.ByeReconnectTimeout) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			// A replacement session can lose capabilities, never gain them.
+			// In particular a host-selected read-only viewer stays read-only.
+			if controlMode != "" && ready.ControlMode != "" && ready.ControlMode != controlMode {
+				return hostVideoEnd(rendezvous.ByeModeMismatch)
+			}
+			originalReady = ready
+			selection = ready.VideoV2
+			controlMode = ready.ControlMode
+			hello = agreedVideoCapabilities(hello, ready)
+			audioOn, displayOn = hello.Audio, hello.Display
+			clipOn, filesOn = hello.Clipboard, hello.FileTransfer
+			clipV2 = hello.ClipboardVersion == clipboardwire.Version2
+			lazyFiles = hello.ClipboardLazyFiles
+			filesV2 = hello.FileTransferVersion == fileTransferVersionV2
+			return nil
+		}
+	}
+	if err := startSession(ctx); err != nil {
+		if ctx.Err() != nil {
+			sendBye(rendezvous.ByeLocalClose)
+			return nil
+		}
+		if err == hostVideoEnd(rendezvous.ByeLocalClose) {
+			return nil
+		}
+		return err
+	}
+
+	if displayOn && cfg.OnDisplayClient != nil {
+		cfg.OnDisplayClient(&displayClient)
+	}
+	if audioOn || playout.output != nil {
+		renderCtx, stopRender := context.WithCancel(ctx)
+		if audioOn {
+			playout.open(renderCtx, cfg.AudioRender, logLine)
+		}
+		// A nil sink acknowledges edits even if audio was declined or failed to open.
+		if playout.output != nil {
+			var target outputSink
+			if playout.sink != nil {
+				target = playout.sink
+			}
+			go playout.output.run(renderCtx, target)
+		}
+		defer func() {
+			stopRender()
+			if playout.output != nil {
+				<-playout.output.done
+			}
+			if playout.sink != nil {
+				if err := playout.sink.Close(); err != nil {
+					logLine("audio: render stopped")
+				}
+			}
+			if !audioOn {
+				return
+			}
+			s := playout.stats()
+			logf("audio: rx=%d played=%d fec=%d plc=%d silence=%d late=%d dup=%d overrun=%d", s.PacketsReceived, s.PacketsPlayed, s.FECFrames, s.PLCFrames, s.SilenceFrames, s.DroppedLate, s.DroppedDuplicate, s.DroppedOverrun)
+			if cfg.OnAudioStats != nil {
+				cfg.OnAudioStats(s)
+			}
+		}()
+	}
+	if !audioOn && cfg.OnAudioStats != nil {
+		defer cfg.OnAudioStats(audio.JitterStats{})
+	}
+	// Step 2: Start the long-lived decoder + D3D11 viewer window ONCE across all reconnect epochs.
+	q := make(chan winmedia.Sample, videoHandoffDepth)
+	var stats videoCounters
+	var decoderNeedsKey atomic.Bool
+	start := time.Now()
+	var vInput *pairedViewerInput
+	if controlMode != "" {
+		vInput = newPairedViewerInput()
+		if cfg.OnViewerInput != nil {
+			cfg.OnViewerInput(vInput)
+		}
+	}
+	sinkCtx, cancelSink := context.WithCancel(ctx)
+	sinkEnd := make(chan error, 1)
+	go func(controlMode string, audioOn, filesOn bool) {
+		ctl := winmedia.SinkControl{
+			Window:       cfg.OnViewerWindow,
+			MetadataOnly: cfg.Frame == nil,
+			Mode:         viewerMode(controlMode),
+			RequestKey:   func() { decoderNeedsKey.Store(true) },
+		}
+		if audioOn {
+			ctl.AudioEnabled = true
+			ctl.AudioLiveStats = playout.liveStats
+			ctl.AudioMuted = cfg.AudioMuted
+			ctl.OnToggleAudioMute = playout.toggle
+		}
+		if filesOn {
+			ctl.FilesEnabled = func() bool { s := currentSharing.Load(); return s != nil && s.fileReady() }
+			ctl.Files = func(paths []string, point bool, x, y int32) {
+				if s := currentSharing.Load(); s != nil {
+					s.viewerFiles(paths, point, x, y)
+				}
+			}
+		}
+		ctl.BitrateStep = pref.step
+		if vInput != nil && cfg.CaptureKeyboard {
+			ctl.KeyboardActive = vInput.keyboardActive
+		}
+		if vInput != nil {
+			ctl.TagReceived = vInput.noteTagReceived
+			ctl.Cursor = vInput.cursorView
+			ctl.Event = vInput.event
+			ctl.Visibility = vInput.visibility
+		}
+		ctl.Frame = func(b []byte, shown bool, tag winmedia.FrameTag, tagged bool) error {
+			synthetic := cfg.Fixture != nil && cfg.Fixture.shown != nil && !cfg.Visible
+			if synthetic {
+				shown = cfg.Fixture.shown(b, shown, tag, tagged)
+			}
+			if vInput != nil && (cfg.Visible || synthetic) {
+				if err := vInput.presented(shown, tag, tagged); err != nil {
+					return err
+				}
+			}
+			stats.decoded.Add(1)
+			if shown {
+				if stats.presented.Add(1) == 1 {
+					stats.firstNS.Store(time.Since(start).Nanoseconds())
+				}
+			} else if cfg.Visible {
+				stats.notPresented.Add(1)
+			}
+			if cfg.Frame != nil {
+				cfg.Frame(b, shown)
+			}
+			return nil
+		}
+		sink := cfg.RunSink
+		if sink == nil {
+			sink = winmedia.SinkWithControl
+		}
+		err := sink(sinkCtx, cfg.Visible, q, ctl, logLine)
+		// Pause the remote device before signaling teardown, even if WSS is down.
+		if vInput != nil && sinkCtx.Err() == nil {
+			_ = vInput.presented(false, winmedia.FrameTag{}, false)
+		}
+		sinkEnd <- err
+	}(controlMode, audioOn, filesOn)
+
+	dialCtx, stopDial := context.WithCancel(ctx)
+	defer stopDial()
+	var sinkExited atomic.Bool
+	var sinkExitErr error
+	sinkDone := make(chan struct{})
+	go func() {
+		sinkExitErr = <-sinkEnd
+		sinkExited.Store(true)
+		close(sinkDone)
+		stopDial()
+	}()
+	stopSink := func() {
+		cancelSink()
+		<-sinkDone
+	}
+	defer func() {
+		stopSink()
+		logLine(stats.report(start))
+	}()
+
+	sleepOrSink := func(d time.Duration) (closedBySink bool, canceled bool) {
+		if d <= 0 {
+			return false, false
+		}
+		t := time.NewTimer(d)
+		defer t.Stop()
+		select {
+		case <-sinkDone:
+			return true, false
+		case <-ctx.Done():
+			return false, true
+		case <-watcher.Changes():
+			return false, false
+		case <-t.C:
+			return false, false
+		}
+	}
+
+	sinkResult := func() error {
+		if ctx.Err() != nil && errors.Is(sinkExitErr, ctx.Err()) {
+			sendBye(rendezvous.ByeLocalClose)
+			return nil
+		}
+		reason, err := viewerExit(sinkExitErr)
+		sendBye(reason)
+		return err
+	}
+
+	var tsMapper rtpTimestampMapper
+	backoff := cfg.RetryBackoff
+
+	for {
+		if sinkExited.Load() {
+			return sinkResult()
+		}
+		if ctx.Err() != nil {
+			sendBye(rendezvous.ByeLocalClose)
+			return nil
+		}
+		// Only a verified timeout can reach this loop with a closed ID.
+		// Keep epochs monotonic so delayed input tags cannot match a new session.
+		if guard.IsTerminal(rec.DeviceID, sessionID) {
+			if err := startSession(dialCtx); err != nil {
+				if sinkExited.Load() {
+					return sinkResult()
+				}
+				if ctx.Err() != nil {
+					sendBye(rendezvous.ByeLocalClose)
+					return nil
+				}
+				if err == hostVideoEnd(rendezvous.ByeLocalClose) {
+					return nil
+				}
+				return err
+			}
+		}
+		if err := cfg.Client.WaitConnected(dialCtx); err != nil {
+			if sinkExited.Load() {
+				return sinkResult()
+			}
+			sendBye(rendezvous.ByeLocalClose)
+			return nil
+		}
+		current, _, err := cfg.Store.CheckAllowed(rec.DeviceID)
+		if err != nil || !samePair(rec, current) {
+			sendBye(rendezvous.ByeRevoked)
+			if err != nil {
+				return err
+			}
+			return hostVideoEnd(rendezvous.ByeRevoked)
+		}
+
+		// Queued notifications predate the authoritative sample below.
+	drain:
+		for {
+			select {
+			case <-watcher.Changes():
+			default:
+				break drain
+			}
+		}
+		localEP, err := cfg.SampleEndpoint(dialCtx)
+		if err != nil || !localEP.IP.IsValid() || localEP.IP.IsUnspecified() {
+			sleepOrSink(250 * time.Millisecond)
+			continue
+		}
+		epoch++
+		format := selectedVideoFormat(selection)
+		expected, err := videoRTPCodec(format.Codec)
+		if err != nil {
+			return err
+		}
+		var controlEpoch uint64
+		if controlMode != "" {
+			if !format.FrameProof {
+				return errors.New("video: control requires frame proof")
+			}
+			controlEpoch = epoch
+		}
+
+		localEP.bindICEStore(filepath.Dir(cfg.Store.path))
+		pc, closePeer, err := newVideoPeerForCodec(cfg.NewPeer, localEP, format.Codec)
+		if err != nil {
+			if sinkExited.Load() {
+				return sinkResult()
+			}
+			logf("controller video epoch=%d local prepare failed (retrying)", epoch)
+			if bySink, byCtx := sleepOrSink(backoff); bySink {
+				return sinkResult()
+			} else if byCtx {
+				sendBye(rendezvous.ByeLocalClose)
+				return nil
+			}
+			continue
+		}
+		if cfg.OnEpochPeer != nil {
+			cfg.OnEpochPeer(epoch, pc)
+		}
+
+		var inputDC *webrtc.DataChannel
+		inputOpenCh := make(chan *webrtc.DataChannel, 1)
+		epCtx, epCancel := context.WithCancel(ctx)
+		epFail := make(chan error, 1)
+		failEp := func(e error) {
+			select {
+			case epFail <- e:
+			default:
+			}
+		}
+		var pathVerified atomic.Bool
+		connected := make(chan struct{})
+		var connOnce sync.Once
+		pc.OnConnectionStateChange(func(st webrtc.PeerConnectionState) {
+			switch st {
+			case webrtc.PeerConnectionStateConnected:
+				connOnce.Do(func() { close(connected) })
+			case webrtc.PeerConnectionStateFailed, webrtc.PeerConnectionStateDisconnected:
+				failEp(connectionFailure(st, pc.ICEConnectionState(), pathVerified.Load()))
+			}
+		})
+
+		var display *displayChannel
+		if displayOn {
+			displayDC, err := pc.CreateDataChannel(displayChannelLabel, nil)
+			if err != nil {
+				epCancel()
+				closePeer()
+				return err
+			}
+			display = newDisplayChannel()
+			display.bind(epCtx, displayDC)
+		}
+		var share *sharingEpoch
+		if clipOn || filesOn {
+			share = newSharingEpoch(epCtx, cfg.Sharing, preferencesFor(filepath.Dir(cfg.Store.path), rec.DeviceID), cfg.Sharing.controllerGate(), clipOn, filesOn, true)
+			share.v2 = clipV2
+			share.lazyFiles = lazyFiles
+			share.filesV2 = filesV2
+			share.onClipboardChange = cfg.onClipboardChange
+			baseClose := closePeer
+			closePeer = sync.OnceFunc(func() {
+				currentSharing.CompareAndSwap(share, nil)
+				if cfg.OnSharing != nil {
+					cfg.OnSharing(nil)
+				}
+				share.close()
+				baseClose()
+			})
+			for _, entry := range []struct {
+				label   string
+				enabled bool
+			}{{clipboardwire.ChannelLabel, clipOn}, {transfer.ChannelLabel, filesOn}, {transfer.ChannelLabelV2, filesOn && filesV2}} {
+				if entry.enabled {
+					d, e := pc.CreateDataChannel(entry.label, nil)
+					if e != nil {
+						epCancel()
+						closePeer()
+						return e
+					}
+					share.bind(d)
+				}
+			}
+		}
+		pc.OnDataChannel(func(d *webrtc.DataChannel) { _ = d.Close() })
+		if controlMode != "" {
+			d, err := pc.CreateDataChannel(inputwire.Label, nil)
+			if err != nil {
+				epCancel()
+				closePeer()
+				continue
+			}
+			d.OnOpen(func() {
+				select {
+				case inputOpenCh <- d:
+				default:
+				}
+			})
+			d.OnClose(func() {
+				if epCtx.Err() == nil {
+					failEp(errInputChannelClosed)
+				}
+			})
+			inputDC = d
+		}
+
+		tr, err := pc.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly})
+		if err != nil {
+			epCancel()
+			closePeer()
+			continue
+		}
+		rx := tr.Receiver()
+		var audioRx *webrtc.RTPReceiver
+		caps := map[string]bool{}
+		if displayOn {
+			caps["display"] = true
+		}
+		if clipOn {
+			caps["clipboard"] = true
+			if clipV2 {
+				caps["clipboard_v2"] = true
+			}
+		}
+		if filesOn {
+			caps["file_transfer"] = true
+			if filesV2 {
+				caps["file_transfer_v2"] = true
+			}
+		}
+		incomingAudioTrack := make(chan *webrtc.TrackRemote, 1)
+		if audioOn {
+			at, err := pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly})
+			if err == nil {
+				audioRx = at.Receiver()
+				caps["audio"] = true
+			} else {
+				logLine("audio: receiver unavailable")
+			}
+		}
+		incomingTrack := make(chan *webrtc.TrackRemote, 1)
+		pc.OnTrack(func(t *webrtc.TrackRemote, r *webrtc.RTPReceiver) {
+			if r == audioRx && strings.EqualFold(t.Codec().MimeType, webrtc.MimeTypeOpus) {
+				select {
+				case incomingAudioTrack <- t:
+				default:
+				}
+				return
+			}
+			if r != rx || !strings.EqualFold(t.Codec().MimeType, expected.MimeType) || t.PayloadType() != expected.PayloadType {
+				failEp(errors.New("unexpected video track"))
+				return
+			}
+			select {
+			case incomingTrack <- t:
+			default:
+				failEp(errors.New("duplicate video track"))
+			}
+		})
+
+		offer, err := pc.CreateOffer(nil)
+		if err != nil {
+			epCancel()
+			closePeer()
+			continue
+		}
+		gatherDone := webrtc.GatheringCompletePromise(pc)
+		if err := pc.SetLocalDescription(offer); err != nil {
+			epCancel()
+			closePeer()
+			continue
+		}
+		select {
+		case <-sinkDone:
+			epCancel()
+			closePeer()
+			return sinkResult()
+		case <-ctx.Done():
+			epCancel()
+			closePeer()
+			sendBye(rendezvous.ByeLocalClose)
+			return nil
+		case <-gatherDone:
+		}
+		full := pc.LocalDescription()
+		if full == nil || localEP.checkLocal(full.SDP) != nil {
+			epCancel()
+			closePeer()
+			if bySink, byCtx := sleepOrSink(backoff); bySink {
+				return sinkResult()
+			} else if byCtx {
+				sendBye(rendezvous.ByeLocalClose)
+				return nil
+			}
+			continue
+		}
+
+		offerEnv, err := rendezvous.SignEnvelope(
+			cfg.Identity, rec.DeviceID, rendezvous.KindOffer, sessionID, epoch, 1,
+			rendezvous.SDPPayload{SDP: full.SDP, ControlMode: controlMode, Caps: caps, VideoV2: (*rendezvous.VideoSDPV2)(selection)}, cfg.Now(),
+		)
+		if err != nil {
+			epCancel()
+			closePeer()
+			return err
+		}
+		if isMaintenanceAdmissionActive(filepath.Dir(cfg.Store.path)) {
+			epCancel()
+			closePeer()
+			sendBye(rendezvous.ByeLocalClose)
+			return nil
+		}
+		if err := cfg.Client.SendRelay(rec.DeviceID, offerEnv); err != nil {
+			epCancel()
+			closePeer()
+			if bySink, byCtx := sleepOrSink(backoff); bySink {
+				return sinkResult()
+			} else if byCtx {
+				sendBye(rendezvous.ByeLocalClose)
+				return nil
+			}
+			continue
+		}
+
+		// Wait for ANSWER, STALE, or terminal BYE.
+		ansTimer := time.NewTimer(cfg.OfferTimeout)
+		var answerSDP string
+		var terminalErr error
+		var hostCleanClose bool
+		var retryReason string
+		for answerSDP == "" && terminalErr == nil && !hostCleanClose && retryReason == "" {
+			select {
+			case <-sinkDone:
+				ansTimer.Stop()
+				epCancel()
+				closePeer()
+				return sinkResult()
+			case <-ctx.Done():
+				ansTimer.Stop()
+				epCancel()
+				closePeer()
+				sendBye(rendezvous.ByeLocalClose)
+				return nil
+			case <-watcher.Changes():
+				retryReason = "local_ip_changed"
+			case <-ansTimer.C:
+				retryReason = "answer_timeout"
+			case msg := <-cfg.Client.Incoming():
+				if msg.From != rec.DeviceID {
+					continue
+				}
+				env := msg.Envelope
+				if rendezvous.VerifyEnvelope(env, peerPub, rec.DeviceID, cfg.Identity.DeviceID, cfg.Now()) != nil {
+					continue
+				}
+				if env.SessionID != sessionID || guard.CheckNonce(rec.DeviceID, sessionID, env.Nonce, cfg.Now()) != nil {
+					continue
+				}
+				switch env.Kind {
+				case rendezvous.KindBye:
+					terminalErr = acceptHostBye(env).cause()
+					hostCleanClose = terminalErr == nil
+				case rendezvous.KindStale:
+					var sp rendezvous.StalePayload
+					if json.Unmarshal(env.Payload, &sp) != nil || sp.CurrentEpoch != env.Epoch || sp.CurrentEpoch < epoch {
+						continue
+					}
+					if sp.CurrentEpoch == epoch {
+						// The host consumed this attempt while its adapter was
+						// down. Back off before sampling and offering again.
+						retryReason = "host_network_changed"
+					} else {
+						epoch = sp.CurrentEpoch
+						retryReason = "stale_epoch"
+					}
+				case rendezvous.KindAnswer:
+					if env.Epoch != epoch {
+						continue
+					}
+					var sp rendezvous.SDPPayload
+					if json.Unmarshal(env.Payload, &sp) != nil || sp.SDP == "" {
+						continue
+					}
+					if controlMode == "" && strings.Contains("\n"+sp.SDP, "\nm=application ") {
+						terminalErr = errors.New("read-only video does not accept data channels")
+						continue
+					}
+					if sp.ControlMode != controlMode {
+						terminalErr = errors.New("video: answer control mode mismatch")
+						continue
+					}
+					if err := verifyVideoSDP(selection, sp, "sendonly"); err != nil {
+						terminalErr = err
+						continue
+					}
+					answerSDP = sp.SDP
+				}
+			}
+		}
+		ansTimer.Stop()
+
+		if hostCleanClose {
+			epCancel()
+			closePeer()
+			logLine("session closed by host")
+			return nil
+		}
+		if terminalErr != nil {
+			epCancel()
+			closePeer()
+			if terminalErr == hostVideoEnd(rendezvous.ByeReconnectTimeout) {
+				continue
+			}
+			return terminalErr
+		}
+		if retryReason != "" {
+			epCancel()
+			closePeer()
+			if retryReason != "local_ip_changed" && retryReason != "stale_epoch" {
+				if bySink, byCtx := sleepOrSink(backoff); bySink {
+					return sinkResult()
+				} else if byCtx {
+					sendBye(rendezvous.ByeLocalClose)
+					return nil
+				}
+			}
+			continue
+		}
+
+		peerIP, err := localEP.verifiedPeer(answerSDP, cfg.AllowLoopback)
+		if err != nil {
+			epCancel()
+			closePeer()
+			logf("controller video epoch=%d rejected answer candidate", epoch)
+			if bySink, byCtx := sleepOrSink(backoff); bySink {
+				return sinkResult()
+			} else if byCtx {
+				sendBye(rendezvous.ByeLocalClose)
+				return nil
+			}
+			continue
+		}
+		if err := pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: answerSDP}); err != nil {
+			epCancel()
+			closePeer()
+			if bySink, byCtx := sleepOrSink(backoff); bySink {
+				return sinkResult()
+			} else if byCtx {
+				sendBye(rendezvous.ByeLocalClose)
+				return nil
+			}
+			continue
+		}
+
+		// Wait for ICE, then verify the signed video path (and input-path if controlMode != "").
+		verifyTimer := time.NewTimer(cfg.OfferTimeout)
+		var ownPath videoPath
+		var peerProof rendezvous.PathPayload
+		var videoVerified, inputVerified, verifyRetry bool
+		var sentVideoPath, sentInputPath bool
+
+		waitConnected := true
+		for (!videoVerified || (controlMode != "" && !inputVerified)) && !verifyRetry && terminalErr == nil && !hostCleanClose {
+			if waitConnected {
+				select {
+				case <-sinkDone:
+					verifyTimer.Stop()
+					epCancel()
+					closePeer()
+					return sinkResult()
+				case <-ctx.Done():
+					verifyTimer.Stop()
+					epCancel()
+					closePeer()
+					sendBye(rendezvous.ByeLocalClose)
+					return nil
+				case <-watcher.Changes():
+					verifyRetry = true
+				case <-verifyTimer.C:
+					verifyRetry = true
+				case <-epFail:
+					logf("controller video epoch=%d direct connect failed (retrying)", epoch)
+					verifyRetry = true
+				case <-connected:
+					waitConnected = false
+					obs, err := observeTransport(rx.Transport(), localEP, peerIP)
+					if err != nil {
+						logf("controller video epoch=%d path observe failed (retrying)", epoch)
+						verifyRetry = true
+						continue
+					}
+					ownPath = obs.video()
+					vpEnv, err := rendezvous.SignEnvelope(cfg.Identity, rec.DeviceID, rendezvous.KindVideoPath, sessionID, epoch, 0, makePathPayload(ownPath), cfg.Now())
+					if err != nil || cfg.Client.SendRelay(rec.DeviceID, vpEnv) != nil {
+						verifyRetry = true
+						continue
+					}
+					sentVideoPath = true
+				case msg := <-cfg.Client.Incoming():
+					if msg.From == rec.DeviceID && msg.Envelope.Kind == rendezvous.KindBye && msg.Envelope.SessionID == sessionID {
+						if rendezvous.VerifyEnvelope(msg.Envelope, peerPub, rec.DeviceID, cfg.Identity.DeviceID, cfg.Now()) == nil &&
+							guard.CheckNonce(rec.DeviceID, sessionID, msg.Envelope.Nonce, cfg.Now()) == nil {
+							terminalErr = acceptHostBye(msg.Envelope).cause()
+							hostCleanClose = terminalErr == nil
+						}
+					}
+				}
+				continue
+			}
+
+			if videoVerified && controlMode != "" && !sentInputPath {
+				select {
+				case <-sinkDone:
+					verifyTimer.Stop()
+					epCancel()
+					closePeer()
+					return sinkResult()
+				case <-ctx.Done():
+					verifyTimer.Stop()
+					epCancel()
+					closePeer()
+					sendBye(rendezvous.ByeLocalClose)
+					return nil
+				case <-watcher.Changes():
+					verifyRetry = true
+				case <-verifyTimer.C:
+					verifyRetry = true
+				case <-epFail:
+					logf("controller video epoch=%d input open failed (retrying)", epoch)
+					verifyRetry = true
+				case d := <-inputOpenCh:
+					if !orderedInput(d) || d.Transport() == nil {
+						verifyRetry = true
+						continue
+					}
+					ioObs, err := observeTransport(d.Transport().Transport(), localEP, peerIP)
+					if err != nil || ioObs.video() != ownPath || d.Transport() != pc.SCTP() || d.Transport().Transport() != rx.Transport() {
+						logf("controller video epoch=%d input path mismatch (retrying)", epoch)
+						verifyRetry = true
+						continue
+					}
+					inputDC = d
+					ipEnv, err := rendezvous.SignEnvelope(cfg.Identity, rec.DeviceID, rendezvous.KindInputPath, sessionID, epoch, 0, makePathPayload(ownPath), cfg.Now())
+					if err != nil || cfg.Client.SendRelay(rec.DeviceID, ipEnv) != nil {
+						verifyRetry = true
+						continue
+					}
+					sentInputPath = true
+				case msg := <-cfg.Client.Incoming():
+					if msg.From == rec.DeviceID && msg.Envelope.Kind == rendezvous.KindBye && msg.Envelope.SessionID == sessionID {
+						if rendezvous.VerifyEnvelope(msg.Envelope, peerPub, rec.DeviceID, cfg.Identity.DeviceID, cfg.Now()) == nil &&
+							guard.CheckNonce(rec.DeviceID, sessionID, msg.Envelope.Nonce, cfg.Now()) == nil {
+							terminalErr = acceptHostBye(msg.Envelope).cause()
+							hostCleanClose = terminalErr == nil
+						}
+					}
+				}
+				continue
+			}
+
+			select {
+			case <-sinkDone:
+				verifyTimer.Stop()
+				epCancel()
+				closePeer()
+				return sinkResult()
+			case <-ctx.Done():
+				verifyTimer.Stop()
+				epCancel()
+				closePeer()
+				sendBye(rendezvous.ByeLocalClose)
+				return nil
+			case <-watcher.Changes():
+				verifyRetry = true
+			case <-verifyTimer.C:
+				verifyRetry = true
+			case <-epFail:
+				logf("controller video epoch=%d verify failed (retrying)", epoch)
+				verifyRetry = true
+			case msg := <-cfg.Client.Incoming():
+				if msg.From != rec.DeviceID {
+					continue
+				}
+				env := msg.Envelope
+				if rendezvous.VerifyEnvelope(env, peerPub, rec.DeviceID, cfg.Identity.DeviceID, cfg.Now()) != nil {
+					continue
+				}
+				if env.SessionID != sessionID || guard.CheckNonce(rec.DeviceID, sessionID, env.Nonce, cfg.Now()) != nil {
+					continue
+				}
+				switch env.Kind {
+				case rendezvous.KindBye:
+					terminalErr = acceptHostBye(env).cause()
+					hostCleanClose = terminalErr == nil
+				case rendezvous.KindVideoPath:
+					if !sentVideoPath || env.Epoch != epoch {
+						continue
+					}
+					var pp rendezvous.PathPayload
+					if json.Unmarshal(env.Payload, &pp) != nil {
+						verifyRetry = true
+						continue
+					}
+					if videoVerified || !verifyPathPayload(localEP, ownPath, pp) {
+						verifyRetry = true
+						continue
+					}
+					peerProof = pp
+					videoVerified = true
+				case rendezvous.KindInputPath:
+					if !sentInputPath || env.Epoch != epoch || inputDC == nil {
+						continue
+					}
+					var pp rendezvous.PathPayload
+					if json.Unmarshal(env.Payload, &pp) != nil {
+						verifyRetry = true
+						continue
+					}
+					if pp != peerProof || inputDC.ReadyState() != webrtc.DataChannelStateOpen {
+						verifyRetry = true
+						continue
+					}
+					inputVerified = true
+				}
+			}
+		}
+		verifyTimer.Stop()
+
+		if hostCleanClose {
+			epCancel()
+			closePeer()
+			logLine("session closed by host")
+			return nil
+		}
+		if terminalErr != nil {
+			epCancel()
+			closePeer()
+			if terminalErr == hostVideoEnd(rendezvous.ByeReconnectTimeout) {
+				continue
+			}
+			return terminalErr
+		}
+		// The remote SDP supplies the video SSRC even before OnTrack fires.
+		videoTrack := rx.Track()
+		if verifyRetry || videoTrack == nil || !ownPath.pinPair(rx.Transport(), failEp) {
+			epCancel()
+			closePeer()
+			if bySink, byCtx := sleepOrSink(backoff); bySink {
+				return sinkResult()
+			} else if byCtx {
+				sendBye(rendezvous.ByeLocalClose)
+				return nil
+			}
+			continue
+		}
+
+		// Epoch verified! Bind RTP reader + optional input channel.
+		if cfg.OnNegotiatedFormat != nil {
+			cfg.OnNegotiatedFormat(epoch, format)
+		}
+		pathVerified.Store(true)
+		recovery := videoRecovery{verifiedAt: time.Now()}
+		recovery.lastRTPNano.Store(recovery.verifiedAt.UnixNano())
+		pli := newVideoPLI(pc, videoTrack)
+		if share != nil {
+			share.activate()
+			currentSharing.Store(share)
+			if cfg.OnSharing != nil {
+				cfg.OnSharing(share)
+			}
+		}
+		backoff = cfg.RetryBackoff
+		tsMapper.ResetEpoch()
+		_ = cfg.Store.updateHint(rec, ownPath.Remote.Addr().String())
+
+		var epWorkers sync.WaitGroup
+		if display != nil {
+			epWorkers.Add(1)
+			go func() {
+				defer epWorkers.Done()
+				defer displayClient.detach()
+				display.run(epCtx, inputDC.Transport(), localEP, peerIP, ownPath, nil, func(dc *webrtc.DataChannel, msg displayWireMessage) {
+					if msg.Type == "display_resuming" {
+						recovery.resumedAt.Store(time.Now().UnixNano())
+					}
+					displayClient.handle(dc, msg)
+				})
+			}()
+		}
+		if audioRx != nil {
+			playout.resetEpoch()
+			epWorkers.Add(1)
+			go func() { defer epWorkers.Done(); playout.receive(epCtx, incomingAudioTrack) }()
+		}
+		epWorkers.Add(1)
+		go func() { defer epWorkers.Done(); pref.feedback(epCtx, pc, rx) }()
+		epWorkers.Add(1)
+		go func() {
+			defer epWorkers.Done()
+			var last uint32
+			for {
+				packets, _, err := rx.ReadRTCP()
+				if err != nil {
+					return
+				}
+				track := rx.Track()
+				if track == nil {
+					continue
+				}
+				for _, pkt := range packets {
+					if s, ok := readAppliedForFormat(pkt, uint32(track.SSRC()), &last, format); ok {
+						tsMapper.mu.Lock()
+						tsMapper.activeFPS = s.EffectiveFPS
+						tsMapper.mu.Unlock()
+						if cfg.onApplied != nil {
+							cfg.onApplied(s)
+						}
+					}
+				}
+			}
+		}()
+		var epochVI *viewerInput
+		if vInput != nil && inputDC != nil {
+			epochVI = newViewerInput(inputDC, func() bool { return epCtx.Err() == nil })
+			epochVI.transportEpoch = epoch
+			vInput.Attach(epochVI, failEp)
+			epWorkers.Add(1)
+			go func() {
+				defer epWorkers.Done()
+				if err := input.RunHeartbeats(epCtx, func() error { return vInput.heartbeatFor(epochVI) }); err != nil && epCtx.Err() == nil {
+					failEp(err)
+				}
+			}()
+		}
+
+		tearDownEpoch := func(reason string) {
+			if vInput != nil && epochVI != nil {
+				vInput.Detach(epochVI)
+			}
+			cfg.notifyTearDown(reason)
+			epCancel()
+			closePeer()
+			epWorkers.Wait()
+			if cfg.onApplied != nil {
+				cfg.onApplied(winmedia.ActiveMediaStatus{})
+			}
+			if cfg.discardQueuedVideoOnReconnect || cfg.OnNegotiatedFormat != nil || format.Codec == "hevc" {
+				// The next epoch starts at an IDR; queued samples still
+				// belong to the previous decoder state.
+				for len(q) > 0 {
+					select {
+					case <-q:
+					default:
+					}
+				}
+			}
+		}
+
+		endSinkEpoch := func() error {
+			// Deliver the classified BYE before closing the peer connection.
+			err := sinkResult()
+			reason := "viewer_window_closed"
+			if err != nil {
+				reason = byeRenderError
+			}
+			tearDownEpoch(reason)
+			return err
+		}
+
+		prefix := "CONNECTED"
+		if epoch > 1 {
+			prefix = "RECONNECTED"
+		}
+		modeLabel := controlMode
+		if modeLabel == "" {
+			modeLabel = "read-only"
+		}
+		logf("%s video epoch=%d | %s %s/%s | mode=%s", prefix, epoch, strings.ToUpper(udpProtocol(ownPath.Local.Addr())), ownPath.LocalType, ownPath.RemoteType, modeLabel)
+		if cfg.OnConnected != nil {
+			cfg.OnConnected(epoch, ownPath.verified(peerProof), controlMode)
+		}
+		// The Qt sink gates samples by its connected epoch. Publish that
+		// transition before a buffered first IDR can reach the viewer.
+		epWorkers.Add(1)
+		go func() {
+			defer epWorkers.Done()
+			select {
+			case t := <-incomingTrack:
+				if err := readEpochVideo(epCtx, pli, pc.ID(), t, q, &stats, &tsMapper, &recovery.lastRTPNano, &recovery.firstSampleAt, &decoderNeedsKey, format, controlEpoch); err != nil && epCtx.Err() == nil {
+					failEp(err)
+				}
+			case <-epCtx.Done():
+			}
+		}()
+
+		// Steady state: WSS drops/reconnects do NOT tear down live UDP video or input.
+		statsTick := time.NewTicker(5 * time.Second)
+		rtpWatchTick := time.NewTicker(500 * time.Millisecond)
+		for {
+			select {
+			case <-sinkDone:
+				statsTick.Stop()
+				rtpWatchTick.Stop()
+				return endSinkEpoch()
+
+			case <-ctx.Done():
+				statsTick.Stop()
+				rtpWatchTick.Stop()
+				sendBye(rendezvous.ByeLocalClose)
+				tearDownEpoch("local_close")
+				return nil
+
+				// Only the verified epoch's local decoder can request this
+			// one-shot retry. Transport and verification failures stay separate.
+			case rejected := <-cfg.formatRejected:
+				if rejected != epoch {
+					continue
+				}
+				statsTick.Stop()
+				rtpWatchTick.Stop()
+				tearDownEpoch("format_rejected")
+				if forceBaseline || format.Codec == "h264" {
+					sendBye(byeRenderError)
+					return errors.New("video: baseline decoder rejected")
+				}
+				retryCtx, stop := context.WithTimeout(dialCtx, 2*cfg.OfferTimeout)
+				ready, err := negotiateVideo(retryCtx, &cfg, rec, guard, watcher.Changes(), sessionID, originalHello, epoch+1)
+				stop()
+				if err != nil {
+					sendBye(byeRenderError)
+					return fmt.Errorf("video: baseline negotiation: %w", err)
+				}
+				next := ready.VideoV2
+				ready.VideoV2 = originalReady.VideoV2
+				if ready != originalReady || next == nil || next.Format.Codec != "h264" || next.Format.Chroma != rendezvous.Chroma420 {
+					sendBye(byeRenderError)
+					return errors.New("video: invalid baseline renegotiation")
+				}
+				selection = next
+				forceBaseline = true
+				goto nextEpoch
+
+			case <-watcher.Changes():
+				statsTick.Stop()
+				rtpWatchTick.Stop()
+				logf("controller network changed or recovered; reconnecting video with epoch=%d", epoch+1)
+				tearDownEpoch("ip_changed")
+				goto nextEpoch
+
+			case <-epFail:
+				statsTick.Stop()
+				rtpWatchTick.Stop()
+				if sinkExited.Load() {
+					return endSinkEpoch()
+				}
+				if ctx.Err() != nil {
+					sendBye(rendezvous.ByeLocalClose)
+					tearDownEpoch("local_close")
+					return nil
+				}
+				tearDownEpoch("link_lost")
+				// Wait out retry backoff while honoring any in-flight host BYE
+				// (which may trail direct-LAN ICE/SCTP teardown over WSS) or an
+				// immediate physical IP change.
+				waitT := time.NewTimer(backoff)
+				for {
+					select {
+					case <-sinkDone:
+						waitT.Stop()
+						return sinkResult()
+					case <-ctx.Done():
+						waitT.Stop()
+						sendBye(rendezvous.ByeLocalClose)
+						return nil
+					case <-watcher.Changes():
+						waitT.Stop()
+						logf("controller video epoch=%d network recovered; reconnecting with epoch=%d", epoch, epoch+1)
+						goto nextEpoch
+					case msg := <-cfg.Client.Incoming():
+						if msg.From == rec.DeviceID && msg.Envelope.Kind == rendezvous.KindBye && msg.Envelope.SessionID == sessionID {
+							if rendezvous.VerifyEnvelope(msg.Envelope, peerPub, rec.DeviceID, cfg.Identity.DeviceID, cfg.Now()) == nil &&
+								guard.CheckNonce(rec.DeviceID, sessionID, msg.Envelope.Nonce, cfg.Now()) == nil {
+								waitT.Stop()
+								end := acceptHostBye(msg.Envelope)
+								if end == rendezvous.ByeReconnectTimeout {
+									goto nextEpoch
+								}
+								if end == rendezvous.ByeLocalClose {
+									logLine("session closed by host")
+								}
+								return end.cause()
+							}
+						}
+					case <-waitT.C:
+						logf("controller video epoch=%d link lost; reconnecting", epoch)
+						goto nextEpoch
+					}
+				}
+
+			case <-rtpWatchTick.C:
+				if cfg.OnVideoMetrics != nil {
+					rtt := float64(0)
+					if dtls := rx.Transport(); dtls != nil {
+						if pair, ok := dtls.ICETransport().GetSelectedCandidatePairStats(); ok {
+							rtt = pair.CurrentRoundTripTime * 1000
+						}
+					}
+					cfg.OnVideoMetrics(stats.bytes.Load(), stats.skippedAUs.Load()+stats.notPresented.Load(), rtt)
+				}
+				now, resumeBy := time.Now(), displayClient.resumeBy.Load()
+				reason := recovery.check(now, cfg.VideoRxTimeout, resumeBy, decoderNeedsKey.Load(), pli)
+				if reason == "" && now.UnixNano() >= resumeBy && cfg.presentationStalled != nil && cfg.presentationStalled(epoch, now) {
+					reason = "presentation_timeout"
+				}
+				if reason != "" {
+					statsTick.Stop()
+					rtpWatchTick.Stop()
+					logf("controller video epoch=%d reconnecting after %s", epoch, reason)
+					tearDownEpoch(reason)
+					goto nextEpoch
+				}
+
+			case <-statsTick.C:
+				logLine(stats.report(start))
+
+			case msg := <-cfg.Client.Incoming():
+				if msg.From != rec.DeviceID {
+					continue
+				}
+				env := msg.Envelope
+				if rendezvous.VerifyEnvelope(env, peerPub, rec.DeviceID, cfg.Identity.DeviceID, cfg.Now()) != nil {
+					continue
+				}
+				if env.SessionID != sessionID || guard.CheckNonce(rec.DeviceID, sessionID, env.Nonce, cfg.Now()) != nil {
+					continue
+				}
+				if env.Kind == rendezvous.KindBye {
+					statsTick.Stop()
+					rtpWatchTick.Stop()
+					end := acceptHostBye(env)
+					if end == rendezvous.ByeReconnectTimeout {
+						tearDownEpoch("link_lost")
+						goto nextEpoch
+					}
+					tearDownEpoch("peer_bye_" + string(end))
+					if end == rendezvous.ByeLocalClose {
+						logLine("session closed by host")
+					}
+					return end.cause()
+				}
+			}
+		}
+	nextEpoch:
+	}
+}

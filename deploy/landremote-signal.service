@@ -1,0 +1,34 @@
+[Unit]
+Description=LandRemote Lightweight WSS Rendezvous Signaling Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=landremote
+Group=landremote
+WorkingDirectory=/var/lib/landremote-signal
+ExecStart=/usr/local/bin/landremote-signal \
+    --listen :8443 \
+    --cert /var/lib/landremote-signal/server.crt \
+    --key /var/lib/landremote-signal/server.key \
+    --token-file /etc/landremote-signal/token \
+    --max-conns 64 \
+    --rate-per-min 60
+Restart=on-failure
+RestartSec=3
+
+# Resource & security hardening (fits comfortably on a 1 vCPU / 1 GB VPS)
+MemoryMax=128M
+CPUQuota=50%
+LimitNOFILE=1024
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/landremote-signal
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target
