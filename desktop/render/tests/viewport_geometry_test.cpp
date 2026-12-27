@@ -5,6 +5,8 @@
 #include <cstdlib>
 #include <initializer_list>
 #include <limits>
+#include <random>
+#include <algorithm>
 
 namespace {
 using namespace landremote::render;
@@ -282,6 +284,41 @@ void checkPrefsAndRevision()
     CHECK(!ValidateDropGeometryRevision(view.revision, 10));
 }
 
+void stressLayouts()
+{
+    CHECK(matches(fitViewportPixels(100, 100, 100, 99), 0, 0, 100, 99));
+    const auto strip = ComputeViewportLayout(99, 1, 100, 100, 1.5, actual);
+    CHECK(ClientPxToRemotePx(strip, 98.99, 49.9).remoteX == 98);
+    CHECK(!ClientPxToRemotePx(strip, 99, 49).insideVideo);
+    CHECK(!ClientPxToRemotePx(strip, 1, 50).insideVideo);
+    std::mt19937 rng(0x0251401);
+    auto extent = [&] { return rng() % 31 == 0 ? 1 : int(rng() % 8192 + 1); };
+    auto unit = [&] { return double(rng()) / rng.max(); };
+    double worst = 0;
+    for (int i = 0; i != 100000; ++i) {
+        const int w = extent(), h = extent(), cw = extent(), ch = extent();
+        const auto mode = ScaleMode(i % 4);
+        const auto layout = ComputeViewportLayout(w, h, cw, ch, 1 + unit(), mode,
+            FPoint{w * (2 * unit() - .5), h * (2 * unit() - .5)}, i, .25 + 3.75 * unit());
+        const auto &s = layout.sourceRectPx, &d = layout.destRectPx;
+        CHECK(!s.isEmpty() && s.x >= 0 && s.y >= 0 && s.x + s.width <= w + 1e-9 && s.y + s.height <= h + 1e-9);
+        CHECK(!d.isEmpty() && d.x >= 0 && d.y >= 0 && d.x + d.width <= cw && d.y + d.height <= ch);
+        CHECK(layout.clampedPanPx.x >= 0 && layout.clampedPanPx.x <= layout.maxPanPx.x);
+        CHECK(layout.clampedPanPx.y >= 0 && layout.clampedPanPx.y <= layout.maxPanPx.y);
+        const double x = d.x + unit() * (d.width - 1), y = d.y + unit() * (d.height - 1);
+        const auto n = ClientPxToRemoteNormalized(layout, x, y);
+        CHECK(n.insideVideo);
+        const auto back = RemoteNormalizedToClientPx(layout, n.normX, n.normY);
+        if (d.width > 1 && s.width > 1) worst = std::max(worst, std::abs(back.clientX - x));
+        if (d.height > 1 && s.height > 1) worst = std::max(worst, std::abs(back.clientY - y));
+        CHECK(worst <= 1e-6);
+        CHECK(ClientPxToRemotePx(layout, d.x + d.width - .25, d.y + d.height - .25).insideVideo);
+        CHECK(!ClientPxToRemotePx(layout, d.x + d.width, d.y).insideVideo);
+        CHECK(!ClientPxToRemotePx(layout, d.x, d.y + d.height).insideVideo);
+    }
+    std::printf("100000 layouts, maximum continuous error %.12g px\n", worst);
+}
+
 void checkDegenerate()
 {
     for (auto mode : {fit, actual, fill}) {
@@ -330,5 +367,6 @@ int main()
     checkInitialWindow();
     checkPrefsAndRevision();
     checkDegenerate();
+    stressLayouts();
     std::puts("PASS: viewport geometry, mapping, panning, window bounds, preferences and revisions");
 }

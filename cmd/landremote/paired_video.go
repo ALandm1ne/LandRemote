@@ -2326,11 +2326,11 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 						}()
 						go func() {
 							defer epochWorkers.Done()
-							for {
-								if _, _, err := audioTx.ReadRTCP(); err != nil {
-									return
-								}
+							d := rtcpDemux{epoch: s.epoch, direction: rtcpAudioFeedback}
+							if enc := audioTx.GetParameters().Encodings; len(enc) != 0 {
+								d.ssrc = uint32(enc[0].SSRC)
 							}
+							d.read(epCtx, audioTx, nil)
 						}()
 					}
 					select {
@@ -2356,23 +2356,16 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					go func() {
 						defer epochWorkers.Done()
 						var seq, mediaSeq uint32
-						for {
-							packets, _, err := sender.ReadRTCP()
-							if err != nil {
-								return
+						d := rtcpDemux{ssrc: videoSSRC, epoch: s.epoch, direction: rtcpToHost, forceKey: &forceKey}
+						d.read(epCtx, sender, func(pkt rtcp.Packet) {
+							if applyBitratePacket(pkt, &seq, &target) {
+								autoCtrl.SetManual(target.Load() != 0)
 							}
-							for _, pkt := range packets {
-								if applyBitratePacket(pkt, &seq, &target) {
-									autoCtrl.SetManual(target.Load() != 0)
-								}
+							applyEpochMediaPacket(pkt, &mediaSeq, &fpsCap, &encoderMode, &audioBitrateBps, format, hostMode)
+							if epCtx.Err() == nil {
 								autoCtrl.OnRTCP(cfg.Now(), pkt)
-								applyEpochMediaPacket(pkt, &mediaSeq, &fpsCap, &encoderMode, &audioBitrateBps, format, hostMode)
-								switch pkt.(type) {
-								case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
-									forceKey.Store(true)
-								}
 							}
-						}
+						})
 					}()
 
 					var endErr error
@@ -3780,26 +3773,17 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 		go func() {
 			defer epWorkers.Done()
 			var last uint32
-			for {
-				packets, _, err := rx.ReadRTCP()
-				if err != nil {
-					return
-				}
-				track := rx.Track()
-				if track == nil {
-					continue
-				}
-				for _, pkt := range packets {
-					if s, ok := readAppliedForFormat(pkt, uint32(track.SSRC()), &last, format); ok {
-						tsMapper.mu.Lock()
-						tsMapper.activeFPS = s.EffectiveFPS
-						tsMapper.mu.Unlock()
-						if cfg.onApplied != nil {
-							cfg.onApplied(s)
-						}
+			d := rtcpDemux{ssrc: uint32(videoTrack.SSRC()), epoch: epoch, direction: rtcpToViewer}
+			d.read(epCtx, rx, func(pkt rtcp.Packet) {
+				if s, ok := readAppliedForFormat(pkt, d.ssrc, &last, format); ok {
+					tsMapper.mu.Lock()
+					tsMapper.activeFPS = s.EffectiveFPS
+					tsMapper.mu.Unlock()
+					if cfg.onApplied != nil {
+						cfg.onApplied(s)
 					}
 				}
-			}
+			})
 		}()
 		var epochVI *viewerInput
 		if vInput != nil && inputDC != nil {

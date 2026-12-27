@@ -69,6 +69,18 @@ public:
     void setViewport(ViewportRequest request);
     void setFrameRate(int fps);
 private:
+    // Bind source identity on AU admission, before any MFT buffering. Window
+    // and visibility epochs, in contrast, belong to each local repaint.
+    struct SourceIdentity {
+        quint64 sourceRevision = 0, displayRevision = 0;
+        bool matches(const ViewportRequest &request) const {
+            return sourceRevision == request.sourceRevision && displayRevision == request.displayRevision;
+        }
+    };
+    struct QueuedAU {
+        VideoAU unit;
+        SourceIdentity source;
+    };
     void run();
     void dropQueueLocked();
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
@@ -81,7 +93,7 @@ private:
     bool viewportDirty_ = false;
     int frameRate_ = LR_FPS;
     std::condition_variable wake_;
-    std::deque<VideoAU> queue_;
+    std::deque<QueuedAU> queue_;
     std::optional<VideoStreamConfig> requested_, active_;
     std::condition_variable configured_;
     QString configError_, decoderMode_;

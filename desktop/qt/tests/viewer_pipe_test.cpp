@@ -121,6 +121,95 @@ private slots:
         QVERIFY(!parseFrame(bytes, 2, type == Present2 ? Direction::ToGo : Direction::FromGo));
     }
 
+    void registry()
+    {
+        // Signed limits: outbound from Qt positive, inbound negative.
+        constexpr int k = 1024, au = 4096*k;
+        constexpr int limits[] = {
+            0,64*k,64*k,64*k,64*k,64*k,64*k,64*k,
+            64*k,64*k,64*k,64*k,64*k,64*k,64*k,64*k,
+            -au-32,-128*k,-64*k,-64*k,-64*k,-64*k,-64*k,64*k,
+            64*k,64*k,-64*k,64*k,-64*k,64*k,-64*k,-au-48,
+            64*k,64*k,-64*k,k,2*k,k,-2*k,k,
+            4*k,-8*k,0,0,-64*k,-k,k,0,
+            0,0,-8*k,4*k,512,-k,-k,-k,
+            512,64*k,-2*k,0,k,0,0,0
+        };
+        static_assert(std::size(limits) == viewerPipeRules.size());
+        for (quint16 id = 0; id < std::size(limits); ++id) {
+            const bool fromQt = limits[id] > 0;
+            const quint32 expected = qAbs(limits[id]);
+            QCOMPARE(viewerPipeLimit(id, fromQt), expected);
+            QCOMPARE(viewerPipeLimit(id, !fromQt), 0u);
+            QVERIFY(!viewerPipeSizeOK(id, fromQt, expected + 1));
+            QVERIFY(!viewerPipeSizeOK(id, fromQt, 0));
+            QCOMPARE(viewerPipeSizeOK(id, fromQt, expected), expected != 0);
+        }
+        for (auto id : {64,255,257,65535}) QVERIFY(!viewerPipeSizeOK(id, true, 20));
+    }
+
+    void negotiatedPresentation()
+    {
+        const QJsonObject caps{{"present3",true},{"unknown",true}};
+        QJsonObject hello{{"version",1}};
+        offerPipeCapabilities(hello, caps, true);
+        QVERIFY(!hello.contains("capabilities"));
+        hello["version"] = 2;
+        offerPipeCapabilities(hello, caps);
+        QVERIFY(!hello.contains("capabilities"));
+        offerPipeCapabilities(hello, QJsonObject{}, true);
+        QVERIFY(!hello.contains("capabilities"));
+        offerPipeCapabilities(hello, caps, true);
+        QCOMPARE(hello.value("capabilities").toObject(), QJsonObject({{"present3",true}}));
+        landremote::render::FrameMeta m{0,1741754513579891234LL,9007199254740995ULL,true,
+                                       1920,1080,7,9007199254740999ULL};
+        PresentationIdentity id{9007199254741001ULL,2,3,4,5,6,7,m.seq};
+        const auto payload = encodePresent3(m, true, true, id);
+        const auto bytes = frame(Present3, payload);
+        QVERIFY(!parseFrame(bytes, 1, Direction::ToGo, true));
+        QVERIFY(!parseFrame(bytes, 2, Direction::FromGo, true));
+        QVERIFY(!parseFrame(bytes, 2, Direction::ToGo));
+        const auto parsed = parseFrame(bytes, 2, Direction::ToGo, true);
+        QVERIFY(parsed);
+        QCOMPARE(parsed->object.size(), 18);
+        QCOMPARE(parsed->object["presentId"].toString(), QString::number(id.presentId));
+        QCOMPARE(parsed->object["auSeq"].toString(), QString::number(m.seq));
+        QVERIFY(!parseFrame(frame(Present2, encodePresent2(m,true,true)), 2, Direction::ToGo, true));
+        for (auto bad : {"0","-1","01","1e1","18446744073709551616"}) {
+            auto changed = parsed->object;
+            changed["geometryRevision"] = bad;
+            QVERIFY(!parseFrame(frame(Present3, QJsonDocument(changed).toJson()), 2, Direction::ToGo, true));
+        }
+        auto duplicate = payload;
+        duplicate.insert(1, R"("windowGeneration":"5",)");
+        QVERIFY(!parseFrame(frame(Present3, duplicate), 2, Direction::ToGo, true));
+        ++id.auSeq;
+        QVERIFY(encodePresent3(m, true, true, id).isEmpty());
+    }
+
+    void reorderedFrame()
+    {
+        QLocalServer server;
+        QVERIFY(server.listen("landremote-qt-viewer-" + QUuid::createUuid().toString(QUuid::WithoutBraces)));
+        QSemaphore disconnected, delivered;
+        ViewerPipeClient client([&](auto){ delivered.release(); }, [&](Message, auto){ delivered.release(); },
+                                [&]{ disconnected.release(); });
+        client.start(server.fullServerName(), {{"version",2}});
+        QTRY_VERIFY_WITH_TIMEOUT(server.hasPendingConnections(), 10000);
+        auto *peer = server.nextPendingConnection();
+        QTRY_VERIFY(peer->bytesAvailable() >= 8);
+        const auto length = qFromLittleEndian<quint32>(peer->read(8).constData());
+        QTRY_COMPARE(peer->bytesAvailable(), length);
+        peer->readAll();
+        // The first reply must be SessionState. Do not read the advertised
+        // body after seeing a valid configuration header out of order.
+        const auto config = wire(fixture["cases"].toObject()["videoConfig_hevc_444"].toObject());
+        peer->write(config.left(8));
+        peer->flush();
+        QTRY_VERIFY(disconnected.available());
+        QCOMPARE(delivered.available(), 0);
+    }
+
     void audioOutputState()
     {
         QCOMPARE(int(SetAudioMute), 7);

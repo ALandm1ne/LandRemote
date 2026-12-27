@@ -4,6 +4,7 @@
 #include "video_processor.hpp"
 #include "decode_surface.h"
 #include "viewer_keyboard.hpp"
+#include "viewport_math.hpp"
 #include "viewer_cursor.hpp"
 #include <imm.h>
 #include <shellapi.h>
@@ -19,19 +20,9 @@ extern "C" void goViewerFiles(uintptr_t, uint16_t*, int, int, int32_t, int32_t);
 #include <memory>
 #include <string>
 
-// Center the aspect fit on whole physical pixels. For even clients, keep the
-// letterbox symmetric so the client center maps to the video center.
 static RECT videoViewport(int cw, int ch, int fw, int fh) {
-    int vw = cw, vh = ch;
-    if (int64_t(cw) * fh <= int64_t(ch) * fw) {
-        vh = std::max(1, int(int64_t(cw) * fh / fw));
-        if (ch % 2 == 0 && vh > 1) vh &= ~1;
-    } else {
-        vw = std::max(1, int(int64_t(ch) * fw / fh));
-        if (cw % 2 == 0 && vw > 1) vw &= ~1;
-    }
-    int x = (cw - vw) / 2, y = (ch - vh) / 2;
-    return {x, y, x + vw, y + vh};
+    const auto v = landremote::viewport::fitViewportPixels(cw, ch, fw, fh);
+    return {v.x, v.y, v.x + v.width, v.y + v.height};
 }
 
 struct LRWindow {
@@ -392,13 +383,9 @@ static bool canvasPoint(LRWindow *w, POINT p, LREvent &e) {
     const RECT &v = w->published;
     e.x = e.y = -1; // Button-up outside the picture still releases, without moving.
     if (!w->viewportValid || !PtInRect(&v, p)) return false;
-    auto map = [](LONG offset, LONG extent, int src) -> int32_t {
-        return extent <= 1 || src <= 1
-                   ? 0
-                   : int32_t((int64_t(offset) * (src - 1) + (extent - 1) / 2) / (extent - 1));
-    };
-    e.x = map(p.x - v.left, v.right - v.left, w->frameW);
-    e.y = map(p.y - v.top, v.bottom - v.top, w->frameH);
+    using landremote::viewport::mapPixelIndex;
+    e.x = mapPixelIndex(p.x - v.left, v.right - v.left, w->frameW);
+    e.y = mapPixelIndex(p.y - v.top, v.bottom - v.top, w->frameH);
     return true;
 }
 static bool canvas(LRWindow *w, LPARAM lp, LREvent &e) {

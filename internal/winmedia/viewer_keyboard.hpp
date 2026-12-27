@@ -9,7 +9,18 @@ struct HotkeyMods {
 inline HotkeyMods hotkeyModsFromKeys(bool lc, bool rc, bool la, bool ra, bool altCtx, bool shift, bool win) {
     return {lc || rc, (la || ra || altCtx) && !(ra && !la && !rc), shift, win};
 }
-enum class Shortcut { none, fullscreen, increase, decrease, automatic, sas, mute };
+enum class Shortcut { none, fullscreen, increase, decrease, automatic, sas, mute,
+                      panLeft, panRight, panUp, panDown, panCenter };
+inline Shortcut panShortcut(UINT vk) {
+    switch (vk) {
+    case VK_LEFT: return Shortcut::panLeft;
+    case VK_RIGHT: return Shortcut::panRight;
+    case VK_UP: return Shortcut::panUp;
+    case VK_DOWN: return Shortcut::panDown;
+    case VK_HOME: return Shortcut::panCenter;
+    default: return Shortcut::none;
+    }
+}
 inline Shortcut shortcut(UINT vk, HotkeyMods m, bool audioEnabled = false, bool bitrateHotkeys = true) {
     if (!m.ctrl || !m.alt || m.shift || m.win)
         return Shortcut::none;
@@ -90,7 +101,8 @@ class KeyboardRoute {
     }
     template <class Emit, class Action>
     bool route(bool active, DWORD flags, PhysicalKey k, bool down, Emit emit, Action action,
-               bool supported = true, bool audioEnabled = false, bool bitrateHotkeys = true) {
+               bool supported = true, bool audioEnabled = false, bool bitrateHotkeys = true,
+               bool panHotkeys = false) {
         if (!active || flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED) || k.vk >= 256)
             return false;
         auto &s = slots[index(k)];
@@ -124,6 +136,8 @@ class KeyboardRoute {
             hotkeyModsFromKeys(held[VK_LCONTROL], held[VK_RCONTROL], held[VK_LMENU], held[VK_RMENU], false,
                                held[VK_LSHIFT] || held[VK_RSHIFT], held[VK_LWIN] || held[VK_RWIN]);
         auto cmd = shortcut(k.vk, m, audioEnabled, bitrateHotkeys);
+        if (panHotkeys && m.ctrl && m.alt && !m.shift && !m.win && cmd == Shortcut::none)
+            cmd = panShortcut(k.vk);
         if (cmd != Shortcut::none) {
             releaseMods(emit);
             s.owner = local_hotkey;

@@ -34,6 +34,9 @@ public:
     bool foreground() const;
     std::function<void(unsigned,bool,int)> key;
     std::function<void(Shortcut)> shortcutAction;
+    std::function<void(Shortcut,bool)> panAction;
+    std::function<bool(QPointF)> hitClientPixel;
+    bool capturing() const { return captureActive_; }
     bool audioAvailable = false;
     void syncLocks();
 private:

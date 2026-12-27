@@ -189,7 +189,7 @@ void exerciseD3D11(Device &d, D3D_DRIVER_TYPE driver)
     const D3D11_BOX topLeft{0, 0, 0, 4, 2, 1};
     d.context->CopySubresourceRegion(pattern.Get(), 0, 0, 0, 0, plain.Get(), 0, &topLeft);
 
-    check(feed->submit({}) == SubmitResult::EmptyTexture, "null is not a clear or frame");
+    check(feed->submit(Texture2D{}) == SubmitResult::EmptyTexture, "null is not a clear or frame");
     SubmitResult first{}, second{};
     std::thread producer([&, frame = std::move(pattern)]() mutable {
         first = feed->submit(plain);

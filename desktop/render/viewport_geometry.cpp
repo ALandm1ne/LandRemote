@@ -1,5 +1,6 @@
 #include <landremote/render/viewport_geometry.h>
 
+#include "../../internal/winmedia/viewport_math.hpp"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -25,17 +26,12 @@ FPoint clampPan(FPoint pan, FPoint limit)
 
 bool containsPixel(const FRect &rect, double x, double y)
 {
-    return x >= rect.x && x <= rect.x + rect.width - 1 && y >= rect.y && y <= rect.y + rect.height - 1;
+    return x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height;
 }
 
 // The pipe reconstructs an integer coordinate with round(norm * (extent - 1)).
 // Keep intermediate coordinates continuous, including fractional DPI input.
-double mapPixel(double offset, double fromExtent, double toExtent)
-{
-    if (fromExtent == toExtent) return offset;
-    if (fromExtent <= 1 || toExtent <= 1) return 0;
-    return offset / (fromExtent - 1) * (toExtent - 1);
-}
+using viewport::mapPixel;
 
 double normalized(double pixel, int extent)
 {
@@ -67,30 +63,20 @@ double edgeVelocity(double offset, double extent, double band, double speed)
 
 } // namespace
 
-PhysicalRect fitViewportPixels(int canvasW, int canvasH, int frameW, int frameH)
+PhysicalRect fitViewportPixels(int cw, int ch, int fw, int fh)
 {
-    if (canvasW <= 0 || canvasH <= 0 || frameW <= 0 || frameH <= 0) return {};
-    // Preserve the presenter's even-axis centering rule for scaled frames.
-    // When the frame already fits at 1:1, keep odd source extents intact.
-    int vw = canvasW, vh = canvasH;
-    if (std::int64_t(canvasW) * frameH <= std::int64_t(canvasH) * frameW) {
-        vh = std::max(1, int(std::int64_t(canvasW) * frameH / frameW));
-        if (canvasW != frameW && canvasH % 2 == 0 && vh > 1) vh &= ~1;
-    } else {
-        vw = std::max(1, int(std::int64_t(canvasH) * frameW / frameH));
-        if (canvasH != frameH && canvasW % 2 == 0 && vw > 1) vw &= ~1;
-    }
-    return {(canvasW - vw) / 2, (canvasH - vh) / 2, vw, vh};
+    const auto r = viewport::fitViewportPixels(cw, ch, fw, fh);
+    return {r.x, r.y, r.width, r.height};
 }
 
 ViewportLayout ComputeViewportLayout(int remoteWidthPx, int remoteHeightPx,
                                      int clientWidthPx, int clientHeightPx,
                                      double devicePixelRatio, ScaleMode mode,
-                                     std::optional<FPoint> panOffsetPx, std::uint64_t geometryRevision)
+                                     std::optional<FPoint> panOffsetPx, std::uint64_t geometryRevision, double zoom)
 {
     ViewportLayout layout;
     layout.revision = geometryRevision;
-    layout.mode = validMode(mode) ? mode : ScaleMode::Fit;
+    layout.mode = validMode(mode) || mode == ScaleMode::Manual ? mode : ScaleMode::Fit;
     if (std::isfinite(devicePixelRatio) && devicePixelRatio > 0)
         layout.devicePixelRatio = devicePixelRatio;
     if (remoteWidthPx <= 0 || remoteHeightPx <= 0 || clientWidthPx <= 0 || clientHeightPx <= 0)
@@ -120,6 +106,18 @@ ViewportLayout ComputeViewportLayout(int remoteWidthPx, int remoteHeightPx,
         dst.x = std::floor((cw - dst.width) / 2);
         dst.y = std::floor((ch - dst.height) / 2);
         break;
+    case ScaleMode::Manual: {
+        layout.effectiveScale = std::clamp(std::isfinite(zoom) ? zoom : 1., .25, 4.);
+        const auto gridW = std::max(1., std::round(rw * layout.effectiveScale));
+        const auto gridH = std::max(1., std::round(rh * layout.effectiveScale));
+        dst.width = std::min(cw, gridW);
+        dst.height = std::min(ch, gridH);
+        dst.x = std::floor((cw - dst.width) / 2);
+        dst.y = std::floor((ch - dst.height) / 2);
+        src.width = dst.width * rw / gridW;
+        src.height = dst.height * rh / gridH;
+        break;
+    }
     case ScaleMode::Fill:
         layout.effectiveScale = std::max(cw / rw, ch / rh);
         // Only the overflow axis is cropped. Leave the other extent exact.
@@ -172,7 +170,13 @@ RemotePointPx ClientPxToRemotePx(const ViewportLayout &layout, double clientX, d
 {
     const auto &dst = layout.destRectPx;
     const auto &src = layout.sourceRectPx;
+    if (!std::isfinite(clientX) || !std::isfinite(clientY) || dst.isEmpty() || src.isEmpty()) return {};
+    auto snap = [](double v) { return std::abs(v - std::round(v)) < 1e-9 ? std::round(v) : v; };
+    clientX = snap(clientX);
+    clientY = snap(clientY);
     if (!containsPixel(dst, clientX, clientY)) return {};
+    clientX = std::min(clientX, dst.x + dst.width - 1);
+    clientY = std::min(clientY, dst.y + dst.height - 1);
     return {src.x + mapPixel(clientX - dst.x, dst.width, src.width),
             src.y + mapPixel(clientY - dst.y, dst.height, src.height), true};
 }
@@ -199,6 +203,7 @@ FPoint EdgeFollowPanStep(const ViewportLayout &layout, double clientX, double cl
     auto pan = layout.clampedPanPx;
     if (!containsPixel(dst, clientX, clientY) || !std::isfinite(edgeBandPx) || edgeBandPx <= 0
         || !std::isfinite(maxSpeedPxPerStep) || maxSpeedPxPerStep <= 0) return pan;
+    edgeBandPx = std::min(edgeBandPx, std::min(dst.width, dst.height) / 3);
     pan.x += edgeVelocity(clientX - dst.x, dst.width, edgeBandPx, maxSpeedPxPerStep);
     pan.y += edgeVelocity(clientY - dst.y, dst.height, edgeBandPx, maxSpeedPxPerStep);
     return clampPan(pan, layout.maxPanPx);

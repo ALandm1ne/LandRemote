@@ -38,16 +38,17 @@ func (b *desktopBridge) bindViewerIdentity(s *workbenchSnapshot) bool {
 // The shell passes through extra descriptor keys. Only sessions advertised
 // through the bridge offer v2. Older viewers continue to send Hello v1.
 type qtViewerSession struct {
-	PipeVersions        []int  `json:"pipeVersions,omitempty"`
-	AudioOutputControls bool   `json:"audioOutputControls,omitempty"`
-	ClipboardControls   bool   `json:"clipboardControls,omitempty"`
-	SessionID           string `json:"sessionId"`
-	DeviceID            string `json:"deviceId"`
-	DeviceName          string `json:"deviceName"`
-	PipeName            string `json:"pipeName"`
-	Token               string `json:"token"`
-	ReadOnly            bool   `json:"readOnly"`
-	State               string `json:"state"`
+	Capabilities        viewerPipeCapabilities `json:"capabilities"`
+	PipeVersions        []int                  `json:"pipeVersions,omitempty"`
+	AudioOutputControls bool                   `json:"audioOutputControls,omitempty"`
+	ClipboardControls   bool                   `json:"clipboardControls,omitempty"`
+	SessionID           string                 `json:"sessionId"`
+	DeviceID            string                 `json:"deviceId"`
+	DeviceName          string                 `json:"deviceName"`
+	PipeName            string                 `json:"pipeName"`
+	Token               string                 `json:"token"`
+	ReadOnly            bool                   `json:"readOnly"`
+	State               string                 `json:"state"`
 }
 
 func (b *desktopBridge) handleModel(ctx context.Context, q desktopRequest) desktopReply {

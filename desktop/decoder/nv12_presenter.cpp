@@ -38,6 +38,23 @@ DXGI_COLOR_SPACE_TYPE resolveSourceColorSpace(int matrix, int range)
     }
 }
 
+RECT Nv12Blit::inputRect(RECT aperture) const
+{
+    // Only the VP reads texture coordinates. Layout and sample never include
+    // the decoder's coded padding or the MFT aperture origin.
+    const LONG x = aperture.left + sourceRectPx.x, y = aperture.top + sourceRectPx.y;
+    return {x, y, x + sourceRectPx.width, y + sourceRectPx.height};
+}
+
+void Nv12Blit::useFullAperture()
+{
+    const auto &layout = viewport.layout;
+    sourceRectPx = {0, 0, layout.remoteWidthPx, layout.remoteHeightPx};
+    output = {sourceRectPx.width, sourceRectPx.height};
+    viewport.sampleRectPx = layout.sourceRectPx;
+    viewport.nearest = layout.is1To1PixelExact;
+}
+
 std::optional<Nv12Blit> planNv12Blit(const ViewportRequest &request, QSize frame, DXGI_FORMAT format)
 {
     if (!supportedInput(format)) return {};
@@ -46,14 +63,32 @@ std::optional<Nv12Blit> planNv12Blit(const ViewportRequest &request, QSize frame
     const auto layout = request.layoutFor(frame);
     const auto blit = render::ComputeBlitSource(layout, alignment);
     if (!blit) return {};
-    auto crop = blit->sourceRectPx;
-    auto sample = blit->sampleRectPx;
-    QSize output;
+    Nv12Blit result;
+    auto &viewport = result.viewport;
+    auto &crop = result.sourceRectPx;
+    auto &sample = viewport.sampleRectPx;
+    auto &output = result.output;
+    crop = blit->sourceRectPx;
+    sample = blit->sampleRectPx;
+    viewport.layout = layout;
+    viewport.windowGeneration = request.windowGeneration;
+    viewport.visibilityEpoch = request.visibilityEpoch;
+    viewport.canvasOriginPx = request.canvasOriginPx;
+    viewport.frame.sourceRevision = request.sourceRevision;
+    viewport.frame.displayRevision = request.displayRevision;
+    viewport.frame.encodedWidth = frame.width();
+    viewport.frame.encodedHeight = frame.height();
+    viewport.frame.videoRectPx = {0, 0, frame.width(), frame.height()};
+    viewport.nearest = layout.is1To1PixelExact;
     if (layout.mode == render::ScaleMode::Fit) {
+        const auto &source = layout.sourceRectPx;
+        if (source.x != 0 || source.y != 0 || source.width != frame.width() ||
+            source.height != frame.height()) return {};
         const auto &dest = layout.destRectPx;
         output = dest.width >= 2 && dest.height >= 2 && dest.width <= 8192 && dest.height <= 8192
             ? QSize(int(dest.width), int(dest.height)) : frame;
         sample = {0, 0, double(output.width()), double(output.height())};
+        viewport.nearest = sample.width == dest.width && sample.height == dest.height;
     } else {
         // Odd/even pan steps can change the enclosing width by one chroma
         // pair. Keep the processor and pool stable by including that pair on
@@ -66,12 +101,15 @@ std::optional<Nv12Blit> planNv12Blit(const ViewportRequest &request, QSize frame
         crop.height = extent(sample.height, frame.height() - crop.y);
         output = {crop.width, crop.height}; // 1:1 conversion, then exact Quick sampling
     }
-    return Nv12Blit{crop, output, {layout, sample}};
+    return result;
 }
 
 struct Nv12Presenter::State {
     explicit State(ID3D11Device *gpu) : device(gpu) {}
     struct SamplingFence {
+        // Also pinned by ConsumerLease if the presenter is destroyed while
+        // a queued or displayed frame still references this texture.
+        render::Texture2D texture;
         ComPtr<ID3D11DeviceContext> context;
         ComPtr<ID3D11Query> query;
         std::atomic<bool> issued{false};
@@ -85,7 +123,6 @@ struct Nv12Presenter::State {
         std::shared_ptr<SamplingFence> fence;
     };
     struct Slot {
-        render::Texture2D texture;
         ComPtr<ID3D11VideoProcessorOutputView> output;
         ComPtr<ID3D11Query> blit;
         std::shared_ptr<SamplingFence> sampling;
@@ -110,6 +147,7 @@ struct Nv12Presenter::State {
         }
     }
     HRESULT retireSources(bool wait) {
+        if (timedOut) return blitTimeout;
         for (auto &slot : pool) {
             if (!slot.source) continue;
             const HRESULT hr = blitStatus(slot.blit.Get(), wait);
@@ -120,7 +158,18 @@ struct Nv12Presenter::State {
         }
         return S_OK;
     }
-    ~State() { if (!timedOut) retireSources(true); }
+    ~State() {
+        // A timeout disqualifies this pool for reuse, but does not retire a
+        // decoder surface. Drain it on the codec owner thread before the MFT
+        // is closed. Device removal cancels outstanding GPU work.
+        for (auto &slot : pool) {
+            if (!slot.source) continue;
+            while (context->GetData(slot.blit.Get(), nullptr, 0, 0) != S_OK &&
+                   SUCCEEDED(device->GetDeviceRemovedReason()))
+                Sleep(1);
+            slot.source.reset();
+        }
+    }
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext3> context;
     ComPtr<ID3D11VideoDevice> video;
@@ -133,10 +182,14 @@ struct Nv12Presenter::State {
     DXGI_COLOR_SPACE_TYPE configuredColor = defaultColor;
     DXGI_FORMAT configuredFormat = DXGI_FORMAT_UNKNOWN;
     HRESULT configure(DXGI_FORMAT format, UINT sw, UINT sh, UINT dw, UINT dh, UINT fps, DXGI_COLOR_SPACE_TYPE requested) {
+        if (timedOut) return blitTimeout;
         if (processor && format == configuredFormat && sw == srcW && sh == srcH && dw == dstW && dh == dstH &&
             fps == configuredRate && requested == configuredColor) return S_OK;
         LR_TRY(retireSources(true));
-        pool = {}; // outstanding nodes retain their own texture, never reused by the new generation
+        // Size/rate changes need a new output view, but do not create four
+        // extra slots. Keep each old texture and its sampling fence until
+        // the scene graph and GPU have both released it.
+        for (auto &slot : pool) slot.output.Reset();
         processor.Reset();
         ComPtr<ID3D11DeviceContext> immediate;
         device->GetImmediateContext(immediate.GetAddressOf());
@@ -196,50 +249,52 @@ void Nv12Presenter::setTargetBounds(UINT width, UINT height)
     viewport_.canvas = QSize(int(width), int(height));
 }
 
-HRESULT Nv12Presenter::blit(ID3D11Texture2D *tex, UINT slice, RECT rect, DXGI_COLOR_SPACE_TYPE color, render::Texture2D &rgba,
-                            std::shared_ptr<SurfaceLease> source, std::shared_ptr<void> &lease)
+HRESULT Nv12Presenter::blit(ID3D11Texture2D *tex, UINT slice, RECT aperture, DXGI_COLOR_SPACE_TYPE color,
+                            std::shared_ptr<SurfaceLease> source, render::SurfaceFrame &out)
 {
     auto &s = *state_;
-    if (!tex || !s.device || rgba) return E_INVALIDARG;
+    if (!tex || !s.device || out.texture || out.lease || out.viewport) return E_INVALIDARG;
     ComPtr<ID3D11Device> owner;
     tex->GetDevice(owner.GetAddressOf());
     if (owner.Get() != s.device.Get()) return E_INVALIDARG; // same adapter isn't sufficient
     D3D11_TEXTURE2D_DESC src{};
     tex->GetDesc(&src);
-    if (!supportedInput(src.Format) || src.MipLevels != 1 || slice >= src.ArraySize || src.SampleDesc.Count != 1 ||
-        rect.left < 0 || rect.top < 0 || rect.right <= rect.left || rect.bottom <= rect.top ||
-        UINT(rect.right) > src.Width || UINT(rect.bottom) > src.Height ||
-        (src.Format == DXGI_FORMAT_NV12 && ((rect.left | rect.right | rect.top | rect.bottom) & 1))) return E_INVALIDARG;
-    const UINT srcVisW = UINT(rect.right - rect.left), srcVisH = UINT(rect.bottom - rect.top);
-    UINT dstW = srcVisW, dstH = srcVisH;
-    const RECT aperture = rect;
-    TextureViewport viewport;
+    if (!supportedInput(src.Format) || src.MipLevels != 1 || !src.ArraySize || slice >= src.ArraySize ||
+        src.SampleDesc.Count != 1 || aperture.left < 0 || aperture.top < 0 ||
+        aperture.right <= aperture.left || aperture.bottom <= aperture.top ||
+        UINT(aperture.right) > src.Width || UINT(aperture.bottom) > src.Height ||
+        (src.Format == DXGI_FORMAT_NV12 && ((src.Width | src.Height | aperture.left | aperture.right |
+                                            aperture.top | aperture.bottom) & 1))) return E_INVALIDARG;
+    const QSize visible(int(aperture.right - aperture.left), int(aperture.bottom - aperture.top));
+    Nv12Blit plan;
     if (source) {
-        const auto plan = planNv12Blit(viewport_, QSize(int(srcVisW), int(srcVisH)), src.Format);
-        if (!plan) return E_INVALIDARG;
-        const auto &crop = plan->sourceRectPx;
-        rect = {aperture.left + crop.x, aperture.top + crop.y,
-                aperture.left + crop.x + crop.width, aperture.top + crop.y + crop.height};
-        dstW = UINT(plan->output.width());
-        dstH = UINT(plan->output.height());
-        viewport = plan->viewport;
+        const auto requested = planNv12Blit(viewport_, visible, src.Format);
+        if (!requested) return E_INVALIDARG;
+        plan = *requested;
+    } else {
+        plan.sourceRectPx = {0, 0, visible.width(), visible.height()};
+        plan.output = visible;
     }
     // The software decoder has already applied the source matrix and range.
     if (src.Format == rgbaFormat) color = dstColor;
-    const HRESULT cfg = s.configure(src.Format, src.Width, src.Height, dstW, dstH, frameRate_, color);
-    if (cfg == blitTimeout) return cfg; // A different output size cannot fix a stalled fence.
-    if (FAILED(cfg) && (dstW != srcVisW || dstH != srcVisH)) {
-        LR_TRY(s.device->GetDeviceRemovedReason());
-        // A device may decline a particular output size. A full-aperture
-        // 1:1 GPU conversion still lets Quick sample the identical crop.
-        rect = aperture;
-        viewport.sampleRectPx = viewport.layout.sourceRectPx;
-        dstW = srcVisW;
-        dstH = srcVisH;
-        LR_TRY(s.configure(src.Format, src.Width, src.Height, dstW, dstH, frameRate_, color));
-    } else {
-        LR_TRY(cfg);
-    }
+    const HRESULT hr = blitOnce(tex, src, slice, aperture, color, plan, source, out);
+    if (SUCCEEDED(hr) || hr == blitTimeout || hr == DXGI_ERROR_WAS_STILL_DRAWING ||
+        !source || plan.output == visible) return hr;
+    // Drivers may accept the processor format but reject an output view or
+    // the actual sub-rectangle at Blt time. Retry once without VP scaling.
+    LR_TRY(s.device->GetDeviceRemovedReason());
+    plan.useFullAperture();
+    return blitOnce(tex, src, slice, aperture, color, plan, std::move(source), out);
+}
+
+HRESULT Nv12Presenter::blitOnce(ID3D11Texture2D *tex, const D3D11_TEXTURE2D_DESC &src, UINT slice,
+                                RECT aperture, DXGI_COLOR_SPACE_TYPE color, const Nv12Blit &plan,
+                                std::shared_ptr<SurfaceLease> source, render::SurfaceFrame &out)
+{
+    auto &s = *state_;
+    const RECT rect = plan.inputRect(aperture);
+    const UINT dstW = UINT(plan.output.width()), dstH = UINT(plan.output.height());
+    LR_TRY(s.configure(src.Format, src.Width, src.Height, dstW, dstH, frameRate_, color));
     const RECT dest{0, 0, LONG(dstW), LONG(dstH)};
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC input{};
     input.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
@@ -276,22 +331,21 @@ HRESULT Nv12Presenter::blit(ID3D11Texture2D *tex, UINT slice, RECT rect, DXGI_CO
         }
         if (!slot) return DXGI_ERROR_WAS_STILL_DRAWING;
     }
-    if (!slot->texture) {
+    if (!slot->output) {
         State::Slot fresh;
-        LR_TRY(s.device->CreateTexture2D(&dst, nullptr, fresh.texture.GetAddressOf()));
+        fresh.sampling = std::make_shared<State::SamplingFence>();
+        auto &sampling = *fresh.sampling;
+        sampling.context = s.context;
+        LR_TRY(s.device->CreateTexture2D(&dst, nullptr, sampling.texture.GetAddressOf()));
         D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC output{};
         output.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
-        LR_TRY(s.video->CreateVideoProcessorOutputView(fresh.texture.Get(), s.formats.Get(),
+        LR_TRY(s.video->CreateVideoProcessorOutputView(sampling.texture.Get(), s.formats.Get(),
                                                       &output, fresh.output.GetAddressOf()));
         D3D11_QUERY_DESC event{D3D11_QUERY_EVENT, 0};
         LR_TRY(s.device->CreateQuery(&event, fresh.blit.GetAddressOf()));
-        fresh.sampling = std::make_shared<State::SamplingFence>();
-        fresh.sampling->context = s.context;
-        LR_TRY(s.device->CreateQuery(&event, fresh.sampling->query.GetAddressOf()));
+        LR_TRY(s.device->CreateQuery(&event, sampling.query.GetAddressOf()));
         *slot = std::move(fresh);
     }
-    if (source)
-        LR_TRY(slot->texture->SetPrivateData(viewportGuid, sizeof(viewport), &viewport));
     s.vc->VideoProcessorSetStreamSourceRect(s.processor.Get(), 0, TRUE, &rect);
     s.vc->VideoProcessorSetStreamDestRect(s.processor.Get(), 0, TRUE, &dest);
     s.vc->VideoProcessorSetOutputTargetRect(s.processor.Get(), TRUE, &dest);
@@ -304,19 +358,23 @@ HRESULT Nv12Presenter::blit(ID3D11Texture2D *tex, UINT slice, RECT rect, DXGI_CO
     if (source) {
         slot->source = std::move(source);
         slot->sampling->issued.store(false, std::memory_order_relaxed);
-        lease = std::make_shared<State::ConsumerLease>(slot->sampling);
+        out.lease = std::make_shared<State::ConsumerLease>(slot->sampling);
+        out.viewport = plan.viewport;
         slot->used = true;
     } else {
         LR_TRY(s.blitStatus(slot->blit.Get(), true));
     }
-    rgba = slot->texture;
+    out.texture = slot->sampling->texture;
     return S_OK;
 }
 
 HRESULT Nv12Presenter::convert(ID3D11Texture2D *tex, UINT slice, RECT rect, render::Texture2D &rgba)
 {
-    std::shared_ptr<void> lease;
-    return blit(tex, slice, rect, defaultColor, rgba, {}, lease);
+    if (rgba) return E_INVALIDARG;
+    render::SurfaceFrame out;
+    LR_TRY(blit(tex, slice, rect, defaultColor, {}, out));
+    rgba = std::move(out.texture);
+    return S_OK;
 }
 
 HRESULT Nv12Presenter::prepare(std::shared_ptr<SurfaceLease> source, render::FrameMeta meta,
@@ -324,14 +382,21 @@ HRESULT Nv12Presenter::prepare(std::shared_ptr<SurfaceLease> source, render::Fra
 {
     if (!source) return E_INVALIDARG;
     const auto &f = source->frame;
-    if (f.width <= 0 || f.height <= 0 || f.x < 0 || f.y < 0 ||
+    if ((meta.configId == 0) != (meta.epoch == 0) ||
+        f.width <= 0 || f.height <= 0 || f.x < 0 || f.y < 0 ||
         f.x > INT_MAX - f.width || f.y > INT_MAX - f.height) return E_INVALIDARG;
     LR_TRY(blit(f.texture, f.subresource, {f.x, f.y, f.x+f.width, f.y+f.height},
-                resolveSourceColorSpace(f.matrix, f.range), out.texture, source, out.lease));
+                resolveSourceColorSpace(f.matrix, f.range), source, out));
     if (f.subresource) ++nonzeroSlices_;
     meta.width = f.width;
     meta.height = f.height;
     out.meta = meta;
+    out.viewport->frame.mediaEpoch = meta.epoch;
+    out.viewport->frame.configId = meta.configId;
+#ifdef LANDREMOTE_RECOVERY_TEST_METADATA
+    const TextureViewport probe{out.viewport->layout, out.viewport->sampleRectPx};
+    LR_TRY(out.texture->SetPrivateData(viewportGuid, sizeof(probe), &probe));
+#endif
     return S_OK;
 }
 
@@ -340,17 +405,18 @@ HRESULT Nv12Presenter::present(std::unique_ptr<SurfaceLease> source, render::D3D
 {
     render::SurfaceFrame frame;
     LR_TRY(prepare(std::move(source), meta, frame));
-    return feed.submit(std::move(frame.texture), frame.meta, std::move(frame.lease)) == render::SubmitResult::Queued
+    return feed.submit(std::move(frame)) == render::SubmitResult::Queued
         ? S_OK : HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED);
 }
 
-HRESULT Nv12Presenter::queueNext(LRCodec *codec, render::D3D11SurfaceFeed &feed, int64_t &time100ns)
+HRESULT Nv12Presenter::queueNext(LRCodec *codec, render::D3D11SurfaceFeed &feed, int64_t &time100ns,
+                                 render::FrameMeta meta)
 {
     auto source = std::make_unique<SurfaceLease>();
     HRESULT hr = lr_pop_surface(codec, &source->frame);
     if (hr == S_OK) {
         time100ns = source->frame.time_100ns;
-        hr = present(std::move(source), feed, {});
+        hr = present(std::move(source), feed, meta);
     }
     if (FAILED(hr)) (void)feed.clear();
     return hr;

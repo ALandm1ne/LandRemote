@@ -1,6 +1,8 @@
 #pragma once
 #include "viewer_pipe_client.h"
 #include "remote_viewer_win.h"
+#include "drop_snapshot.h"
+#include <QElapsedTimer>
 #include <QPointer>
 #include <QDeadlineTimer>
 #include <QTimer>
@@ -44,7 +46,8 @@ class RemoteViewerController : public QObject {
     Q_PROPERTY(bool manualZoom READ manualZoom NOTIFY viewportChanged)
     Q_PROPERTY(double effectiveScale READ effectiveScale NOTIFY viewportChanged)
     Q_PROPERTY(bool is1To1PixelExact READ is1To1PixelExact NOTIFY viewportChanged)
-    Q_PROPERTY(quint64 geometryRevision READ geometryRevision NOTIFY viewportChanged)
+    Q_PROPERTY(bool safetyVeil READ safetyVeil NOTIFY viewportChanged)
+    Q_PROPERTY(QVariantMap viewportInfo READ viewportInfo NOTIFY viewportChanged)
     Q_PROPERTY(QPointF scrollSize READ scrollSize NOTIFY viewportChanged)
     Q_PROPERTY(QPointF scrollPosition READ scrollPosition NOTIFY viewportChanged)
 public:
@@ -56,7 +59,15 @@ public:
     Q_INVOKABLE void toggleFullscreen();
     Q_INVOKABLE void syncTheme();
     Q_INVOKABLE void pointer(QString kind, QPointF point, int button=0, bool down=false, int wheelX=0, int wheelY=0);
-    Q_INVOKABLE bool drop(const QList<QUrl> &urls, QPointF point, quint64 eventRevision);
+    bool drop(const QList<QUrl> &urls, QPointF point, quint64 eventRevision);
+    Q_INVOKABLE QString beginDrop();
+    Q_INVOKABLE void cancelDrop() { dropSnapshot_.reset(); }
+    Q_INVOKABLE bool drop(const QList<QUrl> &urls, QPointF point);
+    Q_INVOKABLE void edgePanAt(QPointF point);
+    Q_INVOKABLE void stopEdgePan();
+    Q_INVOKABLE void pointerExited() { stationaryPointer_.reset(); stopEdgePan(); }
+    bool safetyVeil() const;
+    QVariantMap viewportInfo() const;
     QString scaleMode() const;
     void setScaleMode(const QString &mode);
     bool edgePanEnabled() const { return edgePanEnabled_; }
@@ -64,7 +75,7 @@ public:
     bool pannable() const { return layout_.isPannableX || layout_.isPannableY; }
     bool manualZoom() const { return zoom_ != 1; }
     double effectiveScale() const { return layout_.effectiveScale; }
-    bool is1To1PixelExact() const { return layout_.is1To1PixelExact; }
+    bool is1To1PixelExact() const;
     quint64 geometryRevision() const { return layout_.revision; }
     const auto &viewportLayout() const { return layout_; }
     QPointF scrollSize() const;
@@ -140,6 +151,22 @@ private:
     void updateInput();
     void clearInput();
     void hidden();
+    void displayChanging();
+    void panKey(Shortcut cmd, bool down);
+    void panTick();
+    void stopPan();
+    bool edgePanStep(QPointF point, double seconds);
+    landremote::render::ViewportLayout visibleLayout() const;
+    std::optional<viewer::DropSnapshot> currentDrop() const;
+    std::optional<viewer::DropSnapshot> dropSnapshot_;
+    viewer::PresentationIdentity identity_;
+    quint64 sourceRevision_ = 1, displayRevision_ = 1, focusGeneration_ = 1;
+    QTimer panTimer_;
+    QElapsedTimer panClock_;
+    Shortcut heldPan_ = Shortcut::none;
+    std::optional<QPointF> edgePoint_, stationaryPointer_;
+    std::optional<landremote::decoder::ViewportRequest> inFlight_, latestIntent_;
+    std::optional<landremote::render::FPoint> desiredPan_;
     bool active() const;
     bool control() const;
     QPointer<QQuickWindow> window_;
@@ -154,8 +181,11 @@ private:
     void decoderFailed(quint64 generation, HRESULT code, landremote::decoder::DecoderFailure failure);
     void refreshViewport();
     void publishViewport();
+    void acknowledgeViewport(const landremote::render::AppliedViewport &shown);
     void setPan(landremote::render::FPoint pan);
-    std::optional<landremote::render::ViewportLayout> inputLayout() const;
+    std::optional<landremote::render::AppliedViewport> inputViewport() const;
+    std::optional<QPointF> mapPoint(const landremote::render::ViewportLayout &layout, QPointF point) const;
+    bool sendDrop(const QList<QUrl> &urls, QPointF point, const viewer::DropSnapshot &target);
     std::mutex decoderMutex_;
     quint64 decoderGeneration_ = 0; // GUI thread, including delivery of queued worker callbacks
     std::optional<QDeadlineTimer> sceneDeadline_;
@@ -181,6 +211,7 @@ private:
         landremote::render::ScaleMode mode;
         QSize remote, canvas;
         double zoom;
+        quint64 sourceRevision, displayRevision;
         bool restoring = false;
     };
     std::optional<WindowedPan> savedWindowedPan_;

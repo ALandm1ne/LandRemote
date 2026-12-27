@@ -20,7 +20,7 @@ struct FPoint {
     double x = 0, y = 0;
 };
 
-enum class ScaleMode { Fit = 0, Actual1To1 = 1, Fill = 2 };
+enum class ScaleMode { Fit = 0, Actual1To1 = 1, Fill = 2, Manual = 3 };
 
 struct ViewportLayout {
     FRect sourceRectPx; // Relative to the visible remote frame, excluding decoder padding.
@@ -43,7 +43,7 @@ ViewportLayout ComputeViewportLayout(int remoteWidthPx, int remoteHeightPx,
                                      int clientWidthPx, int clientHeightPx,
                                      double devicePixelRatio = 1, ScaleMode mode = ScaleMode::Fit,
                                      std::optional<FPoint> panOffsetPx = std::nullopt,
-                                     std::uint64_t geometryRevision = 0);
+                                     std::uint64_t geometryRevision = 0, double zoom = 1);
 
 // Integer-only blitters may require a larger, aligned source. For a partial
 // crop, blit that region at 1:1 and sample only sampleRectPx in the result.

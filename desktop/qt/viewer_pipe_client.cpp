@@ -23,8 +23,7 @@ bool media::validAudioRoute(const QJsonObject &route)
 
 namespace viewer {
 namespace {
-constexpr quint32 maxAU = 4 * 1024 * 1024;
-constexpr quint32 maxJson = 65536;
+constexpr quint32 maxAU = viewerPipeLimit(VideoAU2, false) - 48;
 bool transfer(HANDLE pipe, HANDLE stop, HANDLE event, char *data, DWORD size, bool writing)
 {
     while (size && WaitForSingleObject(stop, 0) == WAIT_TIMEOUT) {
@@ -50,17 +49,16 @@ bool transfer(HANDLE pipe, HANDLE stop, HANDLE event, char *data, DWORD size, bo
     return size == 0;
 }
 
-bool validHeader(Message type, quint32 size, int version, Direction direction)
+bool validHeader(Message type, quint32 size, int version, Direction direction, bool present3 = false)
 {
-    if (version != 1 && version != 2) return false;
-    if (direction == Direction::ToGo)
-        return version == 2 && (type == ConfigAck || type == Present2) && size >= 2 && size <= maxJson;
-    if (type == VideoAU2) return version == 2 && size > 48 && size <= maxAU+48;
-    if (type == VideoConfig || type == PathStats) return version == 2 && size >= 2 && size <= maxJson;
-    if (type == Video) return version == 1 && size > 32 && size <= maxAU+32;
-    if (type == AudioOutputState) return size >= 2 && size <= maxJson;
-    if (type == ClipboardState) return size <= maxJson;
-    return type >= Cursor && type <= MediaState && size >= 2 && size <= (type == Cursor ? 2*maxJson : maxJson);
+    if ((version != 1 && version != 2) || !viewerPipeSizeOK(type, direction == Direction::ToGo, size))
+        return false;
+    if (type == Video || type == PresentReceipt) return version == 1;
+    if (type < VideoConfig) return true;
+    if (version != 2) return false;
+    if (type == Present3) return present3;
+    if (type == Present2) return !present3;
+    return type <= PathStats;
 }
 struct Field { const char *key; QJsonValue::Type type; bool optional = false; };
 using J = QJsonValue;
@@ -129,8 +127,16 @@ bool validMessage(Message type, const QJsonObject &o, int version)
     case ConfigAck:
         return o.size() == 4 && validIdentity(o) && o["ok"].isBool()
             && o["reason"].isString() && o["reason"].toString().toUtf8().size() <= 128;
+    case Present3:
+        if (o.size() != 18 || o["auSeq"] != o["seq"] || (!o["shown"].toBool() && o["active"].toBool())
+            || o["width"].toInt() <= 0 || o["width"].toInt() > 16384
+            || o["height"].toInt() <= 0 || o["height"].toInt() > 16384) return false;
+        for (auto key : {"presentId","sourceRevision","displayRevision","geometryRevision",
+                         "windowGeneration","visibilityEpoch","focusGeneration","auSeq"})
+            if (!decimal(o[key]) || o[key] == "0") return false;
+        [[fallthrough]];
     case Present2:
-        return o.size() == 10 && validIdentity(o) && o["shown"].isBool() && o["active"].isBool()
+        return (type == Present3 || o.size() == 10) && validIdentity(o) && o["shown"].isBool() && o["active"].isBool()
             && o["tagged"].isBool() && uint32Field(o["width"]) && uint32Field(o["height"])
             && decimal(o["seq"]) && decimal(o["captureNs"], true) && decimal(o["receivedNs"], true);
     case PathStats:
@@ -235,17 +241,21 @@ std::optional<landremote::decoder::VideoStreamConfig> parseVideoConfig(const QJs
     return cfg;
 }
 
-std::optional<ParsedFrame> parseFrame(QByteArray wire, int version, Direction direction)
+std::optional<ParsedFrame> parseFrame(QByteArray wire, int version, Direction direction, bool present3)
 {
     if (wire.size() < 8 || wire[6] || wire[7]) return {};
     const auto *header = wire.constData();
     const auto type = Message(qFromLittleEndian<quint16>(header + 4));
     const auto size = qFromLittleEndian<quint32>(header);
-    if (wire.size()-8 != size || !validHeader(type, size, version, direction)) return {};
+    if (wire.size()-8 != size || !validHeader(type, size, version, direction, present3)) return {};
     ParsedFrame result{type};
     const char *p = header + 8;
     if (type != Video && type != VideoAU2) {
-        const auto doc = QJsonDocument::fromJson(QByteArray::fromRawData(p, size));
+        const auto payload = QByteArray::fromRawData(p, size);
+        // Present3 is a flat object of booleans, integers and canonical
+        // decimal strings. Reject duplicates before QJsonObject merges them.
+        if (type == Present3 && (payload.count(':') != 18 || payload.contains('\\'))) return {};
+        const auto doc = QJsonDocument::fromJson(payload);
         if (!doc.isObject() || !validMessage(type, doc.object(), version)) return {};
         result.object = doc.object();
         return result;
@@ -285,6 +295,22 @@ QByteArray encodePresent2(const landremote::render::FrameMeta &m, bool shown, bo
         + "\",\"epoch\":\"" + QByteArray::number(m.epoch) + "\",\"configId\":" + QByteArray::number(m.configId) + '}';
 }
 
+QByteArray encodePresent3(const landremote::render::FrameMeta &m, bool shown, bool active,
+                          const PresentationIdentity &id)
+{
+    auto o = QJsonDocument::fromJson(encodePresent2(m, shown, active)).object();
+    o["presentId"] = QString::number(id.presentId);
+    o["sourceRevision"] = QString::number(id.sourceRevision);
+    o["displayRevision"] = QString::number(id.displayRevision);
+    o["geometryRevision"] = QString::number(id.geometryRevision);
+    o["windowGeneration"] = QString::number(id.windowGeneration);
+    o["visibilityEpoch"] = QString::number(id.visibilityEpoch);
+    o["focusGeneration"] = QString::number(id.focusGeneration);
+    o["auSeq"] = QString::number(id.auSeq);
+    if (!validMessage(Present3, o, 2)) return {};
+    return QJsonDocument(o).toJson(QJsonDocument::Compact);
+}
+
 QByteArray frame(Message type, const QByteArray &payload)
 {
     QByteArray bytes(8, 0);
@@ -314,9 +340,17 @@ ViewerPipeClient::~ViewerPipeClient()
     CloseHandle(stop_);
 }
 
+void offerPipeCapabilities(QJsonObject &hello, const QJsonValue &descriptorCapabilities, bool identityVerified)
+{
+    hello.remove("capabilities");
+    if (identityVerified && hello["version"].toInt() == 2 && descriptorCapabilities.toObject()["present3"].toBool())
+        hello["capabilities"] = QJsonObject{{"present3", true}};
+}
+
 void ViewerPipeClient::start(QString path, QJsonObject hello, Microsoft::WRL::ComPtr<ID3D11Device> device)
 {
     version_ = hello.value("version").toInt(1);
+    present3_ = version_ == 2 && hello.value("capabilities").toObject()["present3"].toBool();
     audioOutputControls_ = hello.value("audioOutputControls").toBool();
     clipboardControls_ = hello.value("clipboardControls").toBool();
     reader_ = std::thread([this, path, hello, device]() mutable {
@@ -346,7 +380,8 @@ bool ViewerPipeClient::send(Message type, const QJsonObject &object)
     if (type == SetClipboardSync && (!clipboardControls_ || !fields(object,{{"enabled",J::Bool}}))) return false;
     const auto data = type >= SetMediaPrefs && type <= SetHudPrefs
         ? media::commandBytes(object) : QJsonDocument(object).toJson(QJsonDocument::Compact);
-    return data.size() <= maxJson && enqueue(type, frame(type, data), type == Pointer && object["kind"] == "move");
+    return data.size() <= viewerPipeLimit(type, true)
+        && enqueue(type, frame(type, data), type == Pointer && object["kind"] == "move");
 }
 
 bool ViewerPipeClient::sendConfigAck(quint32 id, quint64 epoch, bool ok, const QString &reason)
@@ -355,8 +390,19 @@ bool ViewerPipeClient::sendConfigAck(quint32 id, quint64 epoch, bool ok, const Q
         && enqueue(ConfigAck, frame(ConfigAck, encodeConfigAck(id, epoch, ok, reason)));
 }
 
-void ViewerPipeClient::sendReceipt(const landremote::render::FrameMeta &meta, bool shown, bool active)
+void ViewerPipeClient::sendReceipt(const landremote::render::FrameMeta &meta, bool shown, bool active,
+                                   const PresentationIdentity &identity)
 {
+    if (present3_) {
+        const auto payload = encodePresent3(meta, shown, active, identity);
+        if (payload.isEmpty()) {
+            SetEvent(stop_);
+            wake_.notify_all();
+        } else {
+            enqueue(Present3, frame(Present3, payload));
+        }
+        return;
+    }
     if (version_ == 2) {
         if (meta.configId && meta.epoch) enqueue(Present2, frame(Present2, encodePresent2(meta, shown, active)));
         return;
@@ -405,6 +451,9 @@ quint64 ViewerPipeClient::enqueue(Message type, QByteArray bytes, bool pointerMo
 {
     std::lock_guard lock(mutex_);
     if (closed_ || closing_ || WaitForSingleObject(stop_, 0) != WAIT_TIMEOUT) return 0;
+    if (bytes.size() < 8 || bytes.size()-8 > viewerPipeLimit(type, true)
+        || !validHeader(type, quint32(bytes.size()-8), version_, Direction::ToGo, present3_)
+        || (type > PathStats && !authenticated_)) return 0;
     const bool replacingMove = pointerMove && outbound_.deadline().has_value();
     if (!outbound_.enqueue({type, std::move(bytes), ++queued_, pointerMove})) {
         if (type == SetClipboardSync || type == SetAudioOutput || type == ListAudioOutputs) return 0; // A preference edit can be rejected locally.
@@ -486,7 +535,8 @@ void ViewerPipeClient::run(const QString &path, const QByteArray &hello)
     }
     HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     QByteArray first = hello;
-    if (pipe != INVALID_HANDLE_VALUE && event && stop_ &&
+    if (pipe != INVALID_HANDLE_VALUE && event && stop_ && first.size() > 8
+        && first.size() - 8 <= viewerPipeLimit(Hello, true) &&
         transfer(pipe, stop_, event, first.data(), DWORD(first.size()), true)) {
         std::thread writer;
         bool authenticated = false;

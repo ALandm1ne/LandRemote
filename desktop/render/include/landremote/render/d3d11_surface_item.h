@@ -1,6 +1,6 @@
 #pragma once
 
-#include <landremote/render/viewport_geometry.h>
+#include <landremote/render/frame_geometry.h>
 
 #include <QPointer>
 #include <QQuickItem>
@@ -21,19 +21,11 @@ PhysicalRect computeViewportPixels(int canvasW, int canvasH, int frameW, int fra
                                    bool actualSize, double zoom, double &panX, double &panY,
                                    bool center = false);
 
-struct FrameMeta {
-    qint64 captureNs = 0, receivedNs = 0;
-    quint64 seq = 0;
-    bool tagged = false;
-    int width = 0, height = 0;
-    quint32 configId = 0;
-    quint64 epoch = 0;
-};
-
 struct SurfaceFrame {
     Texture2D texture;
     FrameMeta meta;
     std::shared_ptr<void> lease;
+    std::optional<AppliedViewport> viewport;
 };
 
 enum class AdapterPolicy { HardwareOnly, AllowSoftwareForTest };
@@ -61,6 +53,7 @@ struct SurfaceStats {
 // the feed/node lease is released and its sampling fence signals.
 class D3D11SurfaceFeed final : public std::enable_shared_from_this<D3D11SurfaceFeed> {
 public:
+    [[nodiscard]] SubmitResult submit(SurfaceFrame frame);
     [[nodiscard]] SubmitResult submit(Texture2D texture, FrameMeta meta = {}, std::shared_ptr<void> lease = {});
     [[nodiscard]] SubmitResult clear();
     [[nodiscard]] SurfaceStats stats() const;
@@ -79,8 +72,6 @@ private:
     bool wakePosted_ = false;
     std::optional<SurfaceFrame> pending_;  // no change / explicit clear / frame
     SurfaceStats stats_;
-    FrameMeta drawing_; // render thread, shared with the swap callback
-    quint64 drawingEpoch_ = 0;
 };
 
 // Create, size, and destroy on the GUI thread. The feed may outlive the item.
@@ -103,10 +94,13 @@ class D3D11SurfaceItem : public QQuickItem {
     Q_PROPERTY(bool scrollableY READ scrollableY NOTIFY viewportChanged)
 public:
     explicit D3D11SurfaceItem(QQuickItem *parent = nullptr,
-                              AdapterPolicy policy = AdapterPolicy::HardwareOnly);
+                              AdapterPolicy policy = AdapterPolicy::HardwareOnly, bool requireViewport = false);
     ~D3D11SurfaceItem() override;
     [[nodiscard]] std::shared_ptr<D3D11SurfaceFeed> feed() const { return feed_; }
 
+    Commit shownCommit(bool forInput = false) const;
+    AppliedViewport canvasIdentity() const;
+    void revokePresentation();
     QRectF viewportRect() const;
     QSize physicalSize() const;
     int frameWidth() const { return presented_.width; }
@@ -151,9 +145,13 @@ private:
     void refreshViewport();
     void setPan(double x, double y);
     PhysicalRect frameRect(FrameMeta meta, double &x, double &y) const;
-    quint64 visibilityEpoch_ = 0;
+    std::shared_ptr<PresentationState> state_ = std::make_shared<PresentationState>();
+    Commit delivered_;
+    bool requireViewport_;
+    void consumeSwap();
+    void lost();
     QPointer<QQuickWindow> trackedWindow_;
-    QMetaObject::Connection swap_, invalidated_, visibility_, screen_;
+    QMetaObject::Connection swap_, swappedGui_, invalidated_, lostGui_, visibility_, screen_;
     void attachWindow(QQuickWindow *w);
     void updatePhysicalGeometry();
     void resetPresentation();

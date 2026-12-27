@@ -127,6 +127,8 @@ bool RemoteVideoDecoder::submit(VideoAU au)
             if (!active_ || !active_->matches(au.configId, au.epoch) || au.codec != active_->codecId()
                 || au.bytes.isEmpty() || au.bytes.size() > active_->maxAU) return false;
         } else if (au.configId || au.epoch || au.codec != LR_VIDEO_CODEC_H264) return false;
+        if ((au.meta.configId || au.meta.epoch) &&
+            (au.meta.configId != au.configId || au.meta.epoch != au.epoch)) return false;
         au.meta.configId = au.configId;
         au.meta.epoch = au.epoch;
         if (queue_.size() >= maxQueuedAUs) {
@@ -136,7 +138,7 @@ bool RemoteVideoDecoder::submit(VideoAU au)
             request = !idr;
         }
         if (idr) needIdr_ = false;
-        if (!needIdr_) queue_.push_back(std::move(au));
+        if (!needIdr_) queue_.push_back({std::move(au), {viewport_.sourceRevision, viewport_.displayRevision}});
     }
     wake_.notify_one();
     if (overflow) {
@@ -162,17 +164,23 @@ void RemoteVideoDecoder::run()
     std::unique_ptr<Nv12Presenter> presenter;
     // Keep exactly one decoded sample for static-screen redraws. In-flight
     // conversions independently retain it through their blit fences.
+    struct Picture {
+        render::FrameMeta meta;
+        SourceIdentity source;
+    };
     std::shared_ptr<SurfaceLease> latest;
-    render::FrameMeta latestMeta;
+    Picture latestPicture;
+    bool freshOutput = false;
     std::optional<DecoderClock::Time> blitStalledSince;
     bool bufferedIdle = false;
-    std::map<qint64, render::FrameMeta> pending;
+    std::map<qint64, Picture> pending;
     qint64 nextPts = 0, lastPts = 0, lastReceived = 0;
     qint64 pts = 0;
     int fps = LR_FPS;
     unsigned generation = 0;
     unsigned inputEpoch = 0;
     std::optional<VideoAU> input;
+    SourceIdentity inputSource;
     int failures = 0;
     bool reopen = false, creditReleased = false;
     size_t queuedAtLastAttempt = 0;
@@ -181,6 +189,7 @@ void RemoteVideoDecoder::run()
     DecoderClock::Time lastAttempt{};
     auto discardCodec = [&] {
         latest.reset();
+        freshOutput = false;
         blitStalledSince.reset();
         bufferedIdle = false;
         presenter.reset(); // retire decoder leases before closing the MFT
@@ -305,7 +314,8 @@ void RemoteVideoDecoder::run()
             repaint = viewportDirty_ || blitStalledSince.has_value();
             viewportDirty_ = false;
             if (!input && !queue_.empty()) {
-                input = std::move(queue_.front());
+                inputSource = queue_.front().source;
+                input = std::move(queue_.front().unit);
                 bufferedIdle = false;
                 queue_.pop_front();
                 inputEpoch = overflowEpoch_;
@@ -360,7 +370,7 @@ void RemoteVideoDecoder::run()
             noCredit = hr == LR_NO_CREDIT;
             if (hr == S_OK) {
                 accepted = true;
-                pending.emplace(pts, input->meta);
+                pending.emplace(pts, Picture{input->meta, inputSource});
                 lastReceived = input->meta.receivedNs;
                 lastPts = pts;
                 nextPts = pts + 10000000 / fps;
@@ -378,7 +388,9 @@ void RemoteVideoDecoder::run()
                 if (it == pending.end()) hr = E_UNEXPECTED;
                 else {
                     latest = std::move(source);
-                    latestMeta = it->second;
+                    latestPicture = it->second;
+                    if (!freshOutput) blitStalledSince.reset();
+                    freshOutput = true;
                     pending.erase(it);
                     waitingSince.reset();
                     creditReleased = input.has_value();
@@ -406,27 +418,47 @@ void RemoteVideoDecoder::run()
         pollDelay = accepted || hr == S_OK ? 1ms : std::min(pollDelay * 2, 8ms);
         if (SUCCEEDED(hr) && repaint && latest) {
             {
-                std::lock_guard lock(mutex_);
+                std::unique_lock lock(mutex_);
                 if (generation != generation_ || stopping_) continue;
+                // A retained sample can be re-presented after a window change,
+                // but must never acquire a new display or source identity.
+                if (!latestPicture.source.matches(viewport_)) {
+                    lock.unlock();
+                    latest.reset();
+                    freshOutput = false;
+                    blitStalledSince.reset();
+                    continue;
+                }
                 presenter->setViewport(viewport_);
                 viewportDirty_ = false;
             }
             render::SurfaceFrame frame;
-            hr = presenter->prepare(latest, latestMeta, frame);
+            hr = presenter->prepare(latest, latestPicture.meta, frame);
             if (hr == DXGI_ERROR_WAS_STILL_DRAWING) {
                 // New MFT output replaces latest but cannot renew the
                 // presentation deadline. Retry even on a static desktop.
                 const auto now = clock_->now();
                 if (!blitStalledSince) blitStalledSince = now;
-                hr = now - *blitStalledSince >= outputTimeout ? HRESULT_FROM_WIN32(ERROR_TIMEOUT) : S_OK;
+                // A local-only pan has no missing decoder output. Keep its
+                // latest intent and poll for a slot without requesting an IDR.
+                if (!freshOutput) pollDelay = 8ms;
+                hr = freshOutput && now - *blitStalledSince >= outputTimeout
+                    ? HRESULT_FROM_WIN32(ERROR_TIMEOUT) : S_OK;
             } else if (SUCCEEDED(hr)) {
                 std::lock_guard lock(mutex_);
                 if (generation != generation_ || stopping_) continue;
+                if (!latestPicture.source.matches(viewport_) ||
+                    frame.viewport->windowGeneration != viewport_.windowGeneration ||
+                    frame.viewport->visibilityEpoch != viewport_.visibilityEpoch) {
+                    blitStalledSince.reset();
+                    continue;
+                }
                 // Each frame carries its own applied layout. Let the one-slot
                 // feed coalesce updates so continuous panning can't starve it.
-                if (feed_->submit(std::move(frame.texture), frame.meta, std::move(frame.lease)) != render::SubmitResult::Queued)
+                if (feed_->submit(std::move(frame)) != render::SubmitResult::Queued)
                     hr = HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED);
                 else {
+                    freshOutput = false;
                     blitStalledSince.reset();
                     failures = 0; // reopening alone is not proof of recovery
                 }

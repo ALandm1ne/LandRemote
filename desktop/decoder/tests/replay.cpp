@@ -72,10 +72,24 @@ HRESULT queueByteFrame(LRCodec *codec, std::vector<uint8_t> &cpu, Device &d,
     return S_OK;
 }
 
+landremote::decoder::ViewportRequest viewportFor(const Scene &scene)
+{
+    const auto identity = scene.item.canvasIdentity();
+    landremote::decoder::ViewportRequest request;
+    request.windowGeneration = identity.windowGeneration;
+    request.visibilityEpoch = identity.visibilityEpoch;
+    request.canvasOriginPx = identity.canvasOriginPx;
+    request.canvas = scene.item.physicalSize();
+    request.dpr = scene.window.effectiveDevicePixelRatio();
+    request.revision = scene.draws + 1;
+    return request;
+}
+
 QByteArray run(const Corpus &c, Device &d, bool gpu) {
     Scene scene(d);
     auto feed = scene.item.feed();
     landremote::decoder::Nv12Presenter presenter(d.gpu.Get());
+    presenter.setViewport(viewportFor(scene));
     LRCodec *raw = nullptr;
     char name[600]{};
     ok(lr_open_surface_decoder(d.gpu.Get(), &raw, name, sizeof(name)), "open strict decoder on Quick device");
@@ -88,7 +102,7 @@ QByteArray run(const Corpus &c, Device &d, bool gpu) {
     QCryptographicHash markers(QCryptographicHash::Sha256);
     replay(c, dec.get(), [&](unsigned received) -> HRESULT {
         int64_t time = -1;
-        HRESULT hr = gpu ? presenter.queueNext(dec.get(), *feed, time)
+        HRESULT hr = gpu ? presenter.queueNext(dec.get(), *feed, time, {0, 0, received + 1})
                          : queueByteFrame(dec.get(), cpu, d, presenter, *feed, time, uploads);
         if (hr != S_OK) return hr;
         check(time == c.units[received].time, "output MF timestamp does not match the AU");
@@ -165,7 +179,8 @@ void retainedLease(const Corpus &c, Device &d) {
             scene.item.setPosition({0,0});
             scene.item.setSize({LR_FRAME_WIDTH,LR_FRAME_HEIGHT});
         }
-        ok(conv.present(std::move(source), *scene.item.feed(), {}), "submit new RGBA generation");
+        conv.setViewport(viewportFor(scene));
+        ok(conv.present(std::move(source), *scene.item.feed(), {0, 0, 1}), "submit new RGBA generation");
         scene.renderAndRead(0);
     };
     pooled(false);
@@ -177,8 +192,8 @@ void retainedLease(const Corpus &c, Device &d) {
 
     for (const QSize canvas : {QSize(640, 360), QSize(641, 361)}) {
         scene.item.setSize(canvas);
-        conv.setTargetBounds(UINT(canvas.width()), UINT(canvas.height()));
-        ok(conv.present(retain(), *scene.item.feed(), {}), "present scaled retained frame");
+        conv.setViewport(viewportFor(scene));
+        ok(conv.present(retain(), *scene.item.feed(), {0, 0, 1}), "present scaled retained frame");
         QCoreApplication::sendPostedEvents(nullptr, QEvent::MetaCall);
         scene.control.polishItems();
         scene.control.beginFrame();

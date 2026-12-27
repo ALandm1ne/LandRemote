@@ -96,6 +96,176 @@ private slots:
                  DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
     }
 
+    void apertureAndFallback()
+    {
+        using namespace landremote::render;
+        ViewportRequest request;
+        request.mode = ScaleMode::Actual1To1;
+        request.canvas = {319, 237};
+        request.remote = {640, 480};
+        request.revision = 9007199254740999ULL;
+        request.pan = FPoint{13, 15};
+        const RECT aperture{16, 8, 656, 488};
+        auto plan = planNv12Blit(request, request.remote);
+        QVERIFY(plan);
+        const auto rect = plan->inputRect(aperture);
+        QCOMPARE(rect.left, 28);
+        QCOMPARE(rect.top, 22);
+        QVERIFY(rect.right <= aperture.right && rect.bottom <= aperture.bottom);
+        QCOMPARE((rect.left | rect.top | rect.right | rect.bottom) & 1, 0);
+        QCOMPARE(plan->output, QSize(rect.right - rect.left, rect.bottom - rect.top));
+        const auto &view = plan->viewport;
+        QVERIFY(view.nearest);
+        QCOMPARE(view.layout.revision, request.revision);
+        QCOMPARE(view.sampleRectPx.x, 1.);
+        QCOMPARE(view.sampleRectPx.y, 1.);
+        QCOMPARE(view.sampleRectPx.width, 319.);
+        QCOMPARE(view.sampleRectPx.height, 237.);
+        plan->useFullAperture();
+        QCOMPARE(plan->inputRect(aperture).left, aperture.left);
+        QCOMPARE(plan->inputRect(aperture).top, aperture.top);
+        QCOMPARE(plan->output, request.remote);
+        QCOMPARE(view.sampleRectPx.x, 13.);
+        QCOMPARE(view.sampleRectPx.y, 15.);
+        QCOMPARE(view.sampleRectPx.width, 319.);
+        QCOMPARE(view.sampleRectPx.height, 237.);
+        QVERIFY(view.nearest);
+
+        request.canvas = {1, 1};
+        request.pan = FPoint{639, 479};
+        const auto last = planNv12Blit(request, request.remote);
+        QVERIFY(last && last->viewport.nearest);
+        QCOMPARE(last->output, QSize(2, 2));
+        QCOMPARE(last->inputRect(aperture).right, aperture.right);
+        QCOMPARE(last->inputRect(aperture).bottom, aperture.bottom);
+        QCOMPARE(last->viewport.sampleRectPx.x, 1.);
+        QCOMPARE(last->viewport.sampleRectPx.y, 1.);
+        QCOMPARE(last->viewport.sampleRectPx.width, 1.);
+        QCOMPARE(last->viewport.sampleRectPx.height, 1.);
+
+        request.canvas = {319, 237};
+        request.mode = ScaleMode::Fit;
+        auto fit = planNv12Blit(request, request.remote);
+        QVERIFY(fit && fit->viewport.nearest);
+        QCOMPARE(fit->viewport.sampleRectPx.width, double(fit->output.width()));
+        fit->useFullAperture();
+        QCOMPARE(fit->viewport.sampleRectPx.width, 640.);
+        QVERIFY(!fit->viewport.nearest);
+        request.overrideLayout = fit->viewport.layout;
+        request.overrideLayout->sourceRectPx = {1, 1, 638, 478};
+        QVERIFY(!planNv12Blit(request, request.remote));
+    }
+
+    void retainedCenter()
+    {
+        using namespace landremote::render;
+        ViewportRequest request;
+        request.mode = ScaleMode::Actual1To1;
+        request.canvas = {320, 240};
+        request.remote = {640, 480};
+        request.pan = FPoint{0, 240};
+        request.normalizedCenter = FPoint{.25, .75};
+        const auto old = request.layoutFor(request.remote);
+        QCOMPARE(old.sourceRectPx.x, 0.);
+        QCOMPARE(old.sourceRectPx.y, 240.);
+        const auto resized = request.layoutFor({1280, 960});
+        QCOMPARE(resized.sourceRectPx.x, 160.);
+        QCOMPARE(resized.sourceRectPx.y, 600.);
+        request.normalizedCenter.reset();
+        const auto changed = request.layoutFor({1280, 960});
+        QCOMPARE(changed.sourceRectPx.x, 480.);
+        QCOMPARE(changed.sourceRectPx.y, 360.);
+        request.mode = ScaleMode::Manual;
+        request.zoom = 2.;
+        QCOMPARE(request.layoutFor(request.remote).sourceRectPx.width, 160.);
+    }
+
+    void nv12LeaseAndIdentity()
+    {
+        using namespace landremote::render;
+        ComPtr<ID3D11Device> device;
+        if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                                    nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, nullptr)))
+            QSKIP("D3D11 video unavailable");
+        Nv12Presenter presenter(device.Get());
+        if (FAILED(presenter.checkConversion(DXGI_FORMAT_NV12))) QSKIP("NV12 conversion unavailable");
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width = 672; d.Height = 496;
+        d.Format = DXGI_FORMAT_NV12;
+        d.MipLevels = d.SampleDesc.Count = 1;
+        d.ArraySize = 2;
+        d.BindFlags = D3D11_BIND_DECODER;
+        auto source = std::make_shared<SurfaceLease>();
+        source->frame = {nullptr, nullptr, 0, 16, 8, 640, 480};
+        QCOMPARE(device->CreateTexture2D(&d, nullptr, &source->frame.texture), S_OK);
+        ViewportRequest request;
+        request.mode = ScaleMode::Actual1To1;
+        request.canvas = {320, 240};
+        request.windowGeneration = 5;
+        request.visibilityEpoch = 7;
+        request.sourceRevision = 11;
+        request.displayRevision = 17;
+        request.canvasOriginPx = {0, 64};
+        FrameMeta meta{1, 2, 3, true, 672, 496, 23, 9007199254740999ULL};
+        SurfaceFrame rejected;
+        source->frame.x = 15;
+        QCOMPARE(presenter.prepare(source, meta, rejected), E_INVALIDARG);
+        source->frame.x = 16;
+        source->frame.subresource = d.ArraySize;
+        QCOMPARE(presenter.prepare(source, meta, rejected), E_INVALIDARG);
+        source->frame.subresource = 1;
+        auto incomplete = meta;
+        incomplete.epoch = 0;
+        QCOMPARE(presenter.prepare(source, incomplete, rejected), E_INVALIDARG);
+        QVERIFY(!rejected.texture && !rejected.viewport && !rejected.lease);
+
+        std::array<SurfaceFrame, 4> held;
+        for (int i = 0; i < 4; ++i) {
+            request.pan = FPoint{13. + i, 15.};
+            ++request.revision;
+            presenter.setViewport(request);
+            auto &frame = held[i];
+            QCOMPARE(presenter.prepare(source, meta, frame), S_OK);
+            QVERIFY(frame.lease && frame.viewport && frame.texture);
+            const auto &view = *frame.viewport;
+            QCOMPARE(frame.meta.width, 640);
+            QCOMPARE(frame.meta.height, 480);
+            QCOMPARE(frame.meta.seq, meta.seq);
+            QCOMPARE(view.frame.encodedWidth, frame.meta.width);
+            QCOMPARE(view.frame.encodedHeight, frame.meta.height);
+            QCOMPARE(view.frame.configId, meta.configId);
+            QCOMPARE(view.frame.mediaEpoch, meta.epoch);
+            QCOMPARE(view.windowGeneration, request.windowGeneration);
+            QCOMPARE(view.visibilityEpoch, request.visibilityEpoch);
+            QCOMPARE(view.frame.sourceRevision, request.sourceRevision);
+            QCOMPARE(view.frame.displayRevision, request.displayRevision);
+            QCOMPARE(view.canvasOriginPx.y, 64.);
+            QCOMPARE(view.layout.revision, request.revision);
+            QCOMPARE(view.layout.sourceRectPx.x, 13. + i);
+            QVERIFY(!view.frame.verifiedSource && !view.sourcePixelExact);
+            for (int j = 0; j < i; ++j) QVERIFY(held[j].texture.Get() != frame.texture.Get());
+        }
+        QCOMPARE(presenter.prepare(source, meta, rejected), DXGI_ERROR_WAS_STILL_DRAWING);
+        request.canvas = {480, 360};
+        presenter.setViewport(request);
+        QCOMPARE(presenter.prepare(source, meta, rejected), DXGI_ERROR_WAS_STILL_DRAWING);
+        QCOMPARE(presenter.blits(), 4u);
+        QCOMPARE(presenter.nonzeroDecoderSlices(), 4u);
+        QVERIFY(!rejected.texture && !rejected.viewport && !rejected.lease);
+        held[1] = {};
+        QElapsedTimer timer;
+        timer.start();
+        HRESULT hr = DXGI_ERROR_WAS_STILL_DRAWING;
+        while (hr == DXGI_ERROR_WAS_STILL_DRAWING && timer.elapsed() < 2000) {
+            QTest::qSleep(1);
+            hr = presenter.prepare(source, meta, rejected);
+        }
+        QCOMPARE(hr, S_OK);
+        QVERIFY(rejected.viewport);
+        QCOMPARE(rejected.viewport->layout.canvasWidthPx, 480);
+        QCOMPARE(presenter.blits(), 5u);
+    }
+
     void ayuvPrimariesAndAperture()
     {
         // Red, green, blue in V,U,Y order. Rounding the primaries to 8-bit

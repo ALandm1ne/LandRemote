@@ -2,6 +2,7 @@
 #include "remote_viewer_controller.h"
 #include "viewer_surface.h"
 #include <QGuiApplication>
+#include <QQmlApplicationEngine>
 #include <QQuickGraphicsConfiguration>
 #include <QQuickGraphicsDevice>
 #include <QQuickRenderControl>
@@ -25,7 +26,10 @@ private slots:
     void initTestCase()
     {
         QCOMPARE(QGuiApplication::platformName(), QStringLiteral("offscreen"));
-        QQuickWindow::setGraphicsApi(QSGRendererInterface::Direct3D11);
+        if (QGuiApplication::arguments().contains("chromeEscAndVeil"))
+            QQuickWindow::setGraphicsApi(QSGRendererInterface::Software);
+        else
+            QQuickWindow::setGraphicsApi(QSGRendererInterface::Direct3D11);
     }
 
     void negotiatedTelemetry()
@@ -133,6 +137,97 @@ private slots:
         QVERIFY(!controller.checkDecoderDevice());
         QCOMPARE(closed.count(), 1);
         QVERIFY(controller.error().contains(QString::number(quint32(HRESULT_FROM_WIN32(ERROR_TIMEOUT)), 16)));
+    }
+
+    void lateSwap()
+    {
+        QQuickRenderControl control;
+        QQuickWindow window(&control);
+        auto *surface = new ViewerSurface(window.contentItem());
+        const auto feed = surface->feed();
+        window.frameSwapped();
+        delete surface;
+        window.frameSwapped();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::MetaCall);
+        QCOMPARE(feed->clear(), SubmitResult::Closed);
+
+        PresentationState state;
+        state.windowGeneration = 9;
+        state.visibilityEpoch = 3;
+        auto stage = [&](quint64 seq, int pan, quint64 windowGeneration, quint64 epoch) {
+            PresentationCommit c;
+            c.meta.seq = seq;
+            c.viewport.windowGeneration = windowGeneration;
+            c.viewport.visibilityEpoch = epoch;
+            c.viewport.layout = ComputeViewportLayout(500, 500, 200, 100, 1., ScaleMode::Actual1To1,
+                                                       FPoint{double(pan), 10});
+            state.stage(std::make_shared<const PresentationCommit>(c));
+        };
+        stage(1, 1, 9, 3);
+        state.swap();
+        stage(2, 1, 9, 3);
+        QVERIFY(state.snapshot(true)); // identical mapping remains interactive
+        stage(2, 2, 9, 3);
+        QVERIFY(!state.snapshot(true));
+        QVERIFY(state.snapshot(false)); // no loss of the keyboard lease
+        stage(2, 1, 9, 3);
+        state.swap();
+        QCOMPARE(state.snapshot(true)->meta.seq, 2u);
+        state.clear();
+        stage(3, 1, 9, 3); // late callback after hide
+        state.swap();
+        QVERIFY(!state.snapshot(true));
+        stage(4, 1, 8, 4); // detached window
+        state.swap();
+        QVERIFY(!state.snapshot(true));
+        QVERIFY(!state.vacant(3)); // a queued loss belongs to its original epoch
+        const auto failed = state.clear(false);
+        QVERIFY(state.vacant(failed));
+        stage(5, 1, 9, 4);
+        QVERIFY(!state.vacant(failed)); // do not revoke a replacement awaiting swap
+        state.swap();
+        QCOMPARE(state.snapshot(true)->meta.seq, 5u);
+
+        ViewerSurface moved(window.contentItem());
+        moved.revokePresentation();
+        const auto old = moved.canvasIdentity();
+        moved.setParentItem(nullptr);
+        const auto next = moved.canvasIdentity();
+        QVERIFY(next.windowGeneration > old.windowGeneration);
+        QVERIFY(next.visibilityEpoch > old.visibilityEpoch);
+    }
+
+    void displayVeilAndPanKeys()
+    {
+        ViewerSurface item;
+        RemoteViewerController c;
+        c.surface_ = &item;
+        c.last_ = {0, 0, 1, false, 1280, 720};
+        c.heldPan_ = Shortcut::panRight;
+        c.canCapture_ = c.leaseActive_ = true;
+        c.panTimer_.start();
+        c.displayChanging();
+        QVERIFY(c.safetyVeil() && !c.canCapture_ && !c.leaseActive_ && !c.panTimer_.isActive());
+        QVERIFY(!c.normalized({1, 1}) && c.heldPan_ == Shortcut::none);
+
+        // A local chord must release both remote modifiers and never send
+        // an arrow, including key repeat. AltGr stays remote.
+        KeyboardRoute route;
+        std::vector<int> remote;
+        std::vector<Shortcut> actions;
+        auto key = [&](UINT vk, bool down) {
+            return route.route(true, 0, {vk, 0, false}, down,
+                [&](PhysicalKey k, bool pressed) { remote.push_back(pressed ? int(k.vk) : -int(k.vk)); },
+                [&](Shortcut action) { actions.push_back(action); }, true, false, false, true);
+        };
+        for (auto vk : {VK_LCONTROL, VK_LMENU, VK_LEFT, VK_LEFT}) QVERIFY(key(vk, true));
+        for (auto vk : {VK_LEFT, VK_LCONTROL, VK_LMENU}) QVERIFY(key(vk, false));
+        QCOMPARE(actions.size(), 1u);
+        QCOMPARE(actions.front(), Shortcut::panLeft);
+        QCOMPARE(remote, std::vector<int>({VK_LCONTROL,VK_LMENU,-VK_LCONTROL,-VK_LMENU}));
+        for (auto vk : {VK_LCONTROL, VK_RMENU, VK_HOME}) QVERIFY(key(vk, true));
+        QCOMPARE(actions.size(), 1u);
+        QCOMPARE(remote.back(), VK_HOME);
     }
 
     void fullscreenPan_data()
@@ -245,8 +340,21 @@ private slots:
         window.setRenderTarget(target);
         ViewerSurface item(window.contentItem());
         ViewportRequest request;
+        const auto identity = item.canvasIdentity();
+        request.windowGeneration = identity.windowGeneration;
+        request.visibilityEpoch = identity.visibilityEpoch;
         request.dpr = window.effectiveDevicePixelRatio();
         QCOMPARE(request.dpr, 1.25);
+        {
+            Nv12Presenter pool(gpu.Get());
+            pool.setViewport(request);
+            std::array<SurfaceFrame, 4> loans;
+            for (auto &frame : loans) QCOMPARE(pool.prepare(source, {0, 0, 1}, frame), S_OK);
+            SurfaceFrame overflow;
+            QCOMPARE(pool.prepare(source, {0, 0, 1}, overflow), DXGI_ERROR_WAS_STILL_DRAWING);
+            QVERIFY(!overflow.texture && !overflow.lease);
+            for (const auto &frame : loans) QVERIFY(frame.texture && frame.viewport && frame.lease);
+        }
         struct Probe { UINT x, y; int gray; };
         auto draw = [&](ScaleMode mode, QSize canvas, FPoint pan, std::initializer_list<Probe> probes) {
             request.mode = mode;
@@ -258,7 +366,7 @@ private slots:
             presenter.setViewport(request);
             SurfaceFrame frame;
             QCOMPARE(presenter.prepare(source, {0, 0, 1}, frame), S_OK);
-            QCOMPARE(item.feed()->submit(std::move(frame.texture), frame.meta, std::move(frame.lease)),
+            QCOMPARE(item.feed()->submit(std::move(frame)),
                      SubmitResult::Queued);
             QCoreApplication::sendPostedEvents(nullptr, QEvent::MetaCall);
             control.polishItems();
@@ -330,8 +438,15 @@ private slots:
         auto reblit = [&](const ViewportRequest &viewport) {
             presenter.setViewport(viewport);
             SurfaceFrame frame;
-            QCOMPARE(presenter.prepare(source, controller.last_, frame), S_OK);
-            QCOMPARE(item.feed()->submit(std::move(frame.texture), frame.meta, std::move(frame.lease)),
+            QDeadlineTimer deadline(2000);
+            HRESULT prepared;
+            do {
+                prepared = presenter.prepare(source, controller.last_, frame);
+                if (prepared != DXGI_ERROR_WAS_STILL_DRAWING) break;
+                QThread::msleep(1);
+            } while (!deadline.hasExpired());
+            QCOMPARE(prepared, S_OK);
+            QCOMPARE(item.feed()->submit(std::move(frame)),
                      SubmitResult::Queued);
             sync();
         };
@@ -359,6 +474,10 @@ private slots:
         sync(); // retained old texture at the new canvas size
         window.frameSwapped();
         QVERIFY(!controller.normalized({14, 24}));
+        // The old center (94,72) now clamps at the left and top edges.
+        QCOMPARE(controller.viewportLayout().sourceRectPx.x, 0.);
+        QCOMPARE(controller.viewportLayout().sourceRectPx.y, 0.);
+        controller.setScrollPosition(14. / 320, 0);
         reblit(controller.viewport_);
         window.frameSwapped();
         QVERIFY(item.shownLayout());
@@ -388,6 +507,79 @@ private slots:
         window.frameSwapped();
         QVERIFY(!item.shownLayout());
         QVERIFY(!controller.normalized({14, 24}));
+
+        // 30 seconds on a deterministic clock. Deliver 60 viewport intents
+        // per second but only 30 real GPU blits and swaps of this single AU.
+        controller.latestIntent_.reset();
+        controller.inFlight_.reset();
+        controller.resizeTimer_.stop();
+        const auto before = presenter.blits();
+        const bool realtime = qEnvironmentVariableIsSet("LANDREMOTE_REALTIME_PAN_TEST");
+        QElapsedTimer cadence;
+        cadence.start();
+        for (int tick = 0; tick < 1800; ++tick) {
+            if (realtime) {
+                const auto wait = (tick + 1) * 1000 / 60 - cadence.elapsed();
+                if (wait > 0) QThread::msleep(wait);
+            }
+            controller.setScrollPosition((tick % 20) / 320., 0);
+            controller.publishViewport();
+            QVERIFY(controller.inFlight_);
+            if (!(tick % 2)) continue;
+            QVERIFY(controller.latestIntent_);
+            const auto sent = *controller.inFlight_;
+            reblit(sent);
+            window.frameSwapped();
+            const auto c = item.shownCommit(true);
+            QVERIFY(c && c->meta.seq == 1);
+            QCOMPARE(c->viewport.layout.revision, sent.revision);
+            checkHit(0, 24, (tick - 1) % 20, 0);
+            controller.acknowledgeViewport(c->viewport);
+            QVERIFY(!controller.inFlight_);
+        }
+        QCOMPARE(presenter.blits() - before, 900u);
+        if (realtime) QVERIFY(cadence.elapsed() >= 29999);
+
+        // Production imports without applied geometry must clear the node.
+        QCOMPARE(item.feed()->submit(output, controller.last_), SubmitResult::Queued);
+        sync();
+        window.frameSwapped();
+        QCOMPARE(item.feed()->stats().lastSync, SyncResult::UnsupportedLayout);
+        QVERIFY(!item.shownLayout() && controller.safetyVeil());
+    }
+
+    void chromeEscAndVeil()
+    {
+        RemoteViewerController::registerTypes();
+        QQmlApplicationEngine engine;
+        engine.setInitialProperties({{"descriptor", QVariantMap{}}});
+        engine.load(QUrl("qrc:/desktop/ui/RemoteViewerWindow.qml"));
+        auto *w = qobject_cast<QQuickWindow *>(engine.rootObjects().value(0));
+        QVERIFY(w);
+        auto *c = w->findChild<RemoteViewerController *>();
+        auto *item = w->findChild<ViewerSurface *>();
+        auto *veil = w->findChild<QQuickItem *>("safetyVeil");
+        auto *menu = w->findChild<QObject *>("quickSettingsMenu");
+        QVERIFY(c && item && veil && menu);
+        c->window_ = w;
+        c->surface_ = item;
+        w->show();
+        w->requestActivate();
+        QTRY_VERIFY(w->isExposed());
+        QVERIFY(veil->isVisible());
+        QCOMPARE(veil->opacity(), 1.);
+        QCOMPARE(veil->property("color").value<QColor>().alpha(), 255);
+        c->last_ = {0,0,1,false,1280,720};
+        c->viewportChanged();
+        QVERIFY(!veil->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(menu, "open"));
+        QTRY_VERIFY(c->localUiActive());
+        QTest::keyClick(w, Qt::Key_Escape);
+        QTRY_VERIFY(!menu->property("visible").toBool());
+        QTRY_VERIFY(item->hasActiveFocus());
+        c->displayChanging();
+        QVERIFY(veil->isVisible());
+        QCOMPARE(veil->opacity(), 1.);
     }
 };
 

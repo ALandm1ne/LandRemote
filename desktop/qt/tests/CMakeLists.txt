@@ -22,14 +22,22 @@ add_executable(presenter_formats_test ../../decoder/tests/presenter_formats_test
 target_link_libraries(presenter_formats_test PRIVATE LandRemote::QtSurfaceDecoder Qt6::Test d3d11)
 add_test(NAME qt_presenter_formats COMMAND presenter_formats_test)
 
-add_executable(decoder_recovery_test decoder_recovery_test.cpp)
+# Only this frozen fixture inspects the old texture-private metadata.
+add_executable(decoder_recovery_test decoder_recovery_test.cpp ../../decoder/nv12_presenter.cpp)
+target_compile_definitions(decoder_recovery_test PRIVATE LANDREMOTE_RECOVERY_TEST_METADATA _WIN32_WINNT=0x0A00)
 target_link_libraries(decoder_recovery_test PRIVATE LandRemote::QtSurfaceDecoder Qt6::Test d3d11)
 add_test(NAME qt_decoder_recovery COMMAND decoder_recovery_test)
 set_tests_properties(qt_decoder_recovery PROPERTIES TIMEOUT 45 ENVIRONMENT
     "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software")
-add_executable(viewport_surface_test viewport_surface_test.cpp)
+add_executable(viewport_surface_test viewport_surface_test.cpp ../shell.qrc)
 target_link_libraries(viewport_surface_test PRIVATE desktop_shell Qt6::Test d3d11)
-add_test(NAME qt_viewport_surface COMMAND viewport_surface_test)
+# A process has one Quick backend. Exercise the actual QML window on the
+# software backend separately from D3D11 RenderControl texture tests.
+add_test(NAME qt_viewport_surface COMMAND viewport_surface_test negotiatedTelemetry missingDevice
+    decoderTeardown missingReplacement lateSwap displayVeilAndPanKeys fullscreenPan cropAndPan)
+add_test(NAME qt_viewer_chrome COMMAND viewport_surface_test chromeEscAndVeil)
+set_tests_properties(qt_viewer_chrome PROPERTIES TIMEOUT 30 ENVIRONMENT
+    "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software;QT_QUICK_CONTROLS_STYLE=Basic;QML_DISABLE_DISK_CACHE=1;QT_QPA_FONTDIR=$ENV{WINDIR}/Fonts")
 set_tests_properties(qt_viewport_surface PROPERTIES TIMEOUT 30 ENVIRONMENT
     "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=rhi;QT_SCALE_FACTOR=1")
 # Deliberately separate from the deployable executable (never install this target).

@@ -282,10 +282,19 @@ LRESULT CALLBACK RemoteViewerWin::keyboardProc(int code, WPARAM msg, LPARAM data
             k.ext |= (scan >> 8) == 0xe0;
         }
         w->syncLocks();
-        if (w->route_.route(true,e.flags,k,msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN,
+        const bool down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+        if (!down && w->panAction && !(e.flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED))) {
+            const auto pan = panShortcut(k.vk);
+            if (pan != Shortcut::none) w->panAction(pan, false);
+            if (k.vk == VK_LCONTROL || k.vk == VK_RCONTROL || k.vk == VK_LMENU || k.vk == VK_RMENU)
+                w->panAction(Shortcut::none, false);
+        }
+        if (w->route_.route(true,e.flags,k,down,
             [w](PhysicalKey p,bool down){ w->key(usage(p),down,w->locks_); },
-            [w](Shortcut cmd){ w->shortcutAction(cmd); }, usage(k) != 0, w->audioAvailable,
-            /*bitrateHotkeys=*/false)) return 1;
+            [w](Shortcut cmd) {
+                if (cmd >= Shortcut::panLeft) w->panAction(cmd, true);
+                else w->shortcutAction(cmd);
+            }, usage(k) != 0, w->audioAvailable, /*bitrateHotkeys=*/false, bool(w->panAction))) return 1;
         if (lockKey(k.vk) && (!w->lockSync_.isActive() || w->lockSync_.interval() != 0))
             w->lockSync_.start(0);
     }
@@ -306,13 +315,14 @@ bool RemoteViewerWin::insideCanvas(POINT point) const
         RECT client{};
         return GetClientRect(hwnd_, &client) && PtInRect(&client, point);
     }
+    if (hitClientPixel) return hitClientPixel({double(point.x), double(point.y)});
     const auto scene = QPointF(point.x, point.y) / window_->devicePixelRatio();
     return canvas_->contains(canvas_->mapFromScene(scene));
 }
 
 void RemoteViewerWin::setCanvasCursor(bool enable)
 {
-    if (canvasCursor_ == enable) return;
+    if (!canvasCursor_ && !enable) return;
     canvasCursor_ = enable;
     refreshCanvasCursor();
 }
@@ -320,9 +330,9 @@ void RemoteViewerWin::setCanvasCursor(bool enable)
 bool RemoteViewerWin::refreshCanvasCursor()
 {
     POINT p{};
-    if (!hwnd_ || !GetCursorPos(&p) || !Frameless::allowsClientCursor(hwnd_, p) || !insideCanvas(p))
+    if (!hwnd_ || !GetCursorPos(&p) || !Frameless::allowsClientCursor(hwnd_, p))
         return false;
-    const auto desired = canvasCursor_ ? effectiveCursor() : LoadCursorW(nullptr, IDC_ARROW);
+    const auto desired = canvasCursor_ && insideCanvas(p) ? effectiveCursor() : LoadCursorW(nullptr, IDC_ARROW);
     if (GetCursor() != desired) SetCursor(desired);
     reapRetiredCursors();
     return true;

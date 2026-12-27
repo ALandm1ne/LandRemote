@@ -2316,6 +2316,56 @@ func TestViewerPipeV2VersionFence(t *testing.T) {
 	}
 }
 
+func TestViewerPipeExtensionClosesChannel(t *testing.T) {
+	valid := string(qtJSON(qtPresent3, qtPresent3Msg{
+		qtPresent2Msg: qtPresent2Msg{Shown: true, Width: 800, Height: 600, Seq: 1, Epoch: 1, ConfigID: 1},
+		PresentID:     1, SourceRevision: 1, DisplayRevision: 1, GeometryRevision: 1,
+		WindowGeneration: 1, VisibilityEpoch: 1, FocusGeneration: 1, AUSeq: 1,
+	}).data)
+	if _, err := decodeQtPresent3([]byte(valid)); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name           string
+		enabled, acked bool
+		kind           qtFrameType
+		size           uint32
+		payload        string
+	}{
+		{"unnegotiated", false, true, qtPresent3, 1024, ""},
+		{"wrong direction", true, true, qtFrameGeometry, 512, ""},
+		{"reserved", true, true, 42, 128, ""},
+		{"oversize", true, true, qtPresent3, 1025, ""},
+		{"before ConfigAck", true, false, qtPresent3, uint32(len(valid)), valid},
+		{"malformed", true, true, qtPresent3, 3, "{ }"},
+		{"legacy receipt after upgrade", true, true, qtPresent2, 256, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newQtViewerPipe(nil, qtViewerSession{})
+			p.version, p.capabilities.Present3, p.acked = 2, tc.enabled, tc.acked
+			server, peer := net.Pipe()
+			defer peer.Close()
+			defer server.Close()
+			_ = peer.SetDeadline(time.Now().Add(2 * time.Second))
+			done := make(chan struct{})
+			go p.read(server, func() { close(done) }, make(chan struct{}))
+			var header [8]byte
+			binary.LittleEndian.PutUint32(header[:], tc.size)
+			binary.LittleEndian.PutUint16(header[4:], uint16(tc.kind))
+			if _, err := peer.Write(append(header[:], tc.payload...)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := peer.Read(header[:]); !errors.Is(err, io.EOF) {
+				t.Fatalf("expected immediate close, got %v", err)
+			}
+			<-done
+			if len(p.in) != 0 {
+				t.Fatal("queued invalid frame")
+			}
+		})
+	}
+}
+
 func TestViewerPipeV2AckDeadline(t *testing.T) {
 	p := newQtViewerPipe(nil, qtViewerSession{DeviceID: strings.Repeat("ab", 32)})
 	p.version, p.decodeCaps = 2, hevcTestCaps(true)

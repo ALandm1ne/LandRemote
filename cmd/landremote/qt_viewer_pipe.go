@@ -5,14 +5,15 @@ package main
 // Every record starts with an 8-byte header, little-endian:
 //   uint32 payload length (excluding header), uint16 type, uint16 reserved (0).
 // Records may be fragmented or combined by the transport. All payloads except
-// VideoAU and VideoAU2 are one UTF-8 JSON object, at most 65,536 bytes (Cursor: 131,072).
+// VideoAU and VideoAU2 are one UTF-8 JSON object. See viewerPipeLimit for
+// per-kind limits. Kinds above 34 require explicit, mutually offered capabilities.
 // Integers are decimal in JSON. Preserve 64-bit receipt values exactly; Unix ns
 // can exceed the precision of a double. Unknown incoming fields/types, invalid
 // lengths, reserved header bits and malformed payloads close the connection.
 // Fields marked ? may be omitted. Other fields are emitted as listed on Go messages.
 //
 // Qt -> Go:
-//   1 Hello {version:1|2, token:string, decodeCaps?:qtDecodeCapsMsg (v2 only), controllerWidth?:u32,
+//   1 Hello {version:1|2, token:string, decodeCaps?:qtDecodeCapsMsg (v2 only), capabilities?:object (v2 only), controllerWidth?:u32,
 //       controllerHeight?:u32, controllerDpiPercent?:u32, controllerRefreshHz?:u32, mediaControls?:bool, appliedMedia?:bool, clipboardControls?:bool, audioOutputControls?:bool}
 //   2 PresentReceipt {shown:bool, tagged:bool, captureNs:i64, receivedNs:i64,
 //       seq:u64, width:u32, height:u32, active:bool}
@@ -251,24 +252,6 @@ type qtFrame struct {
 	target *qtTarget
 }
 
-func (k qtFrameType) sizeOK(n uint32) bool {
-	switch {
-	case k == qtVideoAU:
-		return n > qtVideoPrefix && n <= qtVideoPrefix+winmedia.MaxAU
-	case k == qtVideoAU2:
-		return n > qtVideoPrefix2 && n <= qtVideoPrefix2+winmedia.MaxAU
-	case k >= qtVideoConfig && k <= qtPathStats:
-		// Even the shortest valid v2 object has at least two fields.
-		return n > 2 && n <= 64<<10
-	case k == qtCursor:
-		return n >= 2 && n <= 128<<10
-	case k >= qtHello && k <= qtMsgSetHudPrefs || k >= qtSessionState && k <= qtListAudioOutputs:
-		return n >= 2 && n <= 64<<10
-	default:
-		return false
-	}
-}
-
 func readQtFrame(r io.Reader, allowed func(qtFrameType) bool) (qtFrame, error) {
 	var header [8]byte
 	if _, err := io.ReadFull(r, header[:]); err != nil {
@@ -361,13 +344,14 @@ func (m *qtDecodeCapsMsg) endpoint() (rendezvous.VideoEndpointCaps, error) {
 }
 
 type qtHelloMsg struct {
-	DecodeCaps          *qtDecodeCapsMsg `json:"decodeCaps,omitempty"`
-	AudioOutputControls bool             `json:"audioOutputControls,omitempty"`
-	ClipboardControls   bool             `json:"clipboardControls,omitempty"`
-	AppliedMedia        bool             `json:"appliedMedia,omitempty"`
-	MediaControls       bool             `json:"mediaControls,omitempty"`
-	Version             int              `json:"version"`
-	Token               string           `json:"token"`
+	Capabilities        *viewerPipeCapabilities `json:"capabilities,omitempty"`
+	DecodeCaps          *qtDecodeCapsMsg        `json:"decodeCaps,omitempty"`
+	AudioOutputControls bool                    `json:"audioOutputControls,omitempty"`
+	ClipboardControls   bool                    `json:"clipboardControls,omitempty"`
+	AppliedMedia        bool                    `json:"appliedMedia,omitempty"`
+	MediaControls       bool                    `json:"mediaControls,omitempty"`
+	Version             int                     `json:"version"`
+	Token               string                  `json:"token"`
 	controllerMonitor
 }
 
@@ -487,6 +471,20 @@ type qtPresent2Msg struct {
 	ConfigID   uint32 `json:"configId"`
 }
 
+// A presentation is a swap, not necessarily a new access unit. All 64-bit
+// fields remain decimal strings even when they fit into a JSON double.
+type qtPresent3Msg struct {
+	qtPresent2Msg
+	PresentID        uint64 `json:"presentId,string"`
+	SourceRevision   uint64 `json:"sourceRevision,string"`
+	DisplayRevision  uint64 `json:"displayRevision,string"`
+	GeometryRevision uint64 `json:"geometryRevision,string"`
+	WindowGeneration uint64 `json:"windowGeneration,string"`
+	VisibilityEpoch  uint64 `json:"visibilityEpoch,string"`
+	FocusGeneration  uint64 `json:"focusGeneration,string"`
+	AUSeq            uint64 `json:"auSeq,string"`
+}
+
 type qtPathStatsMsg struct {
 	Epoch         uint64   `json:"epoch,string"`
 	Route         string   `json:"route"`
@@ -504,6 +502,7 @@ type qtPathStatsMsg struct {
 type qtPresentMsg struct {
 	epoch      uint64
 	configID   uint32
+	swap       *qtPresent3Msg
 	CaptureNS  int64  `json:"captureNs"`
 	ReceivedNS int64  `json:"receivedNs"`
 	Seq        uint64 `json:"seq"`
@@ -683,6 +682,7 @@ type qtVideoFrame struct {
 
 type qtViewerPipe struct {
 	// Hello settings are immutable after ready. All video transitions use mu.
+	capabilities      viewerPipeCapabilities
 	version           int
 	advertised        bool
 	writing           qtVideoMeta
@@ -809,7 +809,7 @@ func (p *qtViewerPipe) snapshot() qtViewerSession {
 }
 
 func (p *qtViewerPipe) enqueueControl(f qtFrame) bool {
-	if p.closing || f.kind == 0 {
+	if p.closing || f.kind == 0 || f.kind > qtPathStats && !p.permits(f.kind, false) {
 		return false
 	}
 	if len(p.controls) == 64 {
@@ -959,9 +959,14 @@ func validateQtHello(data []byte, h qtHelloMsg) bool {
 	if h.Version != 1 && h.Version != 2 {
 		return false
 	}
-	fields, err := qtFields(data, "version", "token", "audioOutputControls", "clipboardControls", "appliedMedia", "mediaControls", "controllerWidth", "controllerHeight", "controllerDpiPercent", "controllerRefreshHz", "decodeCaps")
+	fields, err := qtFields(data, "version", "token", "audioOutputControls", "clipboardControls", "appliedMedia", "mediaControls", "controllerWidth", "controllerHeight", "controllerDpiPercent", "controllerRefreshHz", "decodeCaps", "capabilities")
 	if err != nil || h.Width > 16384 || h.Height > 16384 {
 		return false
+	}
+	if raw := fields["capabilities"]; raw != nil {
+		if _, err := qtFields(raw, "present3"); err != nil || h.Version != 2 {
+			return false
+		}
 	}
 	if h.DecodeCaps == nil {
 		return true
@@ -1005,6 +1010,31 @@ func decodeQtPresent2(data []byte) (qtPresent2Msg, error) {
 		string(fields["seq"]) != strconv.Quote(strconv.FormatUint(m.Seq, 10)) || string(fields["epoch"]) != strconv.Quote(strconv.FormatUint(m.Epoch, 10)) ||
 		string(fields["captureNs"]) != strconv.Quote(strconv.FormatInt(m.CaptureNS, 10)) || string(fields["receivedNs"]) != strconv.Quote(strconv.FormatInt(m.ReceivedNS, 10)) {
 		return m, errors.New("invalid Qt Present2")
+	}
+	return m, nil
+}
+
+func decodeQtPresent3(data []byte) (qtPresent3Msg, error) {
+	var m qtPresent3Msg
+	bad := errors.New("invalid Qt Present3")
+	fields, err := qtFields(data, "shown", "active", "tagged", "width", "height", "seq", "captureNs",
+		"receivedNs", "epoch", "configId", "presentId", "sourceRevision", "displayRevision",
+		"geometryRevision", "windowGeneration", "visibilityEpoch", "focusGeneration", "auSeq")
+	if err != nil || len(fields) != 18 || decodeQtJSON(data, &m) != nil || m.ConfigID == 0 || m.Seq != m.AUSeq ||
+		m.Active && !m.Shown || m.Width == 0 || m.Height == 0 || m.Width > 16384 || m.Height > 16384 ||
+		string(fields["captureNs"]) != strconv.Quote(strconv.FormatInt(m.CaptureNS, 10)) ||
+		string(fields["receivedNs"]) != strconv.Quote(strconv.FormatInt(m.ReceivedNS, 10)) {
+		return m, bad
+	}
+	for key, value := range map[string]uint64{
+		"seq": m.Seq, "epoch": m.Epoch, "presentId": m.PresentID, "sourceRevision": m.SourceRevision,
+		"displayRevision": m.DisplayRevision, "geometryRevision": m.GeometryRevision,
+		"windowGeneration": m.WindowGeneration, "visibilityEpoch": m.VisibilityEpoch,
+		"focusGeneration": m.FocusGeneration, "auSeq": m.AUSeq,
+	} {
+		if value == 0 || string(fields[key]) != strconv.Quote(strconv.FormatUint(value, 10)) {
+			return m, bad
+		}
 	}
 	return m, nil
 }
@@ -1056,6 +1086,7 @@ func (p *qtViewerPipe) serve(cancel context.CancelFunc) {
 			continue
 		}
 		p.version = h.Version
+		p.capabilities = p.session.Capabilities.intersect(h.Version, h.Capabilities)
 		p.decodeCaps, _ = h.DecodeCaps.endpoint()
 		p.authed, p.monitor = true, h.controllerMonitor
 		if p.refresh != nil {
@@ -1091,24 +1122,21 @@ func (p *qtViewerPipe) read(c net.Conn, cancel context.CancelFunc, writerDone <-
 	defer cancel()
 	for {
 		f, err := readQtFrame(c, func(k qtFrameType) bool {
-			if k == qtPresent {
-				return p.version == 1
-			}
-			if k == qtConfigAck || k == qtPresent2 {
-				return p.version == 2
-			}
-			return k >= qtKey && k <= qtMsgSetHudPrefs || k == qtSuperScreenSet || k == qtMonitorMetrics ||
-				k == qtSetClipboardSync && p.clipboardControls ||
-				p.audioOutputControls && (k == qtSetAudioOutput || k == qtListAudioOutputs)
+			return p.permits(k, true)
 		})
 		if err != nil {
 			return
 		}
-		if f.kind == qtConfigAck || f.kind == qtPresent2 {
+		if f.kind == qtConfigAck || f.kind == qtPresent2 || f.kind == qtPresent3 {
 			// A queued receipt cannot acquire a meaning it lacked on arrival.
 			p.mu.Lock()
 			pending, acked := p.ackPending, p.acked
 			p.mu.Unlock()
+			if f.kind == qtPresent3 {
+				if _, err := decodeQtPresent3(f.data); err != nil || !acked {
+					return
+				}
+			}
 			if f.kind == qtConfigAck && !pending {
 				if _, err := decodeQtAck(f.data); err != nil {
 					return
@@ -1298,7 +1326,7 @@ func (p *qtViewerPipe) write(c net.Conn) {
 			<-p.wake
 			continue
 		}
-		if c.SetWriteDeadline(time.Now().Add(qtWriteLimit)) != nil || writeQtFrame(c, f) != nil {
+		if !p.permits(f.kind, false) || c.SetWriteDeadline(time.Now().Add(qtWriteLimit)) != nil || writeQtFrame(c, f) != nil {
 			return
 		}
 		if f.kind == qtVideoConfig {
@@ -1746,6 +1774,30 @@ type qtPresentation struct {
 	width, height uint32
 	active        bool
 	frames        uint64
+	lastSwap      qtPresent3Msg
+}
+
+// Protect the swap high-water mark independently of the frame high-water
+// mark. Repainting the same AU may advance geometry, never the input proof.
+func (q *qtPresentation) acceptSwap(swap qtPresent3Msg) error {
+	prev := q.lastSwap
+	if prev.Epoch == swap.Epoch && prev.ConfigID == swap.ConfigID {
+		if swap.PresentID < prev.PresentID || swap.AUSeq < prev.AUSeq ||
+			swap.VisibilityEpoch < prev.VisibilityEpoch || swap.WindowGeneration < prev.WindowGeneration ||
+			swap.FocusGeneration < prev.FocusGeneration || swap.GeometryRevision < prev.GeometryRevision ||
+			swap.SourceRevision < prev.SourceRevision || swap.DisplayRevision < prev.DisplayRevision {
+			return errors.New("reordered Qt Present3")
+		}
+		// A heartbeat or hide repeats the immutable swap identity.
+		if swap.PresentID == prev.PresentID {
+			prev.Shown, prev.Active = swap.Shown, swap.Active
+			if prev != swap {
+				return errors.New("conflicting Qt Present3")
+			}
+		}
+	}
+	q.lastSwap = swap
+	return nil
 }
 
 func (p *qtViewerPipe) presentation(q *qtPresentation, msg qtPresentMsg, ctl winmedia.SinkControl) error {
@@ -1763,6 +1815,18 @@ func (p *qtViewerPipe) presentation(q *qtPresentation, msg qtPresentMsg, ctl win
 	if !connected {
 		return nil
 	}
+	validAU := msg.Seq != 0 && msg.Seq >= lastSeq && meta.seq == msg.Seq && meta.received == msg.ReceivedNS &&
+		meta.tagged == msg.Tagged && msg.CaptureNS == 0 && msg.Width > 0 && msg.Height > 0 &&
+		msg.Width <= 16384 && msg.Height <= 16384 &&
+		(p.version != 2 || msg.Seq != lastSeq || msg.Width == q.width && msg.Height == q.height)
+	if msg.swap != nil {
+		if !validAU {
+			return errors.New("Qt Present3 does not match delivered AU")
+		}
+		if err := q.acceptSwap(*msg.swap); err != nil {
+			return err
+		}
+	}
 	if !msg.Shown || !msg.Active {
 		if err := p.clearPresentation(q, ctl); err != nil {
 			return err
@@ -1771,14 +1835,10 @@ func (p *qtViewerPipe) presentation(q *qtPresentation, msg qtPresentMsg, ctl win
 			return nil
 		}
 	}
-	if msg.Seq == 0 || msg.Seq < lastSeq || meta.seq != msg.Seq || meta.received != msg.ReceivedNS || meta.tagged != msg.Tagged || msg.CaptureNS != 0 ||
-		msg.Width == 0 || msg.Height == 0 || msg.Width > 16384 || msg.Height > 16384 {
+	if !validAU {
 		return nil // stale or unknown AU cannot authorize input or update geometry
 	}
 	if msg.Seq == lastSeq {
-		if p.version == 2 && (msg.Width != q.width || msg.Height != q.height) {
-			return nil
-		}
 		if err := p.guardPresentation(q, ctl, time.Now()); err != nil {
 			return err
 		}
@@ -1826,6 +1886,7 @@ func (p *qtViewerPipe) link(q *qtPresentation, ctl winmedia.SinkControl) (uint64
 			_ = q.clear(ctl)
 		}
 		q.epoch, q.width, q.height = epoch, 0, 0
+		q.lastSwap = qtPresent3Msg{}
 	}
 	return epoch, connected
 }
@@ -2103,15 +2164,28 @@ func (p *qtViewerPipe) handle(f qtFrame, q *qtPresentation, ctl winmedia.SinkCon
 	switch f.kind {
 	case qtSetClipboardSync:
 		return p.handleClipboardSync(f.data)
-	case qtPresent2:
-		if p.version != 2 {
-			return errors.New("unexpected Qt Present2")
+	case qtPresent2, qtPresent3:
+		if !p.permits(f.kind, true) {
+			return errors.New("unexpected Qt presentation")
 		}
-		m, err := decodeQtPresent2(f.data)
-		if err != nil {
-			return err
+		var m qtPresent2Msg
+		var identity *qtPresent3Msg
+		if f.kind == qtPresent3 {
+			swap, err := decodeQtPresent3(f.data)
+			if err != nil {
+				return err
+			}
+			identity, m = &swap, swap.qtPresent2Msg
+		} else {
+			var err error
+			m, err = decodeQtPresent2(f.data)
+			if err != nil {
+				return err
+			}
 		}
-		return p.presentation(q, qtPresentMsg{Shown: m.Shown, Active: m.Active, Tagged: m.Tagged, Width: m.Width, Height: m.Height, Seq: m.Seq, CaptureNS: m.CaptureNS, ReceivedNS: m.ReceivedNS, epoch: m.Epoch, configID: m.ConfigID}, ctl)
+		return p.presentation(q, qtPresentMsg{Shown: m.Shown, Active: m.Active, Tagged: m.Tagged,
+			Width: m.Width, Height: m.Height, Seq: m.Seq, CaptureNS: m.CaptureNS, ReceivedNS: m.ReceivedNS,
+			epoch: m.Epoch, configID: m.ConfigID, swap: identity}, ctl)
 	case qtPresent:
 		if p.version == 2 {
 			return errors.New("legacy receipt in Qt v2")

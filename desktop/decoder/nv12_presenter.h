@@ -19,7 +19,11 @@ constexpr DXGI_FORMAT decodedSurfaceFormat(int chroma, bool hardware)
 struct Nv12Blit {
     render::Rect sourceRectPx;
     QSize output;
-    TextureViewport viewport;
+    render::AppliedViewport viewport;
+
+    // Called after validating the aperture against the parent texture.
+    RECT inputRect(RECT aperture) const;
+    void useFullAperture();
 };
 std::optional<Nv12Blit> planNv12Blit(const ViewportRequest &request, QSize frame,
                                       DXGI_FORMAT format = DXGI_FORMAT_NV12);
@@ -42,7 +46,7 @@ public:
 
     // S_FALSE = no decoder output yet. S_OK = converted and queued.
     // Decode or conversion errors clear the feed.
-    HRESULT queueNext(LRCodec *codec, render::D3D11SurfaceFeed &feed, int64_t &time100ns);
+    HRESULT queueNext(LRCodec *codec, render::D3D11SurfaceFeed &feed, int64_t &time100ns, render::FrameMeta meta);
 
     // GPU conversion only; not evidence that the input is a decoder output.
     // Kept separate so a byte-path comparator can share the exact same blit.
@@ -52,8 +56,10 @@ public:
     uint64_t nonzeroDecoderSlices() const { return nonzeroSlices_; }
 
 private:
-    HRESULT blit(ID3D11Texture2D *, UINT, RECT, DXGI_COLOR_SPACE_TYPE, render::Texture2D &,
-                 std::shared_ptr<SurfaceLease>, std::shared_ptr<void> &);
+    HRESULT blit(ID3D11Texture2D *, UINT, RECT, DXGI_COLOR_SPACE_TYPE,
+                 std::shared_ptr<SurfaceLease>, render::SurfaceFrame &);
+    HRESULT blitOnce(ID3D11Texture2D *, const D3D11_TEXTURE2D_DESC &, UINT, RECT, DXGI_COLOR_SPACE_TYPE,
+                     const Nv12Blit &, std::shared_ptr<SurfaceLease>, render::SurfaceFrame &);
     struct State;
     std::unique_ptr<State> state_;
     ViewportRequest viewport_;

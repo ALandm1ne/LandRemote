@@ -24,12 +24,19 @@ if(LANDREMOTE_RENDER_GEOMETRY_ONLY OR NOT WIN32)
 endif()
 find_package(Qt6 6.8 REQUIRED COMPONENTS Quick)
 
-add_library(landremote_qt_d3d11_surface STATIC d3d11_surface_item.cpp include/landremote/render/d3d11_surface_item.h)
+add_library(landremote_qt_d3d11_surface STATIC d3d11_surface_item.cpp
+    include/landremote/render/frame_geometry.h include/landremote/render/d3d11_surface_item.h)
 set_target_properties(landremote_qt_d3d11_surface PROPERTIES AUTOMOC ON)
 add_library(LandRemote::QtD3D11Surface ALIAS landremote_qt_d3d11_surface)
 target_compile_features(landremote_qt_d3d11_surface PUBLIC cxx_std_17)
 target_include_directories(landremote_qt_d3d11_surface PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(landremote_qt_d3d11_surface PUBLIC Qt6::Quick LandRemote::ViewportGeometry)
+
+# Verify the real render target size when Qt provides its RHI headers.
+if(TARGET Qt6::GuiPrivate)
+    target_link_libraries(landremote_qt_d3d11_surface PRIVATE Qt6::GuiPrivate)
+    target_compile_definitions(landremote_qt_d3d11_surface PRIVATE LANDREMOTE_VERIFY_SWAPCHAIN _WIN32_WINNT=0x0A00)
+endif()
 
 if(LANDREMOTE_RENDER_SELFTEST)
     add_executable(landremote_surface_selftest tests/surface_selftest.cpp)
