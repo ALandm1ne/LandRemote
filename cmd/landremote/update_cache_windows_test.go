@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -28,9 +29,36 @@ func TestUpdateCacheWindowsPathAndACL(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		acl := sd.String()
-		if !strings.Contains(acl, "D:P") || !strings.Contains(acl, user.User.Sid.String()) || !strings.Contains(acl, ";;;SY") {
-			t.Fatal("unexpected cache DACL", acl)
+		// Compare actual ACE SIDs rather than SDDL text because built-in accounts
+		// like RID 500 (GitHub Actions runneradmin) format as "LA" in sd.String().
+		ctrl, _, err := sd.Control()
+		if err != nil || ctrl&windows.SE_DACL_PROTECTED == 0 {
+			t.Fatal("cache DACL not protected", sd.String(), err)
+		}
+		dacl, _, err := sd.DACL()
+		if err != nil || dacl == nil {
+			t.Fatal("missing cache DACL", sd.String(), err)
+		}
+		var hasUser, hasSystem bool
+		for i := uint32(0); i < uint32(dacl.AceCount); i++ {
+			var ace *windows.ACCESS_ALLOWED_ACE
+			if err := windows.GetAce(dacl, i, &ace); err != nil {
+				t.Fatal(err)
+			}
+			if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
+				t.Fatal("unexpected ACE type in cache DACL", sd.String())
+			}
+			sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
+			isUser := sid.Equals(user.User.Sid)
+			isSystem := sid.IsWellKnown(windows.WinLocalSystemSid)
+			if !isUser && !isSystem {
+				t.Fatal("unexpected principal in cache DACL", sid.String(), sd.String())
+			}
+			hasUser = hasUser || isUser
+			hasSystem = hasSystem || isSystem
+		}
+		if !hasUser || !hasSystem {
+			t.Fatal("unexpected cache DACL", sd.String())
 		}
 	}
 	// An existing directory with untrusted write access is rejected even
