@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"landremote/internal/input"
@@ -622,11 +621,11 @@ func pairedViewCommand(ctx context.Context, args []string, out io.Writer) error 
 	defer cancelOS()
 
 	fmt.Fprintln(out, "paired-view (auto-reconnect on IP change enabled; Ctrl+Alt+F toggles fullscreen; close viewer window or Ctrl+C to stop)")
-	var muted atomic.Bool
-	muted.Store(*mute)
+	playback := newAudioControl(nil)
+	playback.setMuted(*mute)
 	return RunPairedVideoController(ctx, PairedVideoControllerConfig{Sharing: nativeSharing(),
 		ReadOnly: *readOnly, DisplayConfig: displayCfg, DisplayList: *list,
-		Bitrate: bitrate, CaptureKeyboard: true, DisableAudio: *noAudio, AudioMuted: &muted,
+		Bitrate: bitrate, CaptureKeyboard: true, DisableAudio: *noAudio, playback: playback,
 		Identity:       id,
 		Store:          store,
 		PeerID:         targetPeer.DeviceID,

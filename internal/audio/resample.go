@@ -1,5 +1,12 @@
 package audio
 
+// Resampler converts interleaved PCM on a single playout thread.
+type Resampler interface {
+	SetDriftPPM(ppm int)
+	Reset()
+	Process(src, dst []float32) []float32
+}
+
 // LinearResampler accepts complete interleaved source frames. phase measures
 // the next output position from the previous source frame in 1/dstRate units.
 // Both rates are scaled by a million for fractional drift correction.

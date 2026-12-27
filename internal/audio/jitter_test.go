@@ -6,6 +6,65 @@ import (
 )
 
 func pushSeq(j *JitterBuffer, seq uint16) { j.Push(Packet{Seq: seq, Payload: []byte{0xf8, byte(seq)}}) }
+
+func TestReprimeSequenceFloor(t *testing.T) {
+	cfg := JitterConfig{TargetFrames: 2, MaxFrames: 8, MaxConsecutivePLC: 3}
+	j := NewJitterBuffer(cfg)
+	if got := j.Reprime(); got != (ReprimeResult{}) {
+		t.Fatal("new epoch acquired a spurious floor", got)
+	}
+	for _, seq := range []uint16{65535, 65534, 0, 1} {
+		pushSeq(j, seq)
+	}
+	want := ReprimeResult{Discarded: 4, MinSeq: 2, HasMinSeq: true}
+	if got := j.Reprime(); got != want {
+		t.Fatalf("wrap: %+v, want %+v", got, want)
+	}
+	want.Discarded = 0
+	if got := j.Reprime(); got != want {
+		t.Fatalf("empty Reprime moved floor: %+v", got)
+	}
+	pushSeq(j, 65535)
+	pushSeq(j, 1)
+	pop(t, j, PopSilence)
+	if s := j.Stats(); s.DroppedLate != 2 || s.PacketsReceived != 6 {
+		t.Fatal(s)
+	}
+	pushSeq(j, 2)
+	pop(t, j, PopSilence)
+	pushSeq(j, 3)
+	pop(t, j, PopDecode)
+	pop(t, j, PopDecode)
+	pop(t, j, PopPLC)
+	before, tele := j.Stats(), j.Telemetry()
+	if got := j.Reprime(); got != (ReprimeResult{MinSeq: 4, HasMinSeq: true}) {
+		t.Fatal("empty after playout and concealment", got)
+	}
+	if j.cfg != cfg || j.Stats() != before || j.active || j.underrunPLC != 0 || j.consecutivePLC != 0 ||
+		j.cleanFrames != 0 || j.depthError != 0 || j.primeWaits != 0 {
+		t.Fatalf("config, history or counters incorrect after Reprime: %+v", j.Snapshot())
+	}
+	tele.BufferedMs, tele.TargetMs, tele.DriftPPM = 0, tele.MinMs, 0
+	if got := j.Telemetry(); got != tele {
+		t.Fatalf("telemetry %+v, want %+v", got, tele)
+	}
+	pushSeq(j, 3)
+	pushSeq(j, 4)
+	pushSeq(j, 10)
+	if got := j.Reprime(); got != (ReprimeResult{Discarded: 2, MinSeq: 11, HasMinSeq: true}) {
+		t.Fatal("sparse tail", got)
+	}
+	pushSeq(j, 8)
+	if j.Stats().DroppedLate != 4 || j.Snapshot().QueuedFrames != 0 {
+		t.Fatal("stale gap survived", j.Snapshot())
+	}
+	j.Reset()
+	pushSeq(j, 0)
+	if got := j.Reprime(); got != (ReprimeResult{Discarded: 1, MinSeq: 1, HasMinSeq: true}) {
+		t.Fatal("new media epoch retained old floor", got)
+	}
+}
+
 func pop(t *testing.T, j *JitterBuffer, want PopAction) []byte {
 	t.Helper()
 	p, a := j.Pop()

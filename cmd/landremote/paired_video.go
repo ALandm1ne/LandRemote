@@ -2337,7 +2337,10 @@ type PairedVideoControllerConfig struct {
 	OnSharing         func(*sharingEpoch)
 	onClipboardChange func()
 	DisableAudio      bool
-	AudioMuted        *atomic.Bool
+	AudioMuted        *atomic.Bool // legacy initial value and read-only applied mirror
+	playback          *audioControl
+	pendingAudio      func(<-chan struct{})
+	audioDiagnostics  *audioDiagnostics // disabled unless a local diagnostic session opts in
 	AudioRender       renderAudio
 	OnAudioStats      func(audio.JitterStats)
 	Bitrate           uint32
@@ -2576,16 +2579,19 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 	requestAudio := !cfg.DisableAudio && (winaudio.Available || cfg.AudioRender != nil)
 	var audioOn bool
 	sharing := !cfg.ReadOnly && cfg.Sharing != nil
-	if cfg.AudioMuted == nil {
-		cfg.AudioMuted = new(atomic.Bool)
+	if cfg.playback == nil {
+		cfg.playback = newAudioControl(cfg.AudioMuted)
 	}
-	playout := pairedPlayout{muted: cfg.AudioMuted}
+	cfg.AudioMuted = cfg.playback.mirror
+	playout := pairedPlayout{control: cfg.playback, diagnostics: cfg.audioDiagnostics}
 	if requestAudio {
 		playout.jitter = audio.NewJitterBuffer(audio.JitterConfig{})
-		if cfg.BindMedia != nil || cfg.OnOutputState != nil {
-			playout.output = newOutputWorker(cfg.OnOutputState)
-			playout.output.logLine = logLine
-		}
+		playout.output = newOutputWorker(cfg.OnOutputState)
+		playout.output.control = cfg.playback
+	} else if !winaudio.Available {
+		cfg.playback.mu.Lock()
+		cfg.playback.state = winaudio.PlaybackUnsupported
+		cfg.playback.mu.Unlock()
 	}
 	pref := newVideoPreference(cfg.Bitrate, nil)
 	if cfg.Visible {
@@ -2601,13 +2607,17 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 				pref.setMedia(c)
 				playout.SetJitterMode(c.AudioJitterMode)
 			},
-			setVolume: playout.SetVolume,
+			setVolume: cfg.playback.setVolume,
 		}
 		if playout.output != nil {
 			controls.setOutputDevice = playout.output.request
 		}
 		cfg.BindMedia(controls)
 		defer cfg.BindMedia(nil)
+	} else if playout.output != nil {
+		// Only standalone viewers implicitly follow the console. A settings
+		// provider must explicitly authorize even the empty (default) ID.
+		playout.output.request(outputRequest{seq: 1})
 	}
 	decodeCaps := cfg.decodeCaps()
 	var selection *rendezvous.VideoReadyV2
@@ -2673,38 +2683,33 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 	if displayOn && cfg.OnDisplayClient != nil {
 		cfg.OnDisplayClient(&displayClient)
 	}
-	if audioOn || playout.output != nil {
+	if playout.output != nil {
 		renderCtx, stopRender := context.WithCancel(ctx)
+		var target outputSink
 		if audioOn {
 			playout.open(renderCtx, cfg.AudioRender, logLine)
-		}
-		// A nil sink acknowledges edits even if audio was declined or failed to open.
-		if playout.output != nil {
-			var target outputSink
-			if playout.sink != nil {
+			if cfg.AudioRender == nil && playout.sink != nil {
 				target = playout.sink
 			}
-			go playout.output.run(renderCtx, target)
 		}
-		defer func() {
-			stopRender()
-			if playout.output != nil {
-				<-playout.output.done
-			}
+		go playout.output.run(renderCtx, target)
+		stopClose := context.AfterFunc(ctx, playout.close)
+		defer func(negotiated bool) {
+			stopClose()
+			playout.close()
+			var backend shutdownSink
 			if playout.sink != nil {
-				if err := playout.sink.Close(); err != nil {
-					logLine("audio: render stopped")
+				backend = playout.sink
+			}
+			shutdownAudio(stopRender, playout.output.done, backend, cfg.pendingAudio)
+			if negotiated {
+				s := playout.stats()
+				logf("audio: rx=%d played=%d fec=%d plc=%d silence=%d late=%d dup=%d overrun=%d", s.PacketsReceived, s.PacketsPlayed, s.FECFrames, s.PLCFrames, s.SilenceFrames, s.DroppedLate, s.DroppedDuplicate, s.DroppedOverrun)
+				if cfg.OnAudioStats != nil {
+					cfg.OnAudioStats(s)
 				}
 			}
-			if !audioOn {
-				return
-			}
-			s := playout.stats()
-			logf("audio: rx=%d played=%d fec=%d plc=%d silence=%d late=%d dup=%d overrun=%d", s.PacketsReceived, s.PacketsPlayed, s.FECFrames, s.PLCFrames, s.SilenceFrames, s.DroppedLate, s.DroppedDuplicate, s.DroppedOverrun)
-			if cfg.OnAudioStats != nil {
-				cfg.OnAudioStats(s)
-			}
-		}()
+		}(audioOn)
 	}
 	if !audioOn && cfg.OnAudioStats != nil {
 		defer cfg.OnAudioStats(audio.JitterStats{})
@@ -2734,7 +2739,7 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 			ctl.AudioEnabled = true
 			ctl.AudioLiveStats = playout.liveStats
 			ctl.AudioMuted = cfg.AudioMuted
-			ctl.OnToggleAudioMute = playout.toggle
+			ctl.OnToggleAudioMute = cfg.playback.toggle
 		}
 		if filesOn {
 			ctl.FilesEnabled = func() bool { s := currentSharing.Load(); return s != nil && s.fileReady() }
@@ -2782,6 +2787,7 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 			sink = winmedia.SinkWithControl
 		}
 		err := sink(sinkCtx, cfg.Visible, q, ctl, logLine)
+		playout.close()
 		// Pause the remote device before signaling teardown, even if WSS is down.
 		if vInput != nil && sinkCtx.Err() == nil {
 			_ = vInput.presented(false, winmedia.FrameTag{}, false)
@@ -2828,6 +2834,7 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 	}
 
 	sinkResult := func() error {
+		playout.close()
 		if ctx.Err() != nil && errors.Is(sinkExitErr, ctx.Err()) {
 			sendBye(rendezvous.ByeLocalClose)
 			return nil
@@ -2931,8 +2938,10 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 		var inputDC *webrtc.DataChannel
 		inputOpenCh := make(chan *webrtc.DataChannel, 1)
 		epCtx, epCancel := context.WithCancel(ctx)
+		audioToken := playout.beginEpoch(epoch)
 		epFail := make(chan error, 1)
 		failEp := func(e error) {
+			playout.revoke(audioToken)
 			select {
 			case epFail <- e:
 			default:
@@ -3498,9 +3507,8 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 			}()
 		}
 		if audioRx != nil {
-			playout.resetEpoch()
 			epWorkers.Add(1)
-			go func() { defer epWorkers.Done(); playout.receive(epCtx, incomingAudioTrack) }()
+			go func() { defer epWorkers.Done(); playout.receive(epCtx, audioToken, incomingAudioTrack) }()
 		}
 		epWorkers.Add(1)
 		go func() { defer epWorkers.Done(); pref.feedback(epCtx, pc, rx) }()
@@ -3544,6 +3552,7 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 		}
 
 		tearDownEpoch := func(reason string) {
+			playout.revoke(audioToken)
 			if vInput != nil && epochVI != nil {
 				vInput.Detach(epochVI)
 			}
@@ -3567,6 +3576,7 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 		}
 
 		endSinkEpoch := func() error {
+			playout.revoke(audioToken)
 			// Deliver the classified BYE before closing the peer connection.
 			err := sinkResult()
 			reason := "viewer_window_closed"
@@ -3616,6 +3626,7 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 			case <-ctx.Done():
 				statsTick.Stop()
 				rtpWatchTick.Stop()
+				playout.revoke(audioToken)
 				sendBye(rendezvous.ByeLocalClose)
 				tearDownEpoch("local_close")
 				return nil
@@ -3653,6 +3664,7 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 			case <-watcher.Changes():
 				statsTick.Stop()
 				rtpWatchTick.Stop()
+				playout.revoke(audioToken)
 				logf("controller network changed or recovered; reconnecting video with epoch=%d", epoch+1)
 				tearDownEpoch("ip_changed")
 				goto nextEpoch
@@ -3725,6 +3737,7 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 				if reason != "" {
 					statsTick.Stop()
 					rtpWatchTick.Stop()
+					playout.revoke(audioToken)
 					logf("controller video epoch=%d reconnecting after %s", epoch, reason)
 					tearDownEpoch(reason)
 					goto nextEpoch
@@ -3747,6 +3760,7 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 				if env.Kind == rendezvous.KindBye {
 					statsTick.Stop()
 					rtpWatchTick.Stop()
+					playout.revoke(audioToken)
 					end := acceptHostBye(env)
 					if end == rendezvous.ByeReconnectTimeout {
 						tearDownEpoch("link_lost")

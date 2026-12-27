@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"landremote/internal/audio"
 	"landremote/internal/winaudio"
 )
 
@@ -70,28 +69,39 @@ func TestAudioOutputCache(t *testing.T) {
 
 type fakeOutputSink struct {
 	mu           sync.Mutex
-	telemetry    audio.TelemetrySnapshot
-	selectDevice func(string) error
+	route        winaudio.RouteSnapshot
+	selectDevice func(winaudio.RouteIntent) error
+	changed      chan struct{}
 }
 
-func (s *fakeOutputSink) Telemetry() audio.TelemetrySnapshot {
+func (s *fakeOutputSink) RouteChanged() <-chan struct{} { return s.changed }
+
+func (s *fakeOutputSink) RouteSnapshot() winaudio.RouteSnapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.telemetry
+	return s.route
 }
-func (s *fakeOutputSink) SetOutputDevice(id string) error {
+
+func (s *fakeOutputSink) RequestRoute(r winaudio.RouteIntent) error {
 	if s.selectDevice != nil {
-		if err := s.selectDevice(id); err != nil {
+		if err := s.selectDevice(r); err != nil {
 			return err
 		}
 	}
-	if id == "" {
-		id = "default"
-	}
 	s.mu.Lock()
-	s.telemetry.ActiveDeviceID = id
+	s.route = winaudio.RouteSnapshot{Seq: r.Seq, RequestedID: r.DeviceID, ActiveID: r.DeviceID, Phase: winaudio.RoutePlaying}
 	s.mu.Unlock()
 	return nil
+}
+
+func (s *fakeOutputSink) publish(snapshot winaudio.RouteSnapshot) {
+	s.mu.Lock()
+	s.route = snapshot
+	s.mu.Unlock()
+	select {
+	case s.changed <- struct{}{}:
+	default:
+	}
 }
 
 func awaitOutput(t *testing.T, ch <-chan audioOutputState) audioOutputState {
@@ -110,7 +120,8 @@ func TestAudioOutputCoalesceAndClose(t *testing.T) {
 	defer cancel()
 	started, release := make(chan struct{}), make(chan struct{})
 	calls := make(chan string, 16)
-	sink := &fakeOutputSink{selectDevice: func(id string) error {
+	sink := &fakeOutputSink{selectDevice: func(r winaudio.RouteIntent) error {
+		id := r.DeviceID
 		calls <- id
 		if id == "A" {
 			close(started)
@@ -132,7 +143,7 @@ func TestAudioOutputCoalesceAndClose(t *testing.T) {
 	}
 	w.request(outputRequest{2, "B"})
 	w.request(outputRequest{3, "C"})
-	if w.ready.Load() {
+	if len(states) != 0 {
 		t.Fatal("default exposed before initial selection")
 	}
 	close(release)
@@ -153,68 +164,49 @@ func TestAudioOutputCoalesceAndClose(t *testing.T) {
 }
 
 func TestAudioOutputFallbackAndRecovery(t *testing.T) {
-	sink := &fakeOutputSink{selectDevice: func(id string) error {
-		if id == "missing" {
-			return winaudio.ErrOutputDeviceUnavailable
-		}
+	snap := winaudio.RouteSnapshot{Seq: 1, RequestedID: "pinned", Phase: winaudio.RouteWaiting, Reason: winaudio.ReasonTargetInactive}
+	sink := &fakeOutputSink{route: snap, changed: make(chan struct{}, 1)}
+	sink.selectDevice = func(r winaudio.RouteIntent) error {
+		t.Errorf("unexpected resend %+v", r)
 		return nil
-	}}
-	sink.telemetry.ActiveDeviceID = "default"
+	}
 	states := make(chan audioOutputState, 8)
 	w := newOutputWorker(func(_ uint64, s audioOutputState) { states <- s })
-	w.request(outputRequest{1, "missing"})
+	w.request(outputRequest{1, "pinned"})
 	go w.run(t.Context(), sink)
-	if s := awaitOutput(t, states); s.Status != "fallback" || s.Fallbacks != 1 || s.RequestedID != "missing" {
-		t.Fatal(s)
+	check := func(active string) {
+		t.Helper()
+		s := awaitOutput(t, states)
+		if s.RequestedID != "pinned" || s.Fallbacks != 0 || s.ActiveID != active ||
+			active == "" && s.Status != "no-output" || active != "" && s.Status != "active" {
+			t.Fatal(s)
+		}
 	}
-	w.request(outputRequest{2, "pinned"})
-	if s := awaitOutput(t, states); s.Status != "active" || s.ActiveID != "pinned" {
-		t.Fatal(s)
-	}
-	w.request(outputRequest{3, "missing"})
-	if s := awaitOutput(t, states); s.Status != "failed" || s.ActiveID != "pinned" || s.Fallbacks != 1 {
-		t.Fatal(s)
-	}
-	w.request(outputRequest{4, "pinned"})
-	if s := awaitOutput(t, states); s.Status != "active" {
-		t.Fatal(s)
-	}
-	sink.mu.Lock()
-	sink.telemetry.ActiveDeviceID = ""
-	sink.telemetry.DeviceFallbacks++
-	sink.mu.Unlock()
-	if s := awaitOutput(t, states); s.Status != "no-output" || s.Fallbacks != 2 {
-		t.Fatal(s)
-	}
-	sink.mu.Lock()
-	sink.telemetry.ActiveDeviceID = "default"
-	sink.mu.Unlock()
-	if s := awaitOutput(t, states); s.Status != "fallback" || s.RequestedID != "pinned" || s.Fallbacks != 2 {
-		t.Fatal(s)
-	}
-	w.request(outputRequest{5, "pinned"})
-	if s := awaitOutput(t, states); s.Status != "active" || s.ActiveID != "pinned" || s.Fallbacks != 2 {
-		t.Fatal(s)
+	check("")
+	for range 2 {
+		snap.ActiveID, snap.Phase, snap.Reason = "pinned", winaudio.RoutePlaying, winaudio.ReasonNone
+		sink.publish(snap)
+		check("pinned")
+		snap.ActiveID, snap.Phase, snap.Reason = "", winaudio.RouteWaiting, winaudio.ReasonDeviceInvalidated
+		sink.publish(snap)
+		check("")
 	}
 }
 
 func TestOutputSelectionBeforeRefreshAndRetry(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	sink := &fakeOutputSink{}
-	sink.telemetry.ActiveDeviceID = "private-bluetooth"
-	attempts := 0
-	sink.selectDevice = func(id string) error {
-		attempts++
-		if attempts == 1 {
+	sink := &fakeOutputSink{route: winaudio.RouteSnapshot{Seq: 1, ActiveID: "private-bluetooth", Phase: winaudio.RoutePlaying}}
+	var requests []winaudio.RouteIntent
+	sink.selectDevice = func(r winaudio.RouteIntent) error {
+		requests = append(requests, r)
+		if len(requests) == 1 {
 			return errors.New("private-speakers")
 		}
 		return nil
 	}
 	states := make(chan audioOutputState, 8)
 	w := newOutputWorker(func(_ uint64, s audioOutputState) { states <- s })
-	var logs []string
-	w.logLine = func(s string) { logs = append(logs, s) }
 	v := &localViewer{liveMedia: &viewerMediaControls{setOutputDevice: w.request}}
 	v.requestOutput(outputList{})
 	go w.run(ctx, sink)
@@ -223,7 +215,7 @@ func TestOutputSelectionBeforeRefreshAndRetry(t *testing.T) {
 	}
 	v.media.AudioOutputDeviceID = new("private-speakers")
 	v.requestOutput(outputList{})
-	if s := awaitOutput(t, states); s.Status != "failed" || s.ActiveID != "private-bluetooth" {
+	if s := awaitOutput(t, states); s.Status != "failed" || s.ActiveID != "" || strings.Contains(s.Error, "private") {
 		t.Fatal(s)
 	}
 	v.requestOutput(outputList{Supported: true})
@@ -232,12 +224,16 @@ func TestOutputSelectionBeforeRefreshAndRetry(t *testing.T) {
 	}
 	cancel()
 	<-w.done
-	log := audioEndpointLog(w.logLine)
+	if len(requests) != 2 || requests[0].Force || !requests[1].Force {
+		t.Fatalf("wrong retry sequence: %+v", requests)
+	}
+	var logs []string
+	log := audioEndpointLog(func(s string) { logs = append(logs, s) })
 	log("audio %s: opened (%d Hz, %d ch)", "private-bluetooth", 48000, 2)
 	log("audio render: retrying (%v)", errors.New("private-speakers"))
 	log("unknown %s", "private-speakers")
 	got := strings.Join(logs, " ")
-	if strings.Contains(got, "private") || strings.Count(got, "switch attempt") != 2 || !strings.Contains(got, "switch failed stage=") || !strings.Contains(got, "switch succeeded") || !strings.Contains(got, "48000 Hz, 2 ch") {
+	if strings.Contains(got, "private") || !strings.Contains(got, "stage=") || !strings.Contains(got, "48000 Hz, 2 ch") {
 		t.Fatal(got)
 	}
 }

@@ -6,10 +6,8 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
 	"unicode/utf8"
 
-	"landremote/internal/audio"
 	"landremote/internal/winaudio"
 )
 
@@ -106,8 +104,9 @@ func (c *outputCache) refresh(force bool) outputList {
 }
 
 type outputSink interface {
-	SetOutputDevice(string) error
-	Telemetry() audio.TelemetrySnapshot
+	RequestRoute(winaudio.RouteIntent) error
+	RouteChanged() <-chan struct{}
+	RouteSnapshot() winaudio.RouteSnapshot
 }
 
 type outputRequest struct {
@@ -115,15 +114,14 @@ type outputRequest struct {
 	id  string
 }
 
-// A single consumer owns all renderer calls across transport epochs. Producers
-// replace the pending request, including while a previous open is in progress.
+// The submitting goroutine fences the old revision immediately. This worker
+// serializes coalesced requests and consumes immutable route snapshots.
 type outputWorker struct {
-	logLine func(string)
+	control *audioControl
 	mu      sync.Mutex
 	latest  outputRequest
 	wake    chan struct{}
 	done    chan struct{}
-	ready   atomic.Bool
 	publish func(uint64, audioOutputState)
 }
 
@@ -134,7 +132,7 @@ func newOutputWorker(publish func(uint64, audioOutputState)) *outputWorker {
 func (w *outputWorker) request(r outputRequest) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if r.seq < w.latest.seq {
+	if r.seq <= w.latest.seq || w.control != nil && !w.control.route(r) {
 		return
 	}
 	w.latest = r
@@ -150,50 +148,49 @@ func (w *outputWorker) pending() outputRequest {
 	return w.latest
 }
 
-func (w *outputWorker) log(message string) {
-	if w.logLine != nil {
-		w.logLine("audio: output " + message)
+func describeRoute(r outputRequest, snapshot winaudio.RouteSnapshot) audioOutputState {
+	s := audioOutputState{RequestedID: r.id, Fallbacks: snapshot.Fallbacks, Status: "no-output"}
+	switch snapshot.Phase {
+	case winaudio.RoutePlaying:
+		if snapshot.ActiveID != "" && (r.id == "" || r.id == snapshot.ActiveID) {
+			s.ActiveID, s.Status = snapshot.ActiveID, "active"
+		}
+	case winaudio.RouteFailed:
+		s.Status, s.Error = "failed", "播放设备暂不可用，请重试"
+	case winaudio.RouteResolving, winaudio.RouteOpening, winaudio.RoutePriming:
+		s.Status = "switching"
 	}
+	return s
 }
 
 func (w *outputWorker) run(ctx context.Context, sink outputSink) {
 	defer close(w.done)
-	ticker := time.NewTicker(400 * time.Millisecond)
-	defer ticker.Stop()
+	var changed <-chan struct{}
+	var sent, reported uint64
 	var last audioOutputState
-	var applied outputRequest
-	var startupFallbacks uint64
-	var failed, fallback bool
-	first := true
+	var previousID string
+	if sink != nil {
+		changed = sink.RouteChanged()
+		initial := sink.RouteSnapshot()
+		sent, previousID = initial.Seq, initial.RequestedID
+	}
 	for ctx.Err() == nil {
 		r := w.pending()
-		switching := first || r.seq != applied.seq
-		if switching {
-			// The renderer has already attempted the default on open.
-			var err error
-			if sink != nil && (!first || r.id != "") {
-				w.log("switch attempt")
-				err = sink.SetOutputDevice(r.id)
-				if err != nil {
-					w.log("switch failed " + winaudio.OutputDiagnostic(err))
-				} else {
-					w.log("switch succeeded")
-				}
-			} else if sink == nil && (!first || r.id != "") {
-				w.log("switch unavailable stage=no_sink")
-			}
-			fallback = first && r.id != "" && errors.Is(err, winaudio.ErrOutputDeviceUnavailable)
-			if fallback {
-				startupFallbacks++
-				w.log("fallback to default")
-			}
-			failed = err != nil && !fallback
-			first = false
-			applied = r
-		}
-		var t audio.TelemetrySnapshot
+		var snap winaudio.RouteSnapshot
 		if sink != nil {
-			t = sink.Telemetry()
+			if r.seq > sent {
+				err := sink.RequestRoute(winaudio.RouteIntent{Seq: r.seq, DeviceID: r.id, Force: sent != 0 && r.id == previousID})
+				sent, previousID = r.seq, r.id
+				if err != nil && !errors.Is(err, winaudio.ErrStaleRoute) {
+					snap = winaudio.RouteSnapshot{Seq: r.seq, RequestedID: r.id, Phase: winaudio.RouteFailed}
+				}
+			}
+			if snap.Seq == 0 {
+				snap = sink.RouteSnapshot()
+			}
+			if w.control != nil {
+				w.control.acknowledgeMute(snap.AppliedRevision)
+			}
 		}
 		if ctx.Err() != nil {
 			return
@@ -201,31 +198,23 @@ func (w *outputWorker) run(ctx context.Context, sink outputSink) {
 		if r != w.pending() {
 			continue
 		}
-		s := audioOutputState{RequestedID: r.id, ActiveID: t.ActiveDeviceID, Fallbacks: startupFallbacks + t.DeviceFallbacks, Status: "active"}
-		if !switching && s.Fallbacks > last.Fallbacks {
-			w.log("fallback to default")
-			fallback = true
-			failed = false
+		// A route wakeup is only a hint. Never label a superseded device as
+		// the active endpoint of a newer selection.
+		if sink == nil || snap.Seq == r.seq && snap.RequestedID == r.id {
+			s := describeRoute(r, snap)
+			if w.publish != nil && (reported != r.seq || s != last) {
+				w.publish(r.seq, s)
+			}
+			reported, last = r.seq, s
 		}
-		switch {
-		case s.ActiveID == "":
-			s.Status = "no-output"
-		case failed:
-			s.Status = "failed"
-			s.Error = "切换失败，继续使用原设备"
-		case fallback || r.id != "" && r.id != s.ActiveID:
-			s.Status = "fallback"
-		}
-		w.ready.Store(true)
-		if w.publish != nil && (switching || s != last) {
-			w.publish(r.seq, s)
-		}
-		last = s
 		select {
 		case <-ctx.Done():
 			return
 		case <-w.wake:
-		case <-ticker.C:
+		case _, ok := <-changed:
+			if !ok {
+				return
+			}
 		}
 	}
 }

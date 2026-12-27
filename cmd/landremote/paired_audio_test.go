@@ -34,6 +34,11 @@ func (tr *audioPacketTrace) Packetize(payload []byte, samples uint32) []*rtp.Pac
 }
 
 func TestPairedAudioQtRefreshAfterSignedTimeout(t *testing.T) {
+	t.Run("muted", func(t *testing.T) { testAudioReplacement(t, true) })
+	t.Run("playing", func(t *testing.T) { testAudioReplacement(t, false) })
+}
+
+func testAudioReplacement(t *testing.T, initiallyMuted bool) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	first, expire := context.WithCancel(ctx)
@@ -66,14 +71,29 @@ func TestPairedAudioQtRefreshAfterSignedTimeout(t *testing.T) {
 			<-c.Done()
 			return c.Err()
 		},
-		AudioCapture: func(c context.Context, _ winaudio.LogFunc, _ func([]float32, bool) error) error {
-			<-c.Done()
-			return c.Err()
+		AudioCapture: func(c context.Context, _ winaudio.LogFunc, emit func([]float32, bool) error) error {
+			var tone [audio.FrameFloats]float32
+			for i := range tone {
+				tone[i] = float32(.3 * math.Cos(2*math.Pi*500*float64(i/2)/audio.SampleRate))
+			}
+			tick := time.NewTicker(audio.FrameDuration)
+			defer tick.Stop()
+			for {
+				select {
+				case <-c.Done():
+					return c.Err()
+				case <-tick.C:
+					if err := emit(tone[:], false); err != nil {
+						return err
+					}
+				}
+			}
 		},
 	}
 	p := newQtViewerPipe(nil, qtViewerSession{DeviceID: host.DeviceID, ReadOnly: true})
 	var muted atomic.Bool
-	muted.Store(true)
+	muted.Store(initiallyMuted)
+	var pull func([]float32) bool
 	var peer *webrtc.PeerConnection
 	states := make(chan qtSessionMsg, 8)
 	publish := func() {
@@ -88,7 +108,8 @@ func TestPairedAudioQtRefreshAfterSignedTimeout(t *testing.T) {
 	cfg := PairedVideoControllerConfig{
 		Identity: viewer, Store: vs, Client: vc, PeerID: host.DeviceID, AllowLoopback: true,
 		NewPeer: loopbackVideoPeerFactory(), SampleEndpoint: sample, AudioMuted: &muted,
-		AudioRender: func(context.Context, winaudio.LogFunc, func([]float32) bool) (*winaudio.RenderSink, error) {
+		AudioRender: func(_ context.Context, _ winaudio.LogFunc, read func([]float32) bool) (*winaudio.RenderSink, error) {
+			pull = read
 			return nil, nil
 		},
 		OnEpochPeer: func(_ uint64, pc *webrtc.PeerConnection) { peer = pc },
@@ -117,14 +138,31 @@ func TestPairedAudioQtRefreshAfterSignedTimeout(t *testing.T) {
 	check := func(phase string, available bool) {
 		t.Helper()
 		s := displayAwait(t, ctx, states, phase)
-		if s.Phase != phase || s.AudioAvailable != available || !s.AudioMuted || !muted.Load() {
+		if s.Phase != phase || s.AudioAvailable != available || s.AudioMuted != initiallyMuted || muted.Load() != initiallyMuted {
 			t.Fatalf("phase=%q audio=%t muted=%t, want %q audio=%t and preserved mute", s.Phase, s.AudioAvailable, s.AudioMuted, phase, available)
 		}
 	}
 	check("connected", true)
+	var pcm [audio.FrameFloats]float32
+	if !initiallyMuted {
+		// Prove that the injected render clock received real audio and leave
+		// the queued tail in place when the host withdraws audio capability.
+		for !pull(pcm[:]) || audio.IsSilent(pcm[:]) {
+			select {
+			case <-ctx.Done():
+				t.Fatal("no real audio before replacement")
+			case <-time.After(audio.FrameDuration):
+			}
+		}
+	}
 	expire()
 	check("reconnecting", false)
 	check("connected", false)
+	for range 8 {
+		if pull(pcm[:]) || !audio.IsSilent(pcm[:]) {
+			t.Fatal("old media reached the video-only replacement")
+		}
+	}
 }
 
 func TestPairedAudioSilenceTimestamps(t *testing.T) {
@@ -156,17 +194,29 @@ func TestPairedAudioSilenceTimestamps(t *testing.T) {
 	}
 }
 
+func authorizeTestPlayout(t *testing.T, p *pairedPlayout) mediaReadToken {
+	t.Helper()
+	p.control.route(outputRequest{seq: 1})
+	p.control.setSession(true)
+	token := p.beginEpoch(1)
+	if !p.control.authorize(token, true) {
+		t.Fatal("failed test authorization")
+	}
+	return token
+}
+
 func TestPairedAudioPlayoutResetAndMute(t *testing.T) {
-	p := pairedPlayout{jitter: audio.NewJitterBuffer(audio.JitterConfig{TargetFrames: 1}), muted: new(atomic.Bool)}
+	p := pairedPlayout{jitter: audio.NewJitterBuffer(audio.JitterConfig{TargetFrames: 1}), control: newAudioControl(nil)}
 	device := new(winaudio.RenderSink)
-	p.muted.Store(true)
+	p.control.setMuted(true)
 	p.open(context.Background(), func(context.Context, winaudio.LogFunc, func([]float32) bool) (*winaudio.RenderSink, error) {
 		return device, nil
 	}, func(s string) { t.Fatal(s) })
-	if !device.Muted() || p.toggle() || device.Muted() {
+	token := authorizeTestPlayout(t, &p)
+	if !device.Muted() || p.control.toggle() || device.Muted() {
 		t.Fatal("initial mute or viewer toggle did not reach device")
 	}
-	p.muted.Store(true)
+	p.control.setMuted(true)
 	var pcm [audio.FrameFloats]float32
 	p.pull(pcm[:])
 	if !device.Muted() {
@@ -175,7 +225,7 @@ func TestPairedAudioPlayoutResetAndMute(t *testing.T) {
 	p.jitter.Push(audio.Packet{Seq: 300, Payload: []byte{1}})
 	p.jitter.Push(audio.Packet{Seq: 301, Payload: []byte{2}})
 	p.jitter.Pop()
-	p.resetEpoch()
+	p.revoke(token)
 	// A packet from the previous epoch is queued, and the new sequence starts
 	// behind its played minimum. Both queue and late-packet floor must be cleared.
 	if _, action := p.jitter.Pop(); action != audio.PopSilence {
@@ -200,13 +250,14 @@ func TestPairedAudioPLCFadeAndSilenceSuppression(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := pairedPlayout{
-		jitter: audio.NewJitterBuffer(audio.JitterConfig{TargetFrames: 1, MaxConsecutivePLC: 6}),
-		muted:  new(atomic.Bool),
+		jitter:  audio.NewJitterBuffer(audio.JitterConfig{TargetFrames: 1, MaxConsecutivePLC: 6}),
+		control: newAudioControl(nil),
 	}
 	p.open(context.Background(), func(context.Context, winaudio.LogFunc, func([]float32) bool) (*winaudio.RenderSink, error) {
 		return nil, nil
 	}, func(s string) { t.Fatal(s) })
 
+	authorizeTestPlayout(t, &p)
 	var tone, silence, raw, out [audio.FrameFloats]float32
 	for i := range audio.FrameSamples {
 		tone[2*i] = float32(.5 * math.Cos(2*math.Pi*500*float64(i)/audio.SampleRate))
@@ -279,12 +330,12 @@ func TestPairedAudioPLCFadeAndSilenceSuppression(t *testing.T) {
 		t.Fatal("missing resumed tone after PLC")
 	}
 	checkRamp(144, 0, 1)
-	p.muted.Store(true)
+	p.control.setMuted(true)
 	if decode(tone[:]) {
 		t.Fatal("muted frame rendered")
 	}
 	checkZero()
-	p.muted.Store(false)
+	p.control.setMuted(false)
 	if !decode(tone[:]) {
 		t.Fatal("missing tone after unmute")
 	}
@@ -304,7 +355,7 @@ func toneEnergy(pcm []float32, channel int, hz float64) float64 {
 }
 
 func TestPairedAudio(t *testing.T) {
-	for _, scenario := range []string{"stereo", "control", "host-disabled", "capture-error", "render-error", "mute", "reconnect"} {
+	for _, scenario := range []string{"stereo", "control", "host-disabled", "capture-error", "render-error", "mute", "reconnect", "invalid-pin"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
@@ -334,6 +385,18 @@ func TestPairedAudio(t *testing.T) {
 			var ctl winmedia.SinkControl
 			sinkReady := make(chan struct{})
 			var pull func([]float32) bool
+			var bind func(*viewerMediaControls)
+			var selectOutput func(outputRequest)
+			var playback *audioControl
+			if scenario == "invalid-pin" {
+				playback = newAudioControl(&muted)
+				bind = func(live *viewerMediaControls) {
+					if live != nil {
+						selectOutput = live.setOutputDevice
+						selectOutput(outputRequest{1, "invalid\x00pin"})
+					}
+				}
+			}
 			capture := func(ctx context.Context, _ winaudio.LogFunc, emit func([]float32, bool) error) error {
 				epoch := captures.Add(1)
 				defer stops.Add(1)
@@ -410,6 +473,7 @@ func TestPairedAudio(t *testing.T) {
 					},
 					OSNotify: notify, DebounceWindow: 30 * time.Millisecond, PollInterval: 80 * time.Millisecond, RetryBackoff: 80 * time.Millisecond,
 					AudioMuted: &muted, AudioRender: render, Out: &viewLog,
+					BindMedia: bind, playback: playback,
 					OnAudioStats: func(s audio.JitterStats) { stats = s },
 					OnEpochPeer:  func(_ uint64, pc *webrtc.PeerConnection) { peer.Store(pc) },
 					OnConnected: func(epoch uint64, _ videoPath, _ string) {
@@ -472,6 +536,13 @@ func TestPairedAudio(t *testing.T) {
 				wait("capture failure", func() bool { return stops.Load() == 1 })
 			case "render-error":
 				wait("capture despite render failure", func() bool { return captures.Load() == 1 })
+			case "invalid-pin":
+				wait("verified audio track", func() bool { return playback.current.Load().MediaAllowed })
+				if playback.current.Load().PreferenceVerified || pull(pcm[:]) || !audio.IsSilent(pcm[:]) {
+					t.Fatal("rejected binding silently selected the console default")
+				}
+				selectOutput(outputRequest{2, "headphones"})
+				awaitStereo(440, 880)
 			default:
 				awaitStereo(440, 880)
 				if ctl.AudioMuted != &muted {
@@ -484,7 +555,9 @@ func TestPairedAudio(t *testing.T) {
 					if pull(pcm[:]) || !audio.IsSilent(pcm[:]) {
 						t.Fatal("muted playout produced samples")
 					}
-					muted.Store(false) // Qt uses the same atomic preference
+					if ctl.OnToggleAudioMute() {
+						t.Fatal("unmute failed")
+					}
 					awaitStereo(440, 880)
 				}
 				if scenario == "reconnect" {
@@ -554,11 +627,12 @@ func TestPairedAudioVolumeAndJitter(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		p := pairedPlayout{decoder: decoder, muted: new(atomic.Bool), jitter: audio.NewJitterBuffer(audio.JitterConfig{TargetFrames: 1})}
-		p.SetVolume(volume)
+		p := pairedPlayout{decoder: decoder, control: newAudioControl(nil), jitter: audio.NewJitterBuffer(audio.JitterConfig{TargetFrames: 1})}
+		authorizeTestPlayout(t, &p)
+		p.control.setVolume(volume)
 		p.jitter.Push(audio.Packet{Payload: packet[:n]})
 		out := make([]float32, audio.FrameFloats)
-		if p.pull(out) != (volume > 0) || p.muted.Load() {
+		if p.pull(out) != (volume > 0) || p.control.mirror.Load() {
 			t.Fatal("volume/mute", volume)
 		}
 		if volume == 100 {
@@ -573,9 +647,9 @@ func TestPairedAudioVolumeAndJitter(t *testing.T) {
 				t.Fatal(i, v)
 			}
 		}
-		p.muted.Store(true)
-		p.SetVolume(100)
-		if !p.muted.Load() {
+		p.control.setMuted(true)
+		p.control.setVolume(100)
+		if !p.control.mirror.Load() {
 			t.Fatal("volume changed mute")
 		}
 		for _, m := range []struct {
@@ -591,9 +665,75 @@ func TestPairedAudioVolumeAndJitter(t *testing.T) {
 }
 
 func TestPairedAudioRouteGate(t *testing.T) {
-	p := pairedPlayout{muted: new(atomic.Bool), output: newOutputWorker(nil)}
+	control := newAudioControl(nil)
+	p := pairedPlayout{control: control, jitter: audio.NewJitterBuffer(audio.JitterConfig{TargetFrames: 1})}
 	dst := []float32{1, 1}
 	if p.pull(dst) || dst[0] != 0 || dst[1] != 0 {
 		t.Fatal("rendered before route selection")
+	}
+	if !control.route(outputRequest{1, "headphones"}) {
+		t.Fatal("initial route")
+	}
+	control.setSession(true)
+	first := p.beginEpoch(1)
+	if !control.authorize(first, true) {
+		t.Fatal("first grant")
+	}
+	original := control.current.Load()
+	if !p.push(t.Context(), first, p.boundary.Load(), audio.Packet{Seq: 100, Payload: []byte{1}}) {
+		t.Fatal("first packet")
+	}
+	control.setVolume(70)
+	if gain := control.current.Load(); gain.Barrier != original.Barrier || gain.Revision != original.Revision+1 {
+		t.Fatal("nonzero volume invalidated decoder or left a stale gain", gain)
+	}
+	control.setMuted(true)
+	control.setMuted(false)
+	current := control.current.Load()
+	if current.Barrier != original.Barrier+2 || current.Muted || control.mirror.Load() {
+		t.Fatal("merged mute missed boundary", current)
+	}
+	if frame := p.pullFrame(dst, original); frame.HavePCM || dst[0] != 0 {
+		t.Fatal("old frame authorized")
+	}
+	if p.reprime(original.MediaEpoch, original.Barrier) || p.jitter.Snapshot().QueuedFrames != 1 {
+		t.Fatal("old recovery cleared current queue")
+	}
+	priorRead := p.boundary.Load()
+	if !p.reprime(current.MediaEpoch, current.Barrier) {
+		t.Fatal("current recovery denied")
+	}
+	if !p.push(t.Context(), first, priorRead, audio.Packet{Seq: 101, Payload: []byte{1}}) || p.jitter.Snapshot().QueuedFrames != 0 {
+		t.Fatal("old in-flight packet crossed Reprime")
+	}
+	p.revoke(first)
+	if control.authorize(first, true) || p.push(t.Context(), first, p.boundary.Load(), audio.Packet{Seq: 102}) {
+		t.Fatal("delayed old reader resurrected")
+	}
+	second := p.beginEpoch(2)
+	if control.current.Load().MediaAllowed || p.jitter.Snapshot().QueuedFrames != 0 {
+		t.Fatal("replacement without audio retained old permission/content")
+	}
+	if !control.authorize(second, true) || !p.push(t.Context(), second, p.boundary.Load(), audio.Packet{Seq: 4, Payload: []byte{2}}) {
+		t.Fatal("new network epoch retained old sequence floor")
+	}
+	p.revoke(first)
+	if newAuth := control.current.Load(); newAuth.MediaEpoch != second.Epoch || !newAuth.MediaAllowed ||
+		p.reprime(current.MediaEpoch, current.Barrier) || p.jitter.Snapshot().QueuedFrames != 1 {
+		t.Fatal("old revoke reached new epoch")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if p.push(ctx, second, p.boundary.Load(), audio.Packet{Seq: 5}) {
+		t.Fatal("ReadRTP committed after cancellation")
+	}
+	p.revoke(second)
+	p.revoke(second)
+	if s := p.stats(); s.PacketsReceived != 2 || p.jitter.Snapshot().QueuedFrames != 0 {
+		t.Fatal("epoch statistics repeated or dropped", s)
+	}
+	control.close()
+	if control.route(outputRequest{2, "speakers"}) || p.beginEpoch(3).Epoch != 0 {
+		t.Fatal("closing accepted new content")
 	}
 }

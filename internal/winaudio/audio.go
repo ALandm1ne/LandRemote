@@ -4,6 +4,7 @@ package winaudio
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -57,30 +58,45 @@ type RenderStats struct {
 	FramesPulled, SilentFrames, DeviceOpens uint64
 }
 type RenderSink struct {
-	muted                atomic.Bool
+	muted                audio.MuteState // low-level API only
 	pulls, silent, opens atomic.Uint64
 	cancel               context.CancelFunc
+	stopping             <-chan struct{}
 	done                 chan struct{}
 	err                  error // published by closing done
 	requests             chan deviceRequest
-	output               atomic.Pointer[outputState]
 	jitter               atomic.Pointer[audio.JitterBuffer]
+
+	opts          RoutedRenderOptions
+	managed       bool
+	changed, wake chan struct{}
+	intent        atomic.Pointer[RouteIntent]
+	route         atomic.Pointer[RouteSnapshot]
+	auth          atomic.Pointer[PlaybackAuthorization]
+	closing       atomic.Bool
+	// Only short control-block operations run under mu, never COM or a callback.
+	mu          sync.Mutex
+	control     renderControl
+	fence       uint64
+	requestedAt time.Time
+	blocked     bool
+	stopMonitor chan struct{}
+	monitorDone chan struct{}
 }
 
-func (s *RenderSink) SetMuted(muted bool) { s.muted.Store(muted) }
-func (s *RenderSink) Muted() bool         { return s.muted.Load() }
+func (s *RenderSink) Muted() bool {
+	if a := s.auth.Load(); a != nil {
+		return a.Muted
+	}
+	return s.muted.Load().Muted
+}
 func (s *RenderSink) Stats() RenderStats {
 	return RenderStats{s.pulls.Load(), s.silent.Load(), s.opens.Load()}
 }
 
 // Close waits for the audio thread to release WASAPI. Call it outside PullFrame.
 func (s *RenderSink) Close() error {
-	if s.cancel == nil {
-		return ErrUnavailable
-	}
-	s.cancel()
-	<-s.done
-	return s.err
+	return s.CloseContext(context.Background())
 }
 
 func (s *RenderSink) pull(dst []float32, pullFrame func([]float32) bool) bool {

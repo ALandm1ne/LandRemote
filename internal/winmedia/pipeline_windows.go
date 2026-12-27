@@ -890,18 +890,8 @@ func runSink(ctx context.Context, visible bool, samples <-chan Sample, ctl SinkC
 				if v.ToggleAudioMute {
 					if ctl.OnToggleAudioMute != nil {
 						viewerMuted = ctl.OnToggleAudioMute()
-					} else if ctl.AudioMuted != nil {
-						for {
-							old := ctl.AudioMuted.Load()
-							if ctl.AudioMuted.CompareAndSwap(old, !old) {
-								viewerMuted = !old
-								break
-							}
-						}
-					} else {
-						viewerMuted = !viewerMuted
+						w.syncAudioMute(viewerMuted)
 					}
-					w.syncAudioMute(viewerMuted)
 					return nil
 				}
 				if v.BitrateStep != nil {

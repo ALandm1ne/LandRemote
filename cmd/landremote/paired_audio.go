@@ -95,99 +95,135 @@ func sendEpochAudio(ctx context.Context, track *audioTrack, capture captureAudio
 	}
 }
 
-// The render thread lives across epochs. Only the current verified reader can push.
+// The render thread lives across epochs. mu protects the codec, jitter lifecycle
+// and content boundary. It is never held across an RTP read or a native call.
 type pairedPlayout struct {
-	output    *outputWorker
+	control     *audioControl
+	output      *outputWorker
+	sink        *winaudio.RenderSink
+	diagnostics *audioDiagnostics
+
 	mu        sync.Mutex
 	jitter    *audio.JitterBuffer
 	decoder   *audio.Decoder
-	sink      *winaudio.RenderSink
-	muted     *atomic.Bool
-	volume    *atomic.Uint32
+	epoch     uint64
+	boundary  atomic.Uint64
 	plcStreak int
 	wasSilent bool
+	routeFade bool
 	previous  audio.JitterStats
 }
 
 func (p *pairedPlayout) open(ctx context.Context, render renderAudio, logLine func(string)) {
+	c := p.control
 	decoder, err := audio.NewDecoder()
+	for retry := 0; err != nil && retry < 2 && ctx.Err() == nil; retry++ {
+		decoder, err = audio.NewDecoder()
+	}
 	if err != nil {
+		c.mu.Lock()
+		c.state = winaudio.PlaybackDecoderUnavailable
+		c.mu.Unlock()
 		logLine("audio: decoder unavailable")
 		return
 	}
-	p.decoder = decoder
-	p.wasSilent = true
-	if render == nil {
-		render = winaudio.OpenRenderSink
+	p.decoder, p.wasSilent = decoder, true
+	if render != nil {
+		// A deterministic test clock may drive pull itself and return nil, nil.
+		c.setSession(true)
+		p.sink, err = render(ctx, audioEndpointLog(logLine), p.pull)
+		c.mu.Lock()
+		c.state = winaudio.PlaybackInjected
+		if err == nil && p.sink != nil {
+			p.sink.SetMuted(c.current.Load().Muted)
+		}
+	} else {
+		var onEvent func(winaudio.RenderEvent)
+		if p.diagnostics != nil {
+			go p.diagnostics.collect(ctx)
+			onEvent = p.diagnostics.enqueue
+		}
+		// Only argument validation and control-block allocation are synchronous.
+		// Serializing attachment prevents a fence from missing a newborn sink.
+		c.mu.Lock()
+		c.state = winaudio.PlaybackStarting
+		a := c.current.Load()
+		p.sink, err = winaudio.OpenRoutedRenderSink(ctx, winaudio.RoutedRenderOptions{
+			Initial:       winaudio.RouteIntent{Seq: a.RouteSeq, DeviceID: a.RequestedID},
+			Authorization: c.current.Load,
+			PullFrame:     p.pullFrame,
+			Reprime:       p.reprime,
+			SetMuted:      c.setMuted,
+			OnEvent:       onEvent,
+		})
+		if err == nil {
+			c.state = winaudio.PlaybackManaged
+			go watchAudioSession(ctx, c)
+		}
 	}
-	sink, err := render(ctx, audioEndpointLog(logLine), p.pull)
+	c.sink = p.sink
+	if err != nil {
+		c.state = winaudio.PlaybackBackendFailed
+	}
+	c.mu.Unlock()
 	if err != nil {
 		logLine("audio: render unavailable " + winaudio.OutputDiagnostic(err))
-		return
-	}
-	p.mu.Lock()
-	p.sink = sink
-	if sink != nil {
-		sink.SetMuted(p.muted.Load())
-	}
-	p.mu.Unlock()
-}
-
-func (p *pairedPlayout) toggle() bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	for {
-		old := p.muted.Load()
-		if p.muted.CompareAndSwap(old, !old) {
-			if p.sink != nil {
-				p.sink.SetMuted(!old)
-			}
-			return !old
-		}
 	}
 }
 
 func (p *pairedPlayout) pull(dst []float32) bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	muted := p.muted.Load()
-	if p.sink != nil {
-		p.sink.SetMuted(muted)
-	}
+	return p.pullFrame(dst, p.control.current.Load()).HavePCM
+}
+
+func (p *pairedPlayout) pullFrame(dst []float32, a *winaudio.PlaybackAuthorization) winaudio.PulledFrame {
 	clear(dst)
-	if p.output != nil && !p.output.ready.Load() {
-		return false
+	frame := winaudio.PulledFrame{}
+	if a == nil || !a.MediaAllowed || !a.SessionAllowed || !a.PreferenceVerified || a.Closing {
+		return frame
 	}
+	p.mu.Lock()
+	if p.control.current.Load() == a && a.MediaEpoch == p.epoch && p.decoder != nil {
+		frame.Identity = winaudio.FrameIdentity{Revision: a.Revision, Barrier: a.Barrier, MediaEpoch: a.MediaEpoch, RouteSeq: a.RouteSeq}
+		frame.Kind, frame.HavePCM = p.decodeLocked(dst, a)
+	}
+	p.mu.Unlock()
+	if p.control.current.Load() != a {
+		clear(dst)
+		return winaudio.PulledFrame{}
+	}
+	return frame
+}
+
+func (p *pairedPlayout) decodeLocked(dst []float32, a *winaudio.PlaybackAuthorization) (winaudio.FrameKind, bool) {
 	payload, action := p.jitter.Pop()
 	var n int
 	var err error
+	var kind winaudio.FrameKind
 	switch action {
 	case audio.PopSilence:
 		p.plcStreak = 0
 		p.wasSilent = true
-		return false
+		return winaudio.FrameSilence, false
 	case audio.PopDecode:
 		p.plcStreak = 0
+		kind = winaudio.FrameDecoded
 		n, err = p.decoder.Decode(payload, dst)
 	case audio.PopFEC:
 		p.plcStreak = 0
+		kind = winaudio.FrameFEC
 		n, err = p.decoder.DecodeFEC(payload, dst)
 	case audio.PopPLC:
 		if p.wasSilent {
 			p.plcStreak = 0
-			return false
+			return winaudio.FrameSilence, false
 		}
+		kind = winaudio.FramePLC
 		n, err = p.decoder.DecodePLC(dst)
 	}
-	if muted || err != nil {
+	if a.Muted || a.Volume == 0 || err != nil || n == 0 {
 		clear(dst)
-		if muted {
-			p.wasSilent = true
-		}
-		return false
-	}
-	if n == 0 {
-		return false
+		p.wasSilent = true
+		return winaudio.FrameSilence, false
 	}
 	frame := dst[:n*audio.Channels]
 	if action == audio.PopPLC {
@@ -197,35 +233,24 @@ func (p *pairedPlayout) pull(dst []float32) bool {
 		p.wasSilent = p.plcStreak == len(gains)-1
 	} else {
 		silent := audio.IsSilent(frame)
-		if p.wasSilent && !silent {
+		if p.wasSilent && !silent && !p.routeFade {
 			const fadeFrames = audio.SampleRate * 3 / 1000
 			applyStereoRamp(frame[:min(n, fadeFrames)*audio.Channels], 0, 1)
 		}
+		if !silent {
+			p.routeFade = false // the renderer owns the first 5 ms after recovery
+		}
 		p.wasSilent = silent
 	}
-	if p.volume != nil {
-		volume := p.volume.Load()
-		if volume == 0 {
-			clear(dst)
-			return false
-		}
-		if volume < 100 {
-			gain := float32(volume) / 100
-			for i := range frame {
-				frame[i] *= gain
-			}
+	if a.Volume < 100 {
+		gain := float32(a.Volume) / 100
+		for i := range frame {
+			frame[i] *= gain
 		}
 	}
-	return true
+	return kind, true
 }
-func (p *pairedPlayout) SetVolume(volume int) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.volume == nil {
-		p.volume = new(atomic.Uint32)
-	}
-	p.volume.Store(uint32(max(0, min(100, volume))))
-}
+
 func (p *pairedPlayout) SetJitterMode(mode string) {
 	if cfg, ok := audio.JitterPolicyConfig(mode); ok && p.jitter != nil {
 		p.jitter.SetConfig(cfg)
@@ -251,6 +276,12 @@ func applyStereoRamp(pcm []float32, start, end float32) {
 }
 
 func (p *pairedPlayout) stats() audio.JitterStats {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.statsLocked()
+}
+
+func (p *pairedPlayout) statsLocked() audio.JitterStats {
 	s := p.jitter.Stats()
 	s.PacketsReceived += p.previous.PacketsReceived
 	s.PacketsPlayed += p.previous.PacketsPlayed
@@ -263,11 +294,8 @@ func (p *pairedPlayout) stats() audio.JitterStats {
 	return s
 }
 
-func (p *pairedPlayout) resetEpoch() {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.previous = p.stats()
-	p.jitter.Reset()
+func (p *pairedPlayout) resetHistoryLocked() {
+	p.boundary.Add(1)
 	p.plcStreak = 0
 	p.wasSilent = true
 	if p.decoder != nil {
@@ -275,17 +303,95 @@ func (p *pairedPlayout) resetEpoch() {
 	}
 }
 
-func (p *pairedPlayout) receive(ctx context.Context, incoming <-chan *webrtc.TrackRemote) {
+func (p *pairedPlayout) reprime(epoch, barrier uint64) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	a := p.control.current.Load()
+	if a.MediaEpoch != epoch || a.Barrier != barrier {
+		return false
+	}
+	p.jitter.Reprime()
+	p.resetHistoryLocked()
+	p.routeFade = true
+	return true
+}
+
+func (p *pairedPlayout) resetEpochLocked() {
+	p.previous = p.statsLocked()
+	p.jitter.Reset()
+	p.resetHistoryLocked()
+	p.epoch = 0
+}
+
+func (p *pairedPlayout) close() {
+	p.control.close()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.epoch != 0 {
+		p.resetEpochLocked()
+	}
+}
+
+// Each connection attempt reserves a unique token, even if its replacement
+// negotiates video only. Actual permission waits for verified Opus OnTrack.
+func (p *pairedPlayout) beginEpoch(epoch uint64) mediaReadToken {
+	if p.jitter == nil {
+		return mediaReadToken{}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.control.reserveEpoch(epoch) {
+		return mediaReadToken{}
+	}
+	if p.epoch != 0 {
+		p.resetEpochLocked()
+	}
+	p.epoch = epoch
+	return mediaReadToken{epoch}
+}
+
+func (p *pairedPlayout) revoke(token mediaReadToken) {
+	if !p.control.authorize(token, false) {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.epoch == token.Epoch {
+		p.resetEpochLocked()
+	}
+}
+
+func (p *pairedPlayout) push(ctx context.Context, token mediaReadToken, boundary uint64, packet audio.Packet) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	a := p.control.current.Load()
+	if ctx.Err() != nil || p.epoch != token.Epoch || a.MediaEpoch != token.Epoch || !a.MediaAllowed {
+		return false
+	}
+	if boundary == p.boundary.Load() {
+		p.jitter.Push(packet)
+	}
+	return true
+}
+
+func (p *pairedPlayout) receive(ctx context.Context, token mediaReadToken, incoming <-chan *webrtc.TrackRemote) {
+	defer p.revoke(token)
 	select {
 	case <-ctx.Done():
 		return
 	case track := <-incoming:
+		if ctx.Err() != nil || !p.control.authorize(token, true) {
+			return
+		}
 		for ctx.Err() == nil {
+			boundary := p.boundary.Load()
 			pkt, _, err := track.ReadRTP()
-			if err != nil {
+			if err != nil || ctx.Err() != nil {
 				return
 			}
-			p.jitter.Push(audio.Packet{Seq: pkt.SequenceNumber, Timestamp: pkt.Timestamp, Payload: pkt.Payload})
+			if !p.push(ctx, token, boundary, audio.Packet{Seq: pkt.SequenceNumber, Timestamp: pkt.Timestamp, Payload: pkt.Payload}) {
+				return
+			}
 		}
 	}
 }

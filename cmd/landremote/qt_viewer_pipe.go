@@ -717,8 +717,10 @@ type qtViewerPipe struct {
 	monitor             controllerMonitor
 	media               qtMediaState
 	audioOutputControls bool
+	playback            *audioControl
 	output              qtOutputState
 	setOutput           func(*string, uint64) error
+	setVolume           func(int) error
 	listOutputs         func()
 	setMedia            func(peerMediaConfig) error
 	updateUI            func(func(*controllerUIConfig)) error
@@ -1115,6 +1117,24 @@ func (p *qtViewerPipe) read(c net.Conn, cancel context.CancelFunc, writerDone <-
 				continue
 			}
 		}
+		// Mute, volume and route requests are accepted in reader order,
+		// including during reconnects when there is no active video sink.
+		if f.kind == qtSetAudioMute {
+			var msg qtMuteMsg
+			if decodeQtJSON(f.data, &msg) != nil || msg.Muted == nil {
+				return
+			}
+			p.mu.Lock()
+			c := p.playback
+			p.mu.Unlock()
+			if c != nil {
+				c.setMuted(*msg.Muted)
+				p.mu.Lock()
+				p.updateState(func(s *qtSessionMsg) { s.AudioMuted = c.mirror.Load() })
+				p.mu.Unlock()
+			}
+			continue
+		}
 		if f.kind == qtSetAudioOutput || f.kind == qtListAudioOutputs {
 			if !p.handleOutput(f) {
 				return
@@ -1441,7 +1461,11 @@ func (p *qtViewerPipe) configure(cfg *PairedVideoControllerConfig, dir string) {
 	}
 	cfg.LocalDecodeCaps = &caps
 	p.clipboardPrefs = prefs
-	p.state.AudioMuted = cfg.AudioMuted != nil && cfg.AudioMuted.Load()
+	if cfg.playback == nil {
+		cfg.playback = newAudioControl(cfg.AudioMuted)
+	}
+	p.playback = cfg.playback
+	p.state.AudioMuted = p.playback.mirror.Load()
 	monitor, fallback := p.monitor, cfg.LocalDisplay
 	p.mu.Unlock()
 	cfg.bindRefresh = func(f func(uint32)) {
@@ -2092,8 +2116,6 @@ func (p *qtViewerPipe) handle(f qtFrame, q *qtPresentation, ctl winmedia.SinkCon
 		msg = new(qtKeyMsg)
 	case qtPointer:
 		msg = new(qtPointerMsg)
-	case qtSetAudioMute:
-		msg = new(qtMuteMsg)
 	case qtDisplayApply:
 		msg = new(qtApplyMsg)
 	case qtSuperScreenSet:
@@ -2164,17 +2186,6 @@ func (p *qtViewerPipe) handle(f qtFrame, q *qtPresentation, ctl winmedia.SinkCon
 		if hasControl {
 			return ctl.Event(winmedia.ViewerEvent{SendSAS: true})
 		}
-	case qtSetAudioMute:
-		m := msg.(*qtMuteMsg)
-		if m.Muted == nil {
-			return errors.New("Qt viewer mute state is missing")
-		}
-		p.mu.Lock()
-		if p.state.AudioAvailable && ctl.AudioMuted != nil {
-			ctl.AudioMuted.Store(*m.Muted)
-			p.updateState(func(s *qtSessionMsg) { s.AudioMuted = *m.Muted })
-		}
-		p.mu.Unlock()
 	case qtDisplayApply, qtDisplayRestore:
 		p.sendDisplayCommand(f, msg, connected)
 	case qtFileDrop:
@@ -2340,6 +2351,11 @@ func (p *qtViewerPipe) runSink(ctx context.Context, _ bool, samples <-chan winme
 			p.mu.Unlock()
 		case now := <-telemetryTick.C:
 			elapsed := now.Sub(lastTick).Seconds()
+			var targetMs int
+			var plcFrames uint64
+			if ctl.AudioLiveStats != nil {
+				targetMs, plcFrames, _ = ctl.AudioLiveStats()
+			}
 			p.mu.Lock()
 			if ctl.AudioMuted != nil {
 				p.updateState(func(s *qtSessionMsg) { s.AudioMuted = ctl.AudioMuted.Load() })
@@ -2352,7 +2368,7 @@ func (p *qtViewerPipe) runSink(ctx context.Context, _ bool, samples <-chan winme
 				lastEpoch = p.epoch
 				m.Width, m.Height = p.state.HostWidth, p.state.HostHeight
 				if p.state.AudioAvailable && ctl.AudioLiveStats != nil {
-					m.AudioTargetMs, m.AudioPLCFrames, _ = ctl.AudioLiveStats()
+					m.AudioTargetMs, m.AudioPLCFrames = targetMs, plcFrames
 				}
 			}
 			lastTick, lastFrames, lastBytes = now, q.frames, p.rtpBytes
@@ -2493,6 +2509,9 @@ func (p *qtViewerPipe) handleMedia(f qtFrame) error {
 		}
 		if msg.Volume < 0 || msg.Volume > 100 {
 			return errors.New("volume must be 0..100")
+		}
+		if p.setVolume != nil {
+			return p.setVolume(msg.Volume)
 		}
 		if p.updateUI != nil {
 			return p.updateUI(func(ui *controllerUIConfig) { ui.AudioVolume = msg.Volume })

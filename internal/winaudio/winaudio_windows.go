@@ -134,9 +134,7 @@ func capturePackets(ctx context.Context, h *C.lr_audio_capture, f C.lr_audio_for
 // OpenRenderSink returns after the first open attempt. A missing endpoint is
 // recoverable. Close reports any subsequent permanent render failure.
 func OpenRenderSink(ctx context.Context, logf LogFunc, pullFrame func([]float32) bool) (*RenderSink, error) {
-	return startRender(ctx, logf, pullFrame, func(id string) (*renderDevice, error) {
-		return openWASAPI(id, logf)
-	})
+	return openLegacyRender(ctx, logf, pullFrame)
 }
 
 // ListOutputDevices reads active console render endpoints without activating
@@ -169,63 +167,192 @@ func ListOutputDevices() ([]OutputDevice, error) {
 	return devices, nil
 }
 
-type wasapiDriver struct {
-	h        *C.lr_audio_render
-	channels int
+// Keep the actual cgo types visible to the ABI tests. A Go mirror would not
+// detect a cgo layout mismatch.
+type nativeProgress = C.lr_audio_progress_v1
+type nativeWatchSample = C.lr_audio_watch_sample_v1
+type nativeHeartbeat = C.lr_audio_heartbeat_v1
+type nativeError = C.lr_audio_error_v1
+
+func defaultNotification(flow, role uint32) (capture bool, renderBit int) {
+	return C.lr_audio_capture_default(C.uint32_t(flow), C.uint32_t(role)) != 0,
+		int(C.lr_audio_render_default_bit(C.uint32_t(flow), C.uint32_t(role)))
 }
 
-func openWASAPI(id string, logf LogFunc) (*renderDevice, error) {
-	var requested *uint16
-	if id != "" {
-		var err error
-		requested, err = windows.UTF16PtrFromString(id)
-		if err != nil {
-			return nil, ErrOutputDeviceUnavailable
-		}
+type wasapiControl struct{ h *C.lr_audio_control_v1 }
+
+func newRenderControl() (renderControl, error) {
+	var h *C.lr_audio_control_v1
+	if err := audioStatus("create control", C.lr_audio_control_create_v1(&h)); err != nil {
+		return nil, err
+	}
+	return &wasapiControl{h}, nil
+}
+
+func nativeFlag(b bool) C.uint32_t {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func (c *wasapiControl) publish(revision uint64, closing bool) {
+	C.lr_audio_control_publish_v1(c.h, C.uint64_t(revision), nativeFlag(closing))
+}
+
+func (c *wasapiControl) allows(revision uint64) bool {
+	return C.lr_audio_control_allows_v1(c.h, C.uint64_t(revision)) != 0
+}
+
+func (c *wasapiControl) heartbeat() (uint64, uint32) {
+	var beat nativeHeartbeat
+	C.lr_audio_control_heartbeat_v1(c.h, &beat)
+	return uint64(beat.call_seq), uint32(beat.stage)
+}
+
+func (c *wasapiControl) destroy() { C.lr_audio_control_destroy_v1(c.h) }
+
+func renderStatus(result C.int, detail nativeError) error {
+	if result == C.LR_AUDIO_OK {
+		return nil
+	}
+	var cause error
+	switch {
+	case detail.detail == C.LR_TARGET_INACTIVE || detail.detail == C.LR_WRONG_DATAFLOW:
+		cause = ErrOutputDeviceUnavailable
+	case result == C.LR_AUDIO_DEVICE_INVALIDATED:
+		cause = errChanged
+	case detail.detail == C.LR_BUFFER_TOO_LARGE || detail.detail == C.LR_BUFFER_ERROR || detail.detail == C.LR_WRITE_REJECTED:
+		cause = errWriteRejected
+	case result == C.LR_AUDIO_AGAIN:
+		cause = errAgain
+	case detail.stage == 5 && detail.hr == 0x80070057: // GetDevice rejected a malformed ID
+		cause = ErrOutputDeviceUnavailable
+	}
+	return &endpointError{stage: C.GoString(C.lr_audio_stage_name_v1(detail.stage)), hr: uint32(detail.hr), cause: cause}
+}
+
+// The watch and every client prepared through it are confined to the same
+// locked goroutine, including on partial opens and close failures.
+type wasapiWatch struct {
+	h       *C.lr_audio_watch
+	control *wasapiControl
+}
+
+func (c *wasapiControl) openWatch() (renderWatch, error) {
+	var h *C.lr_audio_watch
+	var detail nativeError
+	result := C.lr_audio_watch_open_v1(c.h, &h, &detail)
+	if err := renderStatus(result, detail); err != nil {
+		return nil, err
+	}
+	return &wasapiWatch{h, c}, nil
+}
+
+func (w *wasapiWatch) poll() (uint64, uint32, error) {
+	var sample nativeWatchSample
+	var detail nativeError
+	result := C.lr_audio_watch_poll_v1(w.h, &sample, &detail)
+	return uint64(sample.sequence), uint32(sample.dirty_mask), renderStatus(result, detail)
+}
+
+func endpointID(id string) (*C.uint16_t, error) {
+	if id == "" {
+		return nil, nil
+	}
+	requested, err := windows.UTF16PtrFromString(id)
+	if err != nil {
+		return nil, ErrOutputDeviceUnavailable
+	}
+	return (*C.uint16_t)(unsafe.Pointer(requested)), nil
+}
+
+func (w *wasapiWatch) resolve(id string) (string, error) {
+	requested, err := endpointID(id)
+	if err != nil {
+		return "", err
+	}
+	var resolved *C.uint16_t
+	var state C.uint32_t
+	var detail nativeError
+	result := C.lr_audio_watch_resolve_v1(w.h, 0, requested, &resolved, &state, &detail)
+	if err := renderStatus(result, detail); err != nil {
+		return "", err
+	}
+	active := windows.UTF16PtrToString((*uint16)(unsafe.Pointer(resolved)))
+	if state != 1 || active == "" || (id != "" && active != id) {
+		return "", ErrOutputDeviceUnavailable
+	}
+	return active, nil
+}
+
+func (w *wasapiWatch) close() error {
+	var detail nativeError
+	result := C.lr_audio_watch_close_v1(w.h, &detail)
+	return renderStatus(result, detail)
+}
+
+func (w *wasapiWatch) prepare(id string) (*renderDevice, error) {
+	requested, err := endpointID(id)
+	if err != nil || requested == nil {
+		return nil, ErrOutputDeviceUnavailable
 	}
 	var h *C.lr_audio_render
 	var trace C.lr_audio_trace
-	status := C.lr_audio_render_open(&h, (*C.uint16_t)(unsafe.Pointer(requested)), &trace)
-	err := audioStatus("open render", status)
-	for i, f := range trace.failures[:trace.count] {
-		failure := &endpointError{stage: C.GoString(f.stage), hr: uint32(f.hr)}
-		if err != nil && i == int(trace.count)-1 {
-			failure.cause = err
-			err = failure
-		} else if logf != nil {
-			logf("audio render: retrying (%v)", failure)
-		}
-	}
-	if err != nil {
+	var detail nativeError
+	result := C.lr_audio_render_prepare_v1(w.control.h, &h, requested, &trace, &detail)
+	if err := renderStatus(result, detail); err != nil {
 		return nil, err
 	}
 	f := C.lr_audio_render_format(h)
 	return &renderDevice{
-		renderDriver: &wasapiDriver{h, int(f.channels)},
+		renderDriver: &wasapiDriver{h, int(f.channels), uint32(f.rate)},
 		id:           windows.UTF16PtrToString((*uint16)(unsafe.Pointer(C.lr_audio_render_id(h)))),
 		rate:         int(f.rate), channels: int(f.channels), capacity: int(f.buffer_frames),
 	}, nil
 }
 
-func (d *wasapiDriver) close() { C.lr_audio_render_close(d.h) }
-
-func (d *wasapiDriver) padding() (int, error) {
-	if C.lr_audio_render_device_changed(d.h) != 0 {
-		return 0, errChanged
-	}
-	var padding C.uint32_t
-	err := audioStatus("get render padding", C.lr_audio_render_padding(d.h, &padding))
-	return int(padding), err
+type wasapiDriver struct {
+	h        *C.lr_audio_render
+	channels int
+	rate     uint32
 }
 
-func (d *wasapiDriver) write(pcm []float32, silent bool) error {
-	var flag C.int
-	if silent {
-		flag = 1
+func (d *wasapiDriver) prime(frames int) error {
+	var detail nativeError
+	result := C.lr_audio_render_prime_v1(d.h, C.uint32_t(frames), &detail)
+	return renderStatus(result, detail)
+}
+
+func (d *wasapiDriver) start() error {
+	var detail nativeError
+	result := C.lr_audio_render_start_v1(d.h, &detail)
+	return renderStatus(result, detail)
+}
+
+func (d *wasapiDriver) close() error {
+	var detail nativeError
+	result := C.lr_audio_render_close_v1(d.h, 1, &detail)
+	return renderStatus(result, detail)
+}
+
+func (d *wasapiDriver) probe(queryClock bool) (progressSample, error) {
+	var p nativeProgress
+	var detail nativeError
+	result := C.lr_audio_render_probe_v1(d.h, nativeFlag(queryClock), &p, &detail)
+	if err := renderStatus(result, detail); err != nil {
+		return progressSample{}, err
 	}
-	status := C.lr_audio_render_write(d.h, ptr(pcm), C.uint32_t(len(pcm)/d.channels), flag)
-	if status == C.LR_AUDIO_AGAIN {
-		return errAgain
-	}
-	return audioStatus("write render", status)
+	return progressSample{
+		Rate: d.rate, Submitted: uint64(p.submitted_frames),
+		Capacity: uint32(p.capacity_frames), Padding: uint32(p.padding_frames), PaddingValid: p.flags&C.LR_PADDING_VALID != 0,
+		ClockPosition: uint64(p.position), ClockFrequency: uint64(p.frequency), ClockValid: p.flags&C.LR_CLOCK_VALID != 0, ClockHR: uint32(p.clock_hr),
+	}, nil
+}
+
+func (d *wasapiDriver) write(pcm []float32, silent bool, expected uint64) (uint32, error) {
+	var flags C.uint32_t
+	var detail nativeError
+	result := C.lr_audio_render_write_v1(d.h, ptr(pcm), C.uint32_t(len(pcm)/d.channels), nativeFlag(silent), C.uint64_t(expected), &flags, &detail)
+	return uint32(flags), renderStatus(result, detail)
 }

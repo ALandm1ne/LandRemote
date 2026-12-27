@@ -62,6 +62,7 @@ func TestLoopbackCaptureSmoke(t *testing.T) {
 	}
 }
 
+// This exercises the capture retry helper without opening a render client.
 func TestEndpointReopen(t *testing.T) {
 	var attempts, opens, outages int
 	stop := errors.New("finished reopened endpoint")
@@ -179,6 +180,9 @@ func TestRenderOutputSwitchSilence(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 		if s.Telemetry().ActiveDeviceID != d.ID {
 			t.Fatalf("output %d did not remain selected", i)
+		}
+		if state := s.RouteSnapshot(); state.Phase != RoutePlaying || state.ActiveID != d.ID || state.Generation == 0 {
+			t.Fatalf("output %d never proved consumption, phase=%d generation=%d", i, state.Phase, state.Generation)
 		}
 	}
 	if err := s.SetOutputDevice(""); err != nil {

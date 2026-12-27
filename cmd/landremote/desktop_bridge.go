@@ -917,8 +917,14 @@ func (b *desktopBridge) handleUIPreference(q desktopRequest) (bool, error) {
 	case "list-audio-outputs":
 		return true, nil
 	case "set-audio-output":
+		if b.model != nil {
+			return true, b.model.setGlobalOutput(q.AudioOutputDeviceID)
+		}
 		return true, b.updateUI(func(c *controllerUIConfig) { c.AudioOutputDeviceID = q.AudioOutputDeviceID })
 	case "set-audio-volume":
+		if b.model != nil {
+			return true, b.model.setAudioVolume(q.Volume)
+		}
 		return true, b.updateUI(func(c *controllerUIConfig) { c.AudioVolume = q.Volume })
 	case "set-experimental-features":
 		return true, b.updateUI(func(c *controllerUIConfig) { c.ExperimentalFeatures = q.Enabled })
@@ -989,6 +995,19 @@ func (b *desktopBridge) handle(ctx context.Context, q desktopRequest) desktopRep
 	}
 	if q.Signal != nil {
 		return b.handleSignal(ctx, *q.Signal)
+	}
+	// A local mute command must not wait on the host, enumeration or a settings read.
+	var localMute *audioControl
+	if q.Op == "set-audio-mute" && b.model != nil {
+		b.model.mu.Lock()
+		localMute = b.model.audioLocked()
+		localMute.setMuted(q.Mode == "muted")
+		b.model.mu.Unlock()
+	}
+	var uiOp bool
+	var saveErr error
+	if q.Op == "set-audio-volume" || q.Op == "set-audio-output" {
+		uiOp, saveErr = b.handleUIPreference(q)
 	}
 	if b.updater == nil {
 		b.updater = newAppUpdater(ctx, b.dir)
@@ -1092,7 +1111,7 @@ func (b *desktopBridge) handle(ctx context.Context, q desktopRequest) desktopRep
 	workerCode := "ok"
 	// Preflight and apply already queried maintenance. A presentation-only
 	// poll here can also starve pending automation controls during shutdown.
-	if b.worker != nil && q.FileManager == nil && q.Op != "quit" && q.Op != "prepare-update" && q.Op != "apply-update" &&
+	if b.worker != nil && localMute == nil && q.FileManager == nil && q.Op != "quit" && q.Op != "prepare-update" && q.Op != "apply-update" &&
 		q.Op != "set-update-automation" && q.Op != "cancel-update" && q.Op != "cancel-pair" && q.Op != "reset-pair" && q.Op != "reset-local-identity" {
 		workerCode = b.pollWorker(ctx, q.Op)
 		if q.Op == "snapshot" && workerCode == "ok" && b.signal.pendingReload {
@@ -1103,12 +1122,27 @@ func (b *desktopBridge) handle(ctx context.Context, q desktopRequest) desktopRep
 	}
 	refresh := q.Op == "list-audio-outputs"
 	if b.model != nil {
-		b.model.refreshOutputs(refresh)
+		if q.Op == "start" || q.Op == "stop-viewer" || q.Op == "quit" || b.model.outputRefresh.Load() {
+			b.model.scheduleOutputRefresh(refresh)
+		} else if localMute == nil && !uiOp {
+			b.model.refreshOutputs(refresh)
+		}
 	} else {
 		b.outputs.refresh(refresh)
 	}
-	uiOp, saveErr := b.handleUIPreference(q)
+	if !uiOp {
+		uiOp, saveErr = b.handleUIPreference(q)
+	}
 	switch {
+	case localMute != nil:
+		wait, stop := context.WithTimeout(ctx, time.Second)
+		applied := localMute.waitMute(wait, q.Mode == "muted")
+		stop()
+		if applied {
+			reply = b.modelReply(false, nil, "ok", "")
+		} else {
+			reply = b.modelReply(false, nil, "setting-failed", "尚未确认播放设备已应用静音设置")
+		}
 	case q.Op == "quit":
 		reply = idleDesktopReply("ok", "本机已退出远控")
 	case q.FileManager != nil:
@@ -1392,8 +1426,6 @@ func (b *desktopBridge) handleModel(ctx context.Context, q desktopRequest) deskt
 		case "disconnect-failed":
 			msg = "无法确认入站远控已断开"
 		}
-	case "set-audio-mute":
-		m.audioMuted.Store(q.Mode == "muted")
 	case "set-close": // Legacy command remains restricted to the owner.
 		if err := b.setCloseMode(q.Mode); err != nil {
 			code, msg = "setting-failed", "无法保存关闭设置"

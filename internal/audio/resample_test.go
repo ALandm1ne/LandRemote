@@ -9,7 +9,7 @@ import (
 )
 
 func TestStreamingResampler(t *testing.T) {
-	for _, rates := range [][2]int{{44100, 48000}, {96000, 48000}, {48000, 44100}, {48000, 48000}} {
+	for _, rates := range [][2]int{{44100, 48000}, {96000, 48000}, {48000, 44100}, {48000, 48000}, {48000, 8000}, {48000, 16000}, {48000, 96000}} {
 		t.Run(fmt.Sprintf("%d-to-%d", rates[0], rates[1]), func(t *testing.T) {
 			// Include the right endpoint so the exact 100 ms output is known.
 			n := rates[0] / 10
@@ -41,6 +41,20 @@ func TestStreamingResampler(t *testing.T) {
 				t.Fatal("chunk boundary changed samples")
 			}
 		})
+	}
+}
+
+func TestResamplerResetDiscardsHistory(t *testing.T) {
+	for _, channels := range []int{1, 2, 6, 8} {
+		var r Resampler = NewLinearResampler(48000, 2, 96000, channels)
+		r.SetDriftPPM(-500)
+		scratch := r.Process([]float32{1, .5, 1, .5}, nil)
+		r.Reset()
+		r.SetDriftPPM(0)
+		got := r.Process([]float32{0, 0, 0, 0}, scratch)
+		if len(got) != 3*channels || !IsSilent(got) {
+			t.Fatalf("%d channels retained old interpolation history: %v", channels, got)
+		}
 	}
 }
 

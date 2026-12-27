@@ -344,7 +344,7 @@ type SinkControl struct {
 	FilesEnabled      func() bool
 	Files             func(paths []string, inside bool, x, y int32) // nil paths request the native picker
 	AudioEnabled      bool
-	AudioMuted        *atomic.Bool
+	AudioMuted        *atomic.Bool // read-only applied state. Toggle only through OnToggleAudioMute.
 	OnToggleAudioMute func() bool
 	Window            func(RevealViewer)      // called on the sink thread after open, then with nil before destruction
 	Cursor            func() input.CursorView // immutable snapshot, consumed only on the window thread

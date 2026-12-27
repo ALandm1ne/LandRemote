@@ -238,18 +238,55 @@ func (j *JitterBuffer) Stats() JitterStats {
 	defer j.mu.Unlock()
 	return j.stats
 }
+
+type ReprimeResult struct {
+	Discarded int
+	MinSeq    uint16
+	HasMinSeq bool
+}
+
+// Reprime drops the buffered tail within a media epoch. Delayed packets from
+// that tail must not start a new talkspurt, even when the queue crosses zero.
+func (j *JitterBuffer) Reprime() ReprimeResult {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	defer j.publishTelemetry()
+
+	discarded := len(j.packets)
+	furthest := -1
+	for seq := range j.packets {
+		if distance := int(uint16(seq - j.nextSeq)); distance < j.cfg.MaxFrames {
+			furthest = max(furthest, distance)
+		}
+	}
+	if furthest >= 0 {
+		last := j.nextSeq + uint16(furthest)
+		if !j.hasMinSeq || int16(last-j.minSeq) >= 0 {
+			j.minSeq, j.hasMinSeq = last+1, true
+		}
+	}
+	j.clearPlayout()
+	j.nextSeq = j.minSeq
+	return ReprimeResult{Discarded: discarded, MinSeq: j.minSeq, HasMinSeq: j.hasMinSeq}
+}
+
+// clearPlayout resets only short-lived state. The caller holds j.mu.
+func (j *JitterBuffer) clearPlayout() {
+	clear(j.packets)
+	j.active = false
+	j.currentTarget = j.cfg.TargetFrames
+	j.primeWaits, j.cleanFrames, j.consecutivePLC, j.underrunPLC = 0, 0, 0, 0
+	j.depthError, j.driftPPM = 0, 0
+}
+
 func (j *JitterBuffer) Reset() {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	defer j.publishTelemetry()
-	clear(j.packets)
-	j.nextSeq, j.consecutivePLC = 0, 0
-	j.active, j.hasMinSeq = false, false
-	j.currentTarget = j.cfg.TargetFrames
-	j.primeWaits, j.cleanFrames, j.underrunPLC = 0, 0, 0
+	j.clearPlayout()
+	j.nextSeq, j.minSeq, j.hasMinSeq = 0, 0, false
 	j.stats = JitterStats{}
 	j.underruns, j.rebuffers, j.overflowDrops = 0, 0, 0
-	j.depthError, j.driftPPM = 0, 0
 }
 
 type JitterSnapshot struct {
