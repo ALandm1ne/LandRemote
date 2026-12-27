@@ -85,6 +85,10 @@ python tools/test_qt_package.py build/stage --offline-version $version
 
 ## 5. Inno Setup 安装包
 
+带本机声音策略的安装包需要高于 0.2.1 的一致发布版本。打包前核对主程序、Qt 和更新助手的来源与版本。托管发行还需同批构建并验证服务管理程序。保留受保护安装目录中的完整恢复安装包，升级和回滚均需验证声音策略兼容性。旧版更新助手无法恢复托管服务时会拒绝升级。
+
+用 `.\tools\media-go.ps1 build -tags landremote_no_process_loopback ./cmd/landremote` 检查兼容构建。该构建可识别跨设备策略并保持静音。发行前运行 `py -3 tools/test_installer_contract.py`，并在隔离的 Windows 主机上验证安装、紧急关闭和回滚。
+
 ```powershell
 .\tools\build-installer.ps1 -Version $version -OutputDir "build/release-$version" -Archive
 ```

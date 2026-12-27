@@ -1,8 +1,21 @@
 ; Compile with tools/build-installer.ps1 (Inno Setup 6.5+).
+#define AudioCapabilities "hostAudioPolicyV1,hostAudioRevocationV1,audioDuplexLeaseV1,hostAudioStatusV1,safeAudioRecoveryV1"
+#define HostHash LowerCase(GetSHA256OfFile(SourceDir + "\landremote.exe"))
+#define QtHash LowerCase(GetSHA256OfFile(SourceDir + "\landremote-qt.exe"))
+#define HelperHash LowerCase(GetSHA256OfFile(SourceDir + "\landremote-update.exe"))
+#ifdef B2Channel
+  #define ManagerHash LowerCase(GetSHA256OfFile(SourceDir + "\landremote-service.exe"))
+#else
+  #define ManagerHash "-"
+#endif
 [Setup]
 AppId={{B8F3A4D2-7E51-4C9A-9D3E-1F6B8C2A4E70}
 AppName=LandRemote
 AppVersion={#MyAppVersion}
+; The release signature covers these fixed-size resources. K1 commits to
+; the five capabilities and the exact hashes of this package's role images.
+VersionInfoDescription=LandRemote Setup K1
+VersionInfoCopyright=LandRemote K1 SHA256 {#LowerCase(GetSHA256OfString(AudioCapabilities + "|" + MyAppVersion + "|" + HostHash + "|" + QtHash + "|" + HelperHash + "|" + ManagerHash))}
 ShowLanguageDialog=yes
 UsePreviousLanguage=yes
 SetupIconFile=..\..\desktop\qt\landremote.ico
@@ -71,6 +84,8 @@ english.UninstallKeepDataNote=Preserve device keys, paired devices, signaling co
 english.UninstallPurgeDataTitle=Also delete configuration and paired device data
 english.UninstallPurgeDataNote=Delete LandRemote folders under ProgramData, AppData, LocalAppData, and app-local state. You will need to pair again if you reinstall.
 english.UninstallPurgeIncomplete=Some configuration, cache, or pending system recovery files could not be removed automatically (they may be in use, access-restricted, or still awaiting system restoration). You can inspect and remove any remaining LandRemote folders manually.
+english.AudioRecoveryRequired=Setup could not verify the audio safety capabilities of the installation and its recovery package.
+chinesesimplified.AudioRecoveryRequired=无法确认安装文件和回滚包均支持本机声音共享策略，已停止安装。
 
 #ifndef B2Channel
 [Dirs]
@@ -86,7 +101,10 @@ Name: "autostart"; Description: "{cm:TaskAutoStart}"
 Source: "{#B2Helper}"; Flags: dontcopy
 Source: "{#B2Helper}"; DestDir: "{app}"; Flags: ignoreversion
 #endif
+Source: "{#SourceDir}\landremote.exe"; DestName: "audio-install-check.exe"; Flags: dontcopy
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; Keep the old package available throughout replacement, including abort recovery.
+Source: "{srcexe}"; DestDir: "{app}"; DestName: "LandRemote-recovery-{#HostHash}-{code:AudioSetupHash}.exe"; Flags: external ignoreversion; Check: ShouldCopyAudioSetup
 
 [Icons]
 Name: "{group}\LandRemote"; Filename: "{app}\landremote-qt.exe"
@@ -97,7 +115,7 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: 
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "LandRemote"; Tasks: not autostart; Check: not IsSupervisedUpdate; Flags: deletevalue
 
 [Run]
-Filename: "{app}\landremote-qt.exe"; Description: "{cm:LaunchAfterInstall}"; Check: not IsSupervisedUpdate; Flags: postinstall nowait skipifsilent runasoriginaluser
+Filename: "{app}\landremote-qt.exe"; Description: "{cm:LaunchAfterInstall}"; Check: not IsSupervisedUpdate; BeforeInstall: CheckAudioRelaunch; Flags: postinstall nowait skipifsilent runasoriginaluser
 
 [Code]
 const
@@ -482,6 +500,40 @@ begin
   Result := CustomMessage('ActiveSessionBlocked');
 end;
 
+function AudioSetupHash(Param: String): String;
+begin
+  Result := LowerCase(GetSHA256OfFile(ExpandConstant('{srcexe}')));
+end;
+
+function ShouldCopyAudioSetup: Boolean;
+begin
+  { When the recovery package itself is run, never overwrite it in place. }
+  Result := CompareText(ExpandConstant('{srcexe}'),
+    ExpandConstant('{app}\LandRemote-recovery-{#HostHash}-') + AudioSetupHash('') + '.exe') <> 0;
+end;
+
+{ Always run the verifier embedded in this Setup, even on an aborted upgrade. }
+function CheckAudioInstall(Phase: String): Boolean;
+var
+  Verifier, Params: String;
+  Code: Integer;
+begin
+  Result := False;
+  Verifier := ExpandConstant('{tmp}\audio-install-check.exe');
+  if not FileExists(Verifier) then ExtractTemporaryFile('audio-install-check.exe');
+  if CompareText(GetSHA256OfFile(Verifier), '{#HostHash}') <> 0 then exit;
+  Params := 'audio-install-check ' + Phase + ' "' + ExpandConstant('{app}') +
+    '" "' + ExpandConstant('{srcexe}') + '" {#HostHash} {#QtHash} {#HelperHash} {#ManagerHash}';
+  Result := Exec(Verifier, Params, ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, Code)
+    and (Code = 0);
+end;
+
+procedure CheckAudioRelaunch;
+begin
+  if not CheckAudioInstall('installed') then
+    RaiseException(CustomMessage('AudioRecoveryRequired'));
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   State, Code: Integer;
@@ -515,6 +567,10 @@ begin
     ServiceArgs := '';
   end else if not ReadServicePaths then begin
     Result := CustomMessage('ServiceConfigError');
+    exit;
+  end;
+  if not CheckAudioInstall('prepare') then begin
+    Result := CustomMessage('AudioRecoveryRequired');
     exit;
   end;
   Result := AcquireSessionGuard;
@@ -635,6 +691,7 @@ var
   Code: Integer;
 begin
   if CurStep = ssPostInstall then begin
+    CheckAudioRelaunch;
 #ifndef B2Channel
     ReleaseSessionGuard;
 #endif
@@ -661,6 +718,7 @@ begin
     RestoreOnAbort := False;
 #endif
     if ShouldSilentRelaunch then begin
+      CheckAudioRelaunch;
       if not ExecAsOriginalUser(ExpandConstant('{app}\landremote-qt.exe'), '',
           ExpandConstant('{app}'), SW_SHOWNORMAL, ewNoWait, Code) then
         Log(Format('LandRemote relaunch failed (%d)', [Code]));
@@ -676,7 +734,8 @@ begin
   ReleaseSessionGuard;
   if RestoreOnAbort and RegQueryStringValue(HKLM, 'SYSTEM\CurrentControlSet\Services\' + ServiceName,
       'ImagePath', CurrentPath) and (CurrentPath = PreviousImagePath) then
-    if ServiceState = ServiceStopped then RunSC('start', Output);
+    if CheckAudioInstall('recover') then
+      if ServiceState = ServiceStopped then RunSC('start', Output);
 end;
 
 procedure AbortUninstall(const Message: String);

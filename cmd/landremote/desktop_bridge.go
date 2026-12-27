@@ -104,6 +104,7 @@ type desktopReply struct {
 	AudioOutputs          []audioOutput           `json:"audioOutputs"`
 	AudioOutputError      string                  `json:"audioOutputError,omitempty"`
 	AudioOutputState      audioOutputState        `json:"audioOutputState"`
+	HostAudio             *hostAudioStatus        `json:"hostAudio,omitempty"`
 	Mode                  string                  `json:"mode"`
 	ControllerAvailable   bool                    `json:"controllerAvailable"`
 	HostObservable        bool                    `json:"hostObservable"`

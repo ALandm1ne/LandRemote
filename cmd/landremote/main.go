@@ -9,9 +9,11 @@ import (
 	"net/netip"
 	"os"
 	ossignal "os/signal"
+	"slices"
 	"strings"
 	"time"
 
+	"landremote/internal/winaudio"
 	"landremote/internal/winmedia"
 )
 
@@ -87,6 +89,11 @@ func cliWithPolicy(ctx context.Context, args []string, policy pairPolicy) error 
 	}
 	f := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	switch args[0] {
+	case "host-audio-control":
+		if len(args) != 1 {
+			return errHostAudioDenied
+		}
+		return hostAudioControl(ctx, os.Stdin, os.Stdout, standaloneAudioControl)
 	case "checkpoint-cleanup":
 		return checkpointCleanupCommand(ctx, args[1:], os.Stdin, os.Stdout)
 	case "update-config-downgrade":
@@ -147,6 +154,20 @@ func cliWithPolicy(ctx context.Context, args []string, policy pairPolicy) error 
 	case "paired-connect":
 		return pairedConnectCommand(ctx, args[1:], os.Stdout)
 	case "host", "paired-stream":
+		// Only this explicit first argument can request a local, single-run
+		// prompt. Never infer a choice from prefs or parse flag values as one.
+		if len(args) > 1 && args[1] == "--share-default-audio" {
+			args = append([]string{args[0]}, args[2:]...)
+			noAudio := slices.ContainsFunc(args[1:], func(arg string) bool {
+				name, _, _ := strings.Cut(arg, "=")
+				return name == "--no-audio" || name == "-no-audio"
+			})
+			if !noAudio && winaudio.Available {
+				if finish, err := confirmRunAudio(ctx); err == nil {
+					defer finish()
+				}
+			}
+		}
 		return pairedStreamCommand(ctx, args[1:], policy, os.Stderr)
 	case "paired-display-config":
 		return pairedDisplayConfigCommand(args[1:], os.Stdout)

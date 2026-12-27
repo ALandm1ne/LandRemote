@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	"landremote/internal/managedstate"
@@ -48,6 +49,22 @@ func (h serviceDispatch) Authorize(ctx context.Context, c winmanage.Caller, cmd 
 		a.State = manageipc.Draining
 	}
 	switch cmd.Request.Operation {
+	case "audio.status":
+		if cmd.Rule.Channel != manageipc.Control {
+			return a, denied
+		}
+	case "audio.stop":
+		if cmd.Rule.Channel != manageipc.Emergency {
+			return a, denied
+		}
+	case "audio.apply":
+		v, ok := cmd.Body.(manageipc.AudioChoice)
+		if !ok || cmd.Rule.Channel != manageipc.Admin || v.Consent == nil || cmd.Request.IfRevision == nil ||
+			w.audio == nil || !audioAdminMatches(c, w.user) {
+			return a, denied
+		}
+		a.TargetVerified = v.Worker == w.worker.WorkerEpoch
+		a.Approved = s.Session == "" && s.Scope == 0 && s.State == executionDisabled && a.TargetVerified
 	case "service.status", "maintenance.status", "policy.get", "state.snapshot", "identity.public":
 		if cmd.Rule.Channel != manageipc.Control {
 			return a, denied
@@ -80,6 +97,8 @@ func (h serviceDispatch) Execute(ctx context.Context, c winmanage.Caller, cmd ma
 		reply.Phase = "draining"
 	}
 	switch cmd.Request.Operation {
+	case "audio.status", "audio.apply", "audio.stop":
+		return w.dispatchAudio(ctx, cmd)
 	case "service.status", "maintenance.status":
 		return reply
 	case "state.snapshot", "policy.get", "identity.public":
@@ -126,4 +145,24 @@ func (h serviceDispatch) Execute(ctx context.Context, c winmanage.Caller, cmd ma
 		reply.Phase = "disabled"
 	}
 	return reply
+}
+
+func (w *workerControl) dispatchAudio(ctx context.Context, cmd manageipc.Command) manageipc.Reply {
+	if w.audio == nil {
+		return manageipc.Reply{Code: "unsupported"}
+	}
+	q := hostAudioRequest{Version: 1, RequestID: cmd.Request.OperationID, ExpectedGeneration: "0"}
+	switch cmd.Request.Operation {
+	case "audio.status":
+		q.Op, q.Intent, q.RequestID = audioStatusOp, "query", manageipc.NewID()
+	case "audio.stop":
+		q.Op, q.Intent = audioStopOp, "off"
+	case "audio.apply":
+		v := cmd.Body.(manageipc.AudioChoice)
+		q.Op, q.Intent, q.Consent, q.WorkerInstance = audioApplyOp, v.Mode, int(*v.Consent), v.Worker
+		q.ExpectedGeneration = strconv.FormatUint(*cmd.Request.IfRevision, 10)
+	}
+	ctx = context.WithValue(ctx, audioAuthorityKey{}, w.audio)
+	status, err := applyHostAudioPolicy(ctx, q)
+	return audioProjection(status, err)
 }

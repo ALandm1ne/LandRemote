@@ -59,6 +59,15 @@ Shell::Shell(Bridge &backend, Foreground adapter) : bridge(backend), foreground(
     menu->addAction(status);
     menu->addAction(revoke);
     menu->addAction(disconnectInbound);
+    auto *stopAudio = menu->addAction(tr("紧急关闭声音共享"), &bridge, &Bridge::stopHostAudio);
+    stopAudio->setObjectName("trayHostAudioStop");
+    connect(&bridge, &Bridge::hostAudioChanged, this, [this, stopAudio] {
+        const auto audio = bridge.hostAudio();
+        const auto state = audio.value("state").toString();
+        const auto result = state == "closing" ? tr("关闭中") : state == "off" ? tr("已关闭")
+            : state == "unconfirmed" || state == "blocked" ? audio.value("reason").toString() : QString{};
+        stopAudio->setText(result.isEmpty() ? tr("紧急关闭声音共享") : tr("紧急关闭声音共享 · %1").arg(result));
+    });
     menu->addSeparator();
     toggle = menu->addAction(tr("显示工作台"), this, [this] {
         if (window && window->isVisible() && window->windowState() != Qt::WindowMinimized && trayAvailable())

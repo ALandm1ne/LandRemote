@@ -12,6 +12,11 @@ var readInstallResults = winupdate.ReadResults
 var resolveInstallResult = winupdate.ResolveResult
 var resultMaintenanceDirs = winupdate.MaintenanceDirs
 
+// Windows supplies the protected store, package and SCM checks. Other
+// platforms have no Windows installation or detached update transaction.
+var verifyAudioUpdatePreflight = func(*appUpdater) error { return nil }
+var verifyAudioRecovery = func(context.Context) bool { return true }
+
 // A fenced installation cannot consult the normal service. The user's
 // watcher journal may explain a failure or pending reboot, but it cannot
 // attest to readiness, settle a transaction or authorize another install.
@@ -266,9 +271,19 @@ func (b *desktopBridge) reconcileInstall(ctx context.Context, explicit bool) {
 	} else if len(records) > 0 {
 		rec := records[0]
 		version, boot := currentAppVersion(), lastSystemBoot()
-		ok := rec.Phase == "install_done" && rec.Outcome != "recovery_failed" && confirmInstalledService(ctx, rec)
+		audioOK := rec.Phase != "install_done" || verifyAudioRecovery(ctx)
+		ok := audioOK && rec.Phase == "install_done" && rec.Outcome != "recovery_failed" && confirmInstalledService(ctx, rec)
 		outcome = reconcileOutcome(rec, version, boot, ok)
 		notice = resultNotice(rec, outcome, boot)
+		if !audioOK {
+			// A successful exit or a legacy worker snapshot cannot attest a
+			// safe recovery. Keep the cache and do not publish "installed".
+			if outcome != "setup_failed" && outcome != "reboot_required" {
+				outcome = "recovery_failed"
+				notice = installNotice(outcome)
+			}
+			notice += "未能确认本机声音共享策略和兼容回滚包。"
+		}
 		resolved, c.retryResults = b.reconcileRounds(records, version, outcome)
 		c.retryResults = c.retryResults || rec.RebootRequired && !boot.After(rec.CompletedAt)
 	}

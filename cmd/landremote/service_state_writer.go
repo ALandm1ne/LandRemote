@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"maps"
 	"reflect"
+	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -43,6 +44,26 @@ type serviceStateWriter struct {
 	store  denyStore
 	replay *manageipc.Replay
 	latest atomic.Pointer[denyJournal]
+}
+
+// Independent of the controller-policy journal and its queue. The protected
+// store compares expected against the floor again under its machine lock.
+func (a *hostAudioAuthority) persist(expected, mode string) (hostAudioPolicyRecord, error) {
+	n, ok := audioGeneration(expected)
+	if !ok || n == ^uint64(0) || a.store == nil || a.ctx.Err() != nil || mode != "endpoint" && mode != "off" {
+		return hostAudioPolicyRecord{}, errHostAudioDenied
+	}
+	record := hostAudioPolicyRecord{Version: 1, Generation: strconv.FormatUint(n+1, 10), Mode: mode}
+	if err := a.store.write(a.sid, expected, record); err != nil {
+		// A failed read-back may already have advanced the durable floor.
+		// Refresh only the CAS cursor. Never restore an allow from disk.
+		current, _, readErr := a.store.read(a.sid)
+		if after, valid := audioGeneration(current.Generation); readErr == nil && valid && after >= n {
+			return hostAudioPolicyRecord{Generation: current.Generation}, err
+		}
+		return hostAudioPolicyRecord{}, err
+	}
+	return record, nil
 }
 
 func denialID(install string) string {

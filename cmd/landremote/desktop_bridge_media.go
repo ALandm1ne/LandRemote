@@ -112,6 +112,10 @@ func (b *desktopBridge) scheduleAudioOutputs(force bool) {
 }
 
 func (b *desktopBridge) readAudioOutputs(reply *desktopReply, ui controllerUIConfig) {
+	// The legacy bridge can only describe receiver preferences. Do not
+	// infer host authorization or a completed stop from an output device.
+	audio := unavailableAudio()
+	reply.HostAudio = &audio
 	reply.AudioVolume = ui.AudioVolume
 	reply.AudioOutputDeviceID = ui.AudioOutputDeviceID
 	s := audioOutputState{RequestedID: ui.AudioOutputDeviceID}

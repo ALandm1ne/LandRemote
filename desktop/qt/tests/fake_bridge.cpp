@@ -440,15 +440,75 @@ private:
     }
 };
 
+static int hostAudioControl()
+{
+    const auto path = qEnvironmentVariable("SYNTHETIC_AUDIO_FIXTURE");
+    const QDir dir(path);
+    QFile config(dir.filePath("synthetic.fixture"));
+    if (path.isEmpty() || !dir.isAbsolute() || !config.open(QIODevice::ReadOnly)) return 2;
+    const auto scenario = config.readAll();
+    std::string line;
+    if (!std::getline(std::cin, line) || line.size() > 1024) return 5;
+    const auto req = QJsonDocument::fromJson(QByteArray::fromStdString(line)).object();
+    const auto id = req["requestID"].toString(), intent = req["intent"].toString();
+    const auto worker = QString(32, 'a');
+    const bool query = intent == "query", off = intent == "off", process = intent == "process";
+    const bool apply = !query && !off;
+    const auto op = query ? "host-audio-status" : off ? "host-audio-stop" : "host-audio-apply";
+    if (req["v"] != 1 || req.size() != 6 + apply || req["op"] != op
+        || !QRegularExpression("^[0-9a-f]{32}\\z").match(id).hasMatch()
+        || req["crossDeviceConsentVersion"] != QJsonValue(process ? 1 : 0)
+        || (apply && (req["workerInstance"] != worker || (!process && intent != "endpoint")))
+        || req["expectedGeneration"] != (apply ? "9007199254740993" : "0")) return 7;
+    QFile log(dir.filePath("synthetic.audio.trace"));
+    if (!log.open(QIODevice::WriteOnly | QIODevice::Append)) return 4;
+    log.write(QByteArray::fromStdString(line) + '\n');
+    log.close();
+    if (scenario == "audio-legacy") return 2;
+    if (scenario == "audio-standalone") {
+        const QJsonObject audio{{"capable",false},{"canElevate",false},{"workerInstance",""},
+            {"processAvailable",false},{"reason","未托管，需在本机为本次运行确认共享"},
+            {"saved",false},{"applied",false},{"revoked",false},{"generation","0"},
+            {"configured","off"},{"active","none"},{"state","unconfirmed"}};
+        const QJsonObject reply{{"v",1},{"ok",false},{"code","access-denied"},{"requestID",id},{"hostAudio",audio}};
+        std::cout << QJsonDocument(reply).toJson(QJsonDocument::Compact).constData() << std::endl;
+        return 0;
+    }
+    QFile stopped(dir.filePath("audio.stopped"));
+    if (off && !stopped.open(QIODevice::WriteOnly)) return 4;
+    if (off && scenario == "audio-only") QThread::msleep(90);
+    if (process) {
+        // Hold the enable reply until a completely independent stop has run.
+        for (int i = 0; i < 200 && !stopped.exists(); ++i) QThread::msleep(10);
+        QThread::msleep(250);
+    }
+    const bool pending = off && scenario == "audio-pending";
+    const bool revoked = !pending && !apply && (stopped.exists() || scenario == "workbench" || scenario == "audio-only");
+    const bool saved = !pending && scenario != "audio-store-failed";
+    const auto mode = revoked ? "off" : process ? "process" : "endpoint";
+    const QJsonObject audio{{"capable",true},{"canElevate",!pending},{"workerInstance",worker},
+        {"processAvailable",scenario == "audio-control"},{"reason",revoked && !saved ? "已阻断，保存未确认" : ""},
+        {"saved",saved},{"applied",!pending},{"revoked",revoked},
+        {"generation",revoked && stopped.exists() ? "9007199254740995" : apply ? "9007199254740994" : "9007199254740993"},
+        {"configured",mode},{"active",revoked ? "none" : mode},
+        {"state",pending ? "closing" : !revoked ? "active" : saved ? "off" : "blocked"}};
+    const QJsonObject reply{{"v",1},{"ok",saved},{"code",pending ? "pending" : saved ? "ok" : "storage-failed"},
+        {"requestID",id},{"hostAudio",audio}};
+    std::cout << QJsonDocument(reply).toJson(QJsonDocument::Compact).constData() << std::endl;
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
     const auto args = app.arguments();
+    if (args.size() == 2 && args[1] == "host-audio-control") return hostAudioControl();
     if (args.size() != 4 || args[1] != "desktop-bridge" || args[2] != "--state-dir") return 2;
     QDir dir(args[3]);
     QFile config(dir.filePath("synthetic.fixture"));
     if (!config.open(QIODevice::ReadOnly)) return 3;
     auto scenario = config.readAll();
+    if (scenario == "audio-only") return 3; // no ordinary desktop-bridge capability
     UpdateProtocol protocol{scenario.startsWith("v4-")};
     if (protocol.v4) scenario.remove(0, 3);
     QFile log(dir.filePath("synthetic.trace"));
@@ -555,6 +615,10 @@ int main(int argc, char **argv)
             record(QByteArray::fromStdString(line));
         }
         ++count;
+        if (op == "set-audio-volume" && scenario == "audio-control") {
+            for (int i = 0; i < 250 && !dir.exists("audio.stopped"); ++i) QThread::msleep(10);
+            QThread::msleep(400);
+        }
         if (op == "download-update" && scenario == "lost-child") return 6;
         if (op == "set-update-automation" && scenario == "automation-shutdown") QThread::msleep(3000);
         if ((op == "list-audio-outputs" && scenario == "automation")

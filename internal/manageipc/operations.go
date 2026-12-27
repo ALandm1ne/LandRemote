@@ -11,6 +11,21 @@ import (
 
 type CallerClass string
 
+// Host audio commands never carry account, process, path or device selectors.
+// The authenticated service derives the target from the active console.
+type AudioChoice struct {
+	Worker  string  `json:"worker"`
+	Mode    string  `json:"mode"`
+	Consent *uint32 `json:"consent"`
+}
+
+// Revision orders runtime revocations even if a disk commit is still pending.
+type AudioSnapshot struct {
+	Revision   uint64  `json:"revision,string"`
+	Generation *uint64 `json:"generation,string"`
+	Mode       string  `json:"mode"`
+}
+
 const (
 	CallerC0     CallerClass = "C0"
 	CallerO      CallerClass = "O"
@@ -179,6 +194,10 @@ func registry() map[ruleKey]Rule {
 	}
 
 	add(Control, ToServer, CallerC0, allStates, Machine, Query, decode[Empty], "service.status", "maintenance.status")
+	add(Control, ToServer, CallerC0, allStates, Machine, Query, decode[Empty], "audio.status")
+	add(Admin, ToServer, CallerAdmin, Ready, ExactApproval, ApprovedWrite, decode[AudioChoice], "audio.apply")
+	add(Emergency, ToServer, CallerC0, allStates, Machine, Restrict, decode[Empty], "audio.stop")
+	add(Worker, ToClient, CallerWorker, allStates, ExactWorker, Report, decode[AudioSnapshot], "audio.snapshot")
 	add(Control, ToServer, CallerC0, Ready, Machine, Query, decode[Empty], "identity.public", "policy.get", "sharing.get", "state.refresh")
 	add(Control, ToServer, CallerC0, Ready|Draining, Machine, Query, decode[Page], "state.snapshot", "inbound.list")
 	add(Control, ToServer, CallerO, Ready, Machine, Query, decode[Page], "peers.list")
@@ -264,6 +283,11 @@ func decode[T any](raw jsontext.Value) (any, error) {
 
 func validBody(b any) bool {
 	switch x := b.(type) {
+	case AudioChoice:
+		return ValidID(x.Worker) && x.Consent != nil && (x.Mode == "endpoint" && *x.Consent == 0 || x.Mode == "process" && *x.Consent == 1)
+	case AudioSnapshot:
+		// No released worker is authorized to start Process Loopback.
+		return x.Revision != 0 && x.Generation != nil && (x.Mode == "off" || x.Mode == "endpoint" && *x.Generation != 0)
 	case Empty:
 		return true
 	case Page:

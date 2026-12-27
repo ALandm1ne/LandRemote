@@ -345,6 +345,7 @@ public:
 
 struct Workbench {
     Fixture fixture;
+    const QByteArray previousAudioFixture = qgetenv("SYNTHETIC_AUDIO_FIXTURE");
     Bridge bridge;
     SyntheticTrayShell shell{bridge};
     QQmlApplicationEngine engine;
@@ -352,6 +353,7 @@ struct Workbench {
     QSignalSpy stopped{&bridge, &Bridge::shutdownComplete};
 
     explicit Workbench(const QByteArray &scenario) : fixture(scenario) {
+        qputenv("SYNTHETIC_AUDIO_FIXTURE", fixture.dir.path().toLocal8Bit());
         engine.setInitialProperties({{"bridge", QVariant::fromValue(&bridge)}, {"shell", QVariant::fromValue(&shell)}});
         engine.load(QUrl("qrc:/desktop/ui/Main.qml"));
         window = qobject_cast<QQuickWindow *>(engine.rootObjects().value(0));
@@ -359,6 +361,10 @@ struct Workbench {
         shell.attach(window, false);
         window->show();
         bridge.open(fixture.dir.path());
+    }
+    ~Workbench() {
+        if (previousAudioFixture.isNull()) qunsetenv("SYNTHETIC_AUDIO_FIXTURE");
+        else qputenv("SYNTHETIC_AUDIO_FIXTURE", previousAudioFixture);
     }
     bool visible(const char *name) const {
         const auto *obj = window->findChild<QObject *>(name);
@@ -2750,7 +2756,122 @@ private slots:
         client->closeSession();
     }
 
+    void hostAudioControls() {
+        Workbench ui("audio-control");
+        auto *w = ui.window;
+        auto &b = ui.bridge;
+        QVERIFY(w);
+        QTRY_VERIFY(b.available() && !b.busy());
+        QVERIFY(click(w, "openSettings"));
+        QVERIFY(click(w, "mediaTab"));
+        auto *tray = ui.shell.findChild<QAction *>("trayHostAudioStop");
+        auto *badge = w->findChild<QObject *>("hostAudioStatus");
+        auto *warning = w->findChild<QObject *>("hostAudioConsentWarning");
+        auto *settings = w->findChild<QObject *>("settingsDialog");
+        QVERIFY(tray && badge && warning && settings);
+        QTRY_COMPARE(b.hostAudio()["generation"].toString(), "9007199254740993");
+        QCOMPARE(badge->property("text").toString(), "正在共享");
+        const auto trace = [&] {
+            QFile f(ui.fixture.dir.filePath("synthetic.audio.trace"));
+            return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray{};
+        };
+        b.applyHostAudio("process", 0);
+        QVERIFY(!b.hostAudioPending());
+        QVERIFY(click(w, "hostAudioProcess"));
+        QVERIFY(ui.visible("hostAudioConsentWarning"));
+        QVERIFY(warning->property("text").toString().contains("可能包含其他播放设备上的声音"));
+        QVERIFY(click(w, "hostAudioConsentCancel"));
+        QVERIFY(!trace().contains("host-audio-apply"));
+        QVERIFY(click(w, "hostAudioProcess"));
+        QVERIFY(click(w, "hostAudioConsentAccept"));
+        QTRY_VERIFY(trace().contains("host-audio-apply"));
+        QVERIFY(!settings->property("dirty").toBool());
+        QVERIFY(!b.busy() && b.hostAudioPending());
+        // Block the ordinary settings lane and the concurrent audio enable.
+        b.setAudioVolume(41);
+        QTRY_VERIFY(ui.fixture.operations().contains("set-audio-volume"));
+        QVERIFY(b.busy() && tray->isEnabled());
+        QVERIFY(click(w, "hostAudioEmergencyStop"));
+        QCOMPARE(badge->property("text").toString(), "关闭中");
+        tray->trigger(); // coalesce only another in-flight stop
+        QTRY_COMPARE(badge->property("text").toString(), "已关闭");
+        QVERIFY(b.busy() && b.hostAudioPending());
+        QTRY_VERIFY(!b.hostAudioPending() && !b.busy());
+        QCOMPARE(b.hostAudio()["state"].toString(), "off");
+        QCOMPARE(b.hostAudio()["generation"].toString(), "9007199254740995");
+        QCOMPARE(trace().count("host-audio-stop"), 1);
+        QVERIFY(!ui.fixture.trace().contains("host-audio"));
+        tray->trigger();
+        QTRY_COMPARE(trace().count("host-audio-stop"), 2);
+        QTRY_VERIFY(!b.hostAudioPending());
+        ui.shell.exitApp();
+        QTRY_COMPARE(ui.stopped.count(), 1);
+
+        Workbench legacy("audio-legacy");
+        QTRY_VERIFY(legacy.bridge.available());
+        QVERIFY(click(legacy.window, "openSettings"));
+        QVERIFY(click(legacy.window, "mediaTab"));
+        QTRY_COMPARE(legacy.bridge.hostAudio()["state"].toString(), "unconfirmed");
+        QVERIFY(!click(legacy.window, "hostAudioEndpoint"));
+        QVERIFY(!click(legacy.window, "hostAudioProcess"));
+        QVERIFY(click(legacy.window, "hostAudioEmergencyStop"));
+        QTRY_COMPARE(legacy.bridge.hostAudio()["state"].toString(), "unconfirmed");
+        legacy.shell.exitApp();
+        QTRY_COMPARE(legacy.stopped.count(), 1);
+
+        // Standalone helpers send off/none placeholders without authority
+        // to observe a host in a different process.
+        Workbench standalone("audio-standalone");
+        QTRY_VERIFY(standalone.bridge.available());
+        QVERIFY(click(standalone.window, "openSettings"));
+        QVERIFY(click(standalone.window, "mediaTab"));
+        QTRY_COMPARE(standalone.bridge.hostAudio()["active"].toString(), "none");
+        auto *configured = standalone.window->findChild<QObject *>("hostAudioConfigured");
+        auto *active = standalone.window->findChild<QObject *>("hostAudioActive");
+        QVERIFY(configured && active);
+        QCOMPARE(configured->property("text").toString(), "配置 · 未确认");
+        QCOMPARE(active->property("text").toString(), "实际采集 · 未确认");
+        standalone.shell.exitApp();
+        QTRY_COMPARE(standalone.stopped.count(), 1);
+
+        // The B2 control process remains available if the conventional
+        // desktop-bridge command is disabled on this managed installation.
+        Workbench separate("audio-only");
+        QTRY_VERIFY(separate.bridge.message().contains("退出"));
+        QVERIFY(!separate.bridge.preferencesAvailable());
+        QVERIFY(click(separate.window, "openSettings"));
+        QVERIFY(click(separate.window, "mediaTab"));
+        QTRY_COMPARE(separate.bridge.hostAudio()["state"].toString(), "off");
+        QVERIFY(!click(separate.window, "hostAudioProcess"));
+        QVERIFY(click(separate.window, "hostAudioEndpoint"));
+        QTRY_COMPARE(separate.bridge.hostAudio()["state"].toString(), "active");
+        QVERIFY(click(separate.window, "hostAudioEmergencyStop"));
+        separate.shell.exitApp();
+        QTRY_COMPARE(separate.stopped.count(), 1);
+        QCOMPARE(separate.bridge.hostAudio()["state"].toString(), "off");
+
+        // No open media pane or ordinary refresh to complete these tray stops.
+        for (const auto scenario : {"audio-pending", "audio-store-failed"}) {
+            Workbench hidden(scenario);
+            auto *action = hidden.shell.findChild<QAction *>("trayHostAudioStop");
+            QVERIFY(action && action->isEnabled());
+            action->trigger();
+            QTRY_VERIFY(!hidden.bridge.hostAudioPending());
+            if (QByteArray(scenario) == "audio-pending") {
+                QTRY_COMPARE(hidden.bridge.hostAudio()["state"].toString(), "off");
+                QVERIFY(action->text().contains("已关闭"));
+            } else {
+                QCOMPARE(hidden.bridge.hostAudio()["state"].toString(), "blocked");
+                QVERIFY(action->text().contains("已阻断，保存未确认"));
+                QVERIFY(!action->text().contains("已关闭"));
+            }
+            hidden.shell.exitApp();
+            QTRY_COMPARE(hidden.stopped.count(), 1);
+        }
+    }
+
     void audioOutputPreferences() {
+        hostAudioControls(); // part of the existing qt_shell_protocol CTest selection
         Workbench ui("media");
         auto *w = ui.window;
         auto &b = ui.bridge;

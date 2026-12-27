@@ -57,6 +57,47 @@ class InstallerContract(unittest.TestCase):
         self.assertEqual(setup['RestartApplications'], 'no')
         self.assertIn("WizardSilent and not IsSupervisedUpdate and HasSetupSwitch('/RELAUNCH')", CODE)
 
+    def test_audio_release_and_recovery_share_capabilities(self):
+        source = (ROOT / 'cmd/landremote/update_install_windows.go').read_text(encoding='utf-8')
+        capabilities = ('hostAudioPolicyV1,hostAudioRevocationV1,audioDuplexLeaseV1,'
+                        'hostAudioStatusV1,safeAudioRecoveryV1')
+        self.assertIn(f'#define AudioCapabilities "{capabilities}"', ISS)
+        self.assertIn(f'const hostAudioCapabilities = "{capabilities}"', source)
+        self.assertIn('VersionInfoDescription=LandRemote Setup K1', section('Setup'))
+        b2 = installer_source(True)
+        self.assertIn('#define ManagerHash "-"', ISS)
+        for role, image in [('Host', 'landremote'), ('Qt', 'landremote-qt'),
+                            ('Helper', 'landremote-update'), ('Manager', 'landremote-service')]:
+            self.assertIn(f'#define {role}Hash LowerCase(GetSHA256OfFile(SourceDir + "\\{image}.exe"))', b2 if role == "Manager" else ISS)
+        self.assertIn('GetSHA256OfString(AudioCapabilities + "|" + MyAppVersion + "|" + HostHash + "|" + '
+                      'QtHash + "|" + HelperHash + "|" + ManagerHash)', ISS)
+        self.assertIn('Source: "{srcexe}"; DestDir: "{app}"; '
+                      'DestName: "LandRemote-recovery-{#HostHash}-{code:AudioSetupHash}.exe"; '
+                      'Flags: external ignoreversion; Check: ShouldCopyAudioSetup', section('Files'))
+        self.assertIn("LowerCase(GetSHA256OfFile(ExpandConstant('{srcexe}')))", CODE)
+        self.assertIn('audioMaintenanceReady(ctx)', source)
+        self.assert_order(source, 'func checkAudioUpdatePair(', 'cacheDirectory(parent, false)', 'cacheHandle(path,',
+                          'verifyInstaller(', 'readAudioSetup(',
+                          'installedAudioRelease(', 'audioRollbackAllowed(')
+
+    def test_audio_floor_guards_stop_restore_and_relaunch(self):
+        verifier = CODE.split('function CheckAudioInstall', 1)[1].split('procedure CheckAudioRelaunch', 1)[0]
+        self.assert_order(verifier, "ExtractTemporaryFile('audio-install-check.exe')",
+                          "GetSHA256OfFile(Verifier), '{#HostHash}'", "'audio-install-check ' + Phase",
+                          "'{srcexe}'", '{#HostHash} {#QtHash} {#HelperHash} {#ManagerHash}',
+                          'Exec(Verifier, Params', 'ewWaitUntilTerminated', 'Code = 0')
+        self.assert_order(CODE, 'procedure CheckAudioRelaunch;', "if not CheckAudioInstall('installed')",
+                          "RaiseException(CustomMessage('AudioRecoveryRequired'))",
+                          'function PrepareToInstall', "if not CheckAudioInstall('prepare')",
+                          "Result := CustomMessage('AudioRecoveryRequired');", 'exit;',
+                          'Result := AcquireSessionGuard;', "RunSC('stop'",
+                          'if CurStep = ssPostInstall then begin', 'CheckAudioRelaunch;',
+                          "ManageService('service-install')", 'if ShouldSilentRelaunch then begin',
+                          'CheckAudioRelaunch;', 'ExecAsOriginalUser(', r'{app}\landremote-qt.exe',
+                          'procedure DeinitializeSetup;', 'if RestoreOnAbort and RegQueryStringValue', 'CurrentPath = PreviousImagePath',
+                          "if CheckAudioInstall('recover') then", "RunSC('start'")
+        self.assertIn('BeforeInstall: CheckAudioRelaunch;', section('Run')[0])
+
     def test_running_disabled_service_is_never_stopped(self):
         prepare = CODE.split('function PrepareToInstall', 1)[1].split('function QuotedPath', 1)[0]
         self.assertIn('ServiceDisabled = 4;', CODE)

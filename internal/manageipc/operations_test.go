@@ -18,6 +18,10 @@ func TestOperationMatrix(t *testing.T) {
 		actor     CallerClass
 		names     string
 	}{
+		{Control, ToServer, CallerC0, "audio.status"},
+		{Admin, ToServer, CallerAdmin, "audio.apply"},
+		{Emergency, ToServer, CallerC0, "audio.stop"},
+		{Worker, ToClient, CallerWorker, "audio.snapshot"},
 		{Control, ToServer, CallerC0, "service.status state.snapshot state.refresh identity.public policy.get inbound.list sharing.get maintenance.status pair.status pair.cancel pair.reset viewer.close operation.status approval.prepare"},
 		{Control, ToServer, CallerO, "peers.list pair.begin firewall.repair viewer.open signal.get signal.export signal.probe"},
 		{Emergency, ToServer, CallerC0, "policy.revoke policy.login.revoke inbound.disconnect sharing.restrict"},
@@ -116,6 +120,10 @@ func testTypedRequests(t *testing.T) {
 		q   Request
 	}{
 		{Control, ToServer, Request{Operation: "pair.begin", OperationID: NewID()}},
+		{Control, ToServer, Request{Operation: "audio.status"}},
+		{Emergency, ToServer, Request{Operation: "audio.stop", OperationID: NewID()}},
+		{Admin, ToServer, Request{Operation: "audio.apply", OperationID: NewID(), IfRevision: new(uint64(0)), Body: encoded(t, AudioChoice{NewID(), "endpoint", new(uint32(0))})}},
+		{Worker, ToClient, Request{Operation: "audio.snapshot", Body: encoded(t, AudioSnapshot{1, new(uint64(0)), "off"})}},
 		{Emergency, ToServer, Request{Operation: "sharing.restrict", OperationID: NewID(), Body: []byte(`{"audio":true}`)}},
 		{Admin, ToServer, Request{Operation: "policy.allow", OperationID: NewID(), IfRevision: new(uint64(0)), Body: encoded(t, Approval{NewID(), NewNonce()})}},
 		{Worker, ToServer, Request{Operation: "worker.heartbeat", Body: encoded(t, Lease{new(uint64(1)), new(uint64(2))})}},
@@ -143,6 +151,9 @@ func testTypedRequests(t *testing.T) {
 		{Control, Request{Operation: "approval.prepare", OperationID: NewID(), Body: encoded(t, ApprovalRequest{"RunCommand", "x"})}},
 		{Emergency, Request{Operation: "sharing.restrict", OperationID: NewID(), Body: []byte(`{"audio":false}`)}},
 		{Emergency, Request{Operation: "inbound.disconnect", OperationID: NewID(), Body: encoded(t, Reference{NewID()})}},
+		{Emergency, Request{Operation: "audio.stop", OperationID: NewID(), Body: []byte(`{"sid":"other"}`)}},
+		{Admin, Request{Operation: "audio.apply", OperationID: NewID(), IfRevision: new(uint64(1)), Body: encoded(t, AudioChoice{NewID(), "process", new(uint32(0))})}},
+		{Admin, Request{Operation: "audio.apply", OperationID: NewID(), Body: encoded(t, AudioChoice{NewID(), "endpoint", new(uint32(0))})}},
 		{Admin, Request{Operation: "policy.allow", OperationID: NewID(), Body: encoded(t, Approval{NewID(), NewNonce()})}},
 		{Admin, Request{Operation: "policy.allow", IfRevision: new(uint64(3)), Body: encoded(t, Approval{NewID(), NewNonce()})}},
 		{Worker, Request{Operation: "worker.heartbeat", WorkerEpoch: NewID(), Body: encoded(t, Lease{new(uint64(0)), new(uint64(1))})}},

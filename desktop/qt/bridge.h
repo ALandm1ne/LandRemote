@@ -10,6 +10,7 @@
 #include <optional>
 
 // Only an explicit service handoff replaces the child. No reconnect/replay on failure.
+// Host audio uses bounded one-shot processes so a stalled bridge cannot queue a stop.
 class Bridge final : public QObject {
     Q_OBJECT
     Q_PROPERTY(QVariantList devices READ devices NOTIFY devicesChanged)
@@ -61,6 +62,9 @@ class Bridge final : public QObject {
     Q_PROPERTY(bool experimentalFeatures READ experimentalFeatures NOTIFY changed)
     Q_PROPERTY(bool hudVisible READ hudVisible NOTIFY changed)
     Q_PROPERTY(bool audioMuted READ audioMuted NOTIFY changed)
+    Q_PROPERTY(QVariantMap hostAudio READ hostAudio NOTIFY hostAudioChanged)
+    Q_PROPERTY(bool hostAudioPending READ hostAudioPending NOTIFY hostAudioChanged)
+    Q_PROPERTY(bool hostAudioWritable READ hostAudioWritable NOTIFY changed)
     Q_PROPERTY(bool available READ available NOTIFY changed)
     Q_PROPERTY(bool busy READ busy NOTIFY changed)
     Q_PROPERTY(bool refreshing READ refreshing NOTIFY changed)
@@ -190,6 +194,12 @@ public:
     bool experimentalFeatures() const { return experimentalFeatures_; }
     bool hudVisible() const { return hudVisible_; }
     bool audioMuted() const { return muted; }
+    QVariantMap hostAudio() const { return hostAudioInfo; }
+    bool hostAudioPending() const { return audioApplySequence || audioStopControl; }
+    bool hostAudioWritable() const;
+    Q_INVOKABLE void queryHostAudio();
+    Q_INVOKABLE void applyHostAudio(const QString &mode, int crossDeviceConsentVersion);
+    Q_INVOKABLE void stopHostAudio();
     QString bridgeMode() const { return backendMode; }
     bool serviceStartFailed() const { return serviceStartFailed_; }
     bool controllerAvailable() const { return valid && updateEnabled(); }
@@ -233,6 +243,7 @@ signals:
     void viewerSessionEnded();
     void changed();
     void stateChanged();
+    void hostAudioChanged();
     void signalImportPreviewed(bool ok, const QVariantMap &preview, const QString &error);
     void signalConfigExported(bool ok, const QString &jsonText, const QString &error);
     void signalOperationFailed(const QString &error);
@@ -262,6 +273,7 @@ private:
     void readReply();
     bool applyReply(const QJsonObject &reply, bool committing, const QVariantMap &nextUpdate);
     bool applyAudioOutput(const QJsonObject &reply);
+    void requestHostAudio(const QString &intent, int consent = 0);
     bool applyAppInfo(const QJsonObject &reply, const QVariantMap &nextUpdate);
     void fail(const QString &message);
     void recycleBridge();
@@ -321,6 +333,12 @@ private:
     bool outputsSupported_ = false, outputRefreshPending_ = false;
     QVariantList outputs_;
     QVariantMap outputState_;
+    QVariantMap hostAudioInfo;
+    quint64 audioSequence = 0, audioApplySequence = 0;
+    bool audioReading = false;
+    QPointer<QProcess> audioStopControl;
+    QTimer audioFollowUp;
+    int audioPollsRemaining = 0;
     int volume_ = 100;
     bool experimentalFeatures_ = false;
     bool hudVisible_ = true;

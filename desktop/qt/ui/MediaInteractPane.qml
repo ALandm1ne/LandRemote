@@ -10,6 +10,32 @@ ScrollView {
     required property var form
     readonly property var bridge: form.bridge
     readonly property var route: bridge.audioOutputState
+    readonly property var sharing: bridge.hostAudio
+    readonly property bool canShare: !!sharing.capable && !!sharing.canElevate
+        && sharing.state !== "closing" && !bridge.hostAudioPending && bridge.hostAudioWritable
+    property string confirmation: ""
+    readonly property string consentScope: canShare && sharing.processAvailable
+        ? sharing.workerInstance + "/" + sharing.generation : ""
+    onConsentScopeChanged: confirmation = ""
+    onVisibleChanged: confirmation = ""
+    function backendName(value) {
+        // A standalone helper cannot observe another process's capture.
+        if (!sharing.capable || sharing.state === "unconfirmed") return qsTr("未确认")
+        switch (value) {
+        case "endpoint": return qsTr("默认播放设备")
+        case "process": return qsTr("进程回环")
+        case "off": return qsTr("关闭")
+        case "none": return qsTr("未采集")
+        default: return qsTr("未确认")
+        }
+    }
+    Timer {
+        interval: 2000
+        running: pane.visible && pane.form.visible
+        triggeredOnStart: true
+        repeat: true
+        onTriggered: pane.bridge.queryHostAudio()
+    }
     property alias volume: settingsVolume.value
     readonly property bool popupOpen: settingsOutput.popupOpen
     ScrollBar.vertical.policy: contentHeight > availableHeight ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
@@ -27,7 +53,7 @@ ScrollView {
     // hosts this group, so switching pages never copies a draft or picker.
     readonly property Item playbackGroup: Views.KleinGroup {
         spacing: 4
-        title: qsTr("远控窗口")
+        title: qsTr("主控接收播放 · 音量与静音")
         Views.KleinSwitch {
             objectName: "settingsHudVisible"; text: qsTr("默认显示状态浮窗")
             Layout.fillWidth: true; Layout.preferredHeight: 36
@@ -88,7 +114,106 @@ ScrollView {
     }
     ColumnLayout {
         width: Math.max(0, pane.availableWidth - (pane.effectiveScrollBarWidth > 0 ? pane.effectiveScrollBarWidth + 8 : 0))
-        spacing: 16
+        spacing: 12
+        Views.KleinGroup {
+            title: qsTr("本机作为被控端时共享声音")
+            caption: pane.sharing.processAvailable ? qsTr("在本机确认后单独提交共享设置，不影响主控播放音量和静音。")
+                : qsTr("当前系统或版本尚未通过进程回环验证。仅在手动选择后共享默认播放设备的声音。")
+            RowLayout {
+                Layout.fillWidth: true; Layout.preferredHeight: 42
+                Views.StatusBadge {
+                    objectName: "hostAudioStatus"
+                    readonly property string phase: pane.sharing.state || "unconfirmed"
+                    tone: phase === "active" ? "online" : phase === "off" || phase === "ready" ? "neutral" : "warning"
+                    text: {
+                        switch (phase) {
+                        case "off": return qsTr("已关闭")
+                        case "closing": return qsTr("关闭中")
+                        case "active": return qsTr("正在共享")
+                        case "ready": return pane.sharing.applied ? qsTr("等待连接") : qsTr("已保存，等待主机应用")
+                        case "blocked": return qsTr("已阻断")
+                        default: return qsTr("状态未确认")
+                        }
+                    }
+                }
+                Item { Layout.fillWidth: true }
+                Views.ViewButton {
+                    objectName: "hostAudioEmergencyStop"
+                    text: qsTr("紧急关闭声音共享")
+                    variant: "danger"
+                    onClicked: {
+                        pane.confirmation = ""
+                        pane.bridge.stopHostAudio()
+                    }
+                }
+            }
+            Rule {}
+            RowLayout {
+                Layout.fillWidth: true; Layout.preferredHeight: 36
+                Views.PlainLabel {
+                    objectName: "hostAudioConfigured"
+                    Layout.fillWidth: true
+                    text: qsTr("配置 · %1").arg(pane.backendName(pane.sharing.configured))
+                }
+                Views.PlainLabel {
+                    objectName: "hostAudioActive"
+                    color: Views.Theme.secondary
+                    text: qsTr("实际采集 · %1").arg(pane.backendName(pane.sharing.active))
+                }
+            }
+            Views.PlainLabel {
+                objectName: "hostAudioReason"
+                Layout.fillWidth: true; Layout.bottomMargin: 6
+                text: pane.sharing.reason || ""
+                visible: !!text
+                font.pixelSize: Views.Theme.compact
+                color: Views.Theme.secondary; wrapMode: Text.Wrap
+            }
+            Rule {}
+            RowLayout {
+                Layout.fillWidth: true; Layout.preferredHeight: 42
+                visible: !pane.confirmation
+                Views.ViewButton {
+                    objectName: "hostAudioEndpoint"
+                    text: qsTr("共享默认播放设备")
+                    enabled: pane.canShare
+                    onClicked: pane.bridge.applyHostAudio("endpoint", 0)
+                }
+                Views.ViewButton {
+                    objectName: "hostAudioProcess"
+                    text: qsTr("进程回环…")
+                    enabled: !!pane.consentScope
+                    onClicked: pane.confirmation = pane.consentScope
+                }
+                Item { Layout.fillWidth: true }
+            }
+            Views.PlainLabel {
+                objectName: "hostAudioConsentWarning"
+                visible: !!pane.confirmation
+                Layout.fillWidth: true; Layout.topMargin: 8
+                text: qsTr("进程回环可能包含其他播放设备上的声音。是否允许共享？")
+                wrapMode: Text.Wrap
+            }
+            RowLayout {
+                Layout.fillWidth: true; Layout.preferredHeight: 42
+                visible: !!pane.confirmation
+                Views.ViewButton {
+                    objectName: "hostAudioConsentAccept"
+                    text: qsTr("确认共享")
+                    enabled: !!pane.confirmation && pane.confirmation === pane.consentScope
+                    onClicked: {
+                        pane.confirmation = ""
+                        pane.bridge.applyHostAudio("process", 1)
+                    }
+                }
+                Views.ViewButton {
+                    objectName: "hostAudioConsentCancel"
+                    text: qsTr("取消")
+                    onClicked: pane.confirmation = ""
+                }
+                Item { Layout.fillWidth: true }
+            }
+        }
         LayoutItemProxy { target: pane.playbackGroup }
         Views.KleinGroup {
             title: qsTr("本机播放")

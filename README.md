@@ -17,6 +17,8 @@ LandRemote 是一款开源的 Windows 桌面远程控制软件，将低延迟、
 
 - 通过 DXGI 或 Windows Graphics Capture（WGC）采集桌面，使用 Media Foundation 硬件编码 H.264 / HEVC。兼容设备上，Qt 与 D3D11 共享 GPU 纹理，避免解码画面在 CPU 与 GPU 间往返复制。
 - 实验性 HEVC 4:4:4 可改善彩色小字边缘，设备能力不足时可回退到 4:2:0。音频使用 48 kHz Opus。
+- 本机作为被控端时，声音共享默认关闭。主控端的音量和静音只影响接收播放。请在被控电脑上确认是否共享默认播放设备，可随时从声音设置或托盘请求紧急关闭。看到“关闭中”或“保存未确认”时，请核实关闭结果。
+- 跨设备声音采集暂未开放，也不会自动切换到默认播放设备。非托管命令行须将 `--share-default-audio` 放在 `host` 或 `paired-stream` 后作为首个选项，并在本机确认，仅当次有效。`--no-audio` 始终优先。
 - 超级屏（Super Screen）可使用独立虚拟显示器。退出时先移除会话虚拟屏，再按保存的物理显示拓扑恢复并回读核验。需要用户另行安装 SudoVDA，安装包不含该驱动。
 
 ![远程桌面查看器及控制工具栏](docs/assets/viewer-dark-control.png)

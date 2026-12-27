@@ -26,7 +26,17 @@ import (
 // C10 sets -X main.serviceImageRole=manager when staging the SCM image.
 // Renaming a manager cannot enable the desktop or the old service-run flags.
 var serviceImageRole = "application"
-var processProbe = probeWindowsStartup
+var processProbe = func(args []string) (ModeProbe, installationLocator) {
+	// Setup's read-only verifier runs from a staged image, before any
+	// application or service dispatch. It cannot start a host or worker.
+	if serviceImageRole == "application" && len(args) > 0 && args[0] == "audio-install-check" {
+		if audioInstallCheck(args[1:]) != nil {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	return probeWindowsStartup(args)
+}
 
 const installKey = `SOFTWARE\LandRemote\B2`
 
@@ -168,6 +178,9 @@ func probeWindowsStartup(args []string) (ModeProbe, installationLocator) {
 		p.ProtectedAnchor = true
 		p.MinimumReader, p.InstallationID, p.MaintenancePending = loc.MinimumReader, loc.ID, loc.State == "maintenance"
 		image := map[startupRole]winmanage.Image{clientRole: loc.Client, managerRole: loc.Manager, offlineRole: loc.Offline, workerRole: loc.Worker}[p.Role]
+		if p.Role == clientRole && len(args) > 0 && args[0] == "host-audio-approve" {
+			image = loc.Offline
+		}
 		if strings.EqualFold(exe, image.Path) {
 			handle, err := pinImage(image)
 			if err == nil {
@@ -243,6 +256,15 @@ func dispatchManagedStartup(ctx context.Context, mode ManagedMode, role startupR
 		return offlineServiceCommand(loc, args, out)
 	case mode == ManagedWorker && role == workerRole:
 		return runManagedWorker(ctx, loc, args)
+	case (mode == ManagedClient || mode == Maintenance) && role == clientRole && len(args) == 1 && args[0] == "host-audio-control":
+		return hostAudioControl(ctx, os.Stdin, out, func(ctx context.Context, q hostAudioRequest) (hostAudioStatus, error) {
+			if mode == Maintenance && q.Op == audioApplyOp {
+				return unavailableAudio(), manageipc.ErrAccessDenied
+			}
+			return requestManagedAudio(ctx, loc, q)
+		})
+	case mode == ManagedClient && role == clientRole && len(args) > 0 && args[0] == "host-audio-approve":
+		return approveManagedAudio(ctx, loc, args[1:])
 	case mode == ManagedClient && role == clientRole && len(args) == 1 && args[0] == "service-status":
 		status, err := managedStatus(ctx, loc)
 		if err != nil {
@@ -271,6 +293,7 @@ type serviceManager struct {
 	active      atomic.Pointer[workerControl]
 	events      atomic.Uint64
 	shutdownErr error
+	audioStore  audioPolicyStore
 }
 
 func loadManagedState(store managedstate.Store, install string) (managedstate.CurrentGeneration, managedstate.Snapshot, error) {
@@ -327,6 +350,9 @@ func (m *serviceManager) prepare() error {
 		return err
 	}
 	m.pinned, err = pinImage(m.loc.Worker)
+	if err == nil && hostAudioBaselineReady(m.loc) && migrateManagedHostAudio(store, current) == nil {
+		m.audioStore = managedHostAudioStore(m.store, m.loc)
+	}
 	return err
 }
 
@@ -401,6 +427,42 @@ func (m *serviceManager) bindWorker(ctx context.Context, process winservice.Work
 		cancel()
 		return winmanage.ErrIdentity
 	}
+	w.audio = newAudioAuthority(ctx, user.UserSID, pid.WorkerEpoch, m.audioStore, func() bool {
+		s := w.gate.Snapshot()
+		return ctx.Err() == nil && w.gate.Persisted() && s.State == executionDisabled && s.Scope == 0 && s.Session == "" &&
+			s.WorkerEpoch == pid.WorkerEpoch && s.Lease.ValidAt(windows.DurationSinceBoot()) &&
+			!m.writer.latest.Load().BlockSharing && m.events.Load() == observed
+	}, func(r hostAudioPolicyRecord) bool {
+		return consumeHostAudioMigration(user, r)
+	})
+	// Both an administrator and a one-shot migration must exclude new
+	// sessions, active owners and concurrent installation changes. Neither
+	// the emergency listener nor the heartbeat pump takes these locks.
+	w.audio.admit = func() (func(), error) {
+		if !w.admission.TryLock() {
+			return nil, manageipc.ErrBusy
+		}
+		check := func() error {
+			login, err := winservice.ActiveConsoleUser()
+			if err != nil || login != user || w.activity != nil || !w.audio.allowed() ||
+				!currentMatches(m.store, m.writer.latest.Load().Current) {
+				return manageipc.ErrAccessDenied
+			}
+			return nil
+		}
+		fence, err := m.store.BeginMaintenance(nil, check, check)
+		if err != nil {
+			w.admission.Unlock()
+			return nil, manageipc.ErrAccessDenied
+		}
+		return func() {
+			if fence.Close() != nil {
+				w.gate.Invalidate()
+				cancel()
+			}
+			w.admission.Unlock()
+		}, nil
+	}
 	m.active.Store(w)
 	if observed != m.events.Load() || w.consoleEpoch == 0 {
 		w.gate.Invalidate()
@@ -419,6 +481,7 @@ func (m *serviceManager) workerExited(out winservice.WorkerExitOutcome) {
 	w.cancel()
 	m.console.Invalidate()
 	w.join.Wait()
+	w.audio.join.Wait()
 	w.admission.Lock()
 	defer w.admission.Unlock()
 	s := w.gate.Snapshot()

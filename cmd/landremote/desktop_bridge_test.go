@@ -1324,6 +1324,25 @@ func TestDesktopBridgeSuperScreenOnConnect(t *testing.T) {
 	}
 }
 
+func TestDesktopBridgeHostAudioReadOnly(t *testing.T) {
+	for _, line := range []string{
+		`{"v":1,"op":"host-audio-apply","intent":"endpoint"}`,
+		`{"v":1,"op":"host-audio-stop","intent":"off"}`,
+		`{"v":1,"op":"set-audio-volume","volume":42,"hostAudio":true}`,
+		`{"v":1,"op":"set-media-prefs","deviceId":"` + strings.Repeat("ab", 32) + `","bitrateMbps":42,"fpsCap":30,"encoderMode":"software","audioBitrateKbps":96,"audioJitterMode":"low","allowLanPcm":true}`,
+	} {
+		if _, ok := parseDesktopRequest([]byte(line)); ok {
+			t.Fatal("legacy receiver accepted host authority", line)
+		}
+	}
+	var b desktopBridge
+	var reply desktopReply
+	b.readAudioOutputs(&reply, defaultControllerUIConfig())
+	if reply.HostAudio == nil || *reply.HostAudio != unavailableAudio() {
+		t.Fatal("legacy bridge claimed host policy or runtime authority", reply.HostAudio)
+	}
+}
+
 func TestDesktopBridgeMediaSettings(t *testing.T) {
 	id := strings.Repeat("ab", 32)
 	tracker := &PeerStatusTracker{rows: map[string]PeerStatus{id: {ID: id}}, initialized: true}

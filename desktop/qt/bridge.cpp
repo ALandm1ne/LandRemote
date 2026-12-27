@@ -23,6 +23,27 @@
 namespace {
 constexpr qsizetype maxLine = 1024 * 1024;
 QJsonObject request(const QString &op) { return {{"v", 1}, {"op", op}}; }
+bool validHostAudio(const QJsonObject &audio) {
+    for (auto key : {"capable", "canElevate", "processAvailable", "saved", "applied", "revoked"})
+        if (!audio[key].isBool()) return false;
+    for (auto key : {"generation", "workerInstance", "configured", "active", "state", "reason"})
+        if (!audio[key].isString()) return false;
+    const auto generation = audio["generation"].toString();
+    if (QString::number(generation.toULongLong()) != generation) return false;
+    const auto mode = audio["configured"].toString(), active = audio["active"].toString();
+    const auto state = audio["state"].toString();
+    if (mode != "endpoint" && mode != "process" && mode != "off") return false;
+    if (active != "endpoint" && active != "process" && active != "none") return false;
+    if (state == "off" && (mode != "off" || active != "none" || !audio["saved"].toBool()
+            || !audio["applied"].toBool() || !audio["revoked"].toBool())) return false;
+    if (state == "active" && (active == "none" || active != mode || !audio["applied"].toBool())) return false;
+    static const QRegularExpression instance("^[0-9a-f]{32}\\z");
+    if (audio["capable"].toBool()) {
+        if (!instance.match(audio["workerInstance"].toString()).hasMatch()) return false;
+    } else if (state != "unconfirmed" && state != "blocked" && state != "closing") return false;
+    return state == "off" || state == "closing" || state == "blocked" || state == "ready"
+        || state == "active" || state == "unconfirmed";
+}
 bool diagCommand(const QString &op) {
     return op == "get-diag-config" || op == "set-diag-config" || op == "export-diag"
         || op == "upload-diag" || op == "reveal-path";
@@ -438,6 +459,11 @@ Bridge::Bridge(QObject *parent, int requestTimeoutMs, int shutdownTimeoutMs)
 {
     RemoteViewerController::registerTypes();
     poll.setInterval(2000);
+    audioFollowUp.setInterval(600);
+    connect(&audioFollowUp, &QTimer::timeout, this, [this] {
+        if (--audioPollsRemaining <= 0) audioFollowUp.stop();
+        queryHostAudio();
+    });
     probePoll.setInterval(150);
     connect(&probePoll, &QTimer::timeout, this, [this] {
         if (!failed && !stopping && pending.isEmpty()) writeRequest(request("signal-probe-status"));
@@ -937,6 +963,137 @@ void Bridge::setAudioMuted(bool value) {
     auto req = request("set-audio-mute");
     req.insert("mode", value ? "muted" : "unmuted");
     action(req);
+}
+
+void Bridge::queryHostAudio()
+{
+    // An outstanding admin prompt superseded by stop must not delay its ACK.
+    if (!stopping && !audioReading && !audioStopControl
+        && (!audioApplySequence || audioApplySequence != audioSequence)) requestHostAudio("query");
+}
+
+bool Bridge::hostAudioWritable() const
+{
+    // A managed installation may reject the conventional desktop bridge.
+    // Only maintenance/shutdown and the authenticated audio status gate consent.
+    const auto phase = updateInfo.value("state").toString();
+    return !stopping && !flushing && !handoffCommitted && phase != "authorizing"
+        && phase != "draining" && phase != "launching" && phase != "applying";
+}
+
+void Bridge::applyHostAudio(const QString &mode, int consent)
+{
+    const bool process = mode == "process";
+    if (!hostAudioWritable() || hostAudioPending() || !hostAudioInfo.value("capable").toBool()
+        || !hostAudioInfo.value("canElevate").toBool() || hostAudioInfo.value("state") == "closing"
+        || (process ? !hostAudioInfo.value("processAvailable").toBool() || consent != 1
+                    : mode != "endpoint" || consent != 0)) return;
+    requestHostAudio(mode, consent);
+}
+
+void Bridge::stopHostAudio()
+{
+    if (!audioStopControl) requestHostAudio("off");
+}
+
+void Bridge::requestHostAudio(const QString &intent, int consent)
+{
+    const bool query = intent == "query", emergency = intent == "off";
+    const bool apply = !query && !emergency;
+    const auto op = query ? "host-audio-status" : emergency ? "host-audio-stop" : "host-audio-apply";
+    const auto id = QUuid::createUuid().toString(QUuid::Id128);
+    const auto worker = hostAudioInfo.value("workerInstance").toString();
+    const auto generation = hostAudioInfo.value("generation").toString();
+    const auto seq = ++audioSequence;
+    auto req = request(op);
+    req["requestID"] = id;
+    req["intent"] = intent;
+    req["expectedGeneration"] = apply ? generation : QStringLiteral("0");
+    req["crossDeviceConsentVersion"] = consent;
+    if (apply) req["workerInstance"] = worker;
+
+    // One bounded process per operation. In particular, stop does not touch
+    // child, pending, the settings queue, or an outstanding status request.
+    auto *control = new QProcess(this);
+    control->setStandardErrorFile(QProcess::nullDevice());
+    control->setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments *args) {
+        args->flags |= CREATE_NO_WINDOW;
+    });
+    constexpr qsizetype replyLimit = 4096;
+    connect(control, &QProcess::readyReadStandardOutput, control, [control] {
+        if (control->bytesAvailable() > replyLimit) control->kill();
+    });
+    const auto finish = [=](bool success) {
+        control->deleteLater();
+        if (query) audioReading = false;
+        else if (emergency) audioStopControl.clear();
+        else audioApplySequence = 0;
+        if (seq != audioSequence) {
+            // An earlier enable or read may complete after a stop, even if
+            // the old worker is still alive and the generation is unchanged.
+            if (!query) emit hostAudioChanged();
+            return;
+        }
+        const auto line = success ? control->read(replyLimit + 1) : QByteArray{};
+        const auto reply = QJsonDocument::fromJson(line).object();
+        const auto audio = reply["hostAudio"].toObject();
+        const bool sameWorker = audio["workerInstance"] == worker;
+        const bool older = sameWorker && audio["generation"].toString().toULongLong() < generation.toULongLong();
+        if (!success || line.size() > replyLimit || !line.endsWith('\n') || line.count('\n') != 1
+            || reply["v"] != 1 || reply["requestID"] != id || !reply["ok"].isBool()
+            || !reply["code"].isString() || !validHostAudio(audio) || (apply && !sameWorker)
+            || (!reply["ok"].toBool() && audio["state"] == "off")) {
+            hostAudioInfo = {{"capable", false}, {"state", "unconfirmed"}, {"workerInstance", worker},
+                {"generation", generation}, {"reason", emergency ? tr("无法确认主机是否已停止声音共享。")
+                    : tr("无法确认共享状态，请检查本机服务和版本。")}};
+        } else if (!older) {
+            hostAudioInfo = audio.toVariantMap();
+        }
+        // The tray is usable even with the settings pane closed. Bound its
+        // follow-up work, then leave routine refreshes to the visible pane.
+        const bool awaitingAck = audio["capable"].toBool()
+            && (reply["code"] == "pending" || (apply && !audio["applied"].toBool()));
+        if (!query && !stopping && (older || audio["state"] == "closing" || awaitingAck)) {
+            audioPollsRemaining = 10;
+            audioFollowUp.start();
+        } else if (query && (audio["state"] == "off" || audio["state"] == "active"
+                           || (audio["state"] == "ready" && audio["applied"].toBool()))) {
+            audioFollowUp.stop();
+        }
+        emit hostAudioChanged();
+        if (emergency && stopping) finishShutdown();
+    };
+    connect(control, &QProcess::errorOccurred, this, [finish](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart) finish(false);
+    });
+    connect(control, &QProcess::finished, this, [finish](int code, QProcess::ExitStatus status) {
+        finish(code == 0 && status == QProcess::NormalExit);
+    });
+    connect(control, &QProcess::started, control, [control, req] {
+        const auto line = QJsonDocument(req).toJson(QJsonDocument::Compact) + '\n';
+        if (control->write(line) != line.size()) control->kill();
+        control->closeWriteChannel();
+    });
+    // Only expansion may wait for the user to approve a Windows UAC prompt.
+    const int budget = query ? 1000 : emergency ? 2500 : 60000;
+    QTimer::singleShot(budget, control, [control] {
+        if (control->state() != QProcess::NotRunning) control->kill();
+    });
+    if (query) audioReading = true;
+    else if (emergency) {
+        audioStopControl = control;
+        hostAudioInfo["state"] = "closing";
+        hostAudioInfo["reason"] = QString{};
+    } else {
+        audioApplySequence = seq;
+        hostAudioInfo["reason"] = tr("请在本机完成共享确认。");
+    }
+    if (!query) {
+        audioFollowUp.stop();
+        emit hostAudioChanged();
+    }
+    control->start(QDir(QCoreApplication::applicationDirPath()).absoluteFilePath("landremote.exe"),
+                   {"host-audio-control"}, QIODevice::ReadWrite);
 }
 
 void Bridge::setMediaPrefs(QString deviceId, QVariantMap prefs)
@@ -1875,7 +2032,7 @@ void Bridge::shutdown()
     if (stopping || flushing) return;
     flushing = true;
     QDeadlineTimer grace(reap.interval());
-    probePoll.stop(); poll.stop();
+    probePoll.stop(); poll.stop(); audioFollowUp.stop();
     if (installRequest(pending)) rejectUpdate(std::exchange(activeUpdate, {}), "cancelled");
     flushUpdateControls();
     stopping = true;
@@ -1914,6 +2071,7 @@ void Bridge::forceStop()
 
 bool Bridge::waitForShutdown(int timeoutMs)
 {
+    const QDeadlineTimer budget(timeoutMs);
     shutdown();
     if (child.state() != QProcess::NotRunning) {
         // A previous failure or asynchronous shutdown may have used part of the grace period.
@@ -1924,6 +2082,8 @@ bool Bridge::waitForShutdown(int timeoutMs)
             child.waitForFinished(2000);
         }
     }
+    if (audioStopControl && !budget.hasExpired())
+        audioStopControl->waitForFinished(int(std::min<qint64>(budget.remainingTime(), 2500)));
     return finishShutdown();
 }
 
@@ -1931,7 +2091,7 @@ bool Bridge::finishShutdown()
 {
     if (shutdownVerdict.has_value()) return *shutdownVerdict;
     // NotRunning can precede the terminal signal. A timeout alone proves nothing.
-    if (!stopping || child.state() != QProcess::NotRunning) return false;
+    if (!stopping || audioStopControl || child.state() != QProcess::NotRunning) return false;
     if (startRequested && !failedToStart && !childFinished) return false;
 
     const bool clean = !startRequested || (childStarted && !failedToStart && !forced

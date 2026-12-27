@@ -7,8 +7,17 @@ import (
 	"sync/atomic"
 	"time"
 
+	"landremote/internal/manageipc"
 	"landremote/internal/winaudio"
 )
+
+type hostAudioPolicyRecord struct {
+	Version                   int    `json:"version"`
+	Generation                string `json:"generation"`
+	Mode                      string `json:"mode"`
+	CrossDeviceConsentVersion int    `json:"crossDeviceConsentVersion"`
+	AllowLANPCM               bool   `json:"allowLanPcm"`
+}
 
 type hostAudioMode string
 
@@ -49,7 +58,7 @@ type HostAudioAuthorizer interface {
 
 var errHostAudioDenied = errors.New("host audio unavailable")
 
-// No Process deployment is approved in 10-D. An unknown or unsupported
+// No Process deployment is approved. An unknown or unsupported
 // mode must never fall back to endpoint capture.
 func (c hostAudioCeiling) supported() bool {
 	return c.Enabled && c.Mode == hostAudioEndpoint && c.PolicyGeneration != 0 && c.IdentityGeneration != 0 && c.OwnerGeneration != 0
@@ -94,18 +103,19 @@ func (id hostConsoleIdentity) valid() bool {
 		id.AuthenticationID != 0 && id.WorkerID != 0 && id.WorkerCreated != 0
 }
 
-// readPolicy is the trusted local owner's live policy and heartbeat.
-// Neither the remote peer nor a CLI flag can opt into capture. Until
-// protected policy and deployment evidence land, every role starts off.
+// An authorizer is bound to the owner present at construction. It cannot
+// inherit a replacement worker or a later interactive login.
 func newHostAudioPolicy() *hostAudioPolicy {
+	owner := localHostAudio.Load()
 	return &hostAudioPolicy{
-		readPolicy: func() hostAudioCeiling { return hostAudioCeiling{Mode: hostAudioOff} },
-		probing:    make(chan struct{}, 1),
-		console:    readHostConsole, watch: watchHostConsole, route: acquireHostAudioRoute, now: time.Now,
+		runtime: owner, readPolicy: owner.ceiling,
+		probing: make(chan struct{}, 1),
+		console: readHostConsole, watch: watchHostConsole, route: acquireHostAudioRoute, now: time.Now,
 	}
 }
 
 type hostAudioPolicy struct {
+	runtime    *hostAudioRuntime
 	readPolicy func() hostAudioCeiling
 	console    func() (hostConsoleIdentity, error)
 	probing    chan struct{}
@@ -179,7 +189,7 @@ func (p *hostAudioPolicy) Snapshot() (hostAudioCeiling, error) {
 	rechecked := p.readPolicy()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if err != nil || !id.valid() || c != rechecked {
+	if err != nil || !id.valid() || c != rechecked || p.runtime != nil && !p.runtime.matches(id) {
 		p.identity = hostConsoleIdentity{}
 		return off, errHostAudioDenied
 	}
@@ -201,6 +211,9 @@ func (p *hostAudioPolicy) Acquire(ctx context.Context, c hostAudioCeiling, epoch
 	}
 	route, err := p.route()
 	if err != nil || route == nil || route.generation == 0 {
+		if p.runtime != nil {
+			p.runtime.routeBlocked(c)
+		}
 		route.Close()
 		return nil, errHostAudioDenied
 	}
@@ -219,7 +232,7 @@ func (p *hostAudioPolicy) Acquire(ctx context.Context, c hostAudioCeiling, epoch
 		p.identity = hostConsoleIdentity{}
 		p.mu.Unlock()
 	})
-	if err != nil || stop == nil || p.verify(grant) != nil {
+	if err != nil || stop == nil || p.verify(grant) != nil || p.runtime != nil && !p.runtime.register(lease) {
 		gate.beginRevoke("unverified")
 		if stop != nil {
 			stop()
@@ -231,6 +244,9 @@ func (p *hostAudioPolicy) Acquire(ctx context.Context, c hostAudioCeiling, epoch
 		ticker := time.NewTicker(hostAudioVerifyInterval)
 		defer ticker.Stop()
 		defer close(lease.done)
+		if p.runtime != nil {
+			defer p.runtime.release(lease)
+		}
 		defer route.Close()
 		defer stop()
 		for {
@@ -264,8 +280,21 @@ func (p *hostAudioPolicy) verify(g *hostAudioGrant) error {
 	return nil
 }
 
-func (p *hostAudioPolicy) AuthorizeStart(g *hostAudioGrant) error     { return p.verify(g) }
-func (p *hostAudioPolicy) ValidateAfterStart(g *hostAudioGrant) error { return p.verify(g) }
+func (p *hostAudioPolicy) AuthorizeStart(g *hostAudioGrant) error { return p.verify(g) }
+func (p *hostAudioPolicy) ValidateAfterStart(g *hostAudioGrant) error {
+	if err := p.verify(g); err != nil {
+		return err
+	}
+	if p.runtime != nil {
+		p.runtime.mu.Lock()
+		defer p.runtime.mu.Unlock()
+		if _, ok := p.runtime.leases[g.lease]; !ok || !g.lease.gate.active() {
+			return errHostAudioDenied
+		}
+		p.runtime.leases[g.lease] = true
+	}
+	return nil
+}
 
 func (p *hostAudioPolicy) CheckActive(g *hostAudioGrant) error {
 	if !g.valid() || g.lease.owner != p || !g.lease.gate.active() {
@@ -278,4 +307,127 @@ func (p *hostAudioPolicy) Revoke(g *hostAudioGrant, reason hostAudioReason) {
 	if g != nil && g.lease != nil && g.lease.owner == p {
 		g.lease.gate.beginRevoke(reason)
 	}
+}
+
+var localHostAudio atomic.Pointer[hostAudioRuntime]
+
+// The worker keeps the gate set under the same mutex as the snapshot. A
+// racing Acquire either joins this set before revoke or fails its last check.
+// A lease leaves only after nativeClosed, in-flight commits and route release.
+type hostAudioRuntime struct {
+	mu      sync.Mutex
+	login   hostConsoleIdentity
+	live    func() bool
+	leases  map[*hostAudioLease]bool // true only after verified native Start
+	current hostAudioCeiling
+	blocked bool
+}
+
+func newHostAudioRuntime(login hostConsoleIdentity, live func() bool) *hostAudioRuntime {
+	return &hostAudioRuntime{login: login, live: live, leases: make(map[*hostAudioLease]bool)}
+}
+
+func (r *hostAudioRuntime) matches(id hostConsoleIdentity) bool {
+	return r.login == id
+}
+
+func (r *hostAudioRuntime) ceiling() hostAudioCeiling {
+	if r != nil {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.current.Enabled && r.live() {
+			return r.current
+		}
+	}
+	return hostAudioCeiling{Mode: hostAudioOff}
+}
+
+func (r *hostAudioRuntime) currentGrant(c hostAudioCeiling) bool {
+	c.IdentityGeneration = 0 // unique to each authorizer's console observer
+	return c.Enabled && c == r.current && r.live()
+}
+
+func (r *hostAudioRuntime) register(l *hostAudioLease) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.currentGrant(l.issued.Ceiling) || !l.gate.active() {
+		return false
+	}
+	r.blocked = false
+	r.leases[l] = false
+	return true
+}
+
+func (r *hostAudioRuntime) routeBlocked(c hostAudioCeiling) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.currentGrant(c) {
+		r.blocked = true
+	}
+}
+
+func (r *hostAudioRuntime) release(l *hostAudioLease) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.leases, l)
+}
+
+func (r *hostAudioRuntime) revokeLocked() {
+	r.current.Enabled = false
+	r.current.Mode = hostAudioOff
+	r.blocked = false
+	for l := range r.leases {
+		l.gate.beginRevoke("policy")
+	}
+}
+
+func (r *hostAudioRuntime) close() {
+	r.mu.Lock()
+	r.revokeLocked()
+	r.current.OwnerGeneration = ^uint64(0)
+	r.mu.Unlock()
+	localHostAudio.CompareAndSwap(r, nil)
+}
+
+func (r *hostAudioRuntime) drained() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return !r.current.Enabled && len(r.leases) == 0
+}
+
+// Never wait on the heartbeat goroutine. A later snapshot reports "off"
+// only after the native thread and all admitted commits have finished.
+func (r *hostAudioRuntime) receive(s manageipc.AudioSnapshot) (string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if s.Revision == 0 || s.Generation == nil || s.Mode != "off" && (s.Mode != "endpoint" || *s.Generation == 0) {
+		r.revokeLocked()
+		return "", errHostAudioDenied
+	}
+	next := hostAudioCeiling{Enabled: s.Mode == "endpoint", Mode: hostAudioMode(s.Mode), PolicyGeneration: *s.Generation, OwnerGeneration: s.Revision}
+	if s.Revision < r.current.OwnerGeneration || s.Revision == r.current.OwnerGeneration && next != r.current ||
+		next.PolicyGeneration < r.current.PolicyGeneration ||
+		next.Enabled && s.Revision > r.current.OwnerGeneration && next.PolicyGeneration == r.current.PolicyGeneration {
+		r.revokeLocked()
+		return "", errHostAudioDenied
+	}
+	if next != r.current {
+		r.revokeLocked()
+		r.current = next
+	}
+	if !next.Enabled {
+		if len(r.leases) != 0 {
+			return "closing", nil
+		}
+		return "off", nil
+	}
+	for l, started := range r.leases {
+		if started && l.gate.active() {
+			return "active", nil
+		}
+	}
+	if r.blocked {
+		return "blocked", nil
+	}
+	return "ready", nil
 }
