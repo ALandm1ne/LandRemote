@@ -1,0 +1,417 @@
+package landremote
+
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+data class AU2Packet(
+    val epoch: ULong, val configId: Long, val tagged: Boolean, val idr: Boolean,
+    val seq: ULong, val rawRtp90k: Long, val receivedNs: Long, val captureNs: Long,
+    val data: ByteArray,
+)
+
+data class VideoConfig(
+    val configId: Long, val epoch: ULong, val codec: String, val profile: String,
+    val level: Int, val tier: String, val framing: String, val codedW: Int, val codedH: Int,
+    val visibleX: Int, val visibleY: Int, val visibleW: Int, val visibleH: Int,
+    val chroma: String, val bitDepth: Int, val primaries: String, val transfer: String,
+    val matrix: String, val range: String, val maxAU: Int,
+) {
+    init {
+        require(configId in 1L..0xffff_ffffL && epoch != 0uL && maxAU in 1..WireCodec.MAX_AU)
+        require(codec.isNotEmpty() && profile.isNotEmpty() && framing.isNotEmpty())
+        require(level in 0..62 && (bitDepth == 8 || bitDepth == 10))
+        // All zero means discover both rectangles from the first keyframe.
+        if ((codedW or codedH or visibleX or visibleY or visibleW or visibleH) != 0) {
+            require(visibleW in 1..codedW && visibleH in 1..codedH)
+            require(visibleX in 0..(codedW - visibleW) && visibleY in 0..(codedH - visibleH))
+        }
+    }
+}
+
+data class ConfigAck(val configId: Long, val epoch: ULong, val ok: Boolean, val reason: String = "") {
+    init {
+        require(configId in 1L..0xffff_ffffL && epoch != 0uL)
+        require(utf8Size(reason) <= 128)
+    }
+}
+
+data class PresentReceipt(
+    val shown: Boolean, val active: Boolean, val tagged: Boolean, val width: Int, val height: Int,
+    val seq: ULong, val captureNs: Long, val receivedNs: Long, val epoch: ULong, val configId: Long,
+) {
+    init {
+        require(configId in 1L..0xffff_ffffL && epoch != 0uL && seq != 0uL)
+        require(width >= 0 && height >= 0)
+        require(if (shown) width > 0 && height > 0 else !active)
+    }
+}
+
+/** Hardware report sent by set_budget. Only the report contains a verification bit. */
+data class DecodeLimits(
+    val verified: Boolean, val maxWidth: Int, val maxHeight: Int, val maxFps: Int,
+    val maxAU: Int = WireCodec.MAX_AU, val maxProfile: Int = 100, val maxLevel: Int = 52,
+    val maxDpb: Int = 16, val maxRefs: Int = 16, val maxMemoryBytes: Long,
+) {
+    fun budget() = DecodeBudget(
+        maxWidth, maxHeight, maxFps, maxAU, maxProfile, maxLevel, maxDpb, maxRefs, maxMemoryBytes,
+    )
+}
+
+/** Go's intersected budget in the set_budget reply and onVideoConfig callback. */
+data class DecodeBudget(
+    val maxWidth: Int, val maxHeight: Int, val maxFps: Int, val maxAU: Int,
+    val maxProfile: Int, val maxLevel: Int, val maxDpb: Int, val maxRefs: Int,
+    val maxMemoryBytes: Long,
+) {
+    init {
+        require(maxWidth >= 2 && maxHeight >= 2 && maxFps > 0 && maxAU > 0)
+        require(maxProfile >= 100 && maxLevel >= 10 && maxDpb > 0 && maxRefs > 0 && maxMemoryBytes > 0)
+    }
+}
+
+data class ControllerStatus(
+    val ok: Boolean, val state: String, val readOnly: Boolean, val foreground: Boolean,
+    val profile: String, val verified: Boolean,
+) {
+    init {
+        require(ok && readOnly)
+    }
+}
+
+data class ControllerResponse(val ok: Boolean, val error: String? = null, val budget: DecodeBudget? = null)
+
+object WireCodec {
+    const val HEADER_SIZE = 8
+    const val AU2_HEADER_SIZE = 48
+    const val KIND_VIDEO_AU2 = 31
+    const val KIND_CONFIG_ACK = 32
+    const val KIND_PRESENT2 = 33
+    const val MAX_AU = 4 * 1024 * 1024
+    const val MAX_JSON = 65536
+
+    /** Mobile kind 31 carries identity first. The callback owner already copied the borrowed packet. */
+    fun decodeAU2(packet: ByteArray, maxAU: Int = MAX_AU): AU2Packet {
+        val start = HEADER_SIZE + AU2_HEADER_SIZE
+        require(maxAU in 1..MAX_AU && packet.size - start in 4..maxAU)
+        val h = ByteBuffer.wrap(packet).order(ByteOrder.LITTLE_ENDIAN)
+        require(h.getInt(0) == packet.size - HEADER_SIZE)
+        require(h.getShort(4).toInt() == KIND_VIDEO_AU2 && h.getShort(6).toInt() == 0)
+
+        val b = ByteBuffer.wrap(packet, HEADER_SIZE, AU2_HEADER_SIZE).slice().order(ByteOrder.LITTLE_ENDIAN)
+        val epoch = b.getLong(0).toULong()
+        val configId = b.getInt(8).toUInt().toLong()
+        val flags = b.getInt(12)
+        val seq = b.getLong(16).toULong()
+        val rawRtp90k = b.getInt(24).toUInt().toLong()
+        require(b.getInt(28) == 0 && flags in 0..3)
+        val receivedNs = b.getLong(32)
+        val captureNs = b.getLong(40)
+        require(epoch != 0uL && configId != 0L && seq != 0uL)
+
+        var prefixEnd = start
+        while (prefixEnd < packet.size && packet[prefixEnd].toInt() == 0) prefixEnd++
+        require(prefixEnd >= start + 2 && prefixEnd < packet.lastIndex && packet[prefixEnd].toInt() == 1)
+        return AU2Packet(
+            epoch, configId, flags and 1 != 0, flags and 2 != 0, seq, rawRtp90k, receivedNs, captureNs,
+            packet.copyOfRange(start, packet.size),
+        )
+    }
+
+    fun decodeVideoConfig(raw: String) = parse(raw).run {
+        size(20)
+        VideoConfig(
+            number("configId"), unsigned("epoch"), text("codec"), text("profile"),
+            int("level"), text("tier"), text("framing"), int("codedW"), int("codedH"),
+            int("visibleX"), int("visibleY"), int("visibleW"), int("visibleH"),
+            text("chroma"), int("bitDepth"), text("primaries"), text("transfer"),
+            text("matrix"), text("range"), int("maxAU"),
+        )
+    }
+
+    fun encodeVideoConfig(config: VideoConfig) = config.run {
+        json(
+            "configId" to configId, "epoch" to epoch.toString(), "codec" to codec, "profile" to profile,
+            "level" to level, "tier" to tier, "framing" to framing, "codedW" to codedW, "codedH" to codedH,
+            "visibleX" to visibleX, "visibleY" to visibleY, "visibleW" to visibleW, "visibleH" to visibleH,
+            "chroma" to chroma, "bitDepth" to bitDepth, "primaries" to primaries, "transfer" to transfer,
+            "matrix" to matrix, "range" to range, "maxAU" to maxAU,
+        )
+    }
+
+    fun decodeConfigAck(raw: String) = parse(raw).run {
+        size(4)
+        ConfigAck(number("configId"), unsigned("epoch"), bool("ok"), text("reason"))
+    }
+
+    fun encodeConfigAck(ack: ConfigAck) = ack.run {
+        json("configId" to configId, "epoch" to epoch.toString(), "ok" to ok, "reason" to reason)
+    }
+
+    fun decodePresent(raw: String) = parse(raw).run {
+        size(10)
+        PresentReceipt(
+            bool("shown"), bool("active"), bool("tagged"), int("width"), int("height"),
+            unsigned("seq"), signed("captureNs"), signed("receivedNs"), unsigned("epoch"), number("configId"),
+        )
+    }
+
+    fun encodePresent(receipt: PresentReceipt) = receipt.run {
+        json(
+            "shown" to shown, "active" to active, "tagged" to tagged, "width" to width, "height" to height,
+            "seq" to seq.toString(), "captureNs" to captureNs.toString(), "receivedNs" to receivedNs.toString(),
+            "epoch" to epoch.toString(), "configId" to configId,
+        )
+    }
+
+    fun configAckFrame(ack: ConfigAck) = frame(KIND_CONFIG_ACK, encodeConfigAck(ack))
+    fun presentFrame(receipt: PresentReceipt) = frame(KIND_PRESENT2, encodePresent(receipt))
+
+    private fun frame(kind: Int, json: String): ByteArray {
+        val body = json.toByteArray(Charsets.UTF_8)
+        return ByteBuffer.allocate(HEADER_SIZE + body.size).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(body.size).putShort(kind.toShort()).putShort(0).put(body).array()
+    }
+
+    private fun Fields.budget(report: Boolean = false): DecodeBudget {
+        size(if (report) 10 else 9)
+        return DecodeBudget(
+            int("max_width"), int("max_height"), int("max_fps"), int("max_au"), int("max_profile"),
+            int("max_level"), int("max_dpb"), int("max_refs"), number("max_memory_bytes"),
+        )
+    }
+
+    private fun DecodeBudget.fields(): Array<Pair<String, Any>> = arrayOf(
+        "max_width" to maxWidth, "max_height" to maxHeight, "max_fps" to maxFps, "max_au" to maxAU,
+        "max_profile" to maxProfile, "max_level" to maxLevel, "max_dpb" to maxDpb, "max_refs" to maxRefs,
+        "max_memory_bytes" to maxMemoryBytes,
+    )
+
+    fun decodeBudget(raw: String) = parse(raw).budget()
+    fun encodeBudget(budget: DecodeBudget) = json(*budget.fields())
+
+    fun decodeLimits(raw: String): DecodeLimits {
+        val fields = parse(raw)
+        return fields.budget(report = true).run {
+            DecodeLimits(
+                fields.bool("verified"), maxWidth, maxHeight, maxFps, maxAU, maxProfile,
+                maxLevel, maxDpb, maxRefs, maxMemoryBytes,
+            )
+        }
+    }
+
+    fun encodeLimits(limits: DecodeLimits) = json("verified" to limits.verified, *limits.budget().fields())
+
+    fun decodeStatus(raw: String) = parse(raw).run {
+        size(6)
+        ControllerStatus(
+            bool("ok"), text("state"), bool("read_only"), bool("foreground"), text("profile"), bool("verified"),
+        )
+    }
+
+    fun encodeStatus(status: ControllerStatus) = status.run {
+        json(
+            "ok" to ok, "state" to state, "read_only" to readOnly, "foreground" to foreground,
+            "profile" to profile, "verified" to verified,
+        )
+    }
+
+    // Keep the native request surface closed. No input, clipboard, or privilege-changing commands.
+    fun status() = json("command" to "status")
+    fun disconnect() = json("command" to "disconnect")
+
+    fun setBudget(limits: DecodeLimits): String {
+        require(limits.verified)
+        return json("command" to "set_budget", "budget" to Nested(encodeLimits(limits)))
+    }
+
+    fun setProfile(profile: String): String {
+        require(utf8Size(profile) <= 128 && profile.none { it == '\r' || it == '\n' || it == '\u0000' })
+        return json("command" to "set_profile", "profile" to profile)
+    }
+
+    fun connect(peer: String): String {
+        require(peer.isNotEmpty() && utf8Size(peer) <= MAX_JSON)
+        return json("command" to "connect", "peer" to peer)
+    }
+
+    fun submitPresent(receipt: PresentReceipt) = json(
+        "command" to "submit_present", "present" to Nested(encodePresent(receipt)),
+    )
+
+    fun decodeResponse(raw: String) = parse(raw).run {
+        when {
+            !bool("ok") -> {
+                size(2)
+                ControllerResponse(false, error = text("error"))
+            }
+            has("budget") -> {
+                size(2)
+                ControllerResponse(true, budget = obj("budget").budget())
+            }
+            else -> {
+                size(1)
+                ControllerResponse(true)
+            }
+        }
+    }
+}
+
+// The platform JSONObject parser accepts non-JSON syntax, overwrites duplicate names and may
+// coerce a string through Double. These records need exact types, lexical integers and closed keys.
+private class Fields(private val entries: Map<String, Any>) {
+    fun size(expected: Int) = require(entries.size == expected)
+    fun has(name: String) = name in entries
+    fun obj(name: String) = requireNotNull(entries[name] as? Fields)
+    fun bool(name: String) = requireNotNull(entries[name] as? Boolean)
+    fun text(name: String) = requireNotNull(entries[name] as? String)
+    fun number(name: String) = requireNotNull(entries[name] as? Long)
+    fun int(name: String) = number(name).also { require(it <= Int.MAX_VALUE) }.toInt()
+
+    fun unsigned(name: String): ULong {
+        val value = text(name)
+        return requireNotNull(value.toULongOrNull()).also { require(it.toString() == value) }
+    }
+
+    fun signed(name: String): Long {
+        val value = text(name)
+        return requireNotNull(value.toLongOrNull()).also { require(it.toString() == value) }
+    }
+}
+
+private fun parse(raw: String): Fields {
+    require(utf8Size(raw) <= WireCodec.MAX_JSON)
+    return RecordReader(raw).read()
+}
+
+/** Only nonnegative bounded JSON integers, booleans, strings and one nested budget are legal. */
+private class RecordReader(private val raw: String) {
+    private var index = 0
+
+    fun read(): Fields {
+        val fields = record(nested = false)
+        whitespace()
+        require(index == raw.length)
+        return fields
+    }
+
+    private fun whitespace() {
+        while (index < raw.length && raw[index] in " \r\n\t") index++
+    }
+
+    private fun eat(c: Char): Boolean {
+        whitespace()
+        if (raw.getOrNull(index) != c) return false
+        index++
+        return true
+    }
+
+    private fun record(nested: Boolean): Fields {
+        require(eat('{'))
+        val entries = mutableMapOf<String, Any>()
+        do {
+            val name = string()
+            require(name !in entries && entries.size < 20 && eat(':'))
+            whitespace()
+            entries[name] = when (raw.getOrNull(index)) {
+                '"' -> {
+                    val decimal = name == "epoch" || name == "seq" || name == "captureNs" || name == "receivedNs"
+                    string(allowEscape = !decimal)
+                }
+                '{' -> {
+                    require(!nested && name == "budget")
+                    record(nested = true)
+                }
+                't' -> literal("true", true)
+                'f' -> literal("false", false)
+                else -> {
+                    val start = index
+                    while (index < raw.length && raw[index] in '0'..'9') index++
+                    require(index > start && (index == start + 1 || raw[start] != '0'))
+                    requireNotNull(raw.substring(start, index).toLongOrNull())
+                }
+            }
+        } while (eat(','))
+        require(eat('}'))
+        return Fields(entries)
+    }
+
+    private fun literal(token: String, result: Boolean): Boolean {
+        require(raw.startsWith(token, index))
+        index += token.length
+        return result
+    }
+
+    private fun string(allowEscape: Boolean = true): String {
+        require(eat('"'))
+        val out = StringBuilder()
+        while (index < raw.length) {
+            val c = raw[index++]
+            require(c >= ' ')
+            when (c) {
+                '"' -> return out.toString().also { require(Charsets.UTF_8.newEncoder().canEncode(it)) }
+                '\\' -> {
+                    require(allowEscape && index < raw.length)
+                    out.append(escape(raw[index++]))
+                }
+                else -> out.append(c)
+            }
+        }
+        throw IllegalArgumentException("Unterminated JSON string")
+    }
+
+    private fun escape(c: Char): Char = when (c) {
+        '"', '\\', '/' -> c
+        'b' -> '\b'
+        'f' -> '\u000c'
+        'n' -> '\n'
+        'r' -> '\r'
+        't' -> '\t'
+        'u' -> {
+            require(index + 4 <= raw.length)
+            val digits = raw.substring(index, index + 4)
+            require(digits.all { it in "0123456789abcdefABCDEF" })
+            index += 4
+            digits.toInt(16).toChar()
+        }
+        else -> throw IllegalArgumentException("Invalid JSON escape")
+    }
+}
+
+private fun utf8Size(value: String): Int {
+    require(value.length <= WireCodec.MAX_JSON && Charsets.UTF_8.newEncoder().canEncode(value))
+    return value.toByteArray(Charsets.UTF_8).size
+}
+
+private class Nested(val json: String)
+
+private fun json(vararg fields: Pair<String, Any>): String {
+    val result = fields.joinToString(separator = ",", prefix = "{", postfix = "}") { (name, value) ->
+        val token = when (value) {
+            is String -> quote(value)
+            is Nested -> value.json
+            is Boolean, is Int, is Long -> value.toString()
+            else -> throw IllegalArgumentException("Invalid wire value")
+        }
+        "\"$name\":$token"
+    }
+    require(utf8Size(result) <= WireCodec.MAX_JSON)
+    return result
+}
+
+private fun quote(value: String): String = buildString {
+    append('"')
+    for (c in value) {
+        when (c) {
+            '"', '\\' -> append('\\').append(c)
+            '\b' -> append("\\b")
+            '\u000c' -> append("\\f")
+            '\n' -> append("\\n")
+            '\r' -> append("\\r")
+            '\t' -> append("\\t")
+            in '\u0000'..'\u001f', '<', '>', '&', '\u2028', '\u2029' ->
+                append("\\u").append(c.code.toString(16).padStart(4, '0'))
+            else -> append(c)
+        }
+    }
+    append('"')
+}
