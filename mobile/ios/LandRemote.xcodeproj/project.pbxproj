@@ -1,0 +1,257 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		A0B1C2D3E4F5000000000041 /* LandRemote App/ActionBar.swift */ = {isa = PBXBuildFile; fileRef = A0B1C2D3E4F5000000000001; };
+		A0B1C2D3E4F5000000000042 /* LandRemote App/App.swift */ = {isa = PBXBuildFile; fileRef = A0B1C2D3E4F5000000000002; };
+		A0B1C2D3E4F5000000000043 /* LandRemote App/ControllerClient.swift */ = {isa = PBXBuildFile; fileRef = A0B1C2D3E4F5000000000003; };
+		A0B1C2D3E4F5000000000044 /* LandRemote App/KeychainAdapter.swift */ = {isa = PBXBuildFile; fileRef = A0B1C2D3E4F5000000000004; };
+		A0B1C2D3E4F5000000000045 /* LandRemote App/NetworkObserver.swift */ = {isa = PBXBuildFile; fileRef = A0B1C2D3E4F5000000000005; };
+		A0B1C2D3E4F5000000000046 /* LandRemote App/RemoteCanvas.swift */ = {isa = PBXBuildFile; fileRef = A0B1C2D3E4F5000000000006; };
+		A0B1C2D3E4F5000000000047 /* LandRemote App/SceneOwner.swift */ = {isa = PBXBuildFile; fileRef = A0B1C2D3E4F5000000000007; };
+		A0B1C2D3E4F5000000000048 /* LandRemote App/ThermalBudget.swift */ = {isa = PBXBuildFile; fileRef = A0B1C2D3E4F5000000000008; };
+		A0B1C2D3E4F5000000000049 /* LandRemote App/VideoSink.swift */ = {isa = PBXBuildFile; fileRef = A0B1C2D3E4F5000000000009; };
+		A0B1C2D3E4F500000000004A /* LandRemote Sources/LandRemoteVideo/Shaders/YUV709.metal */ = {isa = PBXBuildFile; fileRef = A0B1C2D3E4F5000000000013; };
+		A0B1C2D3E4F500000000004B /* LandRemote Sources/LandRemoteVideo/VideoFormat.swift */ = {isa = PBXBuildFile; fileRef = A0B1C2D3E4F5000000000014; };
+		A0B1C2D3E4F500000000004C /* LandRemote VideoBridge.mm */ = {isa = PBXBuildFile; fileRef = A0B1C2D3E4F500000000001D; };
+		A0B1C2D3E4F500000000004E /* LandRemote CoreMedia.framework */ = {isa = PBXBuildFile; fileRef = A0B1C2D3E4F5000000000025; };
+		A0B1C2D3E4F500000000004F /* LandRemote CoreVideo.framework */ = {isa = PBXBuildFile; fileRef = A0B1C2D3E4F5000000000026; };
+		A0B1C2D3E4F5000000000050 /* LandRemote VideoToolbox.framework */ = {isa = PBXBuildFile; fileRef = A0B1C2D3E4F5000000000027; };
+		A0B1C2D3E4F5000000000051 /* LandRemote Metal.framework */ = {isa = PBXBuildFile; fileRef = A0B1C2D3E4F5000000000028; };
+		A0B1C2D3E4F5000000000052 /* LandRemote QuartzCore.framework */ = {isa = PBXBuildFile; fileRef = A0B1C2D3E4F5000000000029; };
+		A0B1C2D3E4F5000000000053 /* LandRemote Security.framework */ = {isa = PBXBuildFile; fileRef = A0B1C2D3E4F500000000002A; };
+		A0B1C2D3E4F5000000000054 /* LandRemote Network.framework */ = {isa = PBXBuildFile; fileRef = A0B1C2D3E4F500000000002B; };
+		A0B1C2D3E4F5000000000055 /* LandRemote UIKit.framework */ = {isa = PBXBuildFile; fileRef = A0B1C2D3E4F500000000002C; };
+		A0B1C2D3E4F5000000000056 /* LandRemote Foundation.framework */ = {isa = PBXBuildFile; fileRef = A0B1C2D3E4F500000000002D; };
+		A0B1C2D3E4F5000000000057 /* LandRemote CoreFoundation.framework */ = {isa = PBXBuildFile; fileRef = A0B1C2D3E4F500000000002E; };
+		A0B1C2D3E4F5000000000058 /* LandRemote SystemConfiguration.framework */ = {isa = PBXBuildFile; fileRef = A0B1C2D3E4F500000000002F; };
+		A0B1C2D3E4F5000000000059 /* LandRemote CoreGraphics.framework */ = {isa = PBXBuildFile; fileRef = A0B1C2D3E4F5000000000030; };
+		A0B1C2D3E4F500000000005A /* LandRemote libLandRemoteCore.a */ = {isa = PBXBuildFile; fileRef = A0B1C2D3E4F5000000000033; };
+		A0B1C2D3E4F5000000000064 /* LandRemoteCore Sources/LandRemoteCore/FrameTable.swift */ = {isa = PBXBuildFile; fileRef = A0B1C2D3E4F500000000000B; };
+		A0B1C2D3E4F5000000000065 /* LandRemoteCore Sources/LandRemoteCore/InputGate.swift */ = {isa = PBXBuildFile; fileRef = A0B1C2D3E4F500000000000C; };
+		A0B1C2D3E4F5000000000066 /* LandRemoteCore Sources/LandRemoteCore/KeyboardMapper.swift */ = {isa = PBXBuildFile; fileRef = A0B1C2D3E4F500000000000D; };
+		A0B1C2D3E4F5000000000067 /* LandRemoteCore Sources/LandRemoteCore/LocalEditor.swift */ = {isa = PBXBuildFile; fileRef = A0B1C2D3E4F500000000000E; };
+		A0B1C2D3E4F5000000000068 /* LandRemoteCore Sources/LandRemoteCore/TouchMapper.swift */ = {isa = PBXBuildFile; fileRef = A0B1C2D3E4F500000000000F; };
+		A0B1C2D3E4F5000000000069 /* LandRemoteCore Sources/LandRemoteCore/UnicodePolicy.swift */ = {isa = PBXBuildFile; fileRef = A0B1C2D3E4F5000000000010; };
+		A0B1C2D3E4F500000000006A /* LandRemoteCore Sources/LandRemoteCore/ViewportGeometry.swift */ = {isa = PBXBuildFile; fileRef = A0B1C2D3E4F5000000000011; };
+		A0B1C2D3E4F500000000006B /* LandRemoteCore Sources/LandRemoteCore/WireCodec.swift */ = {isa = PBXBuildFile; fileRef = A0B1C2D3E4F5000000000012; };
+		A0B1C2D3E4F5000000000071 /* LandRemoteCoreTests Tests/LandRemoteCoreTests/EditorTests.swift */ = {isa = PBXBuildFile; fileRef = A0B1C2D3E4F5000000000015; };
+		A0B1C2D3E4F5000000000072 /* LandRemoteCoreTests Tests/LandRemoteCoreTests/FrameTableTests.swift */ = {isa = PBXBuildFile; fileRef = A0B1C2D3E4F5000000000016; };
+		A0B1C2D3E4F5000000000073 /* LandRemoteCoreTests Tests/LandRemoteCoreTests/InputGateTests.swift */ = {isa = PBXBuildFile; fileRef = A0B1C2D3E4F5000000000017; };
+		A0B1C2D3E4F5000000000074 /* LandRemoteCoreTests Tests/LandRemoteCoreTests/KeyboardMapperTests.swift */ = {isa = PBXBuildFile; fileRef = A0B1C2D3E4F5000000000018; };
+		A0B1C2D3E4F5000000000075 /* LandRemoteCoreTests Tests/LandRemoteCoreTests/TouchMapperTests.swift */ = {isa = PBXBuildFile; fileRef = A0B1C2D3E4F5000000000019; };
+		A0B1C2D3E4F5000000000076 /* LandRemoteCoreTests Tests/LandRemoteCoreTests/ViewportGeometryTests.swift */ = {isa = PBXBuildFile; fileRef = A0B1C2D3E4F500000000001A; };
+		A0B1C2D3E4F5000000000077 /* LandRemoteCoreTests Tests/LandRemoteCoreTests/WireCodecTests.swift */ = {isa = PBXBuildFile; fileRef = A0B1C2D3E4F500000000001B; };
+		A0B1C2D3E4F5000000000079 /* LandRemoteCoreTests libLandRemoteCore.a */ = {isa = PBXBuildFile; fileRef = A0B1C2D3E4F5000000000033; };
+		A0B1C2D3E4F500000000007B /* LandRemoteCoreTests ../../testdata/viewport-geometry-golden.json */ = {isa = PBXBuildFile; fileRef = A0B1C2D3E4F500000000001E; };
+		A0B1C2D3E4F500000000007C /* LandRemoteCoreTests ../../testdata/viewer-pipe-v2-golden.json */ = {isa = PBXBuildFile; fileRef = A0B1C2D3E4F500000000001F; };
+		A0B1C2D3E4F500000000007D /* LandRemoteCoreTests ../../testdata/unicode-policy-golden.json */ = {isa = PBXBuildFile; fileRef = A0B1C2D3E4F5000000000020; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		A0B1C2D3E4F500000000005E /* LandRemote proxy */ = {isa = PBXContainerItemProxy; containerPortal = A0B1C2D3E4F5000000000036; proxyType = 1; remoteGlobalIDString = A0B1C2D3E4F500000000005D; remoteInfo = LandRemoteCore; };
+		A0B1C2D3E4F500000000007F /* LandRemoteCoreTests proxy */ = {isa = PBXContainerItemProxy; containerPortal = A0B1C2D3E4F5000000000036; proxyType = 1; remoteGlobalIDString = A0B1C2D3E4F500000000005D; remoteInfo = LandRemoteCore; };
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		A0B1C2D3E4F5000000000001 /* App/ActionBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "App/ActionBar.swift"; sourceTree = SOURCE_ROOT; };
+		A0B1C2D3E4F5000000000002 /* App/App.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "App/App.swift"; sourceTree = SOURCE_ROOT; };
+		A0B1C2D3E4F5000000000003 /* App/ControllerClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "App/ControllerClient.swift"; sourceTree = SOURCE_ROOT; };
+		A0B1C2D3E4F5000000000004 /* App/KeychainAdapter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "App/KeychainAdapter.swift"; sourceTree = SOURCE_ROOT; };
+		A0B1C2D3E4F5000000000005 /* App/NetworkObserver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "App/NetworkObserver.swift"; sourceTree = SOURCE_ROOT; };
+		A0B1C2D3E4F5000000000006 /* App/RemoteCanvas.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "App/RemoteCanvas.swift"; sourceTree = SOURCE_ROOT; };
+		A0B1C2D3E4F5000000000007 /* App/SceneOwner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "App/SceneOwner.swift"; sourceTree = SOURCE_ROOT; };
+		A0B1C2D3E4F5000000000008 /* App/ThermalBudget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "App/ThermalBudget.swift"; sourceTree = SOURCE_ROOT; };
+		A0B1C2D3E4F5000000000009 /* App/VideoSink.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "App/VideoSink.swift"; sourceTree = SOURCE_ROOT; };
+		A0B1C2D3E4F500000000000A /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "Info.plist"; sourceTree = SOURCE_ROOT; };
+		A0B1C2D3E4F500000000000B /* Sources/LandRemoteCore/FrameTable.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Sources/LandRemoteCore/FrameTable.swift"; sourceTree = SOURCE_ROOT; };
+		A0B1C2D3E4F500000000000C /* Sources/LandRemoteCore/InputGate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Sources/LandRemoteCore/InputGate.swift"; sourceTree = SOURCE_ROOT; };
+		A0B1C2D3E4F500000000000D /* Sources/LandRemoteCore/KeyboardMapper.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Sources/LandRemoteCore/KeyboardMapper.swift"; sourceTree = SOURCE_ROOT; };
+		A0B1C2D3E4F500000000000E /* Sources/LandRemoteCore/LocalEditor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Sources/LandRemoteCore/LocalEditor.swift"; sourceTree = SOURCE_ROOT; };
+		A0B1C2D3E4F500000000000F /* Sources/LandRemoteCore/TouchMapper.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Sources/LandRemoteCore/TouchMapper.swift"; sourceTree = SOURCE_ROOT; };
+		A0B1C2D3E4F5000000000010 /* Sources/LandRemoteCore/UnicodePolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Sources/LandRemoteCore/UnicodePolicy.swift"; sourceTree = SOURCE_ROOT; };
+		A0B1C2D3E4F5000000000011 /* Sources/LandRemoteCore/ViewportGeometry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Sources/LandRemoteCore/ViewportGeometry.swift"; sourceTree = SOURCE_ROOT; };
+		A0B1C2D3E4F5000000000012 /* Sources/LandRemoteCore/WireCodec.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Sources/LandRemoteCore/WireCodec.swift"; sourceTree = SOURCE_ROOT; };
+		A0B1C2D3E4F5000000000013 /* Sources/LandRemoteVideo/Shaders/YUV709.metal */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.metal; path = "Sources/LandRemoteVideo/Shaders/YUV709.metal"; sourceTree = SOURCE_ROOT; };
+		A0B1C2D3E4F5000000000014 /* Sources/LandRemoteVideo/VideoFormat.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Sources/LandRemoteVideo/VideoFormat.swift"; sourceTree = SOURCE_ROOT; };
+		A0B1C2D3E4F5000000000015 /* Tests/LandRemoteCoreTests/EditorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Tests/LandRemoteCoreTests/EditorTests.swift"; sourceTree = SOURCE_ROOT; };
+		A0B1C2D3E4F5000000000016 /* Tests/LandRemoteCoreTests/FrameTableTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Tests/LandRemoteCoreTests/FrameTableTests.swift"; sourceTree = SOURCE_ROOT; };
+		A0B1C2D3E4F5000000000017 /* Tests/LandRemoteCoreTests/InputGateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Tests/LandRemoteCoreTests/InputGateTests.swift"; sourceTree = SOURCE_ROOT; };
+		A0B1C2D3E4F5000000000018 /* Tests/LandRemoteCoreTests/KeyboardMapperTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Tests/LandRemoteCoreTests/KeyboardMapperTests.swift"; sourceTree = SOURCE_ROOT; };
+		A0B1C2D3E4F5000000000019 /* Tests/LandRemoteCoreTests/TouchMapperTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Tests/LandRemoteCoreTests/TouchMapperTests.swift"; sourceTree = SOURCE_ROOT; };
+		A0B1C2D3E4F500000000001A /* Tests/LandRemoteCoreTests/ViewportGeometryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Tests/LandRemoteCoreTests/ViewportGeometryTests.swift"; sourceTree = SOURCE_ROOT; };
+		A0B1C2D3E4F500000000001B /* Tests/LandRemoteCoreTests/WireCodecTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Tests/LandRemoteCoreTests/WireCodecTests.swift"; sourceTree = SOURCE_ROOT; };
+		A0B1C2D3E4F500000000001C /* VideoBridge.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "VideoBridge.h"; sourceTree = SOURCE_ROOT; };
+		A0B1C2D3E4F500000000001D /* VideoBridge.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = "VideoBridge.mm"; sourceTree = SOURCE_ROOT; };
+		A0B1C2D3E4F500000000001E /* ../../testdata/viewport-geometry-golden.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = "../../testdata/viewport-geometry-golden.json"; sourceTree = SOURCE_ROOT; };
+		A0B1C2D3E4F500000000001F /* ../../testdata/viewer-pipe-v2-golden.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = "../../testdata/viewer-pipe-v2-golden.json"; sourceTree = SOURCE_ROOT; };
+		A0B1C2D3E4F5000000000020 /* ../../testdata/unicode-policy-golden.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = "../../testdata/unicode-policy-golden.json"; sourceTree = SOURCE_ROOT; };
+		A0B1C2D3E4F5000000000021 /* Package.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Package.swift"; sourceTree = SOURCE_ROOT; };
+		A0B1C2D3E4F5000000000022 /* README.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = "README.md"; sourceTree = SOURCE_ROOT; };
+		A0B1C2D3E4F5000000000023 /* Verify.ps1 */ = {isa = PBXFileReference; lastKnownFileType = text; path = "Verify.ps1"; sourceTree = SOURCE_ROOT; };
+		A0B1C2D3E4F5000000000024 /* GenerateUnicodePolicy.ps1 */ = {isa = PBXFileReference; lastKnownFileType = text; path = "GenerateUnicodePolicy.ps1"; sourceTree = SOURCE_ROOT; };
+		A0B1C2D3E4F5000000000025 /* CoreMedia.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreMedia.framework; path = System/Library/Frameworks/CoreMedia.framework; sourceTree = SDKROOT; };
+		A0B1C2D3E4F5000000000026 /* CoreVideo.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreVideo.framework; path = System/Library/Frameworks/CoreVideo.framework; sourceTree = SDKROOT; };
+		A0B1C2D3E4F5000000000027 /* VideoToolbox.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = VideoToolbox.framework; path = System/Library/Frameworks/VideoToolbox.framework; sourceTree = SDKROOT; };
+		A0B1C2D3E4F5000000000028 /* Metal.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Metal.framework; path = System/Library/Frameworks/Metal.framework; sourceTree = SDKROOT; };
+		A0B1C2D3E4F5000000000029 /* QuartzCore.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = QuartzCore.framework; path = System/Library/Frameworks/QuartzCore.framework; sourceTree = SDKROOT; };
+		A0B1C2D3E4F500000000002A /* Security.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Security.framework; path = System/Library/Frameworks/Security.framework; sourceTree = SDKROOT; };
+		A0B1C2D3E4F500000000002B /* Network.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Network.framework; path = System/Library/Frameworks/Network.framework; sourceTree = SDKROOT; };
+		A0B1C2D3E4F500000000002C /* UIKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = UIKit.framework; path = System/Library/Frameworks/UIKit.framework; sourceTree = SDKROOT; };
+		A0B1C2D3E4F500000000002D /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = System/Library/Frameworks/Foundation.framework; sourceTree = SDKROOT; };
+		A0B1C2D3E4F500000000002E /* CoreFoundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreFoundation.framework; path = System/Library/Frameworks/CoreFoundation.framework; sourceTree = SDKROOT; };
+		A0B1C2D3E4F500000000002F /* SystemConfiguration.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SystemConfiguration.framework; path = System/Library/Frameworks/SystemConfiguration.framework; sourceTree = SDKROOT; };
+		A0B1C2D3E4F5000000000030 /* CoreGraphics.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreGraphics.framework; path = System/Library/Frameworks/CoreGraphics.framework; sourceTree = SDKROOT; };
+		A0B1C2D3E4F5000000000031 /* Controller.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; path = Controller.xcframework; sourceTree = CONTROLLER_FRAMEWORK_DIR; };
+		A0B1C2D3E4F5000000000032 /* LandRemote.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = LandRemote.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		A0B1C2D3E4F5000000000033 /* libLandRemoteCore.a */ = {isa = PBXFileReference; explicitFileType = archive.ar; includeInIndex = 0; path = libLandRemoteCore.a; sourceTree = BUILT_PRODUCTS_DIR; };
+		A0B1C2D3E4F5000000000034 /* LandRemoteCoreTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = LandRemoteCoreTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		A0B1C2D3E4F500000000005B /* LandRemote Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (A0B1C2D3E4F500000000004E, A0B1C2D3E4F500000000004F, A0B1C2D3E4F5000000000050, A0B1C2D3E4F5000000000051, A0B1C2D3E4F5000000000052, A0B1C2D3E4F5000000000053, A0B1C2D3E4F5000000000054, A0B1C2D3E4F5000000000055, A0B1C2D3E4F5000000000056, A0B1C2D3E4F5000000000057, A0B1C2D3E4F5000000000058, A0B1C2D3E4F5000000000059, A0B1C2D3E4F500000000005A,); runOnlyForDeploymentPostprocessing = 0; };
+		A0B1C2D3E4F500000000006D /* LandRemoteCore Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		A0B1C2D3E4F500000000007A /* LandRemoteCoreTests Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (A0B1C2D3E4F5000000000079,); runOnlyForDeploymentPostprocessing = 0; };
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		A0B1C2D3E4F5000000000035 /* App */ = {isa = PBXGroup; children = (A0B1C2D3E4F5000000000001, A0B1C2D3E4F5000000000002, A0B1C2D3E4F5000000000003, A0B1C2D3E4F5000000000004, A0B1C2D3E4F5000000000005, A0B1C2D3E4F5000000000006, A0B1C2D3E4F5000000000007, A0B1C2D3E4F5000000000008, A0B1C2D3E4F5000000000009,); name = App; sourceTree = "<group>"; };
+		A0B1C2D3E4F5000000000085 /* Support */ = {isa = PBXGroup; children = (A0B1C2D3E4F500000000000A, A0B1C2D3E4F5000000000021, A0B1C2D3E4F5000000000022, A0B1C2D3E4F5000000000023, A0B1C2D3E4F5000000000024,); name = Support; sourceTree = "<group>"; };
+		A0B1C2D3E4F5000000000037 /* Core */ = {isa = PBXGroup; children = (A0B1C2D3E4F500000000000B, A0B1C2D3E4F500000000000C, A0B1C2D3E4F500000000000D, A0B1C2D3E4F500000000000E, A0B1C2D3E4F500000000000F, A0B1C2D3E4F5000000000010, A0B1C2D3E4F5000000000011, A0B1C2D3E4F5000000000012,); name = Core; sourceTree = "<group>"; };
+		A0B1C2D3E4F5000000000038 /* Video */ = {isa = PBXGroup; children = (A0B1C2D3E4F5000000000013, A0B1C2D3E4F5000000000014, A0B1C2D3E4F500000000001C, A0B1C2D3E4F500000000001D,); name = Video; sourceTree = "<group>"; };
+		A0B1C2D3E4F5000000000039 /* Tests */ = {isa = PBXGroup; children = (A0B1C2D3E4F5000000000015, A0B1C2D3E4F5000000000016, A0B1C2D3E4F5000000000017, A0B1C2D3E4F5000000000018, A0B1C2D3E4F5000000000019, A0B1C2D3E4F500000000001A, A0B1C2D3E4F500000000001B,); name = Tests; sourceTree = "<group>"; };
+		A0B1C2D3E4F500000000003A /* Fixtures */ = {isa = PBXGroup; children = (A0B1C2D3E4F500000000001E, A0B1C2D3E4F500000000001F, A0B1C2D3E4F5000000000020,); name = Fixtures; sourceTree = "<group>"; };
+		A0B1C2D3E4F500000000003B /* Frameworks */ = {isa = PBXGroup; children = (A0B1C2D3E4F5000000000025, A0B1C2D3E4F5000000000026, A0B1C2D3E4F5000000000027, A0B1C2D3E4F5000000000028, A0B1C2D3E4F5000000000029, A0B1C2D3E4F500000000002A, A0B1C2D3E4F500000000002B, A0B1C2D3E4F500000000002C, A0B1C2D3E4F500000000002D, A0B1C2D3E4F500000000002E, A0B1C2D3E4F500000000002F, A0B1C2D3E4F5000000000030, A0B1C2D3E4F5000000000031,); name = Frameworks; sourceTree = "<group>"; };
+		A0B1C2D3E4F500000000003C /* Products */ = {isa = PBXGroup; children = (A0B1C2D3E4F5000000000032, A0B1C2D3E4F5000000000033, A0B1C2D3E4F5000000000034,); name = Products; sourceTree = "<group>"; };
+		A0B1C2D3E4F500000000003D /* Root */ = {isa = PBXGroup; children = (A0B1C2D3E4F5000000000035, A0B1C2D3E4F5000000000085, A0B1C2D3E4F5000000000037, A0B1C2D3E4F5000000000038, A0B1C2D3E4F5000000000039, A0B1C2D3E4F500000000003A, A0B1C2D3E4F500000000003B, A0B1C2D3E4F500000000003C,); sourceTree = "<group>"; };
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		A0B1C2D3E4F5000000000063 /* LandRemote */ = {isa = PBXNativeTarget; buildConfigurationList = A0B1C2D3E4F5000000000062; buildPhases = (A0B1C2D3E4F500000000004D, A0B1C2D3E4F500000000005B, A0B1C2D3E4F500000000005C,); buildRules = (); dependencies = (A0B1C2D3E4F500000000005F,); name = LandRemote; productName = LandRemote; productReference = A0B1C2D3E4F5000000000032; productType = "com.apple.product-type.application"; };
+		A0B1C2D3E4F500000000005D /* LandRemoteCore */ = {isa = PBXNativeTarget; buildConfigurationList = A0B1C2D3E4F5000000000070; buildPhases = (A0B1C2D3E4F500000000006C, A0B1C2D3E4F500000000006D,); buildRules = (); dependencies = (); name = LandRemoteCore; productName = LandRemoteCore; productReference = A0B1C2D3E4F5000000000033; productType = "com.apple.product-type.library.static"; };
+		A0B1C2D3E4F5000000000084 /* LandRemoteCoreTests */ = {isa = PBXNativeTarget; buildConfigurationList = A0B1C2D3E4F5000000000083; buildPhases = (A0B1C2D3E4F5000000000078, A0B1C2D3E4F500000000007A, A0B1C2D3E4F500000000007E,); buildRules = (); dependencies = (A0B1C2D3E4F5000000000080,); name = LandRemoteCoreTests; productName = LandRemoteCoreTests; productReference = A0B1C2D3E4F5000000000034; productType = "com.apple.product-type.bundle.unit-test"; };
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		A0B1C2D3E4F5000000000036 /* Project */ = {isa = PBXProject; attributes = {BuildIndependentTargetsInParallel = 1; LastSwiftUpdateCheck = 1600; LastUpgradeCheck = 1600; }; buildConfigurationList = A0B1C2D3E4F5000000000040; compatibilityVersion = "Xcode 14.0"; developmentRegion = en; hasScannedForEncodings = 0; knownRegions = (en, Base,); mainGroup = A0B1C2D3E4F500000000003D; productRefGroup = A0B1C2D3E4F500000000003C; projectDirPath = ""; projectRoot = ""; targets = (A0B1C2D3E4F5000000000063, A0B1C2D3E4F500000000005D, A0B1C2D3E4F5000000000084,); };
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		A0B1C2D3E4F500000000005C /* LandRemote Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		A0B1C2D3E4F500000000007E /* LandRemoteCoreTests Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (A0B1C2D3E4F500000000007B, A0B1C2D3E4F500000000007C, A0B1C2D3E4F500000000007D,); runOnlyForDeploymentPostprocessing = 0; };
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		A0B1C2D3E4F500000000004D /* LandRemote Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A0B1C2D3E4F5000000000041, A0B1C2D3E4F5000000000042, A0B1C2D3E4F5000000000043, A0B1C2D3E4F5000000000044, A0B1C2D3E4F5000000000045, A0B1C2D3E4F5000000000046, A0B1C2D3E4F5000000000047, A0B1C2D3E4F5000000000048, A0B1C2D3E4F5000000000049, A0B1C2D3E4F500000000004A, A0B1C2D3E4F500000000004B, A0B1C2D3E4F500000000004C,); runOnlyForDeploymentPostprocessing = 0; };
+		A0B1C2D3E4F500000000006C /* LandRemoteCore Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A0B1C2D3E4F5000000000064, A0B1C2D3E4F5000000000065, A0B1C2D3E4F5000000000066, A0B1C2D3E4F5000000000067, A0B1C2D3E4F5000000000068, A0B1C2D3E4F5000000000069, A0B1C2D3E4F500000000006A, A0B1C2D3E4F500000000006B,); runOnlyForDeploymentPostprocessing = 0; };
+		A0B1C2D3E4F5000000000078 /* LandRemoteCoreTests Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A0B1C2D3E4F5000000000071, A0B1C2D3E4F5000000000072, A0B1C2D3E4F5000000000073, A0B1C2D3E4F5000000000074, A0B1C2D3E4F5000000000075, A0B1C2D3E4F5000000000076, A0B1C2D3E4F5000000000077,); runOnlyForDeploymentPostprocessing = 0; };
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		A0B1C2D3E4F500000000005F /* LandRemote dependency */ = {isa = PBXTargetDependency; target = A0B1C2D3E4F500000000005D; targetProxy = A0B1C2D3E4F500000000005E; };
+		A0B1C2D3E4F5000000000080 /* LandRemoteCoreTests dependency */ = {isa = PBXTargetDependency; target = A0B1C2D3E4F500000000005D; targetProxy = A0B1C2D3E4F500000000007F; };
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		A0B1C2D3E4F500000000003E /* Project Debug */ = {isa = XCBuildConfiguration; buildSettings = {
+				"ALWAYS_SEARCH_USER_PATHS" = "NO";
+				"CLANG_CXX_LANGUAGE_STANDARD" = "c++17";
+				"CLANG_ENABLE_MODULES" = "YES";
+				"CLANG_ENABLE_OBJC_ARC" = "YES";
+				"CLANG_ENABLE_OBJC_WEAK" = "YES";
+				"CLANG_WARN_UNGUARDED_AVAILABILITY" = "YES_AGGRESSIVE";
+				"SDKROOT" = "iphoneos";
+				"SUPPORTED_PLATFORMS" = "iphoneos iphonesimulator";
+				"IPHONEOS_DEPLOYMENT_TARGET" = "16.0";
+				"TARGETED_DEVICE_FAMILY" = "1,2";
+				"SWIFT_VERSION" = "5.0";
+				"SUPPORTS_MACCATALYST" = "NO";
+				"CONTROLLER_FRAMEWORK_DIR" = "$(SRCROOT)/Frameworks";
+				"DEBUG_INFORMATION_FORMAT" = "dwarf";
+				"ENABLE_TESTABILITY" = "YES";
+				"GCC_OPTIMIZATION_LEVEL" = "0";
+				"SWIFT_OPTIMIZATION_LEVEL" = "-Onone";
+				"SWIFT_ACTIVE_COMPILATION_CONDITIONS" = "DEBUG $(inherited)";
+			}; name = Debug; };
+		A0B1C2D3E4F500000000003F /* Project Release */ = {isa = XCBuildConfiguration; buildSettings = {
+				"ALWAYS_SEARCH_USER_PATHS" = "NO";
+				"CLANG_CXX_LANGUAGE_STANDARD" = "c++17";
+				"CLANG_ENABLE_MODULES" = "YES";
+				"CLANG_ENABLE_OBJC_ARC" = "YES";
+				"CLANG_ENABLE_OBJC_WEAK" = "YES";
+				"CLANG_WARN_UNGUARDED_AVAILABILITY" = "YES_AGGRESSIVE";
+				"SDKROOT" = "iphoneos";
+				"SUPPORTED_PLATFORMS" = "iphoneos iphonesimulator";
+				"IPHONEOS_DEPLOYMENT_TARGET" = "16.0";
+				"TARGETED_DEVICE_FAMILY" = "1,2";
+				"SWIFT_VERSION" = "5.0";
+				"SUPPORTS_MACCATALYST" = "NO";
+				"CONTROLLER_FRAMEWORK_DIR" = "$(SRCROOT)/Frameworks";
+				"DEBUG_INFORMATION_FORMAT" = "dwarf-with-dsym";
+				"SWIFT_COMPILATION_MODE" = "wholemodule";
+				"SWIFT_OPTIMIZATION_LEVEL" = "-O";
+				"VALIDATE_PRODUCT" = "YES";
+			}; name = Release; };
+		A0B1C2D3E4F5000000000060 /* LandRemote Debug */ = {isa = XCBuildConfiguration; buildSettings = {
+				"PRODUCT_NAME" = "$(TARGET_NAME)";
+				"INFOPLIST_FILE" = "Info.plist";
+				"CURRENT_PROJECT_VERSION" = "1";
+				"MARKETING_VERSION" = "0.2.0";
+				"PRODUCT_BUNDLE_IDENTIFIER" = "app.landremote.controller";
+				"SWIFT_OBJC_BRIDGING_HEADER" = "$(SRCROOT)/VideoBridge.h";
+				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = ("$(inherited)", "$(CONTROLLER_FRAMEWORK_DIR)/Controller.xcframework/ios-arm64",);
+				"LD_RUNPATH_SEARCH_PATHS" = "$(inherited) @executable_path/Frameworks";
+				"OTHER_LDFLAGS" = ("$(inherited)", "-lc++", "-lresolv",);
+			}; name = Debug; };
+		A0B1C2D3E4F5000000000061 /* LandRemote Release */ = {isa = XCBuildConfiguration; buildSettings = {
+				"PRODUCT_NAME" = "$(TARGET_NAME)";
+				"INFOPLIST_FILE" = "Info.plist";
+				"CURRENT_PROJECT_VERSION" = "1";
+				"MARKETING_VERSION" = "0.2.0";
+				"PRODUCT_BUNDLE_IDENTIFIER" = "app.landremote.controller";
+				"SWIFT_OBJC_BRIDGING_HEADER" = "$(SRCROOT)/VideoBridge.h";
+				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = ("$(inherited)", "$(CONTROLLER_FRAMEWORK_DIR)/Controller.xcframework/ios-arm64",);
+				"LD_RUNPATH_SEARCH_PATHS" = "$(inherited) @executable_path/Frameworks";
+				"OTHER_LDFLAGS" = ("$(inherited)", "-lc++", "-lresolv",);
+			}; name = Release; };
+		A0B1C2D3E4F500000000006E /* LandRemoteCore Debug */ = {isa = XCBuildConfiguration; buildSettings = {
+				"PRODUCT_NAME" = "$(TARGET_NAME)";
+				"DEFINES_MODULE" = "YES";
+				"PRODUCT_MODULE_NAME" = "LandRemoteCore";
+				"SKIP_INSTALL" = "YES";
+			}; name = Debug; };
+		A0B1C2D3E4F500000000006F /* LandRemoteCore Release */ = {isa = XCBuildConfiguration; buildSettings = {
+				"PRODUCT_NAME" = "$(TARGET_NAME)";
+				"DEFINES_MODULE" = "YES";
+				"PRODUCT_MODULE_NAME" = "LandRemoteCore";
+				"SKIP_INSTALL" = "YES";
+			}; name = Release; };
+		A0B1C2D3E4F5000000000081 /* LandRemoteCoreTests Debug */ = {isa = XCBuildConfiguration; buildSettings = {
+				"PRODUCT_NAME" = "$(TARGET_NAME)";
+				"GENERATE_INFOPLIST_FILE" = "YES";
+				"PRODUCT_BUNDLE_IDENTIFIER" = "app.landremote.controller.coretests";
+				"SKIP_INSTALL" = "YES";
+				"LD_RUNPATH_SEARCH_PATHS" = "$(inherited) @loader_path/Frameworks @executable_path/Frameworks";
+			}; name = Debug; };
+		A0B1C2D3E4F5000000000082 /* LandRemoteCoreTests Release */ = {isa = XCBuildConfiguration; buildSettings = {
+				"PRODUCT_NAME" = "$(TARGET_NAME)";
+				"GENERATE_INFOPLIST_FILE" = "YES";
+				"PRODUCT_BUNDLE_IDENTIFIER" = "app.landremote.controller.coretests";
+				"SKIP_INSTALL" = "YES";
+				"LD_RUNPATH_SEARCH_PATHS" = "$(inherited) @loader_path/Frameworks @executable_path/Frameworks";
+			}; name = Release; };
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		A0B1C2D3E4F5000000000040 /* Project configurations */ = {isa = XCConfigurationList; buildConfigurations = (A0B1C2D3E4F500000000003E, A0B1C2D3E4F500000000003F,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		A0B1C2D3E4F5000000000062 /* LandRemote configurations */ = {isa = XCConfigurationList; buildConfigurations = (A0B1C2D3E4F5000000000060, A0B1C2D3E4F5000000000061,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		A0B1C2D3E4F5000000000070 /* LandRemoteCore configurations */ = {isa = XCConfigurationList; buildConfigurations = (A0B1C2D3E4F500000000006E, A0B1C2D3E4F500000000006F,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		A0B1C2D3E4F5000000000083 /* LandRemoteCoreTests configurations */ = {isa = XCConfigurationList; buildConfigurations = (A0B1C2D3E4F5000000000081, A0B1C2D3E4F5000000000082,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+/* End XCConfigurationList section */
+	};
+	rootObject = A0B1C2D3E4F5000000000036;
+}
