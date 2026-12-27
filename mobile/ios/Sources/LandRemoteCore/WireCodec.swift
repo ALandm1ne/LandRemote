@@ -87,7 +87,7 @@ public enum WireCodec {
         guard data.count <= maxJSON, String(data: data, encoding: .utf8) != nil else {
             throw WireError.invalidRecord
         }
-        var scanner = FlatRecordScanner(bytes: Array(data))
+        var scanner = RecordScanner(bytes: Array(data))
         try scanner.check(keys: Set(T.CodingKeys.allCases.map(\.stringValue)))
         let value = try JSONDecoder().decode(type, from: data)
         try value.validate()
@@ -121,18 +121,23 @@ public enum WireCodec {
     }
 }
 
-/// These records contain only strings, unsigned integers and booleans.
-/// Scan the closed, flat grammar before passing it to Foundation for type
-/// and range checks. No recursion or conversion through Double.
-private struct FlatRecordScanner {
+/// Check key uniqueness and lexical values before Foundation can coerce them.
+/// Only the peer list and budget replies contain a second level of records.
+private struct RecordScanner {
     let bytes: [UInt8]
     var index = 0
 
     mutating func check(keys: Set<String>) throws {
+        try record(keys: keys)
+        skipSpace()
+        guard index == bytes.count else { throw WireError.invalidRecord }
+    }
+
+    private mutating func record(keys: Set<String>, optional: Set<String> = []) throws {
         var remaining = keys
         skipSpace()
         try expect(0x7b) // {
-        while !remaining.isEmpty {
+        repeat {
             skipSpace()
             let token = try quoted()
             let key = try JSONDecoder().decode(String.self, from: Data(token))
@@ -142,7 +147,11 @@ private struct FlatRecordScanner {
             skipSpace()
             try expect(0x3a) // :
             skipSpace()
-            if index < bytes.count && bytes[index] == 0x22 {
+            if key == "peers" {
+                try peerArray()
+            } else if key == "budget" {
+                try record(keys: Set(DecodeBudget.CodingKeys.allCases.map(\.stringValue)))
+            } else if index < bytes.count && bytes[index] == 0x22 {
                 let value = try quoted()
                 if ["epoch", "seq", "captureNs", "receivedNs"].contains(key),
                    value.contains(0x5c) { throw WireError.invalidRecord }
@@ -158,10 +167,28 @@ private struct FlatRecordScanner {
                 }
             }
             skipSpace()
-            try expect(remaining.isEmpty ? 0x7d : 0x2c) // } or ,
-        }
+        } while consumeComma()
+        guard remaining.isSubset(of: optional) else { throw WireError.invalidRecord }
+        try expect(0x7d) // }
+    }
+
+    private mutating func peerArray() throws {
+        try expect(0x5b) // [
         skipSpace()
-        guard index == bytes.count else { throw WireError.invalidRecord }
+        if index < bytes.count && bytes[index] != 0x5d {
+            let keys = Set(PeerRecord.CodingKeys.allCases.map(\.stringValue))
+            repeat {
+                try record(keys: keys, optional: ["label", "revoked_epoch", "last_lan_ip"])
+                skipSpace()
+            } while consumeComma()
+        }
+        try expect(0x5d) // ]
+    }
+
+    private mutating func consumeComma() -> Bool {
+        guard index < bytes.count, bytes[index] == 0x2c else { return false }
+        index += 1
+        return true
     }
 
     private mutating func quoted() throws -> ArraySlice<UInt8> {
@@ -404,7 +431,85 @@ private func validProfile(_ profile: String) -> Bool {
     profile.utf8.count <= 128 && !profile.utf8.contains { $0 == 0 || $0 == 10 || $0 == 13 }
 }
 
-/// Only read-only controller commands are representable.
+private func validDeviceID(_ value: String) -> Bool {
+    value.utf8.count == 64 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+}
+
+public struct PeerRecord: Codable, Equatable, Sendable {
+    public let deviceID, pubkey, role: String
+    public let label: String?
+    public let pairedAt: Int64
+    public let revoked: Bool
+    public let revokedEpoch: UInt64?
+    public let lastLANIP: String?
+
+    public enum CodingKeys: String, CodingKey, CaseIterable {
+        case deviceID = "device_id", pubkey, role, label, pairedAt = "paired_at", revoked
+        case revokedEpoch = "revoked_epoch", lastLANIP = "last_lan_ip"
+    }
+
+    public init(deviceID: String, pubkey: String, role: String = "host", label: String? = nil,
+                pairedAt: Int64, revoked: Bool, revokedEpoch: UInt64? = nil, lastLANIP: String? = nil) {
+        self.deviceID = deviceID
+        self.pubkey = pubkey
+        self.role = role
+        self.label = label
+        self.pairedAt = pairedAt
+        self.revoked = revoked
+        self.revokedEpoch = revokedEpoch
+        self.lastLANIP = lastLANIP
+    }
+
+    public func renamed(_ name: String) -> PeerRecord {
+        PeerRecord(deviceID: deviceID, pubkey: pubkey, role: role, label: name.isEmpty ? nil : name,
+                   pairedAt: pairedAt, revoked: revoked, revokedEpoch: revokedEpoch, lastLANIP: lastLANIP)
+    }
+
+    fileprivate var valid: Bool {
+        let name = label ?? ""
+        guard let key = Data(base64Encoded: pubkey), key.count == 32,
+              key.base64EncodedString() == pubkey else { return false }
+        return validDeviceID(deviceID) && role == "host" && pairedAt > 0 && name.unicodeScalars.count <= 64 &&
+            !name.unicodeScalars.contains { $0.properties.generalCategory == .control }
+    }
+}
+
+public struct PeerList: Decodable, Equatable, Sendable {
+    public let deviceID: String
+    public let peers: [PeerRecord]
+
+    enum CodingKeys: String, CodingKey { case deviceID = "device_id", peers }
+}
+
+public struct PairResult: Decodable, Equatable, Sendable {
+    public let peerID, sas: String
+
+    enum CodingKeys: String, CodingKey { case peerID = "peer_id", sas }
+}
+
+public enum ControllerReply: Equatable, Sendable {
+    case success
+    case status(ControllerStatus)
+    case peers(PeerList)
+    case paired(PairResult)
+}
+
+/// Never forward an unrecognized error payload or a platform diagnostic to the UI.
+public enum ControllerFailure: String, Error {
+    case storeLocked = "store_locked"
+    case secretStoreUnavailable = "secret_store_unavailable"
+    case peerRevoked = "peer_revoked"
+    case peerUnknown = "peer_unknown"
+    case signalUnavailable = "signal_unavailable"
+    case pairFailed = "pair_failed"
+    case busy, closed
+    case readOnly = "read_only"
+    case platformUnavailable = "platform_unavailable"
+    case invalidRequest = "invalid_request"
+    case storeError = "store_error"
+}
+
+/// The public command surface never submits input to a remote machine.
 public enum ControllerCommand: Encodable, Sendable {
     case status
     case setBudget(DecodeLimits)
@@ -412,8 +517,16 @@ public enum ControllerCommand: Encodable, Sendable {
     case connect(String)
     case disconnect
     case submitPresent(PresentReceipt)
+    case configureSignal(url: String, certPin: String, token: String)
+    case listPeers
+    case upsertPeer(PeerRecord)
+    case revokePeer(String)
+    case pair(code: String, hostHint: String)
 
-    private enum CodingKeys: String, CodingKey { case command, budget, profile, peer, present }
+    private enum CodingKeys: String, CodingKey {
+        case command, budget, profile, peer, present, url, certPin = "cert_pin", token
+        case peerID = "peer_id", code, hostHint = "host_hint"
+    }
 
     public func json() throws -> String {
         let data = try JSONEncoder().encode(self)
@@ -444,6 +557,137 @@ public enum ControllerCommand: Encodable, Sendable {
             try receipt.validate()
             try object.encode("submit_present", forKey: .command)
             try object.encode(receipt, forKey: .present)
+        case .configureSignal(let url, let certPin, let token):
+            guard url.utf8.count <= 2048, let parts = URLComponents(string: url),
+                  parts.scheme == "wss", parts.host?.isEmpty == false,
+                  parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil,
+                  certPin.utf8.count <= 102, token.utf8.count <= 4096 else { throw WireError.invalidCommand }
+            try object.encode("configure_signal", forKey: .command)
+            try object.encode(url, forKey: .url)
+            try object.encode(certPin, forKey: .certPin)
+            try object.encode(token, forKey: .token)
+        case .listPeers:
+            try object.encode("list_peers", forKey: .command)
+        case .upsertPeer(let peer):
+            guard peer.valid else { throw WireError.invalidCommand }
+            try object.encode("upsert_peer", forKey: .command)
+            try object.encode(peer, forKey: .peer)
+        case .revokePeer(let peerID):
+            guard validDeviceID(peerID) else { throw WireError.invalidCommand }
+            try object.encode("revoke_peer", forKey: .command)
+            try object.encode(peerID, forKey: .peerID)
+        case .pair(let code, let hostHint):
+            guard !code.isEmpty, code.utf8.count <= 64, hostHint.utf8.count <= 260 else {
+                throw WireError.invalidCommand
+            }
+            try object.encode("pair", forKey: .command)
+            try object.encode(code, forKey: .code)
+            try object.encode(hostHint, forKey: .hostHint)
         }
+    }
+
+    private struct ResultHeader: Decodable { let ok: Bool; let error: String? }
+    private struct BudgetReply: Decodable { let budget: DecodeBudget }
+
+    public func decodeResponse(_ text: String) throws -> ControllerReply {
+        // Reserve room for extra JSON escaping in a response from the 1 MiB peer store.
+        let limit: Int
+        if case .listPeers = self { limit = 2 << 20 } else { limit = WireCodec.maxJSON }
+        guard text.utf8.count <= limit else { throw WireError.invalidRecord }
+        let data = Data(text.utf8)
+        let decoder = JSONDecoder()
+        var scanner = RecordScanner(bytes: Array(data))
+        let result = try decoder.decode(ResultHeader.self, from: data)
+        guard result.ok else {
+            try scanner.check(keys: ["ok", "error"])
+            guard let code = result.error, let failure = ControllerFailure(rawValue: code) else {
+                throw WireError.invalidRecord
+            }
+            throw failure
+        }
+        guard result.error == nil else { throw WireError.invalidRecord }
+        switch self {
+        case .status:
+            return .status(try WireCodec.decode(ControllerStatus.self, from: data))
+        case .listPeers:
+            try scanner.check(keys: ["ok", "device_id", "peers"])
+            let list = try decoder.decode(PeerList.self, from: data)
+            guard validDeviceID(list.deviceID), list.peers.allSatisfy({ $0.valid && $0.deviceID != list.deviceID }),
+                  Set(list.peers.map(\.deviceID)).count == list.peers.count else { throw WireError.invalidRecord }
+            return .peers(list)
+        case .pair:
+            try scanner.check(keys: ["ok", "peer_id", "sas"])
+            let paired = try decoder.decode(PairResult.self, from: data)
+            guard validDeviceID(paired.peerID), paired.sas.utf8.count == 6,
+                  paired.sas.utf8.allSatisfy({ (48...57).contains($0) }) else { throw WireError.invalidRecord }
+            return .paired(paired)
+        case .setBudget:
+            try scanner.check(keys: ["ok", "budget"])
+            try decoder.decode(BudgetReply.self, from: data).budget.validate()
+            return .success
+        default:
+            try scanner.check(keys: ["ok"])
+            return .success
+        }
+    }
+}
+
+/// Test the two read_only responses without exposing an input command in the app.
+enum ReadOnlyProbe: Encodable {
+    case touchTap(x: Double, y: Double)
+    case textCommit(String)
+
+    private enum CodingKeys: String, CodingKey { case command, x, y, text }
+
+    func encode(to encoder: Encoder) throws {
+        var object = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .touchTap(let x, let y):
+            guard x >= 0, y >= 0, x.isFinite, y.isFinite else { throw WireError.invalidCommand }
+            try object.encode("submit_touch_tap", forKey: .command)
+            try object.encode(x, forKey: .x)
+            try object.encode(y, forKey: .y)
+        case .textCommit(let text):
+            guard LocalEditor.isSafeUTF8(Array(text.utf8)) else { throw WireError.invalidCommand }
+            try object.encode("submit_text_commit", forKey: .command)
+            try object.encode(text, forKey: .text)
+        }
+    }
+}
+
+/// This is the synchronous platform boundary. Only a missing item returns nil.
+public protocol SecretStorage {
+    func read(_ key: String) throws -> Data?
+    func write(_ key: String, value: Data) throws
+    func remove(_ key: String) throws
+}
+
+public struct SecretStoreBridge {
+    private let storage: SecretStorage
+
+    public init(_ storage: SecretStorage) { self.storage = storage }
+
+    public func available() -> Bool {
+        // Probe the same protected account, including on a first launch with no seed.
+        (try? get("landremote.controller.ed25519.v1")) != nil
+    }
+
+    public func get(_ key: String?) throws -> Data {
+        guard let key, !key.isEmpty else { throw ControllerFailure.invalidRequest }
+        guard let value = try storage.read(key) else { return Data() }
+        guard !value.isEmpty else { throw ControllerFailure.storeLocked }
+        return value
+    }
+
+    public func put(_ key: String?, value: Data?) throws {
+        guard let key, !key.isEmpty, let value, !value.isEmpty else { throw ControllerFailure.invalidRequest }
+        // Gomobile can lend the backing buffer only until this callback returns.
+        let copy = value.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in Data(bytes) }
+        try storage.write(key, value: copy)
+    }
+
+    public func delete(_ key: String?) throws {
+        guard let key, !key.isEmpty else { throw ControllerFailure.invalidRequest }
+        try storage.remove(key)
     }
 }

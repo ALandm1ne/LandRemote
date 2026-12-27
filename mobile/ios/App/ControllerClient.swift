@@ -13,18 +13,37 @@ protocol ControllerPort: AnyObject {
     func close() throws
 }
 
+private extension ControllerPort {
+    @discardableResult
+    func perform(_ command: ControllerCommand) throws -> ControllerReply {
+        try command.decodeResponse(request(command.json()))
+    }
+}
+
+private func stateDirectory() throws -> String {
+    try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                appropriateFor: nil, create: true).path
+}
+
 #if canImport(Controller)
 extension ControllerEventsProxy: ControllerEventsProtocol {}
 
 private final class GoPort: ControllerPort {
     private let client: ControllerClient
+    private let secrets: KeychainAdapter
 
     init(directory: String, events: ControllerEventsProxy) throws {
+        let secrets = KeychainAdapter()
         var error: NSError?
-        guard let client = ControllerNewClient(directory, events, &error), error == nil else {
+        guard let client = ControllerNewClientWithSecrets(directory, secrets, events, &error), error == nil else {
+            if let code = error?.localizedDescription, let failure = ControllerFailure(rawValue: code) {
+                throw failure
+            }
+            if !secrets.available() { throw SessionFailure.locked }
             throw SessionFailure.unavailable
         }
         self.client = client
+        self.secrets = secrets
     }
 
     func request(_ requestJSON: String) -> String { client.request(requestJSON) }
@@ -49,7 +68,82 @@ enum SessionFailure: String, Error {
     case hardware = "Hardware H.264 decoding unavailable. Requires iOS 17 or later."
     case rejected = "The controller declined this read-only session."
     case video = "Display interrupted. Reconnect to start a new session."
-    case locked = "Unlock this device to access the Keychain."
+    case locked = "Unlock this device and retry to use the existing Keychain identity."
+    case noSecrets = "Keychain is unavailable. No identity was replaced."
+    case revoked = "Access revoked. Pair this computer again to connect."
+    case unknown = "Computer not found. Refresh the device list."
+    case noSignal = "Check the signal server and profile."
+    case pairFailed = "Pairing failed. Check the code and host, then retry."
+    case busy = "Controller busy. Try again after the current operation."
+    case closed = "Controller closed. Retry when the app is active."
+    case readOnly = "Remote input is unavailable in read-only mode."
+    case invalid = "Check the entered values and try again."
+    case storage = "Could not access controller data. Retry without resetting the device."
+
+    init(_ error: Error) {
+        if let failure = error as? SessionFailure { self = failure; return }
+        if case WireError.invalidCommand = error { self = .invalid; return }
+        guard let failure = error as? ControllerFailure else { self = .rejected; return }
+        switch failure {
+        case .storeLocked: self = .locked
+        case .secretStoreUnavailable: self = .noSecrets
+        case .peerRevoked: self = .revoked
+        case .peerUnknown: self = .unknown
+        case .signalUnavailable: self = .noSignal
+        case .pairFailed: self = .pairFailed
+        case .busy: self = .busy
+        case .closed: self = .closed
+        case .readOnly: self = .readOnly
+        case .platformUnavailable: self = .unavailable
+        case .invalidRequest: self = .invalid
+        case .storeError: self = .storage
+        }
+    }
+}
+
+/// A short-lived client shares the viewer's trust store without starting a
+/// decoder. Close cancels a blocking pair even when its request queue is busy.
+final class ManagementRequest {
+    private static let queue = DispatchQueue(label: "landremote.devices", qos: .userInitiated)
+    private let lock = NSLock()
+    private var cancelled = false
+    private var port: ControllerPort?
+
+    func start(_ command: ControllerCommand, profile: String,
+               completion: @escaping @MainActor (Result<ControllerReply, SessionFailure>) -> Void) {
+        Self.queue.async { [self] in
+            let result = Result { try execute(command, profile: profile) }.mapError(SessionFailure.init)
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
+    private func execute(_ command: ControllerCommand, profile: String) throws -> ControllerReply {
+        guard !lock.withLock({ cancelled }) else { throw SessionFailure.closed }
+        let client = try GoPort(directory: stateDirectory(), events: ControllerEventsProxy())
+        let accepted = lock.withLock {
+            if cancelled { return false }
+            port = client
+            return true
+        }
+        guard accepted else { try? client.close(); throw SessionFailure.closed }
+        defer { try? takePort()?.close() }
+        if case .pair = command { try client.perform(.setProfile(profile)) }
+        return try client.perform(command)
+    }
+
+    private func takePort() -> ControllerPort? {
+        lock.withLock {
+            cancelled = true
+            defer { port = nil }
+            return port
+        }
+    }
+
+    func cancel() {
+        if let client = takePort() {
+            DispatchQueue.global(qos: .userInitiated).async { try? client.close() }
+        }
+    }
 }
 
 /// Go holds this proxy strongly. It cannot retain a scene, decoder or session.
@@ -77,7 +171,13 @@ final class ControllerEventsProxy: NSObject {
         return session.video.accept(packet)
     }
 
-    @objc func onError(_ code: String?, message: String?) { session?.fail(.video) }
+    @objc func onError(_ code: String?, message: String?) {
+        if let code, let failure = ControllerFailure(rawValue: code) {
+            session?.fail(SessionFailure(failure))
+        } else {
+            session?.fail(.video)
+        }
+    }
 }
 
 /// Each explicit Connect gets a new proxy and sink. Only this queue calls Go.
@@ -104,36 +204,21 @@ final class ControllerSession {
     func connect(peer: String, profile: String) {
         transport.async { [self] in
             do {
-                let directory = try FileManager.default.url(for: .applicationSupportDirectory,
-                    in: .userDomainMask, appropriateFor: nil, create: true)
-                _ = try KeychainAdapter().load()
                 guard video.active else { return }
-                let client = try factory(directory.path, events)
+                let client = try factory(stateDirectory(), events)
                 port = client
                 try client.setForeground(true)
                 guard LRVideoDecoderBridge.hardwareAvailable() else { throw SessionFailure.hardware }
                 guard video.active else { return }
-                try request(.setBudget(video.limits), using: client)
-                try request(.setProfile(profile), using: client)
-                let status = try WireCodec.decode(ControllerStatus.self, from: client.request(try ControllerCommand.status.json()))
-                guard status.ok, status.foreground, status.readOnly, status.verified, status.profile == profile,
+                try client.perform(.setBudget(video.limits))
+                try client.perform(.setProfile(profile))
+                guard case .status(let status) = try client.perform(.status),
+                      status.ok, status.foreground, status.readOnly, status.verified, status.profile == profile,
                       video.active else { throw SessionFailure.rejected }
-                try request(.connect(peer), using: client)
-            } catch KeychainAdapter.Failure.locked {
-                fail(.locked)
+                try client.perform(.connect(peer))
             } catch {
-                fail(error as? SessionFailure ?? .rejected)
+                fail(SessionFailure(error))
             }
-        }
-    }
-
-    private struct Result: Decodable { let ok: Bool; let error: String? }
-
-    private func request(_ command: ControllerCommand, using client: ControllerPort) throws {
-        let response = client.request(try command.json())
-        let result = try JSONDecoder().decode(Result.self, from: Data(response.utf8))
-        guard result.ok else {
-            throw result.error == "platform_unavailable" ? SessionFailure.unavailable : SessionFailure.rejected
         }
     }
 
@@ -165,7 +250,7 @@ final class ControllerSession {
         transport.async(group: group) { [self] in
             if let port {
                 try? port.setForeground(false)
-                try? request(.disconnect, using: port)
+                _ = try? port.perform(.disconnect)
                 try? port.close()
             }
             port = nil

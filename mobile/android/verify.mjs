@@ -15,7 +15,7 @@ const expected = [
     ...('WireCodec ViewportGeometry FrameTable TouchMapper KeyboardMapper InputGate LocalEditor ' +
         'EditorConnection ControllerClient VideoDecoder ViewerSurface ForegroundOwner KeyStoreAdapter ' +
         'NetworkObserver ThermalBudget ActionBar MainActivity').split(' ').map(name => file(name)),
-    ...'WireCodec ViewportGeometry FrameTable TouchMapper KeyboardMapper InputGate LocalEditor ControllerClient'
+    ...'WireCodec ViewportGeometry FrameTable TouchMapper KeyboardMapper InputGate LocalEditor ControllerClient KeyStoreAdapter'
         .split(' ').map(name => file(name + 'Test', 'test')),
     file('ControllerBinding', 'bound'), file('ControllerBinding', 'unbound'),
     file('ReadOnlyTest', 'androidTest'), file('SurfaceProofTest', 'androidTest'),
@@ -106,6 +106,7 @@ console.log('Balanced', kotlin, 'Kotlin/Gradle files. Manifest parsed and Androi
 
 const wire = files.get(file('WireCodec'))
 const client = read('mobile/controller/client.go')
+const secrets = read('mobile/controller/secrets.go')
 const events = read('mobile/controller/events.go')
 const sink = read('mobile/controller/sink.go')
 const adapter = files.get(file('ControllerBinding', 'bound'))
@@ -117,7 +118,7 @@ const part = (text, start, end) => {
     return text.slice(a, b)
 }
 const goStruct = (path, name) => part(read(path), 'type ' + name + ' struct {', '\n}')
-const decodeKeys = body => Array.from(body.matchAll(/(?:bool|text|int|unsigned|signed|number)\("(\w+)"\)/g), m => m[1])
+const decodeKeys = body => Array.from(body.matchAll(/(?:bool|text|int|unsigned|signed|number|uint64)\("(\w+)"\)/g), m => m[1])
 const encodeKeys = body => Array.from(body.matchAll(/"(\w+)" to /g), m => m[1])
 const records = [
     ['VideoConfig', goStruct('internal/viewerwire/config.go', 'VideoConfig'), 20],
@@ -147,18 +148,66 @@ assert.deepEqual(decodeKeys(part(wire, 'fun Fields.budget(', 'fun DecodeBudget.f
 assert.deepEqual(encodeKeys(part(wire, 'fun DecodeBudget.fields(', 'fun decodeBudget(')), budget)
 assert.deepEqual(decodeKeys(part(wire, 'fun decodeLimits(', 'fun encodeLimits(')), ['verified'])
 assert.deepEqual(encodeKeys(part(wire, 'fun encodeLimits(', 'fun decodeStatus(')), ['verified'])
-const commands = { status: [], disconnect: [], set_budget: ['budget'], set_profile: ['profile'],
-    connect: ['peer'], submit_present: ['present'] }
-assert(client.includes('fields["command"]'))
+// Request delegates five cases to manage. Check the dispatch as well as each
+// branch, including stringArgs allowlists and the read-only input probes.
+const management = {
+    configure_signal: ['url', 'cert_pin', 'token'], list_peers: [], upsert_peer: ['peer'],
+    revoke_peer: ['peer_id'], pair: ['code', 'host_hint'],
+}
+const commands = {
+    status: [], disconnect: [], set_budget: ['budget'], set_profile: ['profile'], connect: ['peer'],
+    submit_present: ['present'], submit_touch_tap: ['x', 'y'], submit_text_commit: ['text'], ...management,
+}
+const request = part(client, 'func (c *Client) Request(', '\n}')
+const manage = part(client, 'func (c *Client) manage(', '\n}')
+const branches = body => new Map(Array.from(body.matchAll(
+    /^\tcase (".+?"):\n([\s\S]*?)(?=^\t(?:case |default:|\}))/gm
+), m => [m[1], m[2]]))
+const dispatch = branches(request), handlers = branches(manage)
+const group = Object.keys(management).map(key => JSON.stringify(key)).join(', ')
+assert(request.includes('fields["command"]') && dispatch.get(group)?.trim() === 'return c.manage(cmd, fields)')
+assert.deepEqual([...handlers.keys()].sort(), Object.keys(management).map(key => JSON.stringify(key)).sort())
+assert.equal(dispatch.size - 1 + handlers.size, 13)
 for (const [command, args] of Object.entries(commands)) {
-    const branch = part(client, 'case "' + command + '":', '\n\tcase ')
-    assert.deepEqual(Array.from(branch.matchAll(/fields\["(\w+)"\]/g), m => m[1]), args)
-    const request = wire.slice(wire.indexOf('"command" to "' + command + '"')).split(')')[0]
-    assert.deepEqual(encodeKeys(request), ['command', ...args], command)
+    const branch = (Object.hasOwn(management, command) ? handlers : dispatch).get(JSON.stringify(command))
+    assert(branch, command + ' Go branch')
+    const strings = branch.match(/stringArgs\(fields, (.*?)\)/)
+    const fields = strings ? Array.from(strings[1].matchAll(/"(\w+)"/g), m => m[1])
+        : [...new Set(Array.from(branch.matchAll(/fields\["(\w+)"\]/g), m => m[1]))]
+    assert.deepEqual(fields, args, command + ' Go fields')
+    if (!strings) assert(branch.includes('len(fields) != ' + args.length), command + ' Go arity')
+    if (command.startsWith('submit_') && command !== 'submit_present') assert(branch.includes('return readOnly'))
+    const start = wire.indexOf('"command" to "' + command + '"')
+    assert(start >= 0, command + ' Kotlin request')
+    const encoded = wire.slice(start).split(/\n    (?:\}|(?:internal |private )?fun )/)[0]
+    assert.deepEqual(encodeKeys(encoded), ['command', ...args], command + ' Kotlin fields')
 }
 assert.deepEqual(Array.from(wire.matchAll(/"command" to "(\w+)"/g), m => m[1]).sort(), Object.keys(commands).sort())
+const response = part(wire, 'fun decodeResponse(', '\n    }')
+for (const [command, keys] of [['list_peers', ['ok', 'device_id', 'peers']], ['pair', ['ok', 'peer_id', 'sas']]]) {
+    assert.deepEqual(tags(handlers.get(JSON.stringify(command))), keys, command + ' Go reply')
+    for (const key of keys) assert(response.includes('"' + key + '"'), command + ' Kotlin reply ' + key)
+}
 for (const k of ['ok', 'budget', 'error']) {
-    assert(client.includes('"' + k + '"') && wire.slice(wire.indexOf('fun decodeResponse')).includes('"' + k + '"'))
+    assert(client.includes('"' + k + '"') && response.includes('"' + k + '"'))
+}
+assert.match(client, /success\s+= \x60\{"ok":true\}\x60/)
+const peerKeys = tags(goStruct('internal/rendezvous/identity.go', 'PeerRecord'))
+assert.deepEqual(peerKeys, ['device_id', 'pubkey', 'role', 'label', 'paired_at', 'revoked', 'revoked_epoch', 'last_lan_ip'])
+assert.deepEqual(decodeKeys(part(wire, 'fun Fields.peer(', 'fun encodePeer(')), peerKeys, 'PeerRecord decoder')
+assert.deepEqual(encodeKeys(part(wire, 'fun encodePeer(', '\n    }')), peerKeys, 'PeerRecord encoder')
+const screen = files.get(file('MainActivity'))
+const managementTests = files.get(file('ControllerClientTest', 'test'))
+for (const operation of ['ConfigureSignal', 'ListPeers', 'UpsertPeer', 'RevokePeer', 'Pair']) {
+    const method = operation[0].toLowerCase() + operation.slice(1)
+    assert(screen.includes('Management.' + operation) && callbacks.includes('WireCodec.' + method + '(') &&
+        managementTests.includes('Management.' + operation), operation + ' workbench and tests')
+}
+assert(screen.includes('PasswordVisualTransformation()') && screen.includes('FLAG_SECURE'))
+assert(!/WireCodec\.submit(?:TextCommit|TouchTap)\(/.test(screen + callbacks), 'Viewer must stay read-only')
+for (const code of ['store_locked', 'secret_store_unavailable', 'peer_revoked', 'peer_unknown', 'signal_unavailable',
+    'pair_failed', 'busy', 'closed', 'read_only', 'platform_unavailable']) {
+    assert(client.includes('"error":"' + code + '"') && screen.includes('"' + code + '" ->'), code)
 }
 for (const signature of ['OnState(stateJSON string)', 'OnVideoConfig(configJSON string, budgetJSON string)',
     'OnVideoAU(packet []byte) int32', 'OnError(code string, message string)']) {
@@ -167,15 +216,28 @@ for (const signature of ['OnState(stateJSON string)', 'OnVideoConfig(configJSON 
         .replaceAll(' string', ': String').replace(' []byte', ': ByteArray').replace(' int32', ': Int')
     assert(adapter.includes('override fun ' + fn) && callbacks.includes('override fun ' + fn), fn)
 }
+const store = part(secrets, 'type SecretStore interface {', '\n}').split('\n').slice(1).map(line => line.trim())
+assert.deepEqual(store, ['Available() bool', 'Get(key string) ([]byte, error)',
+    'Put(key string, value []byte) error', 'Delete(key string) error'])
+assert(adapter.includes('import controller.SecretStore') && /object\s*:\s*SecretStore\b/.test(adapter))
+for (const method of ['available(): Boolean', 'get(key: String): ByteArray?', 'put(key: String, value: ByteArray)',
+    'delete(key: String)']) assert(adapter.includes('override fun ' + method), method)
+assert(adapter.includes('KeyStoreAdapter(app, stateDir)') && !adapter.includes('Controller.newClient('),
+    'Protected controller constructor')
+const vault = files.get(file('KeyStoreAdapter'))
+for (const marker of ['AndroidKeyStore', 'AES/GCM/NoPadding', 'setKeySize(256)', 'keystore_vault']) {
+    assert(vault.includes(marker), marker)
+}
 for (const [go, kotlin] of [
-    ['NewClient(stateDir string, events Events) (*Client, error)', 'Controller.newClient(stateDir, proxy)'],
+    ['func NewClientWithSecrets(stateDir string, secrets SecretStore, events Events) (*Client, error)',
+        'Controller.newClientWithSecrets(stateDir, secretStore, proxy)'],
     ['Request(requestJSON string) string', 'client.request(requestJSON)'],
     ['SetForeground(active bool) error', 'client.setForeground(active)'],
     ['Close() error', 'client.close()'],
     ['SendViewerFrame(frame []byte) error', 'client.sendViewerFrame(frame)']
 ]) assert((client + sink).includes(go) && adapter.includes(kotlin), go)
 assert.match(callbacks, /override fun onVideoAU\(packet: ByteArray\): Int \{\s*val arrivalNs = clock\(\)\s*val owned = packet\.copyOf\(\)/)
-console.log('Go schemas passed for 20/4/10/6 config, ACK, Present2 and status fields, 10/9 limits and budget fields, six requests and binding methods.')
+console.log('Go schemas, 13 request commands, peer and pairing replies, NewClientWithSecrets, SecretStore and binding methods passed.')
 
 const header = read('internal/viewerwire/header.go')
 const au = read('internal/viewerwire/au.go')

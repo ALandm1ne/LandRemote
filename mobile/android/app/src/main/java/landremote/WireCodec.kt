@@ -2,6 +2,7 @@ package landremote
 
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.Base64
 
 data class AU2Packet(
     val epoch: ULong, val configId: Long, val tagged: Boolean, val idr: Boolean,
@@ -78,7 +79,39 @@ data class ControllerStatus(
     }
 }
 
-data class ControllerResponse(val ok: Boolean, val error: String? = null, val budget: DecodeBudget? = null)
+private fun isDeviceId(value: String) = value.length == 64 && value.all { it in "0123456789abcdef" }
+
+// The store validates the public key binding and network hint. Keep the complete
+// record when editing a label, including its exact unsigned revocation epoch.
+data class PeerRecord(
+    val deviceId: String, val pubkey: String, val role: String, val pairedAt: Long, val revoked: Boolean,
+    val label: String = "", val revokedEpoch: ULong = 0uL, val lastLanIp: String = "",
+) {
+    init {
+        require(isDeviceId(deviceId) && role == "host" && pairedAt > 0)
+        val publicKey = Base64.getDecoder().decode(pubkey)
+        require(publicKey.size == 32 && Base64.getEncoder().encodeToString(publicKey) == pubkey)
+        require(label.codePointCount(0, label.length) <= 64 && label.none { it.isISOControl() })
+    }
+}
+
+data class PeerDirectory(val deviceId: String, val peers: List<PeerRecord>) {
+    init {
+        val ids = mutableSetOf(deviceId)
+        require(isDeviceId(deviceId) && peers.all { ids.add(it.deviceId) })
+    }
+}
+
+class Pairing(val peerId: String, val sas: String) {
+    init {
+        require(isDeviceId(peerId) && sas.length == 6 && sas.all { it in '0'..'9' })
+    }
+}
+
+data class ControllerResponse(
+    val ok: Boolean, val error: String? = null, val budget: DecodeBudget? = null,
+    val directory: PeerDirectory? = null, val pairing: Pairing? = null,
+)
 
 object WireCodec {
     const val HEADER_SIZE = 8
@@ -215,7 +248,7 @@ object WireCodec {
         )
     }
 
-    // Keep the native request surface closed. No input, clipboard, or privilege-changing commands.
+    // The workbench never submits input or changes host permissions.
     fun status() = json("command" to "status")
     fun disconnect() = json("command" to "disconnect")
 
@@ -238,7 +271,57 @@ object WireCodec {
         "command" to "submit_present", "present" to Nested(encodePresent(receipt)),
     )
 
-    fun decodeResponse(raw: String) = parse(raw).run {
+    // Codec-only probes for Go's read_only responses. No viewer or editor calls these.
+    internal fun submitTouchTap(x: Double, y: Double): String {
+        require(x.isFinite() && y.isFinite() && x >= 0 && y >= 0)
+        return json("command" to "submit_touch_tap", "x" to x, "y" to y)
+    }
+
+    internal fun submitTextCommit(text: String) = json("command" to "submit_text_commit", "text" to text)
+
+    fun configureSignal(url: String, certPin: String = "", token: String = ""): String {
+        require(url.startsWith("wss://") && utf8Size(url) <= 2048 && utf8Size(certPin) <= 102)
+        val authority = url.removePrefix("wss://").substringBefore('/')
+        require(authority.isNotBlank() && '@' !in authority && '?' !in url && '#' !in url)
+        require(utf8Size(token) <= 4096 && token.trim() == token && token.none { it.isISOControl() })
+        return json("command" to "configure_signal", "url" to url, "cert_pin" to certPin, "token" to token)
+    }
+
+    fun listPeers() = json("command" to "list_peers")
+
+    fun upsertPeer(peer: PeerRecord) = json("command" to "upsert_peer", "peer" to Nested(encodePeer(peer)))
+
+    fun revokePeer(peerId: String): String {
+        require(isDeviceId(peerId))
+        return json("command" to "revoke_peer", "peer_id" to peerId)
+    }
+
+    fun pair(code: String, hostHint: String = ""): String {
+        require(code.isNotBlank() && utf8Size(code) <= 64 && code.none { it.isISOControl() })
+        require(utf8Size(hostHint) <= 260 && hostHint.none { it.isISOControl() })
+        return json("command" to "pair", "code" to code, "host_hint" to hostHint)
+    }
+
+    private fun Fields.peer(): PeerRecord {
+        val optional = listOf("label", "revoked_epoch", "last_lan_ip")
+        size(5 + optional.count { has(it) })
+        return PeerRecord(
+            deviceId = text("device_id"), pubkey = text("pubkey"), role = text("role"),
+            label = if (has("label")) text("label") else "", pairedAt = number("paired_at"),
+            revoked = bool("revoked"), revokedEpoch = if (has("revoked_epoch")) uint64("revoked_epoch") else 0uL,
+            lastLanIp = if (has("last_lan_ip")) text("last_lan_ip") else "",
+        )
+    }
+
+    private fun encodePeer(peer: PeerRecord) = peer.run {
+        json(
+            "device_id" to deviceId, "pubkey" to pubkey, "role" to role,
+            "label" to label.takeIf { it.isNotEmpty() }, "paired_at" to pairedAt, "revoked" to revoked,
+            "revoked_epoch" to revokedEpoch.takeIf { it != 0uL }, "last_lan_ip" to lastLanIp.takeIf { it.isNotEmpty() },
+        )
+    }
+
+    fun decodeResponse(raw: String) = parse(raw, allowDirectory = true).run {
         when {
             !bool("ok") -> {
                 size(2)
@@ -247,6 +330,14 @@ object WireCodec {
             has("budget") -> {
                 size(2)
                 ControllerResponse(true, budget = obj("budget").budget())
+            }
+            has("peers") -> {
+                size(3)
+                ControllerResponse(true, directory = PeerDirectory(text("device_id"), records("peers").map { it.peer() }))
+            }
+            has("peer_id") -> {
+                size(3)
+                ControllerResponse(true, pairing = Pairing(text("peer_id"), text("sas")))
             }
             else -> {
                 size(1)
@@ -262,9 +353,11 @@ private class Fields(private val entries: Map<String, Any>) {
     fun size(expected: Int) = require(entries.size == expected)
     fun has(name: String) = name in entries
     fun obj(name: String) = requireNotNull(entries[name] as? Fields)
+    fun records(name: String) = requireNotNull(entries[name] as? List<*>).map { requireNotNull(it as? Fields) }
     fun bool(name: String) = requireNotNull(entries[name] as? Boolean)
     fun text(name: String) = requireNotNull(entries[name] as? String)
     fun number(name: String) = requireNotNull(entries[name] as? Long)
+    fun uint64(name: String) = requireNotNull(entries[name] as? ULong)
     fun int(name: String) = number(name).also { require(it <= Int.MAX_VALUE) }.toInt()
 
     fun unsigned(name: String): ULong {
@@ -278,12 +371,15 @@ private class Fields(private val entries: Map<String, Any>) {
     }
 }
 
-private fun parse(raw: String): Fields {
-    require(utf8Size(raw) <= WireCodec.MAX_JSON)
-    return RecordReader(raw).read()
+private fun parse(raw: String, allowDirectory: Boolean = false): Fields {
+    // The 1 MiB peer store can grow during JSON escaping in the list reply.
+    val limit = if (allowDirectory) 2 shl 20 else WireCodec.MAX_JSON
+    val length = utf8Size(raw, limit)
+    require(length <= limit)
+    return RecordReader(raw).read().also { require(length <= WireCodec.MAX_JSON || it.has("peers")) }
 }
 
-/** Only nonnegative bounded JSON integers, booleans, strings and one nested budget are legal. */
+/** Closed records with one level of nesting for budget or the peer array. */
 private class RecordReader(private val raw: String) {
     private var index = 0
 
@@ -321,13 +417,26 @@ private class RecordReader(private val raw: String) {
                     require(!nested && name == "budget")
                     record(nested = true)
                 }
+                '[' -> {
+                    require(!nested && name == "peers" && eat('['))
+                    buildList<Fields> {
+                        if (!eat(']')) {
+                            do {
+                                add(record(nested = true))
+                            } while (eat(','))
+                            require(eat(']'))
+                        }
+                    }
+                }
                 't' -> literal("true", true)
                 'f' -> literal("false", false)
                 else -> {
                     val start = index
                     while (index < raw.length && raw[index] in '0'..'9') index++
                     require(index > start && (index == start + 1 || raw[start] != '0'))
-                    requireNotNull(raw.substring(start, index).toLongOrNull())
+                    val digits = raw.substring(start, index)
+                    if (name == "revoked_epoch") requireNotNull(digits.toULongOrNull())
+                    else requireNotNull(digits.toLongOrNull())
                 }
             }
         } while (eat(','))
@@ -377,19 +486,19 @@ private class RecordReader(private val raw: String) {
     }
 }
 
-private fun utf8Size(value: String): Int {
-    require(value.length <= WireCodec.MAX_JSON && Charsets.UTF_8.newEncoder().canEncode(value))
+private fun utf8Size(value: String, limit: Int = WireCodec.MAX_JSON): Int {
+    require(value.length <= limit && Charsets.UTF_8.newEncoder().canEncode(value))
     return value.toByteArray(Charsets.UTF_8).size
 }
 
 private class Nested(val json: String)
 
-private fun json(vararg fields: Pair<String, Any>): String {
-    val result = fields.joinToString(separator = ",", prefix = "{", postfix = "}") { (name, value) ->
+private fun json(vararg fields: Pair<String, Any?>): String {
+    val result = fields.filter { it.second != null }.joinToString(",", "{", "}") { (name, value) ->
         val token = when (value) {
             is String -> quote(value)
             is Nested -> value.json
-            is Boolean, is Int, is Long -> value.toString()
+            is Boolean, is Int, is Long, is ULong, is Double -> value.toString()
             else -> throw IllegalArgumentException("Invalid wire value")
         }
         "\"$name\":$token"

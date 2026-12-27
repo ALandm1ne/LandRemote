@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-import LandRemoteCore
+@testable import LandRemoteCore
 
 final class WireCodecTests: XCTestCase {
     // TestMobileAU2Golden in internal/viewerwire/golden_test.go.
@@ -211,6 +211,9 @@ final class WireCodecTests: XCTestCase {
         XCTAssertEqual(budget["max_memory_bytes"] as? Int, 64_000_000)
         let callback = try JSONSerialization.data(withJSONObject: budget)
         XCTAssertEqual(try WireCodec.decode(DecodeBudget.self, from: callback).maxRefs, 6)
+        let reply = #"{"ok":true,"budget":\#(String(decoding: callback, as: UTF8.self))}"#
+        XCTAssertEqual(try ControllerCommand.setBudget(limits).decodeResponse(reply), .success)
+        XCTAssertThrowsError(try ControllerCommand.setBudget(limits).decodeResponse(#"{"ok":true}"#))
         XCTAssertThrowsError(try WireCodec.decode(DecodeLimits.self, from: callback))
         for value in [#""64000000""#, "0", "87414785"] {
             let invalid = String(decoding: callback, as: UTF8.self)
@@ -236,6 +239,185 @@ final class WireCodecTests: XCTestCase {
         let connect = try object(Data(ControllerCommand.connect("paired-host").json().utf8))
         XCTAssertEqual(connect["command"] as? String, "connect")
         XCTAssertEqual(connect["peer"] as? String, "paired-host")
+    }
+
+    func testSignalConfigAndAcknowledgements() throws {
+        let url = "wss://signal.example.test/ws"
+        let pin = "sha256:" + String(repeating: "d", count: 64)
+        let command = ControllerCommand.configureSignal(url: url, certPin: pin, token: "quoted\"example")
+        let config = try object(Data(command.json().utf8))
+        XCTAssertEqual(config as? [String: String], ["command": "configure_signal", "url": url,
+                       "cert_pin": pin, "token": "quoted\"example"])
+        XCTAssertEqual(try command.decodeResponse(#"{"ok":true}"#), .success)
+        XCTAssertThrowsError(try command.decodeResponse(#"{"ok":true,"peers":[]}"#))
+        XCTAssertThrowsError(try command.decodeResponse(#"{"ok":true,"error":"closed"}"#))
+        for bad in ["ws://example.test", "wss://example.test?token=example", "wss://user@example.test"] {
+            XCTAssertThrowsError(try ControllerCommand.configureSignal(url: bad, certPin: "", token: "").json())
+        }
+        let clear = ControllerCommand.configureSignal(url: url, certPin: "", token: "")
+        XCTAssertEqual(try object(Data(clear.json().utf8))["token"] as? String, "")
+    }
+
+    func testPairListUpsertAndRevocation() throws {
+        let deviceID = String(repeating: "a", count: 64)
+        let host = "4bb06f8e4e3a7715d201d573d0aa423762e55dabd61a2c02278fa56cc6d294e0"
+        let pubkey = Data(repeating: 7, count: 32).base64EncodedString()
+        let code = "ABCD-EFGH-JKLM-NPQR"
+        let pair = ControllerCommand.pair(code: code, hostHint: host)
+        XCTAssertEqual(try object(Data(pair.json().utf8)) as? [String: String],
+                       ["command": "pair", "code": code, "host_hint": host])
+        let reply = #"{"ok":true,"peer_id":"\#(host)","sas":"001234"}"#
+        guard case .paired(let result) = try pair.decodeResponse(reply) else { return XCTFail("Missing SAS") }
+        XCTAssertEqual(result.peerID, host)
+        XCTAssertEqual(result.sas, "001234")
+        XCTAssertThrowsError(try pair.decodeResponse(reply.replacingOccurrences(of: "001234", with: "1234")))
+        XCTAssertThrowsError(try pair.decodeResponse(#"{"ok":true}"#))
+
+        let list = ControllerCommand.listPeers
+        XCTAssertEqual(try list.json(), #"{"command":"list_peers"}"#)
+        let response = """
+        {"ok":true,"device_id":"\(deviceID)","peers":[{"device_id":"\(host)","pubkey":"\(pubkey)",
+        "role":"host","label":"Desk","paired_at":1780000000,"revoked":false,
+        "revoked_epoch":9007199254740993,"last_lan_ip":"192.168.1.9"}]}
+        """
+        guard case .peers(let directory) = try list.decodeResponse(response) else { return XCTFail("Missing peers") }
+        XCTAssertEqual(directory.deviceID, deviceID)
+        let peer = try XCTUnwrap(directory.peers.first)
+        XCTAssertEqual(peer.deviceID, result.peerID)
+        XCTAssertFalse(peer.revoked)
+        XCTAssertEqual(peer.revokedEpoch, 9_007_199_254_740_993)
+        for replacement in ["null", #""false""#] {
+            XCTAssertThrowsError(try list.decodeResponse(response.replacingOccurrences(of: "false", with: replacement)))
+        }
+        XCTAssertThrowsError(try list.decodeResponse(response.replacingOccurrences(of: #""revoked":false,"#, with: "")))
+        let upsert = ControllerCommand.upsertPeer(peer.renamed("Office"))
+        let request = try object(Data(upsert.json().utf8))
+        XCTAssertEqual(request["command"] as? String, "upsert_peer")
+        let record = try XCTUnwrap(request["peer"] as? [String: Any])
+        XCTAssertEqual(Set(record.keys), ["device_id", "pubkey", "role", "label", "paired_at", "revoked",
+                                          "revoked_epoch", "last_lan_ip"])
+        XCTAssertEqual(record["device_id"] as? String, host)
+        XCTAssertEqual(record["label"] as? String, "Office")
+        XCTAssertEqual(record["pubkey"] as? String, pubkey)
+        XCTAssertEqual(record["role"] as? String, "host")
+        XCTAssertEqual(record["paired_at"] as? Int64, peer.pairedAt)
+        XCTAssertEqual(record["last_lan_ip"] as? String, "192.168.1.9")
+        XCTAssertEqual(record["revoked"] as? Bool, false)
+        XCTAssertEqual(record["revoked_epoch"] as? UInt64, 9_007_199_254_740_993)
+        XCTAssertEqual(try upsert.decodeResponse(#"{"ok":true}"#), .success)
+
+        let revoke = ControllerCommand.revokePeer(peer.deviceID)
+        XCTAssertEqual(try object(Data(revoke.json().utf8)) as? [String: String],
+                       ["command": "revoke_peer", "peer_id": host])
+        XCTAssertEqual(try revoke.decodeResponse(#"{"ok":true}"#), .success)
+        XCTAssertThrowsError(try ControllerCommand.revokePeer(host.uppercased()).json())
+        let revoked = response.replacingOccurrences(of: "false", with: "true")
+        guard case .peers(let updated) = try list.decodeResponse(revoked) else { return XCTFail("Missing update") }
+        XCTAssertTrue(try XCTUnwrap(updated.peers.first).revoked)
+        for command in [upsert, .connect(host)] {
+            XCTAssertThrowsError(try command.decodeResponse(#"{"ok":false,"error":"peer_revoked"}"#)) {
+                XCTAssertEqual($0 as? ControllerFailure, .peerRevoked)
+            }
+        }
+    }
+
+    func testControllerFailuresAndReadOnlyProbes() throws {
+        let tap = try object(JSONEncoder().encode(ReadOnlyProbe.touchTap(x: 0.5, y: 0.75)))
+        XCTAssertEqual(tap["command"] as? String, "submit_touch_tap")
+        XCTAssertEqual(tap["x"] as? Double, 0.5)
+        XCTAssertEqual(tap["y"] as? Double, 0.75)
+        let commit = try object(JSONEncoder().encode(ReadOnlyProbe.textCommit("hi")))
+        XCTAssertEqual(commit as? [String: String], ["command": "submit_text_commit", "text": "hi"])
+        for code in ["store_locked", "secret_store_unavailable", "peer_revoked", "peer_unknown",
+                     "signal_unavailable", "pair_failed", "busy", "closed", "read_only", "platform_unavailable"] {
+            let reply = #"{"ok":false,"error":"\#(code)"}"#
+            XCTAssertThrowsError(try ControllerCommand.listPeers.decodeResponse(reply)) {
+                XCTAssertEqual(($0 as? ControllerFailure)?.rawValue, code)
+            }
+        }
+        let unknown = #"{"ok":false,"error":"unexpected private diagnostic"}"#
+        XCTAssertThrowsError(try ControllerCommand.listPeers.decodeResponse(unknown)) {
+            XCTAssertFalse(String(describing: $0).contains("private diagnostic"))
+        }
+    }
+
+    func testPeerListRejectsAmbiguousTrustData() throws {
+        let local = String(repeating: "a", count: 64)
+        let host = String(repeating: "b", count: 64)
+        let key = Data(repeating: 1, count: 32).base64EncodedString()
+        let row = """
+        {"device_id":"\(host)","role":"host","pubkey":"\(key)","paired_at":1,"revoked":false}
+        """
+        func peers(_ rows: String) throws -> [PeerRecord] {
+            let raw = #"{"peers":[\#(rows)],"device_id":"\#(local)","ok":true}"#
+            guard case .peers(let list) = try ControllerCommand.listPeers.decodeResponse(raw) else {
+                throw WireError.invalidRecord
+            }
+            return list.peers
+        }
+        XCTAssertTrue(try peers("").isEmpty)
+        let minimal = try XCTUnwrap(peers(row).first)
+        XCTAssertNil(minimal.label)
+        XCTAssertNil(minimal.revokedEpoch)
+        XCTAssertNil(minimal.lastLANIP)
+        let second = row.replacingOccurrences(of: host, with: String(repeating: "c", count: 64))
+        XCTAssertEqual(try peers(row + ", " + second).count, 2)
+        for invalid in [row + "," + row, row + ",", "null",
+                        row.replacingOccurrences(of: host, with: local),
+                        row.replacingOccurrences(of: "false", with: #"false,"rev\u006fked":true"#),
+                        row.replacingOccurrences(of: "false", with: #"false,"label":null"#),
+                        row.replacingOccurrences(of: "false", with: #"false,"unknown":true"#)] {
+            XCTAssertThrowsError(try peers(invalid))
+        }
+    }
+
+    func testSecretStoreMissingLockedAndRoundTrip() throws {
+        final class ProtectedItems: SecretStorage {
+            var items: [String: Data] = [:]
+            var locked = false
+            func read(_ key: String) throws -> Data? {
+                if locked { throw ControllerFailure.storeLocked }
+                return items[key]
+            }
+            func write(_ key: String, value: Data) throws {
+                if locked { throw ControllerFailure.storeLocked }
+                items[key] = value
+            }
+            func remove(_ key: String) throws {
+                if locked { throw ControllerFailure.storeLocked }
+                items[key] = nil
+            }
+        }
+        let items = ProtectedItems()
+        let store = SecretStoreBridge(items)
+        let key = "landremote.controller.ed25519.v1"
+        XCTAssertTrue(store.available())
+        XCTAssertEqual(try store.get(key), Data())
+        XCTAssertTrue(items.items.isEmpty)
+        var buffer = [UInt8](repeating: 7, count: 32)
+        try buffer.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
+            let borrowed = Data(bytesNoCopy: try XCTUnwrap(bytes.baseAddress), count: bytes.count, deallocator: .none)
+            try store.put(key, value: borrowed)
+            bytes[0] = 0
+        }
+        XCTAssertEqual(try store.get(key), Data(repeating: 7, count: 32))
+        try store.put("token", value: Data([1]))
+        try store.put("token", value: Data([2]))
+        XCTAssertEqual(try store.get("token"), Data([2]))
+        items.locked = true
+        XCTAssertFalse(store.available())
+        XCTAssertThrowsError(try store.get(key))
+        XCTAssertThrowsError(try store.get("missing"))
+        XCTAssertThrowsError(try store.put(key, value: Data([3])))
+        XCTAssertThrowsError(try store.delete(key))
+        items.locked = false
+        XCTAssertEqual(try SecretStoreBridge(items).get(key), Data(repeating: 7, count: 32))
+        try store.delete("token")
+        try store.delete("token")
+        XCTAssertEqual(try store.get("token"), Data())
+        items.items[key] = Data()
+        XCTAssertFalse(store.available())
+        XCTAssertThrowsError(try store.get(key))
     }
 
     private func object(_ data: Data) throws -> [String: Any] {

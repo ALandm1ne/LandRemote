@@ -1,8 +1,18 @@
 # LandRemote Android controller
 
-This arm64 viewer targets Android 35 and runs on API 26 or later. It uses a single secure SurfaceView, a hardware H.264 decoder and a local read-only gate. Pairing, remote input, automatic reconnect and cellular fallback are unavailable.
+This arm64 viewer targets Android 35 and runs on API 26 or later. It uses a single secure SurfaceView, a hardware H.264 decoder and a local read-only gate. Remote input, automatic reconnect and cellular fallback remain disabled.
 
-**M1 integration boundary.** The stock `mobile/controller` binding can report status, set a verified budget and select a profile. Its Go-only `OpenControllerPorts` provider must supply an authenticated identity, repository, policy, signaling and peer factory. The Java Events proxy cannot implement that Go interface. With the frozen standalone AAR, a Connect request returns `platform_unavailable`. The app reports this limitation. No credentials, mock video or pairing are created. The Keystore envelope is available for explicit provisioning by a future state owner. Today the app only checks unlock state, and passes the app-private no-backup directory to M1.
+## Pair and view
+
+Rebuild the AAR from the current `mobile/controller` package. The bound app uses `Controller.newClientWithSecrets` for device management and viewing. The unbound build keeps Connect disabled and never provisions a controller.
+
+1. Unlock the device. Go can provision an identity on first use in the app's no-backup directory. AndroidKeyStore holds the AES-256 master key. The `keystore_vault/` directory contains authenticated AES-GCM ciphertext for the identity seed and signal tokens. Go stores public peer records, server settings and an opaque token reference alongside the vault. On `store_locked`, unlock and retry. Keep the existing data intact if the master key is unavailable.
+2. Enter a `wss://` server and optionally a SHA-256 certificate pin. Enter a token only in the masked field. Saving an empty token clears the configured credential.
+3. On Wi-Fi, choose **Pair Device** and enter the host's code. An optional hint can specify the host's full 64-character lowercase hexadecimal ID or a one-time direct `host:port`. A direct pairing address does not configure a permanent signal server.
+4. Compare all six SAS digits with the host before connecting. Go saves the peer when pairing succeeds. If the digits differ or you missed the comparison, revoke the peer and pair again.
+5. Identify the computer by its name and ID prefix. Use **Rename** to change its local label, **Read-only connect** to view it or **Revoke** to block it. These actions use the full device ID.
+
+The vault checks the user and keyguard lock state on every platform version. On API 28 and later, new master keys also request `setUnlockedDeviceRequired(true)`. API 26–27 rely on the app's lock checks.
 
 ## Build on a provisioned machine
 
@@ -34,7 +44,9 @@ Keep AAR, APK, caches, keystore material, and local SDK paths out of source cont
 
 ## What to verify
 
-Run `node mobile/android/verify.mjs` from the repository root with Node 20+ and PowerShell. The script reads the source files and Git status without updating the index. It expects a clean starting worktree outside this project and the concurrent `mobile/ios` tree. It checks the file inventory, UTF-8 and LF, Kotlin delimiters, manifest XML, Go tags, command shapes, LE offsets and the mobile golden AU. It also replays all viewport samples with an independent formula. This is a static check. Kotlin behavior still requires the JVM tests. Gradle resolves the shared viewport, viewer and Unicode fixtures directly from `testdata`.
+Run `node mobile/android/verify.mjs` from the repository root with Node 20+ and PowerShell. The script reads source files and Git status without updating the index. It expects a clean starting worktree outside this project and the concurrent `mobile/ios` tree. It checks the file inventory, UTF-8 and LF, Kotlin delimiters, manifest XML, Go tags, all 13 request shapes including the two read-only input probes, peer and pairing replies, `NewClientWithSecrets`, the four `SecretStore` methods, LE offsets and the mobile golden AU. It also replays all viewport samples with an independent formula.
+
+These are static checks. The JVM tests exercise the command flows and vault encryption with a test key and simulated lock state. Gradle resolves the shared viewport, viewer and Unicode fixtures directly from `testdata`. On a bound device, verify AndroidKeyStore lock behavior, the same controller ID after restart, token rotation, SAS comparison, read-only playback and rejection after revocation. Keep credentials and codes out of test reports.
 
 - Kind 31 is M1's complete identity-first AU2 frame. Only its envelope is shared with the desktop corpus. The callback copies before returning. Overload tells Go to drop to IDR and request recovery.
 - The decoder reserves a hardware component before ACK. M1 sends the first IDR only after ACK. Its Annex-B SPS and PPS become separate codec-specific buffers. The decoder strips them from the picture and joins output to render callbacks via a 64-entry synthetic PTS table. Only kinds 32 and 33 go back to Go. API 26–28 requires an explicit vendor component allowlist. API 29+ checks the hardware flags. No software fallback is used.

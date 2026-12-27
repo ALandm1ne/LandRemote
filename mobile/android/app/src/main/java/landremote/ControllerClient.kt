@@ -27,7 +27,24 @@ fun interface NativeFactory {
     fun open(stateDir: String, events: NativeEvents): NativeControllerBridge
 }
 
-/** One instance per explicit connection. A retired proxy is never rebound to another view. */
+/** Short-lived requests. Keep credentials out of generated data class diagnostics. */
+sealed class Management {
+    object ListPeers : Management()
+    class ConfigureSignal(val url: String, val certPin: String, val token: String) : Management()
+    class UpsertPeer(val peer: PeerRecord) : Management()
+    class RevokePeer(val peerId: String) : Management()
+    class Pair(val code: String, val hostHint: String) : Management()
+
+    internal fun encode() = when (this) {
+        ListPeers -> WireCodec.listPeers()
+        is ConfigureSignal -> WireCodec.configureSignal(url, certPin, token)
+        is UpsertPeer -> WireCodec.upsertPeer(peer)
+        is RevokePeer -> WireCodec.revokePeer(peerId)
+        is Pair -> WireCodec.pair(code, hostHint)
+    }
+}
+
+/** One instance per explicit connection or management operation. Never rebind a retired proxy. */
 class ControllerClient(
     listener: Listener,
     private val ui: Executor,
@@ -36,6 +53,7 @@ class ControllerClient(
     private val probe: (Int) -> DecodeLimits?
 ) : NativeEvents, AutoCloseable {
     interface Listener {
+        fun managed(source: ControllerClient, response: ControllerResponse)
         fun status(source: ControllerClient, status: ControllerStatus)
         fun configure(source: ControllerClient, config: VideoConfig, budget: DecodeBudget)
         // Called on Go's delivery thread. Only enqueue owned data here.
@@ -44,8 +62,10 @@ class ControllerClient(
     }
 
     private companion object {
-        // Open, requests, native writes and close are serial even across activity replacement.
+        // Opens, video I/O and retirement stay serial across activity replacement.
         val owner = Executors.newSingleThreadExecutor { task -> Thread(task, "controller-owner") }
+        // Go can block in Pair for 15 seconds. Keep the owner free to cancel it via Close.
+        val pairing = Executors.newSingleThreadExecutor { task -> Thread(task, "controller-pair") }
         var retirementFailed = false // owner thread
     }
 
@@ -67,15 +87,46 @@ class ControllerClient(
 
     private fun failure(code: String) = dispatch { it.failed(this, code) }
 
-    private fun runOnOwner(action: () -> Unit) {
-        owner.execute {
+    private fun runOnOwner(action: () -> Unit) = schedule(owner, action)
+
+    private fun schedule(executor: Executor, action: () -> Unit) {
+        executor.execute {
             if (closing.get()) return@execute
             try {
                 action()
-            } catch (_: Exception) {
-                failure("controller_error")
+            } catch (error: Exception) {
+                // gomobile constructors throw before a JSON response is possible.
+                failure(when (error.message) {
+                    "store_locked" -> "store_locked"
+                    "secret_store_unavailable" -> "secret_store_unavailable"
+                    else -> "controller_error"
+                })
             } catch (_: LinkageError) {
                 failure("native_unavailable")
+            }
+        }
+    }
+
+    fun manage(stateDir: String, command: Management) {
+        check(started.compareAndSet(false, true))
+        runOnOwner {
+            if (retirementFailed) return@runOnOwner failure("retirement_failed")
+            val request = try {
+                command.encode()
+            } catch (_: IllegalArgumentException) {
+                return@runOnOwner failure("invalid_request")
+            }
+            val client = factory.open(stateDir, this)
+            bridge = client
+            schedule(if (command is Management.Pair) pairing else owner) {
+                val result = WireCodec.decodeResponse(client.request(request))
+                when {
+                    !result.ok -> failure(result.error ?: "controller_error")
+                    result.budget != null ||
+                        (command is Management.Pair) != (result.pairing != null) ||
+                        (command === Management.ListPeers) != (result.directory != null) -> failure("invalid_response")
+                    else -> dispatch { it.managed(this, result) }
+                }
             }
         }
     }
@@ -97,6 +148,10 @@ class ControllerClient(
                 if (closing.get()) return false
                 val result = WireCodec.decodeResponse(client.request(json))
                 if (!result.ok) failure(result.error ?: "controller_error")
+                else if (result != ControllerResponse(true)) {
+                    failure("invalid_response")
+                    return false
+                }
                 return result.ok
             }
             if (closing.get()) return@runOnOwner

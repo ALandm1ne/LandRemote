@@ -2,9 +2,18 @@
 
 The application targets iOS and iPadOS 16 or later, with an arm64 device build and a Swift 5.9 portable package. Use Xcode 16 or later. The project has a shared `LandRemote` scheme, a `LandRemoteCore` static library and a hostless `LandRemoteCoreTests` bundle.
 
-## What works at this boundary
+## Pair and view
 
-- The M1 Go client supports status, limits, profile, connect, disconnect and viewer receipts. A standalone native proxy cannot implement the Go-only `OpenControllerPorts` interface. Without the authenticated platform ports, Connect reports `platform_unavailable`. The app never enrolls an identity on startup. Locked Keychain access terminates the attempt.
+Rebuild `Controller.xcframework` from the current `mobile/controller` package. Both the device list and the viewer use `ControllerNewClientWithSecrets`. A UI-only build has no native pairing or streaming.
+
+1. On the first unlocked launch, Go can provision a controller identity when it opens a fresh store. The Keychain keeps the seed and signal tokens in non-synchronizing, device-only items accessible while unlocked. Application Support holds the peer list, server settings and opaque token reference. On `store_locked`, unlock and retry with the same data. A missing key for an existing identity also blocks access.
+2. Configure a `wss://` server, optionally adding a SHA-256 certificate pin and a token. Use the masked field for the token. Saving with an empty token clears the configured credential. Leave the profile ID empty unless a profile is already provisioned.
+3. Choose **Pair Device** and enter the host's code. The optional host hint accepts a full 64-character lowercase hexadecimal host ID or a one-time direct `host:port`. A direct pairing address does not configure a permanent signal server.
+4. Compare all six SAS digits with the host before connecting. Go saves the peer when pairing succeeds. If the digits differ or you missed the comparison, revoke the peer and pair again.
+5. Identify the computer by its name and ID prefix. Use the pencil to rename it locally, **Connect read-only** to view it or **Revoke** to block it. These actions use the full device ID.
+
+## Viewer behavior
+
 - The Swift proxy copies borrowed Annex-B bytes synchronously. Two pending AUs share a 4 MiB allowance and there are at most four outstanding frame callbacks. An overload returns 1 to M1, which drops the reference chain and coalesces PLI until an IDR. The bridge converts compressed NALs to AVCC. Decoded NV12 planes stay in IOSurface-backed storage until GPU completion.
 - **Hardware enforcement requires iOS 17 or later.** The iOS 16 shell declines playback because the required VideoToolbox hardware selection and verification keys are unavailable. No software decoder is selected. The preflight creates a High 4.2 hardware session with the M1 1080p parameter sets. The offer caps visible size at 1920 × 1080 and memory at 64 MiB. Level 5.2, DPB 16 and 16 references are product ceilings. Preflight does not certify every combination. The real SPS/PPS, clean aperture, hardware flag, output format and range must also pass the stream checks.
 - The config acknowledgement permits delivery of the first IDR. A receipt uses both Metal callbacks, the current window and a one-use token. Receipt times echo the original signed values. Only local monotonic time measures age. M1 retains the original Go arrival and proof. Resize retires drawing tickets. Scene loss immediately covers the window, revokes input and detaches the layer. VT and GPU draining run off the main thread.
@@ -19,13 +28,13 @@ From the worktree root, before creating build artifacts in this directory, run
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File mobile/ios/Verify.ps1
 ```
 
-The script reads Git status without index refresh and excludes the concurrent Android tree. It checks source encoding, delimiters, plist and scheme XML, project references, JSON fields, callback signatures, binary offsets, the Go AU2 golden bytes and fixture coverage. It independently computes the expected geometry results. These source checks cannot establish Swift or Metal compilation, display timing or device performance.
+The script reads Git status without index refresh and excludes the concurrent Android tree. It checks all 13 Go request shapes, including the two read-only input probes, peer and pairing replies, `NewClientWithSecrets` and the four `SecretStore` methods. It also checks source encoding, delimiters, plist and scheme XML, project references, callback signatures, binary offsets, the Go AU2 golden bytes and fixture coverage. It independently computes the expected geometry results. These source checks cannot establish Swift or Metal compilation, display timing or device performance.
 
 The generated Unicode 17.0.0 table keeps the editor precheck independent of the OS Unicode version. Regenerate only when reviewing a policy update against the matching Go toolchain, with `./mobile/ios/GenerateUnicodePolicy.ps1 -GoRoot (go env GOROOT)` in PowerShell. The Go data license is included in `UnicodePolicy.swift`.
 
 ## Portable tests
 
-Run in a checkout containing the repository's `testdata` directory. SwiftPM builds only Foundation code and reads the original fixtures relative to the test source files. The Xcode test bundle copies the same three JSON files as resources.
+Run in a checkout containing the repository's `testdata` directory. SwiftPM builds only Foundation code and reads the original fixtures relative to the test source files. The Xcode test bundle copies the same three JSON files as resources. The tests exercise the management codecs and use an in-memory store behind the shared secret bridge. A signed device run is needed for actual Keychain lock behavior.
 
 ```sh
 swift test --package-path mobile/ios
@@ -71,11 +80,11 @@ xcodebuild -project mobile/ios/LandRemote.xcodeproj -scheme LandRemote \
   -derivedDataPath "$out/Simulator" -only-testing:LandRemoteCoreTests test
 ```
 
-For a signed device, select the development team and a provisioned application identifier in Xcode, set the same framework path, require the binary and use the LandRemote scheme. Verify that the generated header still exposes the nullable Events protocol, C factory with error parameter, and throwing instance methods.
+For a signed device, select the development team and a provisioned application identifier in Xcode, set the same framework path, require the binary and use the LandRemote scheme. Check the generated `ControllerEventsProtocol`, `ControllerSecretStoreProtocol`, factory with error parameter and throwing instance methods. Pair a test host, lock and unlock the device, restart the app and confirm the same controller ID. Verify token rotation, SAS comparison, read-only playback and rejection after revocation without recording credentials or codes.
 
 ## Outstanding acceptance
 
-P0-25-01 through P0-25-11 remain open. Xcode, Metal compilation, generated framework interoperability, XCTest and signed iPhone/iPad runs require an Apple runner. A successful simulator test cannot establish hardware decoding, secure storage behavior, or actual visible presentation. Real streaming also requires authenticated Go ports and a paired host.
+P0-25-01 through P0-25-11 remain open. Xcode, Metal compilation, generated framework interoperability, XCTest and signed iPhone/iPad runs require an Apple runner. A successful simulator test cannot establish hardware decoding, secure storage behavior, or actual visible presentation. Real streaming requires a working signal route and a paired host.
 
 | Gates | Evidence to collect |
 | --- | --- |

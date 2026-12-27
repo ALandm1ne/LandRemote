@@ -1,4 +1,4 @@
-# Read-only source checks for the M1 worktree. Run from any directory.
+# Read-only source checks for the mobile worktree. Run from any directory.
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
@@ -108,6 +108,8 @@ Write-Output "PASS Info.plist and scheme XML, $($objects.Count) unique PBX objec
 
 $wire = $ios['Sources/LandRemoteCore/WireCodec.swift']
 $client = Read-Source 'mobile/controller/client.go'
+$secrets = Read-Source 'mobile/controller/secrets.go'
+$keychain = $ios['App/KeychainAdapter.swift']
 $events = Read-Source 'mobile/controller/events.go'
 $sink = Read-Source 'mobile/controller/sink.go'
 $header = Read-Source 'internal/viewerwire/header.go'
@@ -160,22 +162,98 @@ Test-Schema PresentReceipt $receipt 10
 Test-Schema ControllerStatus $client 6
 Test-Schema DecodeLimits (Read-Source 'internal/clientcore/budget.go') 10
 Test-Schema DecodeBudget (Read-Source 'internal/media/limits.go') 9
-foreach ($command in 'status','set_budget','set_profile','connect','disconnect','submit_present') {
-    Require-Condition ($client.Contains('case "'+$command+'":') -and $wire.Contains('encode("'+$command+'", forKey: .command)')) "Command $command"
+Test-Schema PeerRecord (Read-Source 'internal/rendezvous/identity.go') 8
+
+# The grouped Request case must actually dispatch to manage. Check each
+# handler's field accesses or string allowlist and its Swift encoding.
+function Get-Branches([string]$method) {
+    $body = Require-Match $client ('(?ms)^func \(c \*Client\) ' + $method + '\(.*?switch cmd \{(.*?)^\t\}')
+    $branches = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+    foreach ($match in [regex]::Matches($body, '(?ms)^\tcase "(.+?)":\s*(.*?)(?=^\tcase |^\tdefault:|\z)')) {
+        $branches.Add($match.Groups[1].Value, $match.Groups[2].Value.Trim())
+    }
+    return $branches
 }
-foreach ($key in 'command','profile','peer','budget','present') {
-    Require-Condition ($client.Contains('fields["'+$key+'"]') -and $wire.Contains('forKey: .'+$key+')')) "Command field $key"
+$dispatch = Get-Branches 'Request'
+$handlers = Get-Branches 'manage'
+$management = 'configure_signal','list_peers','upsert_peer','revoke_peer','pair'
+$commands = [ordered]@{
+    status=''; disconnect=''; set_budget='budget'; set_profile='profile'; connect='peer'
+    submit_present='present'; submit_touch_tap='x,y'; submit_text_commit='text'
+    configure_signal='url,cert_pin,token'; list_peers=''; upsert_peer='peer'; revoke_peer='peer_id'; pair='code,host_hint'
+}
+Require-Condition ($client.Contains('fields["command"]') -and
+    $dispatch[($management -join '", "')] -ceq 'return c.manage(cmd, fields)' -and
+    $dispatch.Count - 1 + $handlers.Count -eq 13) 'Request dispatch'
+Compare-Names $management @($handlers.Keys) 'management commands'
+$encoded = @([regex]::Matches($wire, 'encode\("(\w+)", forKey: \.command\)') | ForEach-Object { $_.Groups[1].Value })
+Compare-Names @($commands.Keys) $encoded 'Swift requests'
+$requestKeys = Require-Match $wire '(?s)enum ControllerCommand:.*?enum CodingKeys: [^{]+\{(.*?)\}'
+foreach ($command in $commands.Keys) {
+    $branch = if ($command -cin $management) { $handlers[$command] } else { $dispatch[$command] }
+    $strings = [regex]::Match($branch, 'stringArgs\(fields, (.*?)\)')
+    if ($strings.Success) {
+        $argsGo = @([regex]::Matches($strings.Groups[1].Value, '"(\w+)"') | ForEach-Object { $_.Groups[1].Value })
+    } else {
+        $argsGo = @([regex]::Matches($branch, 'fields\["(\w+)"\]') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+        Require-Condition ($branch.Contains("len(fields) != $($argsGo.Count)")) "Go arity $command"
+    }
+    Require-Condition (($argsGo -join ',') -ceq $commands[$command]) "Go arguments $command"
+    if ($command -in 'submit_touch_tap','submit_text_commit') {
+        Require-Condition ($branch.Contains('return readOnly')) "Input guard $command"
+    }
+    $swift = Require-Match $wire ('(?s)encode\("' + $command + '", forKey: \.command\)(.*?)(?=\n\s*(?:case |[}]))')
+    $argsSwift = @([regex]::Matches($swift, 'forKey: \.(\w+)') | ForEach-Object {
+        $key = $_.Groups[1].Value
+        $mapping = [regex]::Match($requestKeys, ('\b' + $key + '\s*=\s*"(\w+)"'))
+        if ($mapping.Success) { $mapping.Groups[1].Value } else { $key }
+    })
+    Require-Condition (($argsSwift -join ',') -ceq $commands[$command]) "Swift arguments $command"
+}
+foreach ($command in 'list_peers','pair') {
+    $type,$id,$value = if ($command -eq 'pair') { 'PairResult','peer_id','sas' } else { 'PeerList','device_id','peers' }
+    $goKeys = @([regex]::Matches($handlers[$command], 'json:"(\w+)"') | ForEach-Object { $_.Groups[1].Value })
+    Compare-Names @('ok',$id,$value) $goKeys "$command reply"
+    $keys = Require-Match $wire ("(?s)struct $type\b.*?enum CodingKeys: [^{]+\{(.*?)\}")
+    Require-Condition ($keys.Contains('"' + $id + '"') -and $keys.Contains($value) -and
+        $wire.Contains("decoder.decode($type.self, from: data)")) "$command Swift reply"
+}
+Require-Condition ($client -cmatch 'success\s+= \x60\{"ok":true\}\x60') 'Go success reply'
+$screen = $ios['App/App.swift']
+$wireTests = $ios['Tests/LandRemoteCoreTests/WireCodecTests.swift']
+foreach ($operation in 'configureSignal','listPeers','upsertPeer','revokePeer','pair') {
+    Require-Condition ($screen.Contains("devices.run(.$operation") -and
+        $wireTests.Contains("ControllerCommand.$operation")) "$operation workbench and tests"
+}
+Require-Condition ($screen.Contains('SecureField("Token') -and $screen.Contains('SecureField("Pairing code') -and
+    -not ($screen + $native).Contains('ReadOnlyProbe')) 'Protected fields and read-only viewer'
+$failures = Require-Match $wire '(?s)enum ControllerFailure: [^{]+\{(.*?)\}'
+foreach ($code in 'store_locked','secret_store_unavailable','peer_revoked','peer_unknown','signal_unavailable',
+    'pair_failed','busy','closed','read_only','platform_unavailable') {
+    $member = if ($code.Contains('_')) { Require-Match $failures ('case (\w+) = "' + $code + '"') } else { $code }
+    Require-Condition ($client.Contains('"error":"' + $code + '"') -and $failures.Contains($member) -and
+        $native.Contains('case .' + $member + ':')) "Controller error $code"
 }
 foreach ($event in 'OnState(stateJSON string)','OnVideoConfig(configJSON string, budgetJSON string)','OnVideoAU(packet []byte) int32','OnError(code string, message string)') {
     Require-Condition ($events.Contains($event)) $event
 }
-foreach ($selector in 'onState(_ stateJSON: String?)','onVideoConfig(_ configJSON: String?, budgetJSON: String?)','onVideoAU(_ packet: Data?) -> Int32','onError(_ code: String?, message: String?)','ControllerNewClient(directory, events, &error)','client.request(requestJSON)','client.setForeground(active)','client.sendViewerFrame(frame)','client.close()') {
+$store = Require-Match $secrets '(?s)type SecretStore interface \{(.*?)\}'
+$methods = @($store.Trim() -split '\r?\n' | ForEach-Object { $_.Trim() })
+Compare-Names @('Available() bool','Get(key string) ([]byte, error)','Put(key string, value []byte) error','Delete(key string) error') $methods 'Go SecretStore'
+foreach ($selector in 'KeychainAdapter: ControllerSecretStoreProtocol','func available() -> Bool','func get(_ key: String?) throws -> Data',
+    'func put(_ key: String?, value: Data?) throws','func delete(_ key: String?) throws',
+    'errSecItemNotFound','errSecInteractionNotAllowed','kSecAttrAccessibleWhenUnlockedThisDeviceOnly') {
+    Require-Condition ($keychain.Contains($selector)) $selector
+}
+Require-Condition ($native.Contains('let secrets = KeychainAdapter()') -and
+    -not $native.Contains('ControllerNewClient(')) 'Protected controller constructor'
+foreach ($selector in 'onState(_ stateJSON: String?)','onVideoConfig(_ configJSON: String?, budgetJSON: String?)','onVideoAU(_ packet: Data?) -> Int32','onError(_ code: String?, message: String?)','ControllerNewClientWithSecrets(directory, secrets, events, &error)','client.request(requestJSON)','client.setForeground(active)','client.sendViewerFrame(frame)','client.close()') {
     Require-Condition ($native.Contains($selector)) $selector
 }
-foreach ($signature in 'NewClient(stateDir string, events Events) (*Client, error)','Request(requestJSON string) string','SetForeground(active bool) error','Close() error','SendViewerFrame(frame []byte) error') {
+foreach ($signature in 'func NewClientWithSecrets(stateDir string, secrets SecretStore, events Events) (*Client, error)','Request(requestJSON string) string','SetForeground(active bool) error','Close() error','SendViewerFrame(frame []byte) error') {
     Require-Condition (($client+$sink).Contains($signature)) $signature
 }
-Write-Output 'PASS six exact Go schemas, quoted decimal types, six commands and gomobile signatures'
+Write-Output 'PASS seven Go schemas, 13 request commands, peer and pairing replies, NewClientWithSecrets, SecretStore and gomobile signatures'
 
 Require-Condition ($header.Contains('HeaderSize = 8') -and $wire.Contains('headerSize = 8') -and
     $au.Contains('AU2HeaderSize = 48') -and $wire.Contains('au2HeaderSize = 48')) 'Header sizes'

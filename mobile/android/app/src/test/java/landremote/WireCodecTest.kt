@@ -188,4 +188,72 @@ class WireCodecTest {
         assertEquals("platform_unavailable", WireCodec.decodeResponse("""{"ok":false,"error":"platform_unavailable"}""").error)
         assertTrue(WireCodec.decodeResponse("""{"ok":true}""").ok)
     }
+
+    @Test
+    fun protectedManagementRequestsAndReplies() {
+        val local = "a".repeat(64)
+        val host = "b".repeat(64)
+        val key = Base64.getEncoder().encodeToString(ByteArray(32))
+        val pin = "f".repeat(64)
+        val row = """{"device_id":"$host","pubkey":"$key","role":"host","label":"Desk \"2\"","paired_at":123,"revoked":true,"revoked_epoch":18446744073709551615,"last_lan_ip":"192.168.1.3"}"""
+        val peer = PeerRecord(host, key, "host", 123, true, "Desk \"2\"", ULong.MAX_VALUE, "192.168.1.3")
+        assertEquals(
+            """{"command":"configure_signal","url":"wss://signal.example/ws","cert_pin":"$pin","token":"a\"b\\c"}""",
+            WireCodec.configureSignal("wss://signal.example/ws", pin, """a"b\c"""),
+        )
+        assertEquals(
+            """{"command":"configure_signal","url":"wss://signal.example","cert_pin":"","token":""}""",
+            WireCodec.configureSignal("wss://signal.example"),
+        )
+        assertEquals("""{"command":"list_peers"}""", WireCodec.listPeers())
+        assertEquals("""{"command":"upsert_peer","peer":$row}""", WireCodec.upsertPeer(peer))
+        assertEquals("""{"command":"revoke_peer","peer_id":"$host"}""", WireCodec.revokePeer(host))
+        assertEquals(
+            """{"command":"pair","code":"ABCD-EFGH-JKLM-NPQR","host_hint":"$host"}""",
+            WireCodec.pair("ABCD-EFGH-JKLM-NPQR", host)
+        )
+        val directory = WireCodec.decodeResponse("""{"ok":true,"device_id":"$local","peers":[$row]}""")
+        assertEquals(PeerDirectory(local, listOf(peer)), directory.directory)
+        assertEquals(PeerDirectory(local, emptyList()),
+            WireCodec.decodeResponse("""{"ok":true,"device_id":"$local","peers":[]}""").directory)
+        val pair = WireCodec.decodeResponse("""{"ok":true,"peer_id":"$host","sas":"001234"}""").pairing
+        assertEquals("001234", pair?.sas)
+        assertEquals(host, pair?.peerId)
+        assertEquals(ControllerResponse(true), WireCodec.decodeResponse("""{"ok":true}"""))
+        assertEquals("""{"command":"submit_touch_tap","x":1.5,"y":2.0}""", WireCodec.submitTouchTap(1.5, 2.0))
+        assertEquals("""{"command":"submit_text_commit","text":"x"}""", WireCodec.submitTextCommit("x"))
+        for (code in listOf("store_locked", "secret_store_unavailable", "peer_revoked", "peer_unknown",
+            "signal_unavailable", "pair_failed", "busy", "closed", "read_only", "platform_unavailable")) {
+            assertEquals(ControllerResponse(false, code), WireCodec.decodeResponse("""{"ok":false,"error":"$code"}"""))
+        }
+    }
+
+    @Test
+    fun malformedManagementDataFailsClosed() {
+        val local = "a".repeat(64)
+        val host = "b".repeat(64)
+        val key = Base64.getEncoder().encodeToString(ByteArray(32))
+        val minimal = """{"device_id":"$host","pubkey":"$key","role":"host","paired_at":1,"revoked":false}"""
+        fun peers(rows: String) = WireCodec.decodeResponse("""{"ok":true,"device_id":"$local","peers":[$rows]}""")
+        val peer = requireNotNull(peers(minimal).directory).peers.single()
+        assertEquals("""{"command":"upsert_peer","peer":$minimal}""", WireCodec.upsertPeer(peer))
+        for (row in listOf(
+            "$minimal,$minimal", "$minimal,", "null", minimal.replace(host, local), minimal.replace(host, "xyz"),
+            minimal.replace("false", "null"), minimal.replace("false", "\"false\""), minimal.replace(key, "AA=="),
+            minimal.replace("false", """false,"revoked_epoch":18446744073709551616"""),
+            minimal.replace("false", "false,\"revoked_epoch\":\"1\""), minimal.replace("revoked", "unknown"),
+            minimal.replace("false", """false,"extra":true"""), minimal.replace("false", """false,"revoked":true"""),
+        )) rejects { peers(row) }
+        for (sas in listOf("123456", "\"123\"", "\"00a123\"", "\"1234567\"", "null")) {
+            rejects { WireCodec.decodeResponse("""{"ok":true,"peer_id":"$host","sas":$sas}""") }
+        }
+        rejects { WireCodec.decodeResponse("""{"ok":true,"peer_id":"$host"}""") }
+        rejects { WireCodec.decodeResponse("""{"ok":true,"device_id":"$local","peers":null}""") }
+        rejects { WireCodec.revokePeer(host.uppercase()) }
+        rejects { WireCodec.pair("a\nb") }
+        rejects { WireCodec.configureSignal("wss://signal.example", token = "t".repeat(4097)) }
+        for (url in listOf("ws://host", "wss://user:pass@host", "wss://host?token=a", "wss://host#x")) {
+            rejects { WireCodec.configureSignal(url) }
+        }
+    }
 }
