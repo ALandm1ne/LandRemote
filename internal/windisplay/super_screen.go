@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -19,6 +21,7 @@ type SuperScreenState struct {
 	Supported, Active bool
 	Target            VirtualTarget
 	Snapshot          Snapshot
+	Watchdog          WatchdogHealth
 	DegradedReason    string
 	LastLossReason    string
 	HasPendingRestore bool
@@ -34,19 +37,22 @@ type SuperScreenRestoreResult struct {
 }
 
 type SuperScreenManager struct {
-	enumerateGPUs  func() ([]renderGPU, error)
-	mu             sync.Mutex
-	provider       VirtualDisplayProvider
-	topo           TopologyBackend
-	journal        SuperScreenJournal
-	active         bool
-	target         VirtualTarget
-	degraded       string
-	lastLossReason string
-	removedGUID    [16]byte
-	nextReplay     time.Time
-	stopPing       func()
-	log            func(string)
+	enumerateGPUs      func() ([]renderGPU, error)
+	mu                 sync.Mutex
+	provider           VirtualDisplayProvider
+	topo               TopologyBackend
+	journal            SuperScreenJournal
+	rollback           *SuperScreenJournalRecord // Add succeeded but Save has not confirmed ownership.
+	active             bool
+	target             VirtualTarget
+	degraded           string
+	lastLossReason     string
+	removedGUID        [16]byte
+	nextReplay         time.Time
+	stopPing           func()
+	watchdog           *watchdogRun
+	watchdogGeneration uint64
+	log                func(string)
 }
 
 func NewSuperScreenManager(path string) *SuperScreenManager {
@@ -77,9 +83,26 @@ func (m *SuperScreenManager) Active() bool { m.mu.Lock(); defer m.mu.Unlock(); r
 func (m *SuperScreenManager) HasPendingRestore() (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	_, pending, err := m.journal.Load()
+	_, pending, err := m.pendingRestore()
 	return pending, err
 }
+
+// A failed Save may have published the journal. Only the original record
+// belongs to this rollback, even if another journal later occupies its path.
+func (m *SuperScreenManager) pendingRestore() (SuperScreenJournalRecord, bool, error) {
+	rec, pending, err := m.journal.Load()
+	if m.rollback != nil {
+		if err == nil && pending && !reflect.DeepEqual(rec, *m.rollback) {
+			err = errors.New("Super Screen journal conflicts with pending rollback")
+		}
+		return *m.rollback, true, err
+	}
+	if err == nil && pending && (rec.ProviderName != m.provider.Name() || m.active && rec.VirtualTarget != m.target) {
+		err = errors.New("Super Screen journal does not match provider or active target")
+	}
+	return rec, pending, err
+}
+
 func (m *SuperScreenManager) Status() SuperScreenState {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -88,25 +111,113 @@ func (m *SuperScreenManager) Status() SuperScreenState {
 	if m.active {
 		snap, err = m.queryVirtual(context.Background())
 	}
-	_, pending, journalErr := m.journal.Load()
-	s := SuperScreenState{Supported: m.provider.Available(), Active: m.active, Target: m.target, Snapshot: snap, HasPendingRestore: pending, DegradedReason: m.degraded}
-	if err = errors.Join(err, journalErr); err != nil {
-		s.DegradedReason = err.Error()
+	rec, pending, journalErr := m.pendingRestore()
+	s := m.sessionState(snap)
+	s.Supported, s.HasPendingRestore = m.provider.Available(), pending
+	if !s.Active && pending && (journalErr == nil || m.rollback != nil) {
+		s.Target = rec.VirtualTarget
 	}
 	if !m.active && !pending && m.lastLossReason != "" {
 		s.LastLossReason = m.lastLossReason
-		if journalErr == nil {
-			s.DegradedReason = m.lastLossReason
-		}
+		s.degrade(m.lastLossReason)
+	} else if err != nil {
+		s.degrade(err.Error())
+	}
+	if journalErr != nil {
+		s.degrade(journalErr.Error())
 	}
 	return s
 }
 
+func (s *SuperScreenState) degrade(reason string) {
+	if s.DegradedReason != "" {
+		s.DegradedReason += "\n"
+	}
+	s.DegradedReason += reason
+}
+
+type WatchdogHealth struct {
+	Generation                   uint64
+	State                        string // disabled, unavailable or running
+	Paused                       bool
+	LastFailedOp, LastErrorClass string
+	ConsecutiveFailures          uint64
+	LastSuccess                  time.Time
+}
+
+// The manager cancels and joins a run while holding m.mu. The worker only
+// touches its own generation and never needs m.mu to publish a ping result.
+type watchdogRun struct {
+	mu         sync.Mutex
+	health     WatchdogHealth
+	lastReport time.Time
+	reported   bool
+	log        func(string)
+}
+
+func (w *watchdogRun) snapshot() WatchdogHealth {
+	if w == nil {
+		return WatchdogHealth{State: "disabled"}
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.health
+}
+
+func watchdogErrorClass(err error) string {
+	var code syscall.Errno
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "cancelled"
+	case errors.As(err, &code):
+		return fmt.Sprintf("win32_%d", uint32(code))
+	default:
+		return "provider"
+	}
+}
+
+func (w *watchdogRun) observe(op string, err error) {
+	now := time.Now()
+	var message string
+	w.mu.Lock()
+	h := &w.health
+	if err != nil {
+		h.LastFailedOp, h.LastErrorClass = op, watchdogErrorClass(err)
+		h.ConsecutiveFailures++
+		if !w.reported && now.Sub(w.lastReport) >= 30*time.Second {
+			w.reported, w.lastReport = true, now
+			message = fmt.Sprintf("generation=%d %s failed class=%s", h.Generation, op, h.LastErrorClass)
+		}
+	} else {
+		if w.reported {
+			w.reported = false
+			message = fmt.Sprintf("generation=%d recovered after %d failures", h.Generation, h.ConsecutiveFailures)
+		}
+		h.LastSuccess, h.ConsecutiveFailures = now, 0
+	}
+	w.mu.Unlock()
+	if w.log != nil && message != "" {
+		w.log("display: Super Screen watchdog " + message)
+	}
+}
+
 func (m *SuperScreenManager) startWatchdog(ctx context.Context) {
-	timeout, err := m.provider.WatchdogTimeout(ctx)
-	if err != nil || timeout <= 0 {
+	m.watchdogGeneration++
+	run := &watchdogRun{health: WatchdogHealth{Generation: m.watchdogGeneration, State: "disabled"}, log: m.log}
+	m.watchdog = run
+	provider := m.provider
+	timeout, err := provider.WatchdogTimeout(ctx)
+	if err != nil {
+		run.health.State = "unavailable"
+		run.observe("query", err)
 		return
 	}
+	if timeout <= 0 {
+		return
+	}
+	run.health.State = "running"
 	interval := max(500*time.Millisecond, min(2*time.Second, timeout/3))
 	// The session survives the caller's Enter request.
 	pingCtx, cancel := context.WithCancel(context.Background())
@@ -121,7 +232,11 @@ func (m *SuperScreenManager) startWatchdog(ctx context.Context) {
 			case <-pingCtx.Done():
 				return
 			case <-ticker.C:
-				_ = m.provider.Ping(pingCtx)
+				err := provider.Ping(pingCtx)
+				if pingCtx.Err() != nil {
+					return
+				}
+				run.observe("ping", err)
 			}
 		}
 	}()
@@ -131,6 +246,7 @@ func (m *SuperScreenManager) stopWatchdog() {
 		m.stopPing()
 		m.stopPing = nil
 	}
+	m.watchdog = nil
 }
 
 // SuspendWatchdog stops renewing a disconnected target while capture is
@@ -141,12 +257,15 @@ func (m *SuperScreenManager) SuspendWatchdog() (resume func()) {
 	if m.stopPing == nil {
 		return nil
 	}
-	target := m.target
+	target, run := m.target, m.watchdog
 	m.stopWatchdog()
+	paused := &watchdogRun{health: run.snapshot()}
+	paused.health.Paused = true
+	m.watchdog = paused
 	return func() {
 		m.mu.Lock()
 		defer m.mu.Unlock()
-		if m.active && m.target == target && m.stopPing == nil {
+		if m.active && m.target == target && m.watchdog == paused {
 			m.startWatchdog(context.Background())
 		}
 	}
@@ -171,17 +290,17 @@ func (m *SuperScreenManager) Enter(ctx context.Context, req SuperScreenEnterRequ
 		}
 		// The previous session was restored after target loss. Enter afresh.
 	}
-	if !m.provider.Available() {
-		return state, ErrVirtualDisplayUnavailable
-	}
-	state.Supported = true
-	_, pending, err := m.journal.Load()
+	state.Supported = m.provider.Available()
+	_, pending, err := m.pendingRestore()
 	state.HasPendingRestore = pending
 	if err != nil {
 		return state, err
 	}
 	if pending {
-		return state, errors.New("recover pending Super Screen journal before entering")
+		return state, errors.New("recover pending Super Screen restoration before entering")
+	}
+	if !state.Supported {
+		return state, ErrVirtualDisplayUnavailable
 	}
 	saved, err := m.topo.QueryActiveTopology()
 	if err != nil {
@@ -224,17 +343,22 @@ func (m *SuperScreenManager) Enter(ctx context.Context, req SuperScreenEnterRequ
 		mode.RefreshHz = defaultVirtualRefresh(mode, req.PreferredRefreshHz, defaults.RefreshHz)
 	}
 	m.logMode("Enter", mode)
+	// Keep a stable baseline even if the backend reuses its query buffer.
+	saved.Paths = slices.Clone(saved.Paths)
 	target, err := m.provider.Create(ctx, VirtualDisplaySpec{Width: mode.Width, Height: mode.Height, RefreshHz: mode.RefreshHz, RenderAdapter: &render})
 	if err != nil {
 		return state, err
 	}
 	state.TopologyAttempted = true
 	rec := SuperScreenJournalRecord{Version: 1, ProviderName: m.provider.Name(), VirtualMonitorGUID: FormatGUID(target.MonitorGUID), VirtualTarget: target, SavedTopology: saved, Headless: primary == nil}
-	if err = m.journal.Save(rec); err != nil {
-		return state, errors.Join(err, m.provider.Remove(context.WithoutCancel(ctx), target.MonitorGUID))
+	m.rollback = &rec
+	if err = m.journal.Save(rec); err == nil {
+		m.rollback = nil
+		if ctx.Err() == nil {
+			m.startWatchdog(ctx)
+		}
 	}
-	m.startWatchdog(ctx)
-	err = ctx.Err()
+	err = errors.Join(err, ctx.Err())
 	if err == nil {
 		err = m.topo.ApplyVirtualOnly(target, mode)
 	}
@@ -246,8 +370,18 @@ func (m *SuperScreenManager) Enter(ctx context.Context, req SuperScreenEnterRequ
 		}
 	}
 	if err != nil {
-		_, restoreErr := m.restore(context.WithoutCancel(ctx), rec)
-		_, state.HasPendingRestore, _ = m.journal.Load()
+		// Discovery may have consumed the entire Enter deadline.
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		var restoreErr error
+		if m.rollback != nil {
+			_, restoreErr = m.restorePending(cleanup)
+		} else {
+			// Save succeeded. Roll back the exact target we just added, even
+			// if reading the journal has since become impossible.
+			_, restoreErr = m.restore(cleanup, rec)
+		}
+		_, state.HasPendingRestore, _ = m.pendingRestore()
 		return state, errors.Join(err, restoreErr)
 	}
 	m.active, m.target, m.degraded = true, target, ""
@@ -264,7 +398,12 @@ func (m *SuperScreenManager) Enter(ctx context.Context, req SuperScreenEnterRequ
 	return m.sessionState(snap), nil
 }
 func (m *SuperScreenManager) sessionState(s Snapshot) SuperScreenState {
-	return SuperScreenState{Supported: true, Active: m.active, Target: m.target, Snapshot: s, DegradedReason: m.degraded, HasPendingRestore: m.active}
+	h := m.watchdog.snapshot()
+	state := SuperScreenState{Supported: true, Active: m.active, Target: m.target, Snapshot: s, DegradedReason: m.degraded, HasPendingRestore: m.active || m.rollback != nil, Watchdog: h}
+	if h.ConsecutiveFailures != 0 {
+		state.degrade(fmt.Sprintf("Super Screen watchdog %s failed (%s)", h.LastFailedOp, h.LastErrorClass))
+	}
+	return state
 }
 
 func (m *SuperScreenManager) ApplyVirtual(ctx context.Context, req ApplyRequest) (ApplyResult, error) {
@@ -304,7 +443,7 @@ func (m *SuperScreenManager) reconcileLoss(ctx context.Context, err error) error
 		cause = queryErr
 		return errors.Join(err, queryErr)
 	}
-	rec, pending, loadErr := m.journal.Load()
+	rec, pending, loadErr := m.pendingRestore()
 	if loadErr != nil {
 		outcome = "journal_read_failed"
 		cause = loadErr
@@ -480,7 +619,10 @@ func (rec SuperScreenJournalRecord) verifyPhysical(active TopologySnapshot, quer
 
 func (m *SuperScreenManager) removeTarget(ctx context.Context, rec SuperScreenJournalRecord) error {
 	guid := rec.VirtualTarget.MonitorGUID
-	if rec.ProviderName != m.provider.Name() || m.removedGUID == guid {
+	if rec.ProviderName != m.provider.Name() {
+		return errors.New("Super Screen target belongs to another provider")
+	}
+	if m.removedGUID == guid {
 		return nil
 	}
 	err := m.provider.Remove(ctx, guid)
@@ -557,29 +699,53 @@ func (m *SuperScreenManager) restore(ctx context.Context, rec SuperScreenJournal
 		m.delayPhysicalReplay(false)
 		return r, removeErr
 	}
-	r.Restored = true
-	if err = m.journal.Clear(); err != nil {
+	// Recheck after convergence. A failed first save may have left no
+	// journal, or a different writer may have published during recovery.
+	current, published, err := m.journal.Load()
+	if err == nil && published && !reflect.DeepEqual(current, rec) {
+		err = errors.New("Super Screen journal changed during restoration")
+	}
+	if err == nil {
+		r.Restored = true
+		if published {
+			err = m.journal.Clear()
+		}
+	}
+	if err != nil {
 		m.delayPhysicalReplay(false)
 		return r, err
 	}
+	m.rollback = nil
 	m.removedGUID, m.degraded, m.nextReplay = [16]byte{}, "", time.Time{}
 	return r, nil
 }
 func (m *SuperScreenManager) Exit(ctx context.Context) (SuperScreenRestoreResult, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.stopWatchdog()
-	rec, pending, err := m.journal.Load()
-	result := SuperScreenRestoreResult{HadPending: pending}
-	if err == nil {
-		if pending {
-			result, err = m.restore(ctx, rec)
-		} else if m.active {
-			err = errors.New("active Super Screen restore journal missing")
-		}
-	}
+	result, err := m.restorePending(ctx)
 	if err == nil {
 		m.lastLossReason = ""
+	}
+	return result, err
+}
+func (m *SuperScreenManager) restorePending(ctx context.Context) (SuperScreenRestoreResult, error) {
+	m.stopWatchdog()
+	rec, pending, err := m.pendingRestore()
+	result := SuperScreenRestoreResult{HadPending: pending, Headless: rec.Headless}
+	if err != nil {
+		if m.rollback != nil {
+			// The journal is uncertain. Only remove our known target and
+			// retain ownership until a later retry can verify the baseline.
+			m.degraded = "Super Screen restoration pending"
+			err = errors.Join(err, m.removeTarget(ctx, rec))
+		}
+		return result, err
+	}
+	if pending {
+		return m.restore(ctx, rec)
+	}
+	if m.active {
+		err = errors.New("active Super Screen restore journal missing")
 	}
 	return result, err
 }
@@ -590,5 +756,13 @@ func (m *SuperScreenManager) Close() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.stopWatchdog()
-	return m.provider.Close()
+	var err error
+	if m.rollback != nil {
+		const msg = "Super Screen rollback still pending after journal save failure"
+		if m.log != nil {
+			m.log("display: " + msg)
+		}
+		err = errors.New(msg)
+	}
+	return errors.Join(err, m.provider.Close())
 }

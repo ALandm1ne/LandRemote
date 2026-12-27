@@ -33,6 +33,9 @@ type VirtualTarget struct {
 type VirtualDisplayProvider interface {
 	Name() string
 	Available() bool
+	// A successful add transfers ownership to the caller. Even if discovery
+	// times out or is cancelled, return the GUID, adapter and target ID with
+	// a nil error. The caller must arrange removal before checking ctx.
 	Create(context.Context, VirtualDisplaySpec) (VirtualTarget, error)
 	Remove(context.Context, [16]byte) error
 	WatchdogTimeout(context.Context) (time.Duration, error)

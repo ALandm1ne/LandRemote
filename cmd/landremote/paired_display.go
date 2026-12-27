@@ -203,6 +203,7 @@ type hostDisplaySession struct {
 	journal                windisplay.FileJournal
 	log                    func(string)
 	reportedSuperActive    bool
+	reportedSuperError     string
 	loggedSuperLoss        bool
 	nextSuperCheck         time.Time
 	recovery               superScreenRecovery
@@ -499,9 +500,12 @@ func (s *hostDisplaySession) finish(reason, desktop string) DisplayCleanupResult
 	superErr := s.exitSuperScreenLocked(reason)
 	// Host shutdown has no subsequent policy tick. Retry a fast failure
 	// once without starting another full round after a long native timeout.
-	if reason == "host_exit" && superErr != nil && s.superScreen.Active() && time.Since(start) < time.Second {
-		time.Sleep(superScreenRetryDelay)
-		superErr = s.exitSuperScreenLocked(reason)
+	if reason == "host_exit" && superErr != nil && time.Since(start) < time.Second {
+		pending, _ := s.superScreen.HasPendingRestore()
+		if (pending || s.superScreen.Active()) && time.Since(start) < time.Second {
+			time.Sleep(superScreenRetryDelay)
+			superErr = s.exitSuperScreenLocked(reason)
+		}
 	}
 	keep := reason == "peer_bye_"+rendezvous.ByeLocalClose && s.keepOnCleanClose && s.ownsBaseline
 	var physicalErr error
@@ -529,7 +533,7 @@ func (s *hostDisplaySession) state(desktop string) *displayWireState {
 	var snap windisplay.Snapshot
 	if s.superScreen != nil {
 		status := s.superScreen.Status()
-		s.reportedSuperActive = status.Active
+		s.reportedSuperActive, s.reportedSuperError = status.Active, status.DegradedReason
 		if status.LastLossReason != "" && !s.loggedSuperLoss && s.log != nil {
 			s.log("display: " + status.LastLossReason)
 		}
@@ -806,7 +810,7 @@ func (s *hostDisplaySession) syncDesktop(h *pairedHostInput) {
 	}
 	if report && !time.Now().Before(s.nextSuperCheck) {
 		s.nextSuperCheck = time.Now().Add(2 * time.Second)
-		if status := s.superScreen.Status(); !status.Active {
+		if status := s.superScreen.Status(); !status.Active || status.DegradedReason != s.reportedSuperError {
 			s.send(displayWireMessage{Type: "display_state", State: s.state(desktop)})
 		}
 	}

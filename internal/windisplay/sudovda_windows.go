@@ -114,7 +114,7 @@ func (p *SudoVDAProvider) Create(ctx context.Context, s VirtualDisplaySpec) (Vir
 		}
 		select {
 		case <-ctx.Done():
-			return VirtualTarget{}, errors.Join(ctx.Err(), p.Remove(context.WithoutCancel(ctx), v.MonitorGUID))
+			return v, nil
 		case <-time.After(min(delay, left)):
 		}
 	}

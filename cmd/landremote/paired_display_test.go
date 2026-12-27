@@ -1231,10 +1231,11 @@ func TestPairedDisplayFinishSuperScreenFailure(t *testing.T) {
 // physical mode even after the virtual display has been removed.
 type recoveryDisplay struct {
 	windisplay.TopologyBackend
-	physical *displayMemory
-	virtual  bool
-	removes  int
-	pings    atomic.Int32
+	physical     *displayMemory
+	virtual      bool
+	removes      int
+	pings        atomic.Int32
+	firstPingErr error
 }
 
 func (*recoveryDisplay) Name() string    { return "synthetic" }
@@ -1251,7 +1252,9 @@ func (*recoveryDisplay) WatchdogTimeout(context.Context) (time.Duration, error) 
 	return 3 * time.Second, nil
 }
 func (d *recoveryDisplay) Ping(context.Context) error {
-	d.pings.Add(1)
+	if d.pings.Add(1) == 1 {
+		return d.firstPingErr
+	}
 	return nil
 }
 func (d *recoveryDisplay) QueryActiveTopology() (windisplay.TopologySnapshot, error) {
@@ -1286,7 +1289,7 @@ func TestSuperScreenDisconnectCaptureRetry(t *testing.T) {
 				dir := t.TempDir()
 				mgr, mem := fakeMonitor(dir)
 				mem.snap.Target.MonitorDevicePath, mem.snap.Target.TargetID = "physical", 1
-				display := &recoveryDisplay{physical: mem}
+				display := &recoveryDisplay{physical: mem, firstPingErr: errors.New("transient ping failure")}
 				super := windisplay.NewSuperScreenManagerWithDeps(display, display,
 					windisplay.FileSuperScreenJournal{Path: filepath.Join(dir, windisplay.SuperScreenJournalFilename)})
 				defer super.Close()
@@ -1298,6 +1301,15 @@ func TestSuperScreenDisconnectCaptureRetry(t *testing.T) {
 				s := &hostDisplaySession{host: h, superScreen: super, manager: mgr, log: func(string) {},
 					onBeforeTopologyChange: h.invalidateCaptureLocked}
 				h.display = s
+				synctest.Wait()
+				for _, degraded := range []bool{true, false} {
+					time.Sleep(time.Second)
+					synctest.Wait()
+					state := s.state(hostOrdinaryDesktop)
+					if !state.SuperScreenActive || strings.Contains(state.SuperScreenError, "watchdog") != degraded {
+						t.Fatal("watchdog status missing from display state", state)
+					}
+				}
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				release := make(chan struct{})
@@ -1321,6 +1333,10 @@ func TestSuperScreenDisconnectCaptureRetry(t *testing.T) {
 					t.Fatal("exit ran before capture closed", err, display.removes)
 				}
 				stopped := display.pings.Load()
+				paused := super.Status().Watchdog
+				if !paused.Paused || paused.Generation == 0 {
+					t.Fatal("capture timeout did not pause watchdog", paused)
+				}
 				if name == "revoke while closing" {
 					h.deny()
 					s.syncDesktop(h)
@@ -1353,6 +1369,10 @@ func TestSuperScreenDisconnectCaptureRetry(t *testing.T) {
 					t.Fatal("recovery after capture release", pending, err, super.Active(), starts.Load(), time.Since(lost))
 				}
 				pings := display.pings.Load()
+				health := super.Status().Watchdog
+				if health.Paused || reconnect && health.Generation <= paused.Generation {
+					t.Fatal("disconnect retained the paused watchdog", health)
+				}
 				time.Sleep(3 * time.Second)
 				synctest.Wait()
 				if pings == 0 || (display.pings.Load() > pings) != reconnect {
@@ -1429,25 +1449,30 @@ func TestSuperScreenDisconnectRetryBackoff(t *testing.T) {
 }
 
 func TestSuperScreenHostExitRetriesTransientFailure(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		f := &fakeSuperScreen{pending: true}
-		f.active.Store(true)
-		calls := 0
-		f.onExit = func() {
-			calls++
-			f.exitErr = nil
-			if calls == 1 {
-				f.exitErr = errors.New("display API temporarily unavailable")
+	for _, active := range []bool{true, false} {
+		synctest.Test(t, func(t *testing.T) {
+			f := &fakeSuperScreen{pending: true}
+			f.active.Store(active)
+			if result := verifyDisplayCleanup(f, nil); !result.Pending || result.SuperScreenErr == nil {
+				t.Fatal("unresolved target treated as idle", result)
 			}
-		}
-		s := hostDisplaySession{superScreen: f, log: func(string) {},
-			onBeforeTopologyChange: func() { f.invalidated = true }}
-		start := time.Now()
-		result := s.finish("host_exit", hostOrdinaryDesktop)
-		if result.Err() != nil || result.Pending || calls != 2 || f.Active() || time.Since(start) != 250*time.Millisecond {
-			t.Fatal(result, calls, time.Since(start))
-		}
-	})
+			calls := 0
+			f.onExit = func() {
+				calls++
+				f.exitErr = nil
+				if calls == 1 {
+					f.exitErr = errors.New("display API temporarily unavailable")
+				}
+			}
+			s := hostDisplaySession{superScreen: f, log: func(string) {},
+				onBeforeTopologyChange: func() { f.invalidated = true }}
+			start := time.Now()
+			result := s.finish("host_exit", hostOrdinaryDesktop)
+			if result.Err() != nil || result.Pending || calls != 2 || f.Active() || time.Since(start) != 250*time.Millisecond {
+				t.Fatal(result, calls, time.Since(start))
+			}
+		})
+	}
 }
 
 type failFirstTopologyClear struct {

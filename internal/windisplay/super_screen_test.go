@@ -43,6 +43,7 @@ func (*testProvider) Close() error                                             {
 
 type testTopology struct {
 	active, saved         TopologySnapshot
+	applies               int
 	snap                  Snapshot
 	journal               FileSuperScreenJournal
 	applyErr, restoreErr  error
@@ -52,6 +53,7 @@ type testTopology struct {
 
 func (b *testTopology) QueryActiveTopology() (TopologySnapshot, error) { return b.active, nil }
 func (b *testTopology) ApplyVirtualOnly(v VirtualTarget, m Mode) error {
+	b.applies++
 	rec, ok, err := b.journal.Load()
 	if err != nil || !ok || rec.VirtualTarget != v || !reflect.DeepEqual(rec.SavedTopology, b.active) {
 		panic("virtual-only apply without matching durable physical baseline")
@@ -134,6 +136,145 @@ func TestSuperScreenLifecycle(t *testing.T) {
 		if _, err = m.ApplyVirtual(ctx, ApplyRequest{}); !errors.Is(err, ErrVirtualDisplayNotActive) {
 			t.Fatal(err)
 		}
+	})
+}
+
+type watchdogProvider struct {
+	*testProvider
+	queryErr error
+	ping     func(context.Context) error
+}
+
+func (p *watchdogProvider) WatchdogTimeout(context.Context) (time.Duration, error) {
+	return p.timeout, p.queryErr
+}
+
+func (p *watchdogProvider) Ping(ctx context.Context) error {
+	p.pings++
+	return p.ping(ctx)
+}
+
+func TestSuperScreenWatchdogHealth(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, p, b := superFixture(t)
+		defer m.Close()
+		provider := &watchdogProvider{testProvider: p}
+		m.provider = provider
+		logs := make(chan string, 8)
+		m.log = func(s string) {
+			if strings.Contains(s, "watchdog") {
+				logs <- s
+			}
+		}
+		enter := func(req SuperScreenEnterRequest) SuperScreenState {
+			t.Helper()
+			s, err := m.Enter(t.Context(), req)
+			if err != nil || !s.Active || s.Watchdog != m.Status().Watchdog || !b.active.Paths[0].IsVirtual {
+				t.Fatal("watchdog changed virtual topology", s, err)
+			}
+			return s
+		}
+		exit := func() {
+			t.Helper()
+			if r, err := m.Exit(t.Context()); err != nil || !r.Restored || r.PhysicalActiveCount != 1 {
+				t.Fatal("watchdog prevented exit", r, err)
+			}
+		}
+		s := enter(SuperScreenEnterRequest{})
+		if s.Watchdog.State != "disabled" || s.Watchdog.Generation == 0 || s.DegradedReason != "" || len(logs) != 0 {
+			t.Fatal("disabled watchdog", s, len(logs))
+		}
+		exit()
+		provider.queryErr = errors.New("private device details")
+		s = enter(SuperScreenEnterRequest{})
+		if h := s.Watchdog; h.State != "unavailable" || h.LastFailedOp != "query" || h.LastErrorClass != "provider" ||
+			h.ConsecutiveFailures != 1 || !strings.Contains(s.DegradedReason, "watchdog") ||
+			len(logs) != 1 || strings.Contains(<-logs+s.DegradedReason, "private") {
+			t.Fatal("query failure masked or leaked", s, len(logs))
+		}
+		exit()
+		provider.queryErr, p.timeout = nil, time.Second
+		provider.ping = func(context.Context) error {
+			switch p.pings {
+			case 1, 2, 4:
+				return syscall.Errno(5)
+			}
+			return nil
+		}
+		b.snap.DPI = DPIScaleState{}
+		running := enter(SuperScreenEnterRequest{DPIPercent: 125})
+		if running.Watchdog.State != "running" || running.Watchdog.Generation <= s.Watchdog.Generation ||
+			running.Watchdog.LastFailedOp != "" || running.DegradedReason != "dpi_unsupported" {
+			t.Fatal("previous run leaked into new session", running)
+		}
+		synctest.Wait()
+		tick := func() SuperScreenState {
+			time.Sleep(500 * time.Millisecond)
+			synctest.Wait()
+			return m.Status()
+		}
+		for i := 1; i <= 2; i++ {
+			s = tick()
+			if h := s.Watchdog; !s.Active || h.ConsecutiveFailures != uint64(i) || h.LastFailedOp != "ping" ||
+				h.LastErrorClass != "win32_5" || !h.LastSuccess.IsZero() || len(logs) != 1 ||
+				!strings.Contains(s.DegradedReason, "watchdog") || !strings.Contains(s.DegradedReason, "dpi_unsupported") {
+				t.Fatal("ping error or DPI degradation lost", s, len(logs))
+			}
+		}
+		s = tick()
+		if h := s.Watchdog; !s.Active || h.ConsecutiveFailures != 0 || h.LastFailedOp != "ping" || h.LastErrorClass != "win32_5" ||
+			!h.LastSuccess.Equal(time.Now()) || s.DegradedReason != "dpi_unsupported" || len(logs) != 2 ||
+			!strings.Contains(<-logs, "ping failed") || !strings.Contains(<-logs, "recovered") {
+			t.Fatal("watchdog recovery", s, len(logs))
+		}
+		tick()
+		tick()
+		if len(logs) != 0 {
+			t.Fatal("flapping watchdog logs were not limited", len(logs))
+		}
+		resume := m.SuspendWatchdog()
+		if resume == nil || !tick().Watchdog.Paused || p.pings != 5 {
+			t.Fatal("watchdog did not pause", p.pings)
+		}
+		// Exit while a ping is in flight. A release must allow the join
+		// under m.mu to complete before another generation can begin.
+		started, release := make(chan context.Context, 1), make(chan struct{})
+		provider.ping = func(ctx context.Context) error {
+			started <- ctx
+			<-release
+			return errors.New("late error")
+		}
+		resume()
+		h := m.Status().Watchdog
+		if h.Paused || h.Generation <= running.Watchdog.Generation || h.LastFailedOp != "" {
+			t.Fatal("resume reused previous generation", h)
+		}
+		pingCtx := <-started
+		done := make(chan error, 1)
+		go func() {
+			_, err := m.Exit(t.Context())
+			done <- err
+		}()
+		<-pingCtx.Done()
+		synctest.Wait()
+		if len(done) != 0 {
+			t.Fatal("exit returned before joining the delayed ping")
+		}
+		close(release)
+		if err := <-done; err != nil || m.Active() || len(logs) != 0 {
+			t.Fatal(err, len(logs))
+		}
+		provider.ping = func(context.Context) error { return nil }
+		next := enter(SuperScreenEnterRequest{})
+		if next.Watchdog.Generation <= h.Generation || next.Watchdog.LastFailedOp != "" || next.DegradedReason != "" {
+			t.Fatal("retired ping contaminated the new session", next)
+		}
+		m.SuspendWatchdog()
+		resume() // same synthetic GUID, stale resume from the first session
+		if !m.Status().Watchdog.Paused {
+			t.Fatal("an old resume restarted the next session")
+		}
+		exit()
 	})
 }
 
@@ -413,6 +554,139 @@ type failSuperSave struct{ FileSuperScreenJournal }
 
 func (failSuperSave) Save(SuperScreenJournalRecord) error {
 	return errors.New("simulated disk write failure")
+}
+
+type discoveryProvider struct {
+	*testProvider
+	cancel         context.CancelFunc
+	boundedCleanup bool
+}
+
+func (p *discoveryProvider) Create(ctx context.Context, s VirtualDisplaySpec) (VirtualTarget, error) {
+	v, err := p.testProvider.Create(ctx, s)
+	if p.cancel != nil {
+		p.cancel() // successful driver add, discovery has no device names yet
+	}
+	return v, err
+}
+
+func (p *discoveryProvider) Remove(ctx context.Context, guid [16]byte) error {
+	if len(p.removed) == 0 {
+		_, bounded := ctx.Deadline()
+		p.boundedCleanup = bounded && ctx.Err() == nil
+	}
+	return p.testProvider.Remove(ctx, guid)
+}
+
+type uncertainSave struct {
+	FileSuperScreenJournal
+	saveErr error
+	mode    string
+}
+
+func (j uncertainSave) Save(rec SuperScreenJournalRecord) error {
+	switch j.mode {
+	case "unreadable":
+		return errors.Join(j.saveErr, os.WriteFile(j.Path, []byte("{"), 0600))
+	case "conflict":
+		rec.SavedTopology.Paths = slices.Clone(rec.SavedTopology.Paths)
+		rec.SavedTopology.Paths[0].PositionX++
+		fallthrough
+	case "published":
+		return errors.Join(j.saveErr, j.FileSuperScreenJournal.Save(rec))
+	}
+	return j.saveErr
+}
+
+func TestSuperScreenEarlyRollbackOwner(t *testing.T) {
+	for _, name := range []string{"cancelled discovery", "absent", "published", "unreadable", "conflict", "already removed", "wrong mode", "headless", "close"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m, p, b := superFixture(t)
+				p.target.AdapterLUID = AdapterLUID{1, 2}
+				p.removeErr = errors.New("remove failed")
+				provider := &discoveryProvider{testProvider: p}
+				m.provider = provider
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				cause := errors.New("save failed")
+				if name == "cancelled discovery" {
+					provider.cancel, cause = cancel, context.Canceled
+				} else {
+					m.journal = uncertainSave{b.journal, cause, name}
+				}
+				headless := name == "headless"
+				if headless {
+					b.active = TopologySnapshot{}
+					m.enumerateGPUs = func() ([]renderGPU, error) {
+						return []renderGPU{{id: AdapterLUID{8, 0}}}, nil
+					}
+				}
+				baseline := b.active
+				state, err := m.Enter(ctx, SuperScreenEnterRequest{})
+				if !errors.Is(err, cause) || !errors.Is(err, p.removeErr) || !provider.boundedCleanup ||
+					!state.TopologyAttempted || !state.HasPendingRestore || state.Active || b.applies != 0 ||
+					!slices.Equal(p.removed, [][16]byte{p.target.MonitorGUID}) {
+					t.Fatal("lost early rollback", err, state, b.applies, p.removed)
+				}
+				conflict := name == "unreadable" || name == "conflict"
+				rec, published, loadErr := b.journal.Load()
+				if published != (conflict || name == "published" || name == "cancelled discovery") ||
+					(loadErr != nil) != (name == "unreadable") || published && !conflict && rec.VirtualTarget != p.target {
+					t.Fatal("unexpected publication after failed removal", rec, published, loadErr)
+				}
+				pending, err := m.HasPendingRestore()
+				s := m.Status()
+				if !pending || (err != nil) != conflict || !s.HasPendingRestore || s.Active || s.Target != p.target || s.DegradedReason == "" {
+					t.Fatal("pending rollback reported as idle", pending, err, s)
+				}
+				if _, err = m.Enter(t.Context(), SuperScreenEnterRequest{}); err == nil || p.created != 1 {
+					t.Fatal("overwrote pending rollback", err, p.created)
+				}
+				if name == "close" {
+					if err := m.Close(); err == nil {
+						t.Fatal("close failed to report unresolved in-memory cleanup")
+					}
+					return
+				}
+				p.removeErr = nil
+				switch name {
+				case "already removed":
+					p.removeErr = syscall.Errno(1168)
+				case "wrong mode":
+					b.active.Paths = slices.Clone(baseline.Paths)
+					b.active.Paths[0].Mode.Width++
+					b.skipRestore = true
+					if r, err := m.Exit(t.Context()); err == nil || r.Restored || !m.Status().HasPendingRestore {
+						t.Fatal("accepted a different physical mode", r, err)
+					}
+					b.active = baseline
+				case "unreadable", "conflict":
+					original, err := os.ReadFile(b.journal.Path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if r, err := m.Exit(t.Context()); err == nil || r.Restored || !m.Status().HasPendingRestore {
+						t.Fatal("accepted an uncertain journal", r, err)
+					}
+					got, err := os.ReadFile(b.journal.Path)
+					if err != nil || !bytes.Equal(original, got) {
+						t.Fatal("cleared or modified an unrelated journal", err)
+					}
+					if err := b.journal.Clear(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				r, err := m.RecoverPending(t.Context())
+				pending, readErr := m.HasPendingRestore()
+				if err != nil || !r.HadPending || !r.Restored || r.Headless != headless ||
+					r.PhysicalActiveCount != baseline.physicalCount() || pending || readErr != nil ||
+					m.Status().HasPendingRestore || !slices.Equal(p.removed, [][16]byte{p.target.MonitorGUID, p.target.MonitorGUID}) {
+					t.Fatal("rollback did not converge", r, err, pending, readErr, p.removed)
+				}
+			})
+		})
+	}
 }
 
 func TestSuperScreenJournalFailures(t *testing.T) {
