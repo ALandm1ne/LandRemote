@@ -17,7 +17,7 @@ ApplicationWindow {
     flags: Qt.Window | Qt.FramelessWindowHint | Qt.WindowMinMaxButtonsHint | Qt.WindowSystemMenuHint
     readonly property real captionHeight: bar.height
     readonly property bool conflictingModal: closePrompt.visible || deviceMedia.visible || sendDialog.visible || endInbound.visible
-        || unpairDialog.visible || fileManagerDialog.visible || pairDialog.visible || settings.conflictingModal
+        || unpairDialog.visible || managedPair.visible || fileManagerDialog.visible || pairDialog.visible || managedPair.visible || settings.conflictingModal
     readonly property bool updateConfirmVisible: updateConfirmDialog.visible
     readonly property bool otherModal: conflictingModal || updateConfirmVisible
     readonly property bool hasModal: settings.visible || otherModal
@@ -30,6 +30,14 @@ ApplicationWindow {
     onDarkChromeChanged: shell.syncTheme(darkChrome)
     Component.onCompleted: shell.syncTheme(darkChrome)
     readonly property bool managed: !bridge.controllerAvailable
+    readonly property bool managedInstallation: bridge.managedMode
+    readonly property bool accessBlocked: bridge.recoveryRequired || bridge.upgradeRequired || bridge.serviceStatus === "maintenance"
+    onAccessBlockedChanged: {
+        if (!accessBlocked) return
+        if (pairDialog.visible) pairDialog.close()
+        if (managedPair.visible) managedPair.close()
+        if (installOrigin) clearUpdateIntent()
+    }
     readonly property bool conflict: bridge.mode === "resident-in-use"
     property string pendingTheme: ""
     Binding {
@@ -42,9 +50,15 @@ ApplicationWindow {
     readonly property bool installing: ["authorizing", "draining", "launching", "applying"].includes(updateInfo.state)
     readonly property bool hasUpdate: ["available", "downloading", "ready"].includes(updateInfo.state) || installing
     readonly property bool startFailed: bridge.mode === "service-controller" && bridge.serviceStartFailed
-    readonly property string serviceStatus: startFailed ? qsTr("驻留模块启动失败")
-        : bridge.serviceRunning ? qsTr("系统服务运行中") : qsTr("系统服务未运行")
-    readonly property string serviceTone: startFailed ? "danger" : bridge.serviceRunning ? "online" : "neutral"
+    readonly property string serviceStatus: startFailed ? qsTr("驻留模块启动失败") : !bridge.managedMode
+        ? (bridge.serviceRunning ? qsTr("系统服务运行中") : qsTr("系统服务未运行"))
+        : bridge.recoveryRequired ? qsTr("需要恢复")
+        : bridge.upgradeRequired ? qsTr("需要升级")
+        : bridge.serviceStatus === "management-ready" ? qsTr("管理服务就绪")
+        : bridge.serviceStatus === "maintenance" ? qsTr("维护中")
+        : bridge.serviceStatus === "draining" ? qsTr("正在断开会话") : qsTr("管理服务不可用")
+    readonly property string serviceTone: startFailed ? "danger" : accessBlocked ? "warning"
+        : (bridge.managedMode ? bridge.serviceStatus === "management-ready" : bridge.serviceRunning) ? "online" : "neutral"
     color: Views.Theme.canvas
     palette.window: Views.Theme.canvas
     palette.base: Views.Theme.surface
@@ -302,6 +316,7 @@ ApplicationWindow {
         if (fileManagerDialog.visible) { fileManagerDialog.close(); return }
         if (pairDialog.visible) { pairDialog.close(); return }
         if (unpairDialog.visible) { unpairDialog.close(); return }
+        if (managedPair.visible) { managedPair.close(); return }
         if (endInbound.visible) { endInbound.close(); return }
         clearUpdateIntent()
         if (shell.trayAvailable && !bridge.closeModeConfigured) closePrompt.open()
@@ -314,6 +329,73 @@ ApplicationWindow {
         onOpenSettingsRequested: pageIndex => {
             pairDialog.close()
             settings.showPage(pageIndex)
+        }
+    }
+    Views.KleinDialog {
+        id: managedPair
+        objectName: "managedPairDialog"
+        title: qsTr("通过系统服务配对")
+        width: Math.min(460, parent.width - 32)
+        readonly property var info: root.bridge.pairState
+        readonly property bool confirming: info.phase === "approval-pending"
+        readonly property bool terminal: ["committed", "cancelled", "failed"].includes(info.phase)
+        readonly property bool approving: root.bridge.approvalPending
+        onApprovingChanged: if (visible && approving) close()
+        onAboutToShow: if (terminal && !root.bridge.busy) root.bridge.resetPair()
+        onClosed: {
+            if (approving) return
+            if (info.active && info.phase !== "committing") root.bridge.cancelPair()
+            else if (terminal && !root.bridge.busy) root.bridge.resetPair()
+        }
+        contentItem: ColumnLayout {
+            spacing: 12
+            Views.PlainLabel {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                color: managedPair.info.error ? Views.Theme.danger : Views.Theme.secondary
+                text: managedPair.info.error || (managedPair.info.phase === "waiting"
+                    ? qsTr("请在另一台设备上输入配对码，剩余 %1 秒。").arg(managedPair.info.expiresInSec)
+                    : managedPair.info.phase === "connecting" ? qsTr("正在建立配对连接…")
+                    : managedPair.info.phase === "committing" ? qsTr("系统服务正在保存配对…")
+                    : managedPair.info.notice || qsTr("请在常规与权限中申请操作权限。"))
+            }
+            Views.PlainLabel {
+                Layout.fillWidth: true
+                visible: managedPair.confirming
+                wrapMode: Text.WrapAnywhere
+                font.family: Views.Theme.monoFontFamily
+                text: managedPair.info.peerId || ""
+            }
+            Views.KleinField {
+                Layout.fillWidth: true
+                visible: managedPair.confirming || managedPair.info.phase === "waiting"
+                readOnly: true; selectByMouse: true
+                Accessible.name: managedPair.confirming ? qsTr("安全核对码") : qsTr("一次性配对码")
+                font.family: Views.Theme.monoFontFamily; font.pixelSize: Views.Theme.title
+                text: managedPair.info.sas || managedPair.info.code || ""
+            }
+            RowLayout {
+                Layout.alignment: Qt.AlignRight
+                Views.ViewButton {
+                    text: managedPair.info.active ? qsTr("取消配对") : qsTr("关闭")
+                    enabled: !root.bridge.busy && managedPair.info.phase !== "committing"
+                    onClicked: managedPair.close()
+                }
+                Views.ViewButton {
+                    objectName: "managedStartPairButton"
+                    visible: managedPair.info.phase === "idle"
+                    enabled: !!managedPair.info.canPairServer && !root.accessBlocked && !root.bridge.busy && !managedPair.approving
+                    variant: "primary"; text: qsTr("生成配对码")
+                    onClicked: root.bridge.startPair({role: "host", transport: "signal_server"})
+                }
+                Views.ViewButton {
+                    objectName: "managedConfirmPairButton"
+                    visible: managedPair.confirming
+                    enabled: !root.accessBlocked && !root.bridge.busy && !managedPair.approving
+                    variant: "primary"; text: qsTr("安全码一致，请求管理员确认")
+                    onClicked: root.bridge.confirmPair()
+                }
+            }
         }
     }
     ThemeRevealOverlay {
@@ -515,6 +597,40 @@ ApplicationWindow {
         Rectangle { anchors.bottom: parent.bottom; height: 1; width: parent.width; color: Views.Theme.line }
     }
 
+    component ManagedBanner: Rectangle {
+        property alias text: label.text
+        width: parent.width
+        implicitHeight: label.implicitHeight + 16
+        color: Views.Theme.accentSoft
+        Views.PlainLabel {
+            id: label
+            anchors.centerIn: parent
+            width: parent.width - 32
+            wrapMode: Text.Wrap; elide: Text.ElideNone
+            color: Views.Theme.accentText; font.pixelSize: Views.Theme.compact
+        }
+        Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Views.Theme.tintBorder }
+    }
+    Column {
+        id: serviceNotices
+        width: parent.width
+        ManagedBanner {
+            objectName: "managedRecoveryBanner"
+            visible: root.bridge.recoveryRequired
+            text: qsTr("托管状态需要离线恢复。请联系管理员在本机运行 landremote service-recover。恢复前无法连接或配对。")
+        }
+        ManagedBanner {
+            objectName: "managedUpgradeBanner"
+            visible: root.bridge.upgradeRequired
+            text: qsTr("托管数据格式比当前客户端更新。请先升级 LandRemote，再连接或配对。")
+        }
+        ManagedBanner {
+            objectName: "managedApprovalBanner"
+            visible: root.bridge.managedMode && root.bridge.approvalPending
+            text: qsTr("正在等待管理员通过 Windows 用户账户控制 (UAC) 批准请求（%1）。仍可断开共享或撤销控制。")
+                .arg(root.bridge.approvalStatus || qsTr("待批准"))
+        }
+    }
     Component {
         id: managedState
         Item {
@@ -529,6 +645,7 @@ ApplicationWindow {
                     horizontalAlignment: Text.AlignHCenter
                     text: root.startFailed ? qsTr("后台系统服务启动失败")
                         : !root.bridge.updateEnabled ? qsTr("工作台暂不可用")
+                        : root.accessBlocked ? root.serviceStatus
                         : root.conflict ? qsTr("已有其他实例运行")
                         : root.bridge.mode === "service-controller" ? (root.bridge.message || qsTr("正在连接后台系统服务…"))
                         : qsTr("正在启动工作台…")
@@ -542,6 +659,7 @@ ApplicationWindow {
                     font.pixelSize: Views.Theme.compact
                     objectName: "managedSubtitle"
                     text: root.startFailed || !root.bridge.updateEnabled ? root.bridge.message
+                        : root.accessBlocked ? (root.updateInfo.installNotice || qsTr("当前无法连接或配对。"))
                         : root.conflict ? qsTr("请在已打开的 LandRemote 实例中管理设备和远控会话。")
                         : qsTr("连接后将自动显示已配对设备。")
                 }
@@ -549,8 +667,8 @@ ApplicationWindow {
                     Layout.alignment: Qt.AlignHCenter; Layout.topMargin: 10; spacing: 8
                     Views.ViewButton {
                         objectName: "managedPairButton"
-                        visible: root.bridge.mode === "service-controller" && !!root.bridge.pairState.canPairDirect
-                        enabled: !root.bridge.busy
+                        visible: !root.bridge.managedMode && root.bridge.mode === "service-controller" && !!root.bridge.pairState.canPairDirect
+                        enabled: !root.bridge.busy && !root.accessBlocked
                         text: qsTr("配对新设备")
                         onClicked: pairDialog.open()
                     }
@@ -573,19 +691,26 @@ ApplicationWindow {
     Views.DeviceWorkspace {
         id: workspace
         objectName: "deviceWorkspace"
-        anchors.fill: parent
-        devices: root.bridge.devices; selectedId: root.selectedId
+        anchors.fill: parent; anchors.topMargin: serviceNotices.height
+        // An unobserved peer may be tried, but is never advertised as online.
+        devices: !root.managedInstallation ? root.bridge.devices : root.bridge.devices.map(row =>
+            row.phase === "ready" && row.canAttemptViewer === false ? Object.assign({}, row, {phase: "unknown"}) : row)
+        selectedId: root.selectedId
         viewerDeviceId: root.viewer ? root.viewer.descriptor.deviceId || "" : ""
         viewerMode: !root.viewer ? "" : root.viewer.reconnecting ? "reconnecting"
             : root.viewer.canControl ? "control" : root.viewer.descriptor.readOnly ? "readOnly" : ""
-        actionsEnabled: root.bridge.controllerAvailable && !root.bridge.busy
+        actionsEnabled: root.bridge.controllerAvailable && !root.bridge.busy && !root.accessBlocked
         managedContent: root.managed ? managedState : null
         canvasFooter: statusFooter
         refreshEnabled: actionsEnabled
         refreshing: root.bridge.refreshing
         settingsEnabled: root.bridge.controllerAvailable
         onRefreshRequested: root.bridge.refresh()
-        onPairRequested: pairDialog.open()
+        onPairRequested: {
+            if (root.accessBlocked) return
+            if (root.bridge.managedMode) managedPair.open()
+            else pairDialog.open()
+        }
         onSettingsRequested: settings.showPage(0)
         onSelectionRequested: id => root.selectedId = id
         onStartRequested: id => root.bridge.startDevice(id, false)
@@ -630,6 +755,32 @@ ApplicationWindow {
                     onRevokeRequested: root.bridge.setControlPolicy("read-only")
                     onDisconnectRequested: endInbound.open()
                 }
+                RowLayout {
+                    id: attempt
+                    readonly property bool canTry: workspace.device?.canAttemptViewer === true
+                    visible: root.bridge.managedMode && !root.accessBlocked && workspace.phase === "unknown"
+                        && workspace.device?.canAttemptViewer !== undefined
+                    Layout.fillWidth: true; Layout.margins: 8
+                    Views.PlainLabel {
+                        objectName: "managedViewerHint"
+                        Layout.fillWidth: true; Layout.minimumWidth: 0
+                        wrapMode: Text.Wrap; color: Views.Theme.secondary; font.pixelSize: Views.Theme.compact
+                        text: attempt.canTry ? qsTr("设备在线状态未知，可尝试连接。") : qsTr("系统服务暂不允许连接此设备。")
+                    }
+                    Views.ViewButton {
+                        objectName: "managedAttemptViewerButton"
+                        visible: attempt.canTry; enabled: workspace.actionsEnabled
+                        text: qsTr("尝试连接"); variant: "primary"
+                        onClicked: root.bridge.startDevice(root.selectedId, false)
+                    }
+                    Views.ViewButton {
+                        objectName: "managedReadOnlyButton"
+                        visible: attempt.canTry; enabled: workspace.actionsEnabled
+                        text: qsTr("只读观察")
+                        onClicked: root.bridge.startDevice(root.selectedId, true)
+                    }
+                }
+                Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Views.Theme.line }
                 RowLayout {
                     id: progressRow
                     readonly property var info: root.bridge.transfer
@@ -874,6 +1025,8 @@ ApplicationWindow {
         bridge: root.bridge
         shell: root.shell
         updateController: root
+        serviceStatus: root.serviceStatus
+        serviceTone: root.serviceTone
         onOnUpdatePageChanged: {
             if (!onUpdatePage) {
                 root.updateBlockReason = ""

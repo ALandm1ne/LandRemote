@@ -10,7 +10,10 @@ Views.KleinDialog {
     required property var bridge
     required property var shell
     required property var updateController
+    required property string serviceStatus
+    required property string serviceTone
     readonly property bool editable: initial !== null && bridge.preferencesAvailable && !saving && !updates.installing && !bridge.serviceBusy
+    readonly property bool canGrantControl: !bridge.approvalPending && !updateController.accessBlocked
     readonly property bool canSave: editable && !bridge.busy && !(updates.dirty && updates.active) && (!signalPane.dirty || signalPane.valid) && (!diagPane.dirty || diagPane.valid)
     property string draftClose
     property string draftPolicy
@@ -249,6 +252,9 @@ Views.KleinDialog {
         } else if (op === "set-update-config") {
             updates.reset(true)
         } else {
+            // Submission starts UAC. A later service observation confirms the grant.
+            if (op === "set-control" && bridge.managedMode && bridge.approvalPending)
+                draftPolicy = bridge.controlPolicy
             const next = Object.assign({}, initial)
             next[op] = draft[op]
             initial = next
@@ -260,6 +266,12 @@ Views.KleinDialog {
         function onChanged() {
             if (!settings.bridge.updateEnabled) { updates.clearSecret(); signalPane.clearSecret(); diagPane.clearSecret() }
             if (settings.visible && !settings.initial) settings.loadDraft()
+            if (settings.initial && settings.bridge.managedMode && !settings.saving
+                    && settings.draftPolicy === settings.initial["set-control"]
+                    && settings.draftPolicy !== settings.bridge.controlPolicy) {
+                settings.draftPolicy = settings.bridge.controlPolicy
+                settings.initial = Object.assign({}, settings.initial, {"set-control": settings.draftPolicy})
+            }
         }
         function onPreferenceFinished(op, ok) { settings.saved(op, ok) }
         function onCacheActionFinished(ok, message) {
@@ -399,9 +411,9 @@ Views.KleinDialog {
                             }
                             Views.StatusBadge {
                                 objectName: "serviceStatusBadge"
-                                text: settings.bridge.serviceRunning ? qsTr("运行中")
+                                text: settings.bridge.managedMode ? settings.serviceStatus : settings.bridge.serviceRunning ? qsTr("运行中")
                                     : settings.bridge.serviceInstalled ? qsTr("已停止") : qsTr("未安装")
-                                tone: settings.bridge.serviceRunning ? "online" : "warning"
+                                tone: settings.bridge.managedMode ? settings.serviceTone : settings.bridge.serviceRunning ? "online" : "warning"
                             }
                             Item { Layout.fillWidth: true }
                             ServiceButton {
@@ -427,8 +439,34 @@ Views.KleinDialog {
                                 ? Views.Theme.danger : Views.Theme.secondary
                             text: settings.bridge.serviceBusy ? qsTr("正在处理系统服务请求…")
                                 : settings.dirty ? qsTr("请先应用或取消未保存的更改后再管理系统服务。")
+                                : settings.bridge.managedMode ? qsTr("由系统服务托管，授权需管理员批准。")
                                 : settings.serviceMessage || (settings.bridge.serviceRunning ? qsTr("后台系统服务正常运行，支持锁屏、开机密码与 UAC 远控。")
                                     : qsTr("被控端需要后台系统服务以支持锁屏、开机密码和管理员窗口操作。"))
+                        }
+                        SettingHint {
+                            visible: !!updates.maintenanceText
+                            text: updates.maintenanceText
+                            color: Views.Theme.warningText
+                        }
+                        SettingHint {
+                            visible: settings.bridge.managedMode && !!settings.bridge.approvalStatus
+                            text: settings.bridge.approvalPending ? qsTr("等待管理员批准，请查看 Windows 授权提示。")
+                                : settings.bridge.approvalStatus === "committed" ? qsTr("审批已记录，仍需等待服务应用权限。")
+                                : settings.bridge.approvalStatus === "applied" ? qsTr("服务已应用权限，正在确认运行状态。")
+                                : settings.bridge.approvalStatus === "runtime-ready" ? qsTr("服务已确认授权生效。")
+                                : settings.bridge.approvalStatus === "cancelled" ? qsTr("审批已取消。")
+                                : settings.bridge.approvalStatus === "expired" ? qsTr("审批已过期，请重新申请。")
+                                : qsTr("无法确认审批结果。")
+                        }
+                        Views.ViewButton {
+                            objectName: "requestOperatorButton"
+                            // The managed service only offers host pairing to an operator.
+                            visible: settings.bridge.managedMode && !settings.bridge.pairState.canPairServer
+                            enabled: settings.editable && settings.bridge.controllerAvailable && !settings.bridge.busy
+                                && !settings.bridge.approvalPending && !settings.updateController.accessBlocked
+                            Layout.bottomMargin: 8; Layout.topMargin: 4
+                            text: qsTr("请求管理员授予操作权限")
+                            onClicked: settings.bridge.requestOperator()
                         }
                     }
                     Views.KleinGroup {
@@ -473,7 +511,8 @@ Views.KleinDialog {
                                 enabled: settings.editable && settings.bridge.hostManageable && settings.bridge.controlPolicy !== "unavailable"
                                 currentValue: settings.draftPolicy
                                 model: [
-                                    {objectName: "allowFuture", label: qsTr("允许键鼠"), value: "allowed"},
+                                    {objectName: "allowFuture", label: qsTr("允许键鼠"), value: "allowed",
+                                        enabled: settings.canGrantControl},
                                     {objectName: "defaultReadOnly", label: qsTr("仅观看"), value: "read-only"}
                                 ]
                                 onChosen: value => settings.draftPolicy = value
@@ -490,7 +529,7 @@ Views.KleinDialog {
                             Layout.fillWidth: true; Layout.preferredHeight: 36
                             trailingIndicator: true
                             text: qsTr("允许被控时同步图文剪贴板")
-                            enabled: settings.editable
+                            enabled: settings.editable && !settings.bridge.managedMode
                             checked: settings.draftHostClipboard
                             onClicked: settings.draftHostClipboard = !settings.draftHostClipboard
                         }

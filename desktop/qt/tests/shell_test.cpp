@@ -3352,7 +3352,10 @@ private slots:
     void terminalFailures_data() {
         QTest::addColumn<QByteArray>("scenario");
         for (const char *s : {"crash", "bad-json", "bad-type", "duplicate-id", "jumbo", "partial-exit", "extra-line",
-                              "bad-theme", "bad-close-configured", "bad-volume", "bad-hud", "bad-host-clipboard", "hang"})
+                              "bad-theme", "bad-close-configured", "bad-volume", "bad-hud", "bad-host-clipboard", "hang",
+                              "bad-policy-managedMode", "bad-policy-approvalPending", "bad-policy-approvalStatus",
+                              "bad-policy-recoveryRequired", "bad-policy-upgradeRequired", "bad-policy-serviceStatus",
+                              "bad-policy-maintenancePhase", "bad-canAttemptViewer"})
             QTest::newRow(s) << QByteArray(s);
     }
     void terminalFailures() {
@@ -3365,6 +3368,189 @@ private slots:
         QVERIFY(!b.message().contains("PRIVATE")); QVERIFY(!b.canDisconnect()); QVERIFY(b.devices().isEmpty());
         b.refresh(); b.open(f.dir.path()); b.shutdown(); QTRY_COMPARE_WITH_TIMEOUT(done.count(), 1, 6500);
         QCOMPARE(f.trace().count("opened"), 1);
+    }
+    void managedBlocked_data() {
+        QTest::addColumn<QByteArray>("scenario");
+        QTest::newRow("recovery-with-ready-controller") << QByteArray("v4-b2-recovery");
+        QTest::newRow("newer-layout") << QByteArray("b2-upgrade");
+    }
+    void managedBlocked() {
+        QFETCH(QByteArray, scenario);
+        Workbench ui(scenario);
+        auto *w = ui.window;
+        QVERIFY(w);
+        auto &b = ui.bridge;
+        const bool recovery = scenario.endsWith("recovery");
+        QTRY_VERIFY(b.managedMode());
+        QCOMPARE(b.recoveryRequired(), recovery);
+        QCOMPARE(b.upgradeRequired(), !recovery);
+        QCOMPARE(ui.visible("managedRecoveryBanner"), recovery);
+        QCOMPARE(ui.visible("managedUpgradeBanner"), !recovery);
+        auto *banner = w->findChild<QQuickItem *>(recovery ? "managedRecoveryBanner" : "managedUpgradeBanner");
+        QVERIFY(banner);
+        QTRY_VERIFY(visibleItem(banner, [recovery](QQuickItem *item) {
+            return item->property("text").toString().contains(recovery ? "landremote service-recover" : "升级");
+        }));
+        w->setProperty("selectedId", "synthetic-id");
+        for (auto name : {"deviceAction", "readOnlyAction", "managedAttemptViewerButton", "managedReadOnlyButton",
+                          "addDeviceButton", "emptyPairButton", "managedPairButton", "managedStartPairButton"}) {
+            auto *button = w->findChild<QQuickItem *>(name);
+            QVERIFY2(!button || !button->isVisible() || !button->isEnabled(), name);
+        }
+        // The bridge must also reject programmatic requests from stale controls.
+        b.startDevice("synthetic-id");
+        b.startDevice("synthetic-id", true);
+        b.startPair({{"role", "host"}, {"transport", "signal_server"}});
+        b.confirmPair();
+        b.shutdown();
+        QTRY_COMPARE(ui.stopped.count(), 1);
+        for (auto op : {"start", "start-pair", "confirm-pair"}) QVERIFY(!ui.fixture.operations().contains(op));
+    }
+    void managedApproval() {
+        Workbench ui("v4-b2-approval");
+        auto *w = ui.window;
+        QVERIFY(w);
+        auto &b = ui.bridge;
+        QTRY_VERIFY(b.managedMode() && b.controllerAvailable());
+        QCOMPARE(b.serviceStatus(), "management-ready");
+        QCOMPARE(b.maintenancePhase(), "idle");
+        QVERIFY(!b.approvalPending() && !ui.visible("managedApprovalBanner"));
+        QVERIFY(click(w, "openSettings"));
+        QVERIFY(click(w, "requestOperatorButton"));
+        QTRY_VERIFY(b.approvalPending() && !b.busy());
+        QCOMPARE(b.approvalStatus(), "pending");
+        const QJsonObject expected{{"v", 1}, {"op", "request-operator"}};
+        QCOMPARE(ui.fixture.requests("request-operator"), QList<QJsonObject>{expected});
+        if (ui.visible("settingsDialog")) QVERIFY(click(w, "settingsDoneButton"));
+        QTRY_VERIFY(!ui.visible("settingsDialog") && ui.visible("managedApprovalBanner"));
+        QTRY_VERIFY(b.canRevokeControl() && b.approvalPending());
+        QVERIFY(click(w, "revokeInbound"));
+        QTRY_COMPARE(b.controlPolicy(), "read-only");
+        QVERIFY(b.approvalPending());
+        QVERIFY(click(w, "endInbound"));
+        QTRY_VERIFY(ui.visible("confirmDisconnect"));
+        QVERIFY(click(w, "confirmDisconnect"));
+        QTRY_VERIFY(!b.canDisconnect());
+        QCOMPARE(ui.fixture.operations().count("set-control"), 1);
+        QCOMPARE(ui.fixture.operations().count("disconnect"), 1);
+        b.shutdown();
+        QTRY_COMPARE(ui.stopped.count(), 1);
+    }
+    void managedPair() {
+        Workbench ui("v4-b2-pair");
+        auto *w = ui.window;
+        QVERIFY(w);
+        auto &b = ui.bridge;
+        QTRY_VERIFY(b.managedMode() && b.pairState()["canPairServer"].toBool());
+        QVERIFY(click(w, "openSettings"));
+        QVERIFY(!ui.visible("requestOperatorButton"));
+        QVERIFY(click(w, "settingsDoneButton"));
+        QTRY_VERIFY(!ui.visible("settingsDialog"));
+        QVERIFY(click(w, "addDeviceButton"));
+        QTRY_VERIFY(ui.visible("managedStartPairButton"));
+        QVERIFY(click(w, "managedStartPairButton"));
+        QTRY_COMPARE(b.pairState()["phase"].toString(), "approval-pending");
+        QCOMPARE(b.pairState()["sas"].toString(), "024681");
+        QVERIFY(!b.approvalPending());
+        QVERIFY(click(w, "managedConfirmPairButton"));
+        QTRY_VERIFY(b.approvalPending() && ui.visible("managedApprovalBanner"));
+        const QJsonObject start{{"v", 1}, {"op", "start-pair"}, {"role", "host"}, {"transport", "signal_server"}};
+        const QJsonObject confirm{{"v", 1}, {"op", "confirm-pair"}};
+        QCOMPARE(ui.fixture.requests("start-pair"), QList<QJsonObject>{start});
+        QCOMPARE(ui.fixture.requests("confirm-pair"), QList<QJsonObject>{confirm});
+        const QJsonObject snapshot{{"v", 1}, {"op", "snapshot"}, {"updateSchema", 4}};
+        QVERIFY(ui.fixture.requests("snapshot").contains(snapshot));
+        b.shutdown();
+        QTRY_COMPARE(ui.stopped.count(), 1);
+    }
+    void managedViewer_data() {
+        QTest::addColumn<QByteArray>("scenario");
+        QTest::newRow("explicit-deny") << QByteArray("v4-b2-denied");
+        QTest::newRow("attempt-unknown") << QByteArray("v4-b2-viewer");
+        QTest::newRow("standalone-false") << QByteArray("standalone");
+        QTest::newRow("standalone-omitted") << QByteArray("ok");
+    }
+    void managedViewer() {
+        QFETCH(QByteArray, scenario);
+        Workbench ui(scenario);
+        auto *w = ui.window;
+        QVERIFY(w);
+        auto &b = ui.bridge;
+        QTRY_VERIFY(b.controllerAvailable() && !b.devices().isEmpty());
+        const bool denied = scenario.endsWith("denied");
+        const bool attempt = scenario.endsWith("viewer");
+        QCOMPARE(b.managedMode(), denied || attempt);
+        w->setProperty("selectedId", "synthetic-id");
+        QTRY_VERIFY(ui.visible("deviceAction"));
+        if (denied) {
+            QTRY_VERIFY(ui.visible("managedViewerHint"));
+            QVERIFY(!w->findChild<QQuickItem *>("deviceAction")->isEnabled());
+            QVERIFY(!ui.visible("readOnlyAction"));
+            b.startDevice("synthetic-id", true);
+            b.shutdown();
+            QTRY_COMPARE(ui.stopped.count(), 1);
+            QVERIFY(!ui.fixture.operations().contains("start"));
+            return;
+        }
+        if (!attempt) {
+            QVERIFY(!ui.visible("managedRecoveryBanner") && !ui.visible("managedUpgradeBanner"));
+            QVERIFY(!ui.visible("managedApprovalBanner") && !ui.visible("managedViewerHint"));
+        }
+        QVERIFY(click(w, attempt ? "managedAttemptViewerButton" : "deviceAction"));
+        QTRY_COMPARE(ui.fixture.operations().count("start"), 1);
+        QTRY_COMPARE(b.devices().value(0).toMap()["phase"].toString(), "connected");
+        b.shutdown();
+        QTRY_COMPARE(ui.stopped.count(), 1);
+    }
+    void managedMaintenance() {
+        Workbench ui("v4-b2-maintenance");
+        auto *w = ui.window;
+        QVERIFY(w);
+        auto &b = ui.bridge;
+        QTRY_VERIFY(b.update()["updateNegotiated"].toBool());
+        QVERIFY(click(w, "openSettings"));
+        QVERIFY(click(w, "updateTab"));
+        b.notifySystemResume();
+        QTRY_COMPARE(b.maintenancePhase(), "reboot_required");
+        QCOMPARE(b.serviceStatus(), "maintenance");
+        QTRY_VERIFY(ui.visible("updateMaintenancePhase") && ui.visible("updateInstallNotice"));
+        auto *notice = w->findChild<QQuickItem *>("updateInstallNotice");
+        const auto text = notice->property("text").toString();
+        QVERIFY(text.contains("重启 Windows"));
+        b.notifySystemResume();
+        QTRY_COMPARE(b.maintenancePhase(), "maintenance");
+        QVERIFY(ui.visible("updateMaintenancePhase") && ui.visible("updateInstallNotice"));
+        QCOMPARE(notice->property("text").toString(), text);
+        b.shutdown();
+        QTRY_COMPARE(ui.stopped.count(), 1);
+    }
+    void managedSignalNotice() {
+        Workbench ui("b2-pair");
+        auto *w = ui.window;
+        QVERIFY(w);
+        w->resize(540, 500);
+        QTRY_VERIFY(ui.bridge.preferencesAvailable());
+        QVERIFY(click(w, "openSettings"));
+        QVERIFY(click(w, "signalTab"));
+        QTRY_COMPARE(ui.bridge.signalConfig()["scope"].toString(), "service");
+        auto *notice = w->findChild<QQuickItem *>("signalNotice");
+        auto *scroll = w->findChild<QQuickItem *>("signalScroll");
+        auto *import = w->findChild<QQuickItem *>("signalImport");
+        QVERIFY(notice && scroll && import && !import->isEnabled());
+        auto *flick = scroll->property("contentItem").value<QQuickItem *>();
+        QVERIFY(flick);
+        QTRY_VERIFY(notice->isVisible() && notice->height() > 0 && scroll->height() > 0
+                    && flick->property("contentHeight").toReal() > flick->height() + 50);
+        QCOMPARE(notice->property("text"), ui.bridge.signalConfig()["notice"]);
+        const auto before = notice->mapRectToScene(notice->boundingRect());
+        QVERIFY(before.bottom() <= scroll->mapToScene({0, 0}).y() + 1);
+        const auto importY = centerOf(import).y();
+        QVERIFY(flick->setProperty("contentY", 50));
+        QTRY_VERIFY(centerOf(import).y() < importY);
+        QVERIFY(notice->isVisible());
+        QCOMPARE(notice->mapRectToScene(notice->boundingRect()), before);
+        ui.bridge.shutdown();
+        QTRY_COMPARE(ui.stopped.count(), 1);
     }
     void serviceController() {
         Workbench ui("service-controller");

@@ -458,20 +458,23 @@ int main(int argc, char **argv)
     const auto hostWindow = qgetenv("LANDREMOTE_HOST_WINDOW");
     if (!hostWindow.isEmpty()) record("host-window:" + hostWindow);
     std::cerr << "PRIVATE-STDERR" << std::endl;
+    const bool b2 = scenario.startsWith("b2-");
     // Only a new child observes a mode change. The test's state directory is private.
     QFile serviceState(dir.filePath("synthetic.service"));
     const auto state = serviceState.open(QIODevice::ReadOnly) ? serviceState.readAll() : QByteArray{};
     serviceState.close();
     const bool service = state.isEmpty()
-        ? scenario == "service-controller" || scenario == "restart" || scenario == "unconfigured"
+        ? b2 || scenario == "service-controller" || scenario == "restart" || scenario == "unconfigured"
         : state == "running";
+    bool approvalPending = false;
+    int maintenanceSnapshots = 0;
     const bool managedMirror = scenario == "managed-mirror";
     const bool resident = scenario == "resident" || scenario == "managed" || managedMirror || scenario == "resident-denied-clipboard";
     bool rejectClipboard = scenario.endsWith("denied-clipboard");
     bool hostClipboardAllowed = !rejectClipboard;
     const bool workbench = scenario == "workbench" || scenario == "dark" || scenario.startsWith("matrix");
     const bool showcase = workbench || scenario == "managed" || managedMirror;
-    QString phase = "ready", mode = "hide", policy = "allowed";
+    QString phase = scenario == "b2-viewer" ? "unknown" : "ready", mode = "hide", policy = "allowed";
     QString theme = scenario == "dark" ? "dark" : "light";
     bool configured = scenario == "empty" || scenario == "denied-start";
     bool superScreenOnConnect = false;
@@ -510,12 +513,17 @@ int main(int argc, char **argv)
     int revision = 1, polls = 0;
     QJsonObject probe;
     FileManagerFixture fileManager;
-    const QJsonObject idlePair{{"active",false},{"phase","idle"},{"role",""},{"transport",""},
+    QJsonObject idlePair{{"active",false},{"phase","idle"},{"role",""},{"transport",""},
         {"code",""},{"directEndpoints",QJsonArray{}},{"expiresInSec",0},{"sas",""},{"peerId",""},
         {"peerName",""},{"error",""},{"canPairServer",!service && scenario != "empty"},
         {"canPairDirect",true},{"serviceManaged",service},
         {"notice",service ? "后台服务正在使用信令连接。请选择局域网或直连配对，同一局域网内只需输入配对码。"
             : scenario == "empty" ? "可直接配对。使用服务器配对前，请在设置中配置默认信令服务器。" : ""}};
+    if (b2) {
+        idlePair["canPairDirect"] = false;
+        idlePair["canPairServer"] = scenario != "b2-approval";
+        idlePair["notice"] = scenario == "b2-approval" ? "请先申请操作员权限。" : "配对由系统服务管理，保存设备需要管理员批准。";
+    }
     auto pairing = idlePair;
     QSet<QString> removedPeers;
     std::string line;
@@ -528,7 +536,15 @@ int main(int argc, char **argv)
             || op == "set-update-automation" || op == "probe-update-sources";
         if ((updateOp || op == "snapshot") && !protocol.validate(req, count == 0, scenario)) return 7;
         const bool signaling = op.contains("signal");
-        if (signaling || op.endsWith("-pair")) {
+        if (op == "request-operator" || op == "confirm-pair") {
+            if (!b2 || req.size() != 2 || approvalPending) return 7;
+            if (op == "confirm-pair" && pairing["phase"] != "approval-pending") return 7;
+            approvalPending = true;
+            record(QByteArray::fromStdString(line));
+        } else if (b2 && op == "start-pair") {
+            if (req.size() != 4 || req["role"] != "host" || req["transport"] != "signal_server") return 7;
+            record(QByteArray::fromStdString(line));
+        } else if (signaling || op.endsWith("-pair")) {
             record(QJsonDocument(QJsonObject{{"op",op}}).toJson(QJsonDocument::Compact));
         } else if (op == "set-update-config") {
             auto redacted = req;
@@ -556,7 +572,10 @@ int main(int argc, char **argv)
             pairing = idlePair;
             pairing["role"] = req["role"];
             pairing["transport"] = req["transport"];
-            if (req["role"] == "host") {
+            if (b2) {
+                pairing["active"] = true;
+                pairing["phase"] = "connecting";
+            } else if (req["role"] == "host") {
                 if (req.contains("code") || req.contains("directAddr")) return 7;
                 pairing["active"] = true;
                 pairing["phase"] = "waiting";
@@ -571,11 +590,16 @@ int main(int argc, char **argv)
                 pairing["peerName"] = "工作站";
                 pairing["peerId"] = "0123456789ab";
             }
+        } else if (b2 && op == "snapshot" && pairing["phase"] == "connecting") {
+            pairing["phase"] = "approval-pending";
+            pairing["sas"] = "024681";
+            pairing["peerId"] = QString(64, 'a');
+            pairing["notice"] = "请核对两端的安全码，然后请求管理员确认。";
         } else if (op == "cancel-pair") {
             pairing = idlePair;
             pairing["phase"] = "cancelled";
             pairing["role"] = "host";
-            pairing["transport"] = "direct";
+            pairing["transport"] = b2 ? "signal_server" : "direct";
         } else if (op == "reset-pair") pairing = idlePair;
         if (op == "stop-viewer") phase = "ready";
         if (scenario == "file-manager" && op == "refresh") phase = "offline";
@@ -632,6 +656,9 @@ int main(int argc, char **argv)
         if (op == "cancel-transfer") transfer = false;
         QJsonObject row{{"name", showcase ? "设计工作站" : "合成工作站 <QA-01>"}, {"phase", phase}, {"deviceId", "synthetic-id"}};
         row["superScreenOnConnect"] = superScreenOnConnect;
+        if (scenario == "b2-denied") row["canAttemptViewer"] = false;
+        if (b2 && phase == "unknown") row["canAttemptViewer"] = true;
+        if (scenario == "bad-canAttemptViewer") row["canAttemptViewer"] = "false";
         if (scenario == "media") {
             if (op == "set-media-prefs") {
                 for (auto key : {"videoCodec","chroma444"})
@@ -756,6 +783,51 @@ int main(int argc, char **argv)
         if (scenario == "bad-volume") reply["audioVolume"] = 101;
         if (scenario == "bad-hud") reply["hudVisible"] = 1;
         if (scenario == "bad-host-clipboard") reply["hostClipboardAllowed"] = "false";
+        if (scenario.startsWith("bad-policy-")) reply[QString::fromLatin1(scenario.sliced(11))] = 1;
+        if (scenario == "standalone" || b2) {
+            reply["managedMode"] = b2;
+            reply["approvalPending"] = approvalPending;
+            if (approvalPending) reply["approvalStatus"] = "pending";
+            reply["recoveryRequired"] = scenario == "b2-recovery";
+            reply["upgradeRequired"] = scenario == "b2-upgrade";
+            reply["serviceStatus"] = b2 ? "management-ready" : "not-installed";
+            reply["maintenancePhase"] = "idle";
+        }
+        if (b2) {
+            // Go's idleDesktopReply carries a zero-valued updater even after V4 negotiation.
+            auto emptyUpdate = idleUpdate("", false, "");
+            emptyUpdate["source"] = "";
+            emptyUpdate["state"] = "";
+            emptyUpdate["updateSchema"] = 0;
+            emptyUpdate["updateNegotiated"] = false;
+            emptyUpdate["installOutcome"] = "";
+            emptyUpdate["installNotice"] = "";
+            if (scenario == "b2-maintenance" && op == "snapshot" && (req["updateResume"].toBool() || maintenanceSnapshots))
+                ++maintenanceSnapshots;
+            if (scenario == "b2-upgrade" || maintenanceSnapshots) {
+                for (auto key : {"controllerAvailable", "hostObservable", "hostManageable", "serviceRunning", "canDisconnect", "ok"})
+                    reply[key] = false;
+                reply["serviceStatus"] = maintenanceSnapshots ? "maintenance" : "upgrade-required";
+                reply["code"] = reply.value("serviceStatus");
+                if (maintenanceSnapshots == 1) {
+                    reply["maintenancePhase"] = "reboot_required";
+                    emptyUpdate["installOutcome"] = "reboot_required";
+                    emptyUpdate["installNotice"] = "更新需要重启 Windows 才能完成，请保存工作后手动重启。";
+                } else if (maintenanceSnapshots) reply["maintenancePhase"] = "maintenance";
+                reply.remove("pairState");
+                reply["devices"] = QJsonArray{};
+                reply["update"] = emptyUpdate;
+            } else if (op != "snapshot" && !updateOp) {
+                reply["update"] = emptyUpdate;
+                if (op == "request-operator" || op.endsWith("-pair")) {
+                    reply["devices"] = QJsonArray{};
+                    reply["canDisconnect"] = false;
+                    reply["controlPolicy"] = "unavailable";
+                    if (op == "request-operator") reply.remove("pairState");
+                    if (approvalPending) reply["code"] = "approval-pending";
+                }
+            }
+        }
         if (scenario == "duplicate-id") reply["devices"] = QJsonArray{row, row};
         if (op == "manage-service") {
             const auto action = req.value("action").toString();
@@ -851,10 +923,10 @@ int main(int argc, char **argv)
                 }
             }
             if (op == "get-signal-config" || op == "set-signal-config") {
-                reply["signalConfig"] = QJsonObject{{"revision",QString::number(revision)},{"editable",true},
-                    {"scope",managed ? "service-managed" : "user"},{"source","profiles"},{"profiles",profiles},
+                reply["signalConfig"] = QJsonObject{{"revision",QString::number(revision)},{"editable",!b2},
+                    {"scope",b2 ? "service" : managed ? "service-managed" : "user"},{"source","profiles"},{"profiles",profiles},
                     {"defaultProfileId",defaultId},{"token","unexpected-secret"},
-                    {"notice",managed && op == "set-signal-config" ? "信令配置已保存，后台服务已自动重载。"
+                    {"notice",b2 ? "信令由系统服务管理" : managed && op == "set-signal-config" ? "信令配置已保存，后台服务已自动重载。"
                         : reply.value("restartBridge").toBool() ? "信令配置已保存，正在自动重连…" : ""}};
             } else if (op == "probe-signal") {
                 polls = 0;

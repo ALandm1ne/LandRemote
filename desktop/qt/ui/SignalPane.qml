@@ -345,7 +345,8 @@ Item {
                 id: notice
                 objectName: "signalNotice"
                 Layout.leftMargin: 4
-                text: pane.bridge.signalConfig.notice || pane.base.notice || ""
+                text: pane.bridge.signalConfig.notice || pane.base.notice
+                    || (pane.bridge.managedMode ? qsTr("信令由系统服务管理") : "")
                 color: noticeBar.isInfo ? Views.Theme.accentText : Views.Theme.warningText
                 elide: Text.ElideNone
             }

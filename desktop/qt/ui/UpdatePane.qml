@@ -20,6 +20,20 @@ ScrollView {
     readonly property bool missingIdentity: negotiated && !boundInstall && !info.manualDownloadOnly
                                             && (phase === "available" || phase === "ready")
     readonly property string phase: info.state
+    readonly property string maintenanceText: {
+        switch (bridge.maintenancePhase) {
+        case "": case "idle": return ""
+        case "authorizing": return qsTr("正在等待管理员授权维护。")
+        case "draining": return qsTr("维护前正在断开会话。")
+        case "handoff_committed": return qsTr("维护已交给安装程序。")
+        case "applying": return qsTr("正在安装系统服务更新。")
+        case "reboot_required": return qsTr("维护尚未完成，需要重启 Windows。")
+        case "recovery_failed": return qsTr("维护后服务未恢复，请联系管理员。")
+        case "unknown": case "outcome_unknown": return qsTr("维护结果待核验。")
+        case "maintenance": return qsTr("系统服务维护中。")
+        default: return qsTr("系统服务维护中（%1）。").arg(bridge.maintenancePhase)
+        }
+    }
     readonly property bool downloading: phase === "downloading"
     readonly property bool awaitingOutcome: phase === "outcome_unknown"
     readonly property bool installing: ["authorizing", "draining", "launching", "applying"].includes(phase)
@@ -27,7 +41,7 @@ ScrollView {
     readonly property bool hasRelease: phase === "available" || downloading || phase === "ready" || installing || !!info.releaseUrl
     readonly property bool saveFirst: phase === "ready" && generalDirty && !dirty
     readonly property bool editable: bridge.preferencesAvailable && !bridge.busy && !saving && !active && !awaitingOutcome
-    readonly property bool canInstall: visible && phase === "ready" && editable && !dirty && !generalDirty
+    readonly property bool canInstall: visible && phase === "ready" && editable && !dirty && !generalDirty && !updateController.accessBlocked
                                        && !updateController.updateConfirmVisible && !updateController.preflightRequestId
                                        && (!negotiated || boundInstall)
     readonly property string blockReason: updateController.updateBlockReason
@@ -194,6 +208,11 @@ ScrollView {
     ColumnLayout {
         width: Math.max(0, pane.availableWidth - (pane.effectiveScrollBarWidth > 0 ? pane.effectiveScrollBarWidth + 8 : 0))
         spacing: 10
+        Notice {
+            objectName: "updateMaintenancePhase"
+            visible: !!text
+            text: pane.maintenanceText
+        }
         Notice {
             objectName: "updateSecurityBanner"
             visible: pane.info.signatureVerified === true && pane.info.securityCritical === true

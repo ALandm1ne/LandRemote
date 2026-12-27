@@ -38,14 +38,26 @@ bool isFileManagerRequest(const QString &op) {
 }
 
 bool pairCommand(const QString &op) {
-    return op == "start-pair" || op == "cancel-pair" || op == "reset-pair";
+    return op == "start-pair" || op == "cancel-pair" || op == "reset-pair" || op == "confirm-pair";
 }
 
 bool peerManageCommand(const QString &op) {
     return op == "unpair-device" || op == "clear-all-peers" || op == "reset-local-identity";
 }
 
-bool validPairState(const QJsonObject &s) {
+bool validPolicy(const QJsonObject &reply) {
+    for (const auto key : {"managedMode", "approvalPending", "recoveryRequired", "upgradeRequired"})
+        if (reply.contains(key) && !reply[key].isBool()) return false;
+    for (const auto key : {"approvalStatus", "serviceStatus", "maintenancePhase"})
+        if (reply.contains(key) && (!reply[key].isString() || reply[key].toString().size() > 128)) return false;
+    for (const auto &row : reply["devices"].toArray()) {
+        const auto item = row.toObject();
+        if (item.contains("canAttemptViewer") && !item["canAttemptViewer"].isBool()) return false;
+    }
+    return true;
+}
+
+bool validPairState(const QJsonObject &s, bool managed) {
     if (s.size() != 15 || !s["directEndpoints"].isArray()) return false;
     for (const auto key : {"active", "canPairServer", "canPairDirect", "serviceManaged"})
         if (!s[key].isBool()) return false;
@@ -54,20 +66,27 @@ bool validPairState(const QJsonObject &s) {
     const auto phase = s["phase"].toString();
     const auto role = s["role"].toString();
     const auto transport = s["transport"].toString();
-    const bool active = phase == "waiting" || phase == "connecting";
+    const bool confirming = managed && phase == "approval-pending";
+    const bool active = phase == "waiting" || phase == "connecting" || confirming
+        || (managed && (phase == "committing" || phase == "cancelling"));
     const bool paired = phase == "paired";
-    if (!active && !paired && phase != "idle" && phase != "failed" && phase != "cancelled") return false;
+    if (!active && !paired && phase != "idle" && phase != "failed" && phase != "cancelled"
+        && !(managed && phase == "committed")) return false;
     if (phase == "idle" ? !role.isEmpty() || !transport.isEmpty()
         : (role != "controller" && role != "host") || (transport != "direct" && transport != "signal_server")) return false;
     const int secs = s["expiresInSec"].toInt(-1);
+    if (managed && phase != "idle" && (role != "host" || transport != "signal_server" || paired)) return false;
     if (active != s["active"].toBool() || secs < 0 || secs > (active ? 120 : 0)
-        || (phase == "failed") != !s["error"].toString().isEmpty()) return false;
+        || ((phase == "failed") != !s["error"].toString().isEmpty() && !(managed && phase == "connecting"))) return false;
     static const QRegularExpression code("^[A-HJ-NP-Z2-9]{4}(-[A-HJ-NP-Z2-9]{4}){3}\\z");
     static const QRegularExpression sas("^[0-9]{6}\\z"), id("^[a-f0-9]{12}\\z");
     if (phase == "waiting" ? role != "host" || !code.match(s["code"].toString()).hasMatch()
                             : !s["code"].toString().isEmpty()) return false;
-    if (paired ? !sas.match(s["sas"].toString()).hasMatch() || !id.match(s["peerId"].toString()).hasMatch()
-        : !s["sas"].toString().isEmpty() || !s["peerId"].toString().isEmpty() || !s["peerName"].toString().isEmpty()) return false;
+    static const QRegularExpression managedId("^[a-f0-9]{64}\\z");
+    if (paired || confirming) {
+        const auto &peerPattern = confirming ? managedId : id;
+        if (!sas.match(s["sas"].toString()).hasMatch() || !peerPattern.match(s["peerId"].toString()).hasMatch()) return false;
+    } else if (!s["sas"].toString().isEmpty() || !s["peerId"].toString().isEmpty() || !s["peerName"].toString().isEmpty()) return false;
     const auto endpoints = s["directEndpoints"].toArray();
     if (endpoints.size() > 16 || (!endpoints.isEmpty() && (phase != "waiting" || transport != "direct"))) return false;
     for (const auto &ep : endpoints) {
@@ -816,6 +835,8 @@ QString Bridge::requestUpdateApply(const QString &releaseId, const QString &pref
 bool Bridge::validUpdateRequest(const QJsonObject &req) const {
     if (!updateEnabled()) return false;
     const auto op = req["op"].toString();
+    if (managedMode() && installRequest(op) && (!negotiated() || !controllerAvailable()
+        || recoveryRequired() || upgradeRequired() || serviceStatus() == "maintenance")) return false;
     if (op == "set-update-automation") return negotiated() && updateInfo.value("automationSupported").toBool()
         && validRevision(updateInfo.value("configRevision").toString());
     if (op == "probe-update-sources") return negotiated() && updateInfo.value("sourceProbeSupported").toBool();
@@ -875,6 +896,8 @@ QString Bridge::submitUpdate(QJsonObject req) {
     return failed || stopping ? QString{} : id;
 }
 void Bridge::refresh() { action(request("refresh")); }
+void Bridge::requestOperator() { action(request("request-operator")); }
+void Bridge::confirmPair() { action(request("confirm-pair")); }
 void Bridge::startPair(const QVariantMap &params) {
     auto req = QJsonObject::fromVariantMap(params);
     req["v"] = 1;
@@ -1133,6 +1156,17 @@ void Bridge::setHostClipboardAllowed(bool enabled) {
 bool Bridge::allowed(const QJsonObject &req) const
 {
     const QString op = req.value("op").toString();
+    const bool blocked = recoveryRequired() || upgradeRequired() || serviceStatus() == "maintenance";
+    if (op == "request-operator")
+        return managedMode() && controllerAvailable() && !blocked && !approvalPending() && !pairInfo.value("canPairServer").toBool();
+    if (op == "confirm-pair")
+        return managedMode() && controllerAvailable() && !blocked && !approvalPending() && pairInfo.value("phase") == "approval-pending";
+    if (op == "start-pair") {
+        if (blocked) return false;
+        if (managedMode()) return controllerAvailable() && pairInfo.value("canPairServer").toBool()
+            && pairInfo.value("phase") == "idle" && !approvalPending() && req.size() == 4
+            && req["role"] == "host" && req["transport"] == "signal_server";
+    }
     if (pairCommand(op)) return updateEnabled() && !pairInfo.isEmpty();
     if (op == "unpair-device") {
         if (!controllerAvailable()) return false;
@@ -1161,7 +1195,7 @@ bool Bridge::allowed(const QJsonObject &req) const
     if (op == "set-control") {
         const auto target = req.value("mode").toString();
         return (target == "read-only" && controlPolicy() == "allowed")
-            || (target == "allowed" && controlPolicy() == "read-only"); // permission for future sessions only
+            || (target == "allowed" && !blocked && !approvalPending() && controlPolicy() == "read-only");
     }
     if (!controllerAvailable()) return false;
     if (op == "set-audio-mute") {
@@ -1180,6 +1214,11 @@ bool Bridge::allowed(const QJsonObject &req) const
         if (map.value("deviceId").toString() != req.value("deviceId").toString()) continue;
         if (op == "set-media-prefs" || op == "set-clipboard-sync" || op == "set-file-transfer") return true;
         if (op == "send-files") return map.value("canSendFiles").toBool() && map.value("fileTransfer").toBool() && map.value("phase") == "connected";
+        if (op == "start") {
+            if (blocked) return false;
+            if (managedMode() && map.contains("canAttemptViewer"))
+                return map.value("canAttemptViewer").toBool() && (map.value("phase") == "unknown" || map.value("phase") == "ready");
+        }
         return (op == "start" || op == "reveal") && map.value("phase").toString() == phase;
     }
     return false;
@@ -1317,20 +1356,44 @@ void Bridge::readReply()
     const auto reply = doc.object();
     const auto info = reply["update"].toObject();
     const bool serviceRequest = pending == "manage-service";
-    const bool metadata = serviceRequest || maintenanceCommand(pending) || diagCommand(pending) || signalCommand(pending) || reply["code"] == "bad-request";
-    const auto nextUpdate = metadata || (!reply.contains("update") && !schemaOffered) ? updateInfo
+    // Managed action acknowledgments have a zero-value update projection. A
+    // fenced snapshot can carry just an install result from the reboot journal.
+    const bool managed = reply["managedMode"].toBool();
+    const bool fenced = managed && (reply["controllerAvailable"] == false || reply["recoveryRequired"] == true
+        || reply["upgradeRequired"] == true || reply["serviceStatus"] == "maintenance");
+    const bool partial = managed && (!info.contains("updateSchema") || info["updateSchema"] == 0)
+        && (fenced || (pending != "snapshot" && !isUpdateRequest(pending)));
+    const bool metadata = serviceRequest || maintenanceCommand(pending) || diagCommand(pending) || signalCommand(pending) || reply["code"] == "bad-request" || partial;
+    auto nextUpdate = metadata || (!reply.contains("update") && !schemaOffered) ? updateInfo
         : updateSnapshot(info, reply["appVersion"].toString(version), configSecret);
+    const bool offer = !schemaOffered && pending == "snapshot" && nextUpdate.value("updateSchema") == 4;
     if (lf != buffer.size() - 1 || !doc.isObject() || reply["v"] != 1 || !reply["ok"].isBool()
-        || !reply["code"].isString() || nextUpdate.isEmpty()
+        || !reply["code"].isString() || nextUpdate.isEmpty() || (offer && !validPolicy(reply))
         || (!metadata && nextUpdate.value("updateNegotiated").toBool() != schemaOffered)) {
         fail(tr("本地服务协议不兼容。请检查前后端版本。")); return;
     }
     buffer.clear();
-    if (!schemaOffered && pending == "snapshot" && nextUpdate.value("updateSchema") == 4) {
+    if (offer) {
         // Publish a single coherent initial snapshot after the backend acknowledges V4.
         schemaOffered = true;
         writeRequest(request("snapshot"));
         return;
+    }
+    if (partial && fenced && pending == "snapshot") {
+        // Never retain a ready release or permit while the service cannot attest to it.
+        nextUpdate = updateSnapshot({}, version);
+        nextUpdate["updateSchema"] = updateInfo.value("updateSchema");
+        nextUpdate["updateNegotiated"] = negotiated();
+        if (oneOf(info["installOutcome"], {"reboot_required", "recovery_failed", "unknown", "setup_failed", "installed"})) {
+            nextUpdate["installOutcome"] = info["installOutcome"].toString();
+            nextUpdate["installNotice"] = info["installNotice"].toString();
+        }
+    }
+    const auto phase = reply["maintenancePhase"].toString();
+    if (!phase.isEmpty() && phase != "idle" && nextUpdate.value("installOutcome").toString().isEmpty()
+        && (updateInfo.value("installOutcome") == "reboot_required" || updateInfo.value("installOutcome") == "recovery_failed")) {
+        nextUpdate["installOutcome"] = updateInfo.value("installOutcome");
+        nextUpdate["installNotice"] = updateInfo.value("installNotice");
     }
     QVariantMap receipt, preflight;
     if (!activeUpdate.isEmpty()) {
@@ -1511,14 +1574,34 @@ void Bridge::updatePollInterval() {
         const auto state = task.toMap().value("state").toString();
         return state == "queued" || state == "running";
     });
-    const int interval = pairInfo.value("active").toBool() || transferInfo.value("active").toBool() || activeUpdate || fileManagerOpen || activeTask || diagUploading
+    const int interval = approvalPending() || pairInfo.value("active").toBool() || transferInfo.value("active").toBool() || activeUpdate || fileManagerOpen || activeTask || diagUploading
         ? 500 : 2000;
     if (poll.interval() != interval) poll.setInterval(interval);
 }
 
 bool Bridge::applyReply(const QJsonObject &reply, bool committing, const QVariantMap &nextUpdate)
 {
-    if (!validPreferences(reply) || !validFileManagerReply(reply)) return false;
+    // stop-viewer and local mute can return before readUI, with no preference
+    // observation. Do not consume their zero-value preference fields.
+    const bool localAck = reply["managedMode"] == true && (pending == "set-audio-mute" || pending == "stop-viewer")
+        && reply["closeMode"] == "" && reply["themeMode"] == "";
+    if (!validPolicy(reply) || (!localAck && !validPreferences(reply)) || !validFileManagerReply(reply)) return false;
+    for (const auto key : {"controllerAvailable", "hostObservable", "hostManageable", "serviceStartFailed"})
+        if (reply.contains(key) && !reply[key].isBool()) return false;
+    bool policyChanged = false;
+    const bool observedPolicy = reply.contains("managedMode") && reply["code"] != "bad-request" && !localAck
+        && (reply["managedMode"] == true || (!maintenanceCommand(pending) && !signalCommand(pending) && !diagCommand(pending)));
+    if (pending == "snapshot" || observedPolicy) {
+        auto status = scalars(reply, {"managedMode", "approvalPending", "approvalStatus", "recoveryRequired",
+                                      "upgradeRequired", "serviceStatus", "maintenancePhase"});
+        if (reply["managedMode"] == true && pending != "snapshot" && !isUpdateRequest(pending)
+            && status["maintenancePhase"] == "idle")
+            status["maintenancePhase"] = maintenancePhase();
+        policyChanged = policyInfo != status;
+        policyInfo = status;
+        if (recoveryRequired() || upgradeRequired() || serviceStatus() == "maintenance") permitId.clear();
+    }
+    if (policyChanged && (diagCommand(pending) || signalCommand(pending))) emit changed();
     if (reply.contains("restartBridge") && !reply["restartBridge"].isBool()) return false;
     if (reply["firewall"].isObject()) {
         const auto h = reply["firewall"].toObject();
@@ -1561,16 +1644,33 @@ bool Bridge::applyReply(const QJsonObject &reply, bool committing, const QVarian
     if (signalCommand(pending)) return true;
     if (reply.contains("pairState")) {
         const auto state = reply["pairState"].toObject();
-        if (!validPairState(state)) return false;
+        if (!validPairState(state, managedMode())) return false;
         const auto next = state.toVariantMap();
         if (pairInfo != next) {
             pairInfo = next;
             emit changed();
         }
+    } else if (managedMode() && (pending == "snapshot" || reply["controllerAvailable"] == false)) {
+        if (!pairInfo.isEmpty()) { pairInfo.clear(); policyChanged = true; }
     } else if (pairCommand(pending)) {
         if (reply["code"] != "bad-request") return false;
         pairInfo["phase"] = "failed";
         pairInfo["error"] = tr("请检查配对码、地址和端口格式。");
+        emit changed();
+        return true;
+    }
+    // A successful approval submission is not a new observation of devices,
+    // control policy or inbound sharing. Keep emergency actions available.
+    if (managedMode() && (localAck || pending == "request-operator" || pairCommand(pending)
+        || pending == "set-control" || pending == "disconnect" || pending == "set-host-clipboard-allowed")) {
+        if (pending == "set-audio-mute" && reply["ok"] == true) {
+            if (!reply["audioMuted"].isBool()) return false;
+            muted = reply["audioMuted"].toBool();
+        }
+        if (pending == "stop-viewer") stopId.clear();
+        statusText = reply["message"].toString();
+        if (reply["ok"] == false && statusText.isEmpty()) statusText = tr("系统服务未接受请求。");
+        updatePollInterval();
         emit changed();
         return true;
     }
@@ -1586,8 +1686,6 @@ bool Bridge::applyReply(const QJsonObject &reply, bool committing, const QVarian
         if (applyAppInfo(reply, nextUpdate)) emit changed();
         return true;
     }
-    for (const auto key : {"controllerAvailable", "hostObservable", "hostManageable", "serviceStartFailed"})
-        if (reply.contains(key) && !reply[key].isBool()) return false;
     const QString nextMode = conflict ? QStringLiteral("resident-in-use")
         : reply["mode"].toString(QStringLiteral("resident"));
     if (!conflict && nextMode != "resident" && nextMode != "service-controller") return false;
@@ -1596,7 +1694,7 @@ bool Bridge::applyReply(const QJsonObject &reply, bool committing, const QVarian
     const bool show = !conflict && reply["hostObservable"].toBool(fresh);
     const bool manage = !conflict && reply["hostManageable"].toBool(show);
     const bool startFailed = reply["serviceStartFailed"].toBool();
-    const bool capabilityChange = backendMode != nextMode || valid != fresh || observable != show || manageable != manage
+    const bool capabilityChange = policyChanged || backendMode != nextMode || valid != fresh || observable != show || manageable != manage
         || serviceStartFailed_ != startFailed;
     serviceStartFailed_ = startFailed;
     backendMode = nextMode;
@@ -1635,10 +1733,12 @@ bool Bridge::applyReply(const QJsonObject &reply, bool committing, const QVarian
             if (item.contains(key) && !item.value(key).isBool()) return false;
         auto prefs = item.contains("mediaPrefs") ? item["mediaPrefs"].toObject() : media::defaults();
         if (!media::validDesktopPrefs(prefs) || !media::mergeVideoPrefs(prefs, item)) return false;
-        next.append(QVariantMap{{"firewallBlocked", item["firewallBlocked"].toBool()}, {"superScreenOnConnect",item.value("superScreenOnConnect").toBool()}, {"mediaPrefs", prefs.toVariantMap()}, {"clipboardSync", item.value("clipboardSync").toBool(true)},
+        QVariantMap row{{"firewallBlocked", item["firewallBlocked"].toBool()}, {"superScreenOnConnect",item.value("superScreenOnConnect").toBool()}, {"mediaPrefs", prefs.toVariantMap()}, {"clipboardSync", item.value("clipboardSync").toBool(true)},
             {"fileTransfer", item.value("fileTransfer").toBool(true)}, {"canSendFiles", item.value("canSendFiles").toBool(false)},
             {"canFileManager", item.value("canFileManager").toBool(false)}, {"deviceId", id},
-            {"name", item.value("name").toString()}, {"phase", item.value("phase").toString()}});
+            {"name", item.value("name").toString()}, {"phase", item.value("phase").toString()}};
+        if (item.contains("canAttemptViewer")) row["canAttemptViewer"] = item["canAttemptViewer"].toBool();
+        next.append(row);
     }
     const QString host = reply.value("host").toString();
     const auto audio = reply.value("audioMuted");

@@ -24,6 +24,13 @@ class Bridge final : public QObject {
     Q_PROPERTY(QVariantMap firewallStatus READ firewallStatus NOTIFY changed)
     Q_PROPERTY(bool firewallBusy READ firewallBusy NOTIFY changed)
     Q_PROPERTY(bool serviceBusy READ serviceBusy NOTIFY changed)
+    Q_PROPERTY(bool managedMode READ managedMode NOTIFY changed)
+    Q_PROPERTY(bool approvalPending READ approvalPending NOTIFY changed)
+    Q_PROPERTY(QString approvalStatus READ approvalStatus NOTIFY changed)
+    Q_PROPERTY(bool recoveryRequired READ recoveryRequired NOTIFY changed)
+    Q_PROPERTY(bool upgradeRequired READ upgradeRequired NOTIFY changed)
+    Q_PROPERTY(QString serviceStatus READ serviceStatus NOTIFY changed)
+    Q_PROPERTY(QString maintenancePhase READ maintenancePhase NOTIFY changed)
     Q_PROPERTY(QVariantMap diagConfig READ diagConfig NOTIFY changed)
     Q_PROPERTY(QVariantMap diagState READ diagState NOTIFY changed)
     Q_PROPERTY(QVariantMap signalConfig READ signalConfig NOTIFY changed)
@@ -87,6 +94,15 @@ public:
     Q_INVOKABLE void repairFirewall();
     bool serviceBusy() const { return pending == "manage-service" || queued.value("op") == "manage-service"; }
     Q_INVOKABLE void manageService(const QString &action);
+    bool managedMode() const { return policyInfo["managedMode"].toBool(); }
+    bool approvalPending() const { return policyInfo["approvalPending"].toBool(); }
+    QString approvalStatus() const { return policyInfo["approvalStatus"].toString(); }
+    bool recoveryRequired() const { return policyInfo["recoveryRequired"].toBool(); }
+    bool upgradeRequired() const { return policyInfo["upgradeRequired"].toBool(); }
+    QString serviceStatus() const { return policyInfo["serviceStatus"].toString(); }
+    QString maintenancePhase() const { return policyInfo["maintenancePhase"].toString(); }
+    Q_INVOKABLE void requestOperator();
+    Q_INVOKABLE void confirmPair();
     QVariantMap signalConfig() const { return signalInfo; }
     QVariantMap pairState() const { return pairInfo; }
     Q_INVOKABLE void startPair(const QVariantMap &params);
@@ -282,6 +298,7 @@ private:
     const QString version = QStringLiteral(LANDREMOTE_VERSION);
     QString commit = QStringLiteral(LANDREMOTE_COMMIT);
     bool installed = false, running = false;
+    QJsonObject policyInfo;
     QVariantMap updateInfo;
     QVariantMap diagInfo;
     QVariantMap diagResult{{"lastExportPath", QString{}}, {"lastUploadRef", QString{}},
