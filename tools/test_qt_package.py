@@ -75,7 +75,7 @@ def gui_cycle(package, cwd, state, env, crash, close_mode='exit', managed=False)
             def collect(h, _):
                 check(gui.GetClassName(h) != 'Shell_TrayWnd', 'unexpected Explorer on test desktop')
                 if (proc.GetWindowThreadProcessId(h)[1] == pid and gui.IsWindowVisible(h)
-                        and gui.GetWindowText(h) == 'LandRemote · 设备工作台'):
+                        and gui.GetWindowText(h) in ('LandRemote', 'LandRemote · 设备工作台')):
                     matches.append(h)
                 return True
 
@@ -206,7 +206,7 @@ def main():
         raw = (state / 'update-config.json').read_text(encoding='utf-8')
         disk = json.loads(raw)
         check(config['ok'] and config['update']['hasToken'] and canary not in json.dumps(config)
-              and canary not in raw and disk['schema_version'] == 2 and disk['protected_token'],
+              and canary not in raw and disk['schema_version'] in (2, 3, 4) and disk['protected_token'],
               'unsafe update config or bridge reply')
         gui_cycle(package, cwd, state, env, crash=False)
         gui_cycle(package, cwd, state, env, crash=True)

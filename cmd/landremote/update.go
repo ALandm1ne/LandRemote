@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"bytes"
-	"cmp"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -15,7 +14,6 @@ import (
 	"net/url"
 	"os"
 	"path"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -23,6 +21,7 @@ import (
 	"unicode/utf8"
 
 	"landremote/internal/releasesig"
+	"landremote/internal/rendezvous"
 )
 
 var defaultUpdateRepo = ""
@@ -40,22 +39,6 @@ var (
 	errUpdatePublicKey        = errors.New("内置发布公钥无效，已中止更新")
 	errUpdateMissingSignature = errors.New("新版本缺少 SHA256SUMS.txt.sig 发布签名，已中止更新")
 )
-
-type updateConfig struct {
-	Source    string
-	MirrorURL string
-	Repo      string
-	Token     string `json:"-"`
-	warning   string
-}
-
-type storedUpdateConfig struct {
-	Source         string `json:"source"`
-	MirrorURL      string `json:"mirror_url"`
-	Version        int    `json:"schema_version"`
-	Repo           string `json:"repo"`
-	ProtectedToken string `json:"protected_token"`
-}
 
 func validUpdateToken(token string) bool {
 	if len(token) > maxUpdateToken {
@@ -77,13 +60,19 @@ func (cfg updateConfig) effectiveRepo() string {
 }
 
 func (cfg updateConfig) effectiveMirrorURL() string {
-	if custom := strings.TrimSpace(cfg.MirrorURL); custom != "" {
+	if custom := strings.TrimSpace(cfg.MirrorURL); cfg.Source != "auto" && custom != "" {
 		return custom
 	}
 	return strings.TrimSpace(defaultUpdateMirror)
 }
 
 func (cfg updateConfig) effectiveSource() string {
+	if cfg.Source == "auto" {
+		if strings.TrimSpace(defaultUpdateMirror) != "" {
+			return "mirror"
+		}
+		return "github"
+	}
 	if cfg.Source != "" {
 		return cfg.Source
 	}
@@ -129,7 +118,7 @@ func (cfg updateConfig) validMirror() bool {
 }
 
 func validUpdateSource(source string) bool {
-	return source == "" || source == "mirror" || source == "github"
+	return source == "auto" || source == "" || source == "mirror" || source == "github"
 }
 
 func (cfg updateConfig) valid() bool {
@@ -138,157 +127,35 @@ func (cfg updateConfig) valid() bool {
 		validUpdateRepo(repo) && validUpdateToken(cfg.Token) && (cfg.Token == "" || !strings.Contains(repo, cfg.Token))
 }
 
-func saveUpdateConfig(file string, cfg updateConfig) error {
-	if file == "" || !cfg.valid() {
-		return errUpdateConfig
-	}
-	disk := storedUpdateConfig{Version: 3, Source: cfg.Source, MirrorURL: strings.TrimSpace(cfg.MirrorURL), Repo: cfg.Repo}
-	if cfg.Token != "" {
-		var err error
-		disk.ProtectedToken, err = protectUpdateToken(cfg.Token)
-		if err != nil {
-			return errUpdateConfig
-		}
-	}
-	data, err := json.Marshal(disk)
-	if err != nil || len(data)+1 > maxUpdateConfig || prepareUpdateDir(filepath.Dir(file)) != nil {
-		return errUpdateConfig
-	}
-	return writePreferenceJSON(file, ".update-config-*", disk)
-}
-
-type legacyUpdateConfig struct {
-	Version int    `json:"schema_version,omitempty"`
-	Repo    string `json:"repo"`
-	Token   string `json:"token,omitempty"`
-}
-
-// Shared source, URLs and protected tokens are never imported.
-type sharedUpdateConfig struct {
-	storedUpdateConfig
-	Token string `json:"token,omitempty"`
-}
-
-func sharedUpdatePath(file, dir string) string {
-	legacy, err := filepath.Abs(filepath.Join(dir, updateConfigName))
-	if err != nil || strings.EqualFold(file, legacy) {
-		return ""
-	}
-	return legacy
-}
-
-func readUpdateFile(path string) ([]byte, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	return readUpdateData(f, maxUpdateConfig)
-}
-
-const cleanupWarning = "安全警告：无法确认共享更新设置中的明文令牌已清除，请检查文件权限。"
-
-// Recheck on every private load/save. Never import shared values again once
-// the private file exists, even if a previous scrub could not be published.
-func scrubSharedToken(path string) string {
-	if path == "" {
-		return ""
-	}
-	data, err := readUpdateFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return ""
-	}
-	var old sharedUpdateConfig
-	if err != nil || decodeSettings(data, &old, "repo") != nil {
-		return cleanupWarning
-	}
-	if old.Token != "" {
-		repo := old.Repo
-		if strings.Contains(repo, old.Token) {
-			repo = ""
-		}
-		if writePreferenceJSON(path, ".update-config-*", legacyUpdateConfig{Repo: repo}) != nil {
-			return cleanupWarning
-		}
-	}
-	return ""
-}
-
-func loadUpdateConfig(file, dir string) (updateConfig, error) {
-	var cfg updateConfig
-	legacy := sharedUpdatePath(file, dir)
-	data, err := readUpdateFile(file)
-	shared := errors.Is(err, os.ErrNotExist) && legacy != ""
-	if shared {
-		data, err = readUpdateFile(legacy)
-	}
-	if errors.Is(err, os.ErrNotExist) {
-		return cfg, nil
-	}
-	if err != nil {
-		return cfg, errUpdateConfig
-	}
-	if shared {
-		var old sharedUpdateConfig
-		if decodeSettings(data, &old, "repo") != nil {
-			return cfg, errUpdateConfig
-		}
-		cfg.Repo, cfg.Token = strings.TrimSpace(defaultUpdateRepo), old.Token
-		if old.Repo != "" && !strings.EqualFold(old.Repo, cfg.Repo) {
-			cfg.warning = "已忽略共享设置中的非默认仓库，请在个人更新设置中配置自定义仓库。"
-		}
-		if mirror := strings.TrimSpace(old.MirrorURL); mirror != "" && mirror != strings.TrimSpace(defaultUpdateMirror) {
-			cfg.warning = strings.TrimSpace(cfg.warning + " 已忽略共享设置中的非默认镜像，请在个人更新设置中配置自定义镜像。")
-		}
-		if saveUpdateConfig(file, cfg) != nil {
-			return updateConfig{}, errUpdateConfig
-		}
-	} else if cfg, err = loadPrivateUpdateConfig(file, data); err != nil {
-		return updateConfig{}, err
-	}
-	cfg.warning = strings.TrimSpace(cfg.warning + " " + scrubSharedToken(legacy))
-	return cfg, nil
-}
-
-func loadPrivateUpdateConfig(file string, data []byte) (updateConfig, error) {
-	var disk storedUpdateConfig
-	if decodeSettings(data, &disk, "schema_version", "repo", "protected_token") == nil {
-		cfg := updateConfig{Repo: disk.Repo}
-		switch disk.Version {
-		case 2:
-		case 3:
-			if decodeSettings(data, &disk, "source", "mirror_url") != nil {
-				return updateConfig{}, errUpdateConfig
-			}
-			cfg.Source, cfg.MirrorURL = disk.Source, disk.MirrorURL
-		default:
-			return updateConfig{}, errUpdateConfig
-		}
-		if disk.ProtectedToken != "" {
-			var err error
-			cfg.Token, err = unprotectUpdateToken(disk.ProtectedToken)
-			if err != nil {
-				return updateConfig{}, errUpdateConfig
-			}
-		}
-		if !cfg.valid() {
-			return updateConfig{}, errUpdateConfig
-		}
-		return cfg, nil
-	}
-	var old legacyUpdateConfig
-	if decodeSettings(data, &old, "repo") != nil || (old.Version != 0 && old.Version != 1) {
-		return updateConfig{}, errUpdateConfig
-	}
-	cfg := updateConfig{Repo: old.Repo, Token: old.Token}
-	if saveUpdateConfig(file, cfg) != nil {
-		return updateConfig{}, errUpdateConfig
-	}
-	return cfg, nil
-}
-
 // DesktopUpdateStatus is the updater snapshot sent to the desktop client.
 type DesktopUpdateStatus struct {
+	UpdateSchema          int    `json:"updateSchema"`
+	UpdateNegotiated      bool   `json:"updateNegotiated"`
+	AutomationSupported   bool   `json:"automationSupported"`
+	BoundInstallSupported bool   `json:"boundInstallSupported"`
+	SourceProbeSupported  bool   `json:"sourceProbeSupported"`
+	CacheSupported        bool   `json:"cacheSupported"`
+	ConfigValid           bool   `json:"configValid"`
+	ConfigRevision        string `json:"configRevision"`
+	AutoCheck             bool   `json:"autoCheck"`
+	AutoDownload          bool   `json:"autoDownload"`
+	AutoCheckEffective    bool   `json:"autoCheckEffective"`
+	AutoDownloadEffective bool   `json:"autoDownloadEffective"`
+	AutomationPending     bool   `json:"automationPending"`
+	AutomationPersisted   bool   `json:"automationPersisted"`
+	ResolvedSource        string `json:"resolvedSource"`
+	DownloadSource        string `json:"downloadSource"`
+	OperationOrigin       string `json:"operationOrigin"`
+	ReleaseID             string `json:"releaseId"`
+	DownloadID            string `json:"downloadId"`
+	SignatureVerified     bool   `json:"signatureVerified"`
+	SecurityCritical      bool   `json:"securityCritical"`
+	DownloadDeferred      bool   `json:"downloadDeferred"`
+	CheckingInBackground  bool   `json:"checkingInBackground"`
+	Revalidating          bool   `json:"revalidating"`
+	InstallOutcome        string `json:"installOutcome"`
+	InstallNotice         string `json:"installNotice"`
+
 	Source           string `json:"source"`
 	MirrorURL        string `json:"mirrorUrl"`
 	DefaultMirrorURL string `json:"defaultMirrorUrl,omitempty"`
@@ -339,60 +206,13 @@ func validUpdateRepo(repo string) bool {
 	return repoPattern.MatchString(repo) && owner != "." && name != "." && !strings.Contains(repo, "..")
 }
 
-var versionPattern = regexp.MustCompile(`^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$`)
-var numericID = regexp.MustCompile(`^[0-9]+$`)
-
-func parseVersion(s string) ([]string, error) {
-	m := versionPattern.FindStringSubmatch(s)
-	if m == nil {
-		return nil, errors.New("版本号格式无效")
-	}
-	parts := m[1:4]
-	if m[4] != "" {
-		for _, id := range strings.Split(m[4], ".") {
-			if numericID.MatchString(id) && len(id) > 1 && id[0] == '0' {
-				return nil, errors.New("预发布版本号格式无效")
-			}
-			parts = append(parts, id)
-		}
-	}
-	return parts, nil
-}
-
-// Compare numeric identifiers by length first, without integer overflow.
-func compareSemver(a, b string) (int, error) {
-	x, err := parseVersion(a)
-	if err != nil {
-		return 0, err
-	}
-	y, err := parseVersion(b)
-	if err != nil {
-		return 0, err
-	}
-	for i := 0; i < min(len(x), len(y)); i++ {
-		l, r := x[i], y[i]
-		if l == r {
-			continue
-		}
-		ln, rn := numericID.MatchString(l), numericID.MatchString(r)
-		switch {
-		case ln && !rn:
-			return -1, nil
-		case !ln && rn:
-			return 1, nil
-		case ln && len(l) != len(r):
-			return cmp.Compare(len(l), len(r)), nil
-		default:
-			return strings.Compare(l, r), nil
-		}
-	}
-	if len(x) == 3 || len(y) == 3 {
-		return cmp.Compare(len(y), len(x)), nil
-	}
-	return cmp.Compare(len(x), len(y)), nil
-}
+func compareSemver(a, b string) (int, error) { return rendezvous.CompareAppVersion(a, b) }
 
 type appUpdater struct {
+	capabilities         updateCapabilities
+	configValid, pending bool
+	stopping             [2]int
+
 	mu                     sync.Mutex
 	ctx                    context.Context
 	cancel                 context.CancelFunc
@@ -417,7 +237,7 @@ func newAppUpdater(parent context.Context, dir string) *appUpdater {
 	ctx, cancel := context.WithCancel(parent)
 	file, err := updateConfigPath(dir)
 	u := &appUpdater{
-		ctx: ctx, cancel: cancel, path: file, apiBase: "https://api.github.com",
+		capabilities: buildUpdateCapabilities, ctx: ctx, cancel: cancel, path: file, apiBase: "https://api.github.com",
 		tempDir: os.TempDir(), client: newUpdateHTTPClient(), mirrorClient: newMirrorUpdateHTTPClient(), launch: launchInstaller,
 		downloadOptions: downloadOptions{
 			minParallelBytes: 8 << 20, segmentSize: 4 << 20, workers: 4, readTimeout: 30 * time.Second,
@@ -432,6 +252,7 @@ func newAppUpdater(parent context.Context, dir string) *appUpdater {
 		u.resetLocked(updateConfig{})
 		u.failLocked("无法读取更新设置，请重新配置")
 	} else {
+		u.configValid = true
 		u.resetLocked(cfg)
 	}
 	return u
@@ -459,6 +280,34 @@ func (u *appUpdater) Snapshot() desktopUpdateStatus {
 
 func (u *appUpdater) snapshotLocked() desktopUpdateStatus {
 	s := u.status
+	s.UpdateSchema = 4
+	s.BoundInstallSupported, s.SourceProbeSupported = true, true
+	s.AutomationSupported, s.CacheSupported = u.capabilities.automation, u.capabilities.cache
+	s.ConfigValid, s.ConfigRevision = u.configValid, u.config.revision
+	s.AutoCheck, s.AutoDownload = u.config.AutoCheck, u.config.AutoDownload
+	s.AutomationPending = u.pending || u.stopping[0] > 0 || u.stopping[1] > 0
+	s.AutomationPersisted = u.configValid && u.config.revision != revisionOf(nil)
+	enabled := s.AutomationSupported && s.ConfigValid && u.ctx.Err() == nil
+	s.AutoCheckEffective = enabled && s.AutoCheck && u.stopping[0] == 0
+	s.AutoDownloadEffective = enabled && u.capabilities.download && s.AutoDownload && u.stopping[1] == 0
+	s.ResolvedSource = u.config.effectiveSource()
+	// A signed download only publishes verifiedPath after the trusted
+	// signature and the installer checksum have both been verified.
+	if u.verifiedPath != "" && u.config.requiresReleaseSignature() {
+		s.SignatureVerified = true
+	}
+	if s.DownloadMode != "" || s.State == "downloading" || s.State == "ready" {
+		s.DownloadSource = s.ResolvedSource
+	}
+	// Release text is supplied by the remote endpoint. Do not echo credentials
+	// even if an authenticated endpoint reflects request data.
+	if u.config.Token != "" {
+		for _, field := range []*string{&s.ReleaseName, &s.ReleaseNotes, &s.ReleaseURL, &s.LatestVersion, &s.AssetName, &s.Message} {
+			if mirrorValueContainsToken(*field, u.config.Token) {
+				*field = ""
+			}
+		}
+	}
 	if u.config.warning != "" {
 		s.Message = strings.TrimSpace(s.Message + " " + u.config.warning)
 	}
@@ -487,15 +336,17 @@ func (u *appUpdater) busyLocked() bool {
 	case "checking", "downloading", "applying", "authorizing", "draining", "launching":
 		return true
 	}
-	return u.saving || u.ctx.Err() != nil
+	return u.saving || u.activeDownload != nil || u.ctx.Err() != nil
 }
 
 type updateConfigChange struct {
-	Repo       *string `json:"repo"`
-	Source     *string `json:"source"`
-	MirrorURL  *string `json:"mirrorUrl"`
-	Token      string  `json:"token"`
-	ClearToken bool    `json:"clearToken"`
+	RequestID      string  `json:"requestId"`
+	ConfigRevision string  `json:"configRevision"`
+	Repo           *string `json:"repo"`
+	Source         *string `json:"source"`
+	MirrorURL      *string `json:"mirrorUrl"`
+	Token          string  `json:"token"`
+	ClearToken     bool    `json:"clearToken"`
 }
 
 func (u *appUpdater) SetConfig(repo, token string, clear bool) error {
@@ -508,9 +359,42 @@ func (u *appUpdater) setConfig(change updateConfigChange) error {
 	if u.busyLocked() {
 		return errors.New("更新操作进行中")
 	}
-	cfg := u.config
+	u.saving = true
+	u.workers.Add(1)
+	defer u.workers.Done()
+	u.mu.Unlock()
+	ctx, cancel := context.WithTimeout(u.ctx, controlTimeout)
+	defer cancel()
+	err := u.writeConfig(ctx, change)
+	u.mu.Lock()
+	u.saving = false
+	if err != nil {
+		return u.failLocked(err.Error())
+	}
+	return u.ctx.Err()
+}
+
+func (u *appUpdater) writeConfig(ctx context.Context, change updateConfigChange) error {
+	unlock, err := lockUpdate(ctx, u.path, configByte)
+	if err != nil {
+		return err
+	}
+	cfg, err := currentConfigLocked(u.path)
+	if err != nil {
+		u.invalidateConfig()
+		unlock()
+		return err
+	}
+	if change.ConfigRevision != "" && cfg.revision != change.ConfigRevision {
+		u.acceptConfig(cfg)
+		unlock()
+		return errStaleRevision
+	}
 	if change.Repo != nil {
 		cfg.Repo = *change.Repo
+		if change.Source == nil && cfg.Source == "auto" && cfg.Repo != "" && !strings.EqualFold(cfg.Repo, strings.TrimSpace(defaultUpdateRepo)) {
+			cfg.Source = "github"
+		}
 	}
 	if change.Source != nil {
 		cfg.Source = *change.Source
@@ -519,39 +403,34 @@ func (u *appUpdater) setConfig(change updateConfigChange) error {
 		cfg.MirrorURL = strings.TrimSpace(*change.MirrorURL)
 	}
 	if change.ClearToken {
-		cfg.Token = ""
+		cfg.Token, cfg.protected = "", ""
 	} else if change.Token != "" {
-		cfg.Token = change.Token
+		cfg.Token, cfg.protected = change.Token, ""
 	}
-	if !validUpdateRepo(cfg.Repo) {
-		return u.failLocked("GitHub 仓库格式应为 owner/repo")
-	}
-	if !validUpdateSource(cfg.Source) {
-		return u.failLocked("更新源无效")
-	}
-	if !cfg.validMirror() {
-		return u.failLocked("镜像地址必须为有效的 HTTPS JSON 地址")
+
+	if cfg.Source == "" {
+		cfg.Source = migratedSource(cfg)
 	}
 	if !cfg.valid() {
-		return u.failLocked("访问令牌格式无效")
+		unlock()
+		return errUpdateConfig
 	}
-	u.saving = true
-	u.workers.Add(1)
-	defer u.workers.Done()
-	u.mu.Unlock()
-	err := saveUpdateConfig(u.path, cfg)
-	if err == nil {
-		cfg.warning = scrubSharedToken(u.legacyPath)
+	cfg, err = persistV4(u.path, cfg)
+	if err != nil {
+		unlock()
+		return errors.New("无法保存更新设置")
 	}
 	u.mu.Lock()
-	u.saving = false
-	if err != nil {
-		return u.failLocked("无法保存更新设置")
-	}
-	if u.ctx.Err() != nil {
-		return u.ctx.Err()
-	}
+	u.configValid = true
 	u.resetLocked(cfg)
+	u.mu.Unlock()
+	unlock()
+	warning := scrubSharedToken(u.legacyPath)
+	u.mu.Lock()
+	if u.config.revision == cfg.revision {
+		u.config.warning = warning
+	}
+	u.mu.Unlock()
 	return nil
 }
 
@@ -575,11 +454,15 @@ func (u *appUpdater) StartCheck() error {
 func (u *appUpdater) startCheck() (desktopUpdateStatus, error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	if !u.configValid {
+		return desktopUpdateStatus{}, errUpdateConfig
+	}
 	if u.busyLocked() {
 		return desktopUpdateStatus{}, errors.New("更新操作进行中")
 	}
 	cfg := u.config
 	u.resetLocked(cfg)
+	u.status.OperationOrigin = "manual"
 	u.status.State, u.status.Message = "checking", "正在检查更新…"
 	u.generation++
 	gen := u.generation

@@ -22,10 +22,29 @@ import (
 // Desktop JSONL runs only over the parent GUI's inherited stdio. Unlike the
 // read-only status pipe, it is NOT a public control listener. No cache, lease or
 // new signaling connection is created for each poll.
+type updateAutomationChange struct {
+	RequestID      string `json:"requestId"`
+	ConfigRevision string `json:"configRevision"`
+	AutoCheck      *bool  `json:"autoCheck"`
+	AutoDownload   *bool  `json:"autoDownload"`
+}
+
+type updateReceipt struct {
+	RequestID string `json:"requestId"`
+	Operation string `json:"operation"`
+	Status    string `json:"status"`
+	Applied   bool   `json:"applied"`
+	Persisted bool   `json:"persisted"`
+	Reason    string `json:"reason"`
+}
+
 type desktopRequest struct {
-	Pair        *desktopPairRequest `json:"-"`
-	Diag        *diagRequest        `json:"-"`
-	FileManager *fileManagerRequest `json:"-"`
+	UpdateSchema int                    `json:"-"`
+	UpdateResume bool                   `json:"-"`
+	Automation   updateAutomationChange `json:"-"`
+	Pair         *desktopPairRequest    `json:"-"`
+	Diag         *diagRequest           `json:"-"`
+	FileManager  *fileManagerRequest    `json:"-"`
 
 	Signal              *signalRequest     `json:"-"`
 	OutputPresent       bool               `json:"-"`
@@ -84,6 +103,7 @@ type qtViewerSession struct {
 }
 
 type desktopReply struct {
+	UpdateReceipt     *updateReceipt            `json:"updateReceipt,omitempty"`
 	PairState         *desktopPairState         `json:"pairState,omitempty"`
 	DiagPending       bool                      `json:"diagPending,omitempty"`
 	DiagUploadError   string                    `json:"diagUploadError,omitempty"`
@@ -137,6 +157,18 @@ func idleDesktopReply(code, msg string) desktopReply {
 	return desktopReply{AudioOutputs: []audioOutput{}, AudioOutputState: audioOutputState{Status: "unsupported"}, Mode: "resident-in-use", HostClipboardAllowed: true, ThemeMode: "light", AudioVolume: 100, HudVisible: true, Version: 1, OK: code == "ok", Code: code, Devices: []desktopDevice{}, Host: "离线", Message: msg, ControlPolicy: "unavailable", CloseMode: "exit"}
 }
 
+func validUpdateID(s string) bool {
+	if len(s) == 0 || len(s) > 128 {
+		return false
+	}
+	for _, c := range s {
+		if c < '!' || c > '~' || c == '/' || c == '\\' {
+			return false
+		}
+	}
+	return true
+}
+
 func parseDesktopRequest(line []byte) (desktopRequest, bool) {
 	var q desktopRequest
 	var header struct {
@@ -156,13 +188,43 @@ func parseDesktopRequest(line []byte) (desktopRequest, bool) {
 		return parseFileManagerRequest(line, header.Op)
 	case "get-signal-config", "set-signal-config", "preview-signal-import", "export-signal-config", "probe-signal", "cancel-signal-probe", "signal-probe-status":
 		return parseSignalRequest(line)
+	case "snapshot":
+		var msg struct {
+			Version int    `json:"v"`
+			Op      string `json:"op"`
+			Schema  *int   `json:"updateSchema"`
+			Resume  *bool  `json:"updateResume"`
+		}
+		if _, err := qtFields(line, "v", "op", "updateSchema", "updateResume"); err != nil || decodeQtJSON(line, &msg) != nil || msg.Version != 1 || msg.Schema != nil && *msg.Schema != 4 || msg.Resume != nil && !*msg.Resume {
+			return q, false
+		}
+		q.Version, q.Op, q.UpdateResume = 1, msg.Op, msg.Resume != nil
+		if msg.Schema != nil {
+			q.UpdateSchema = *msg.Schema
+		}
+		return q, true
+	case "set-update-automation":
+		var msg struct {
+			Version int    `json:"v"`
+			Op      string `json:"op"`
+			updateAutomationChange
+		}
+		if _, err := qtFields(line, "v", "op", "requestId", "configRevision", "autoCheck", "autoDownload"); err != nil || decodeQtJSON(line, &msg) != nil || msg.Version != 1 || !validUpdateID(msg.RequestID) || !validUpdateID(msg.ConfigRevision) || msg.AutoCheck == nil && msg.AutoDownload == nil {
+			return q, false
+		}
+		return desktopRequest{Version: 1, Op: msg.Op, Automation: msg.updateAutomationChange}, true
 	case "set-update-config":
+		fields, err := qtFields(line, "v", "op", "requestId", "configRevision", "repo", "source", "mirrorUrl", "token", "clearToken")
+		if err != nil {
+			return q, false
+		}
 		var msg struct {
 			Version int    `json:"v"`
 			Op      string `json:"op"`
 			updateConfigChange
 		}
 		if decodeQtJSON(line, &msg) != nil || msg.Version != 1 ||
+			fields["requestId"] != nil && !validUpdateID(msg.RequestID) || fields["configRevision"] != nil && !validUpdateID(msg.ConfigRevision) ||
 			(msg.Repo == nil && msg.Source == nil && msg.MirrorURL == nil) {
 			return q, false
 		}
@@ -242,7 +304,7 @@ func parseDesktopRequest(line []byte) (desktopRequest, bool) {
 		return q, q.DeviceID == "" && (q.Mode == "hide" || q.Mode == "exit")
 	case "set-control":
 		return q, q.DeviceID == "" && (q.Mode == "allowed" || q.Mode == "read-only")
-	case "snapshot", "refresh", "disconnect", "stop-viewer", "quit":
+	case "refresh", "disconnect", "stop-viewer", "quit":
 		return q, q.Mode == "" && q.DeviceID == ""
 	default:
 		return q, false
@@ -500,10 +562,11 @@ func (b *desktopBridge) checkWorkerSnapshot(code string) string {
 }
 
 type desktopBridge struct {
-	diagJob         *diagJob
-	lastDiag        diagExport
-	fileManagerJobs []*fileManagerJob
-	fileManagerTail [2]<-chan struct{}
+	updateNegotiated bool
+	diagJob          *diagJob
+	lastDiag         diagExport
+	fileManagerJobs  []*fileManagerJob
+	fileManagerTail  [2]<-chan struct{}
 
 	signal             desktopSignal
 	outputs            outputCache
@@ -723,9 +786,40 @@ func (b *desktopBridge) handle(ctx context.Context, q desktopRequest) desktopRep
 	var preflight *desktopUpdatePreflight
 	var err error
 	updateOp := true
+	operation := q.Op
+	var requestID string
+	var result automationResult
+	negotiationErr := errors.New("请先协商更新设置版本")
 	switch q.Op {
+	case "snapshot":
+		updateOp = false
+		if q.UpdateResume && !b.updateNegotiated {
+			err = negotiationErr
+		} else {
+			if q.UpdateSchema == 4 {
+				b.updateNegotiated = true
+			}
+			if b.updateNegotiated {
+				b.updater.refreshConfig(ctx)
+			}
+		}
+	case "set-update-automation":
+		a := q.Automation
+		requestID = a.RequestID
+		if !b.updateNegotiated {
+			err = negotiationErr
+		} else {
+			result, err = b.updater.setAutomation(ctx, a.ConfigRevision, a.AutoCheck, a.AutoDownload)
+		}
 	case "set-update-config":
-		err = b.updater.setConfig(q.UpdateConfig)
+		c := q.UpdateConfig
+		requestID = c.RequestID
+		if !b.updateNegotiated && (c.RequestID != "" || c.ConfigRevision != "" || c.Source != nil && *c.Source == "auto") {
+			err = negotiationErr
+		} else {
+			err = b.updater.setConfig(c)
+			result.Applied, result.Persisted = err == nil, err == nil
+		}
 	case "check-update":
 		initial, err = b.updater.startCheck()
 	case "download-update":
@@ -838,6 +932,30 @@ func (b *desktopBridge) handle(ctx context.Context, q desktopRequest) desktopRep
 	reply.UpdatePreflight = preflight
 	if initial.State != "" {
 		reply.Update = initial
+	}
+	reply.Update.UpdateNegotiated = b.updateNegotiated
+	if b.updateNegotiated {
+		b.updater.mu.Lock()
+		cfg := b.updater.config
+		if cfg.Source != "" {
+			reply.Update.Source = cfg.Source
+		}
+		if cfg.Source == "auto" && cfg.MirrorURL != "" {
+			reply.Update.MirrorURL = cfg.MirrorURL
+		}
+		b.updater.mu.Unlock()
+	}
+	if requestID != "" {
+		receipt := &updateReceipt{RequestID: requestID, Operation: operation, Status: "applied", Applied: result.Applied, Persisted: result.Persisted}
+		if err != nil {
+			receipt.Status, receipt.Reason = "rejected", err.Error()
+		} else if result.Pending {
+			receipt.Status, receipt.Reason = "pending", "正在等待后台操作停止"
+		}
+		reply.UpdateReceipt = receipt
+	}
+	if !updateOp && err == negotiationErr {
+		reply.OK, reply.Code, reply.Message = false, "update_failed", err.Error()
 	}
 	if updateOp {
 		reply.OK, reply.Code, reply.Message = true, "ok", reply.Update.Message

@@ -66,6 +66,67 @@ func TestDesktopServiceMissingSignaling(t *testing.T) {
 	}
 }
 
+func TestDesktopUpdateV4Negotiation(t *testing.T) {
+	for _, raw := range []string{
+		`{"v":1,"op":"snapshot","updateSchema":4,"updateSchema":4}`,
+		`{"v":1,"op":"snapshot","UpdateSchema":4}`,
+		`{"v":1,"op":"snapshot","updateSchema":null}`,
+		`{"v":1,"op":"snapshot","updateSchema":"4"}`,
+		`{"v":1,"op":"snapshot","updateSchema":3}`,
+		`{"v":1,"op":"snapshot","updateResume":false}`,
+		`{"v":1,"op":"set-update-automation","autoDownload":true}`,
+		`{"v":1,"op":"set-update-automation","requestId":"a","configRevision":"b"}`,
+		`{"v":1,"op":"set-update-automation","requestId":"a","configRevision":"b","autoCheck":"false"}`,
+		`{"v":1,"op":"set-update-automation","requestId":"a","configRevision":"b","AutoCheck":true}`,
+		`{"v":1,"op":"set-update-config","source":"auto","source":"mirror"}`,
+		`{"v":1,"op":"set-update-config","source":"auto","configRevision":null}`,
+	} {
+		if _, ok := parseDesktopRequest([]byte(raw)); ok {
+			t.Fatal("accepted", raw)
+		}
+	}
+	u := testUpdater(t)
+	b := desktopBridge{dir: filepath.Dir(u.path), updater: u, serviceStatus: func() (bool, bool) { return false, false }}
+	call := func(line string) desktopReply {
+		t.Helper()
+		q, ok := parseDesktopRequest([]byte(line))
+		if !ok {
+			t.Fatal("bad request", line)
+		}
+		return b.handle(t.Context(), q)
+	}
+	plain := `{"v":1,"op":"snapshot"}`
+	resume := `{"v":1,"op":"snapshot","updateResume":true}`
+	legacy := call(plain).Update
+	if legacy.UpdateNegotiated || legacy.UpdateSchema != 4 || !legacy.SourceProbeSupported || !legacy.BoundInstallSupported || legacy.Source == "auto" || legacy.AutoDownloadEffective || !legacy.ConfigValid {
+		t.Fatal(legacy)
+	}
+	if call(resume).OK || call(`{"v":1,"op":"set-update-config","source":"auto"}`).OK || call(`{"v":1,"op":"set-update-automation","requestId":"a","configRevision":"b","autoCheck":false}`).OK {
+		t.Fatal("negotiation bypass")
+	}
+	s := call(`{"v":1,"op":"snapshot","updateSchema":4}`).Update
+	if !s.UpdateNegotiated || s.Source != "auto" || !call(plain).Update.UpdateNegotiated || !call(resume).Update.UpdateNegotiated {
+		t.Fatal(s)
+	}
+	const secret = "fixture-local-secret"
+	r := call(`{"v":1,"op":"set-update-config","source":"auto","requestId":"save","configRevision":"` + s.ConfigRevision + `","token":"` + secret + `"}`)
+	if !r.OK || r.UpdateReceipt == nil || !r.UpdateReceipt.Persisted || r.UpdateReceipt.RequestID != "save" || r.Update.ConfigRevision == s.ConfigRevision {
+		t.Fatal(r.Code)
+	}
+	raw, _ := json.Marshal(r)
+	if strings.Contains(string(raw), secret) || strings.Contains(string(raw), u.config.protected) {
+		t.Fatal("sensitive data leaked")
+	}
+	r = call(`{"v":1,"op":"set-update-automation","requestId":"off","configRevision":"` + s.ConfigRevision + `","autoCheck":false}`)
+	if !r.OK || r.Update.AutoCheck || !r.Update.AutoDownload || r.UpdateReceipt == nil || !r.UpdateReceipt.Applied || !r.UpdateReceipt.Persisted || r.UpdateReceipt.Operation != "set-update-automation" {
+		t.Fatal(r.Code)
+	}
+	r = call(`{"v":1,"op":"set-update-automation","requestId":"on","configRevision":"` + s.ConfigRevision + `","autoCheck":true}`)
+	if r.OK || r.Update.AutoCheck || r.UpdateReceipt == nil || r.UpdateReceipt.Applied || r.UpdateReceipt.Reason == "" {
+		t.Fatal("stale enable accepted")
+	}
+}
+
 func TestDesktopUpdateRequests(t *testing.T) {
 	for _, line := range []string{
 		`{"v":2,"op":"check-update"}`, `{"op":"apply-update"}`,

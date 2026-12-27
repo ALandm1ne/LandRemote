@@ -61,7 +61,7 @@ func TestUpdateConfigMigration(t *testing.T) {
 			}
 			data, err := os.ReadFile(want)
 			var stored storedUpdateConfig
-			if err != nil || strings.Contains(string(data), token) || decodeQtJSON(data, &stored) != nil || stored.Version != 3 || stored.Repo != "org/repo" {
+			if err != nil || strings.Contains(string(data), token) || decodeQtJSON(data, &stored) != nil || stored.Version != 4 || !stored.AutoCheck || !stored.AutoDownload || stored.Repo != "org/repo" {
 				t.Fatal("invalid encrypted storage")
 			}
 			blob, err := base64.StdEncoding.DecodeString(stored.ProtectedToken)
@@ -94,7 +94,7 @@ func TestUpdateConfigValidation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if writePreferenceJSON(u.path, ".fixture-*", storedUpdateConfig{Version: 2, Repo: "org/test", ProtectedToken: blob}) != nil {
+		if writePreferenceJSON(u.path, ".fixture-*", map[string]any{"schema_version": 2, "repo": "org/test", "protected_token": blob}) != nil {
 			t.Fatal("fixture")
 		}
 		if _, err := loadUpdateConfig(u.path, filepath.Dir(u.path)); err == nil {

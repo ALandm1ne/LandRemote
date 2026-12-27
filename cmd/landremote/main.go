@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net/netip"
 	"os"
 	ossignal "os/signal"
@@ -69,6 +70,18 @@ func cliWithPolicy(ctx context.Context, args []string, policy pairPolicy) error 
 	}
 	f := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	switch args[0] {
+	case "update-config-downgrade":
+		f.SetOutput(io.Discard)
+		to := f.String("to", "", "target schema")
+		dir := f.String("state-dir", "", "state directory")
+		if f.Parse(args[1:]) != nil || *to != "3" || f.NArg() != 0 {
+			return errors.New("usage: landremote update-config-downgrade --to 3 [--state-dir DIR]")
+		}
+		state, err := resolveDefaultStateDir(*dir)
+		if err != nil {
+			return errUpdateConfig
+		}
+		return downgradeUpdateConfig(ctx, state)
 	case "diag":
 		return diagCommand(ctx, args[1:], os.Stdout)
 	case "clipboard-agent":

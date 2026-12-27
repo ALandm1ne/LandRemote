@@ -145,7 +145,7 @@ func TestUpdateMirrorConfigUpgrade(t *testing.T) {
 			defer u.Close()
 			s := u.Snapshot()
 			if s.State != "idle" || s.Source != tc.wantSource || s.MirrorURL != bakedMirror || s.DefaultMirrorURL != bakedMirror ||
-				s.Repo != tc.wantRepo || !s.HasToken || u.config.Token != token || u.config.Source != "" {
+				s.Repo != tc.wantRepo || !s.HasToken || u.config.Token != token || u.config.Source != map[string]string{"mirror": "auto", "github": "github"}[tc.wantSource] {
 				t.Fatalf("unexpected v2 settings: %+v", s)
 			}
 			mirror, customURL := "mirror", "https://updates.example.com/nightly/windows.json"
@@ -163,8 +163,8 @@ func TestUpdateMirrorConfigUpgrade(t *testing.T) {
 			var disk storedUpdateConfig
 			if err != nil || strings.Contains(string(data), token) ||
 				decodeSettings(data, &disk, "schema_version", "source", "mirror_url", "repo", "protected_token") != nil ||
-				disk.Version != 3 || disk.Source != github || disk.MirrorURL != customURL || disk.Repo != tc.repo || disk.ProtectedToken == "" {
-				t.Fatal("expected v3 settings with a protected GitHub token")
+				disk.Version != 4 || !disk.AutoCheck || !disk.AutoDownload || disk.Source != github || disk.MirrorURL != customURL || disk.Repo != tc.repo || disk.ProtectedToken == "" {
+				t.Fatal("expected v4 settings with a protected GitHub token")
 			}
 			v := newAppUpdater(t.Context(), dir)
 			defer v.Close()
@@ -200,7 +200,7 @@ func TestUpdateMirrorConfigSharedMigration(t *testing.T) {
 	}
 	cfg, err := loadUpdateConfig(privateFile, shared)
 	if err != nil || cfg.effectiveSource() != "mirror" || cfg.effectiveMirrorURL() != defaultUpdateMirror ||
-		cfg.Source != "" || cfg.MirrorURL != "" || cfg.Repo != defaultUpdateRepo || cfg.Token != token {
+		cfg.Source != "auto" || cfg.MirrorURL != "" || cfg.Repo != defaultUpdateRepo || cfg.Token != token {
 		t.Fatal("shared migration imported a source override or lost the token")
 	}
 	for _, file := range []string{privateFile, legacyFile} {
@@ -754,7 +754,7 @@ func TestUpdateSignedReleaseDownload(t *testing.T) {
 			}
 			status := waitUpdate(t, u, func(s desktopUpdateStatus) bool { return s.State != "downloading" })
 			if tc.wantErr == "" {
-				if status.State != "ready" {
+				if status.State != "ready" || !status.SignatureVerified || status.SecurityCritical {
 					t.Fatalf("signed release failed: %+v", status)
 				}
 			} else if status.State != "error" || status.Message != tc.wantErr || u.Apply() == nil {
