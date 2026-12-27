@@ -7,11 +7,13 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -75,24 +77,38 @@ func LoadExistingIdentity(stateDir string) (*Identity, error) {
 	}
 	path := filepath.Join(stateDir, "device-key.json")
 	data, err := os.ReadFile(path)
-	if err == nil {
-		var s storedIdentity
-		if json.Unmarshal(data, &s) != nil || s.Version != 1 {
-			return nil, errors.New("identity: corrupt device-key.json")
-		}
-		seed, decErr := base64.StdEncoding.DecodeString(s.Seed)
-		if decErr != nil || len(seed) != ed25519.SeedSize {
-			return nil, errors.New("identity: invalid Ed25519 seed")
-		}
-		priv := ed25519.NewKeyFromSeed(seed)
-		pub := priv.Public().(ed25519.PublicKey)
-		id := DeviceIDFromPublic(pub)
-		if s.DeviceID != id {
-			return nil, errors.New("identity: device_id does not match public key")
-		}
-		return &Identity{DeviceID: id, Public: pub, Private: priv}, nil
+	if err != nil {
+		return nil, fmt.Errorf("identity: read key: %w", err)
 	}
-	return nil, fmt.Errorf("identity: read key: %w", err)
+	var s storedIdentity
+	return s.identity(json.Unmarshal(data, &s))
+}
+
+// DecodeStoredIdentity validates a pinned v1 object without consulting the filesystem.
+// The migration boundary is strict. Existing standalone reads retain v1 JSON behavior.
+func DecodeStoredIdentity(raw []byte) (*Identity, error) {
+	var s storedIdentity
+	if len(raw) > 64<<10 {
+		return nil, errors.New("identity: oversized device-key.json")
+	}
+	return s.identity(jsonv2.Unmarshal(raw, &s, jsonv2.RejectUnknownMembers(true)))
+}
+
+func (s *storedIdentity) identity(err error) (*Identity, error) {
+	if err != nil || s.Version != 1 {
+		return nil, errors.New("identity: corrupt device-key.json")
+	}
+	seed, decErr := base64.StdEncoding.DecodeString(s.Seed)
+	if decErr != nil || len(seed) != ed25519.SeedSize {
+		return nil, errors.New("identity: invalid Ed25519 seed")
+	}
+	priv := ed25519.NewKeyFromSeed(seed)
+	pub := priv.Public().(ed25519.PublicKey)
+	id := DeviceIDFromPublic(pub)
+	if s.DeviceID != id {
+		return nil, errors.New("identity: device_id does not match public key")
+	}
+	return &Identity{DeviceID: id, Public: pub, Private: priv}, nil
 }
 
 // LoadOrCreateIdentity loads <stateDir>/device-key.json or creates one atomically.
@@ -202,7 +218,31 @@ func (s *PeerStore) readLocked() (map[string]PeerRecord, error) {
 		return nil, ErrStoreCorrupt
 	}
 	var f peerStoreFile
-	if json.Unmarshal(data, &f) != nil || f.Version != 1 || f.Peers == nil {
+	return f.checked(json.Unmarshal(data, &f))
+}
+
+// DecodePeerSnapshot requires an actual snapshot. Absence is a separate decision
+// for the importer, never an implicit empty or newly provisioned store.
+func DecodePeerSnapshot(raw []byte) (map[string]PeerRecord, error) {
+	if len(raw) > 16<<20 {
+		return nil, ErrStoreCorrupt
+	}
+	var f peerStoreFile
+	// An absent epoch is the v1 zero value. An explicitly null or malformed
+	// epoch must not silently erase revocation history.
+	epoch := jsonv2.UnmarshalFunc(func(data []byte, dst *uint64) error {
+		value, err := strconv.ParseUint(string(data), 10, 64)
+		if err == nil {
+			*dst = value
+		}
+		return err
+	})
+	err := jsonv2.Unmarshal(raw, &f, jsonv2.RejectUnknownMembers(true), jsonv2.WithUnmarshalers(epoch))
+	return f.checked(err)
+}
+
+func (f *peerStoreFile) checked(err error) (map[string]PeerRecord, error) {
+	if err != nil || f.Version != 1 || f.Peers == nil {
 		return nil, ErrStoreCorrupt
 	}
 	for k, r := range f.Peers {

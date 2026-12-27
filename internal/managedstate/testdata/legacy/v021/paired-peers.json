@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "peers": {
+    "@CONTROLLER_ID@": {
+      "device_id": "@CONTROLLER_ID@",
+      "pubkey": "@CONTROLLER_PUBLIC@",
+      "role": "controller",
+      "paired_at": 1780000003,
+      "revoked": false,
+      "revoked_epoch": 18446744073709551614
+    }
+  }
+}

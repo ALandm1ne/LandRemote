@@ -1,0 +1,23 @@
+{
+  "canonical_key": "paired-controller",
+  "canonical_count": 1,
+  "legacy_alias_count": 0,
+  "cases": [
+    {"name":"historical-unproven","release":"v0.1.x","file":"v01x/pairing-policy.json","error":"policy-schema-unknown"},
+    {"name":"synthetic-equivalent","release":"v0.1.x","file":"v01x/pairing-policy.json","proof":true,"control":true,"login":true,"inherited":true},
+    {"name":"synthetic-revoked","release":"v0.1.x","file":"v01x/revoked.json","proof":true,"control":false,"login":false,"inherited":true},
+    {"name":"synthetic-disabled","release":"v0.1.x","file":"v01x/login-disabled.json","proof":true,"control":true,"login":false},
+    {"name":"fresh","release":"fresh","control":false,"login":false},
+    {"name":"missing","release":"v0.2.0","control":false,"login":false,"review":true},
+    {"name":"inherited","release":"v0.2.0","file":"v020/pairing-policy.json","control":true,"login":true,"inherited":true},
+    {"name":"disabled","release":"v0.2.0","file":"v020/login-disabled.json","control":true,"login":false},
+    {"name":"repaired","release":"v0.2.1","file":"v021/pairing-policy.json","control":true,"login":false},
+    {"name":"contradiction","release":"v0.2.1","file":"v021/revoked.json","control":false,"login":false},
+    {"name":"null","release":"v0.2.1","file":"v021/null-login.json","control":true,"login":false,"review":true},
+    {"name":"conflict","release":"v0.1.x","file":"conflicts/aliases.json","proof":true,"control":false,"login":false,"review":true},
+    {"name":"duplicate","release":"v0.2.1","file":"corrupt/duplicate.json","error":"policy-corrupt"},
+    {"name":"truncated","release":"v0.2.1","file":"corrupt/truncated.json","error":"policy-corrupt"},
+    {"name":"future","release":"v0.2.1","file":"corrupt/future.json","error":"schema-too-new"},
+    {"name":"unknown-key","release":"v0.2.1","file":"corrupt/unknown.json","error":"policy-schema-unknown"}
+  ]
+}

@@ -1,0 +1,42 @@
+{
+  "format": 1,
+  "sources": {
+    "v01x": {
+      "release": "v0.1.x",
+      "evidence": "synthetic-only",
+      "historical_key_verified": false
+    },
+    "v020": {
+      "release": "v0.2.0",
+      "evidence": "synthetic-semantics",
+      "historical_key_verified": false
+    },
+    "v021": {
+      "release": "v0.2.1",
+      "evidence": "synthetic-semantics",
+      "historical_key_verified": false
+    }
+  },
+  "templates": {
+    "conflicts/aliases.json": "4728da6f2331b1bba3aad4cdb4d69f83eaf5cb64b0af6c37cbe262a12e35840c",
+    "corrupt/duplicate.json": "9edd8e29dd8436dbc55e4a13172e9afc348d93297857a4b8546cafe38c7eb5ca",
+    "corrupt/future.json": "b424e4ef75a4db9750709a143572ffcd9e89b3162439db62c77c8a8fe50e7364",
+    "corrupt/truncated.json": "588a1abb85c36503459ab46b2b99b037bf09fbaf25cd5b3752627a9d8a6d07cd",
+    "corrupt/unknown.json": "a8df0ab6843178b93b5b94b2cfdcfc23de51eff106299cc2bf06afb06682b9fd",
+    "v01x/device-key.json": "988ab0bce03f4b361513cb3ea94f5eb28ff0baa8b24e56dbeff4862fbaafc9f6",
+    "v01x/login-disabled.json": "9d1b33a47e9b630928cc71dfc62feadf932307673b26ad61700d4d9613971da3",
+    "v01x/paired-peers.json": "8fcaefcc43cf3f0e95198d0932947e267aa8342a31ed0cc7579ae8ab53af2b97",
+    "v01x/pairing-policy.json": "759f11d902091596cbb68cb7c8f4226a67ccbeb185745e8a2502a8eacbf29b0f",
+    "v01x/revoked.json": "f902c4b1e16b9e44bc1ff6626e93bcbd2e87ce965a414c7709a56f98e65cdedc",
+    "v020/device-key.json": "988ab0bce03f4b361513cb3ea94f5eb28ff0baa8b24e56dbeff4862fbaafc9f6",
+    "v020/login-disabled.json": "b0a2a02a3a52f184fd07d0ec698806ca8b443640f31be9ecd3cc14d02a4b5c70",
+    "v020/paired-peers.json": "f8aa5a09cf1714f8499fbcc7b8c7c1ceb8fc8185dbcb5ead5cf51d14bd15cbea",
+    "v020/pairing-policy.json": "c4383800f1e173454c9a009295d579829a0f1ebd839e9ccee096f5b75f4eb3cf",
+    "v020/signal-config.json": "05b50365c8b8237a28139f827f0cac203e5024c21d7ad9925ec5d0f114876af1",
+    "v021/device-key.json": "4d111686376048d88e95fef3b19c824594c5adfcedfab0c5bd6af4ea61ed9619",
+    "v021/null-login.json": "9c0fb7f4923f7b76e4f0808b934d34d050705076c0e30633e58a71c6f2a49082",
+    "v021/paired-peers.json": "1cbee8774cf0eb5404cf608c0166c1a1f3bfd45e459acd4313df598ddbceae10",
+    "v021/pairing-policy.json": "025b7329dff1ace66a4e24713100211d75ebd5f171723900d897b22ca5eca939",
+    "v021/revoked.json": "4e03e0592ecd70d7b18e2ecfba6dd1b42d53cdda86c1ea7b853443fe2ecbaebd"
+  }
+}

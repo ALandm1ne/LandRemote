@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "peers": {
+    "@HOST_ID@": {
+      "device_id": "@HOST_ID@",
+      "pubkey": "@HOST_PUBLIC@",
+      "role": "host",
+      "label": "Synthetic host",
+      "paired_at": 1640000000,
+      "revoked": true,
+      "revoked_epoch": 9007199254740993
+    },
+    "@CONTROLLER_ID@": {
+      "device_id": "@CONTROLLER_ID@",
+      "pubkey": "@CONTROLLER_PUBLIC@",
+      "role": "controller",
+      "paired_at": 1700000001,
+      "revoked": false,
+      "revoked_epoch": 43,
+      "last_lan_ip": "192.0.2.1"
+    }
+  }
+}
