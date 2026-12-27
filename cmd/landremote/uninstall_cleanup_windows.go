@@ -267,7 +267,7 @@ func normalizeFixedDir(raw string) (string, error) {
 
 func isLandRemoteAppImage(name string) bool {
 	switch strings.ToLower(name) {
-	case "landremote-qt.exe", "landremote.exe", "landremote-update.exe":
+	case "landremote-qt.exe", "landremote.exe", "landremote-service.exe", "landremote-update.exe":
 		return true
 	default:
 		return false
@@ -288,9 +288,10 @@ func runCheckRunning(appDir, serviceName string, ignoreServicePID bool, selfPID 
 		return err
 	}
 	targetCLI := filepath.Join(appDir, "landremote.exe")
+	targetManager := filepath.Join(appDir, "landremote-service.exe")
 	targets := []string{
 		filepath.Join(appDir, "landremote-qt.exe"),
-		targetCLI,
+		targetCLI, targetManager,
 		filepath.Join(appDir, "landremote-update.exe"),
 	}
 
@@ -299,7 +300,8 @@ func runCheckRunning(appDir, serviceName string, ignoreServicePID bool, selfPID 
 	svcProcVerified := false
 	if ignoreServicePID && svcPID != 0 {
 		for _, p := range procs {
-			if p.PID == svcPID && p.AccessErr == nil && strings.EqualFold(filepath.Clean(p.ImagePath), targetCLI) {
+			if p.PID == svcPID && p.AccessErr == nil && (strings.EqualFold(filepath.Clean(p.ImagePath), targetCLI) ||
+				strings.EqualFold(filepath.Clean(p.ImagePath), targetManager)) {
 				svcProc = p
 				svcProcVerified = true
 				break
@@ -791,7 +793,7 @@ func runCleanupData(ctx context.Context, appDir, explicitStateDir, explicitSASJo
 		return cliExitError{code: uninstallExitPartial, err: fmt.Errorf("pending recovery manifest unreadable: %w", manifestErr)}
 	}
 
-	targets := []string{filepath.Join(roots.localData, "updates"), filepath.Join(roots.localData, "cache")}
+	targets := []string{filepath.Join(roots.localData, "updates"), filepath.Join(roots.localData, "updates-b2"), filepath.Join(roots.localData, "cache")}
 	if purge {
 		targets = []string{roots.machineState, roots.roamingData, roots.localData, roots.appLocal}
 	}

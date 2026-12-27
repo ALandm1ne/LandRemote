@@ -16,6 +16,8 @@ param(
     [string]$DefaultSignalURL = '',
     [string]$DefaultSignalCertPin = '',
     [string]$DefaultSignalTokenFile = '',
+    [switch]$B2Channel,
+    [string]$B2ReleasePublicKeys = '',
     [switch]$OfficialRelease,
     [switch]$DefaultUpdateRepoPublic
 )
@@ -26,6 +28,20 @@ if ($Version.Length -gt 127 -or $Version -cnotmatch '\A(0|[1-9][0-9]*)\.(0|[1-9]
     throw 'Invalid semantic version.'
 }
 $prerelease = $Matches[4]
+if ($B2Channel) {
+    # The Go app and helper both enforce managedstate.MinimumVersion (0.2.2).
+    $major, $minor, $patch = $Matches[1], $Matches[2], $Matches[3]
+    if ($major -eq '0' -and ($minor -in '0','1' -or
+        ($minor -eq '2' -and ($patch -in '0','1' -or ($patch -eq '2' -and $prerelease))))) {
+        throw 'B2Channel requires version 0.2.2 or newer.'
+    }
+    # Official B2 builds supply dedicated repo/mirror defaults. Never publish
+    # B2 discoveries through the legacy release repository from BUILDING.md.
+    if ($DefaultUpdateRepo -eq 'ALandm1ne/LandRemote') { throw 'B2Channel requires a separate update repository.' }
+    if (!$B2ReleasePublicKeys) { $B2ReleasePublicKeys = $DefaultUpdatePublicKey }
+} elseif ($B2ReleasePublicKeys) {
+    throw 'B2ReleasePublicKeys requires -B2Channel.'
+}
 foreach ($identifier in ($prerelease -split '\.')) {
     if ($identifier -match '^0[0-9]+$') { throw 'Invalid numeric prerelease identifier.' }
 }
@@ -57,8 +73,9 @@ if ($DefaultUpdateMirror) {
         throw 'Invalid update mirror URL.'
     }
 }
-if ($DefaultUpdatePublicKey) {
-    foreach ($publicKey in ($DefaultUpdatePublicKey -split ',')) {
+foreach ($keyList in @($DefaultUpdatePublicKey, $B2ReleasePublicKeys)) {
+    if (!$keyList) { continue }
+    foreach ($publicKey in ($keyList -split ',')) {
         if ($publicKey -cnotmatch '\A[A-Za-z0-9+/]{43}=\z') { throw 'Invalid update public key.' }
         $keyBytes = [Convert]::FromBase64String($publicKey)
         if ($keyBytes.Length -ne 32 -or [Convert]::ToBase64String($keyBytes) -cne $publicKey) {
@@ -94,7 +111,12 @@ if ($DefaultSignalTokenFile) {
         throw 'Invalid default signal token.'
     }
 }
+if ($DefaultUpdatePublicKey -and $B2ReleasePublicKeys -and
+    !($DefaultUpdatePublicKey -split ',' | Where-Object { $_ -cin ($B2ReleasePublicKeys -split ',') })) {
+    throw 'The B2 updater and application must trust at least one common signing key.'
+}
 if ($ValidateOnly) { return }
+if ($B2Channel -and !$DefaultUpdatePublicKey) { throw 'B2Channel requires -DefaultUpdatePublicKey.' }
 if (!$Commit -and (Get-Command git.exe -ErrorAction SilentlyContinue)) {
     try {
         $sha = & git.exe -C $root rev-parse --short HEAD 2>$null
@@ -120,6 +142,36 @@ function Invoke-Step([string]$exe, [string[]]$argv) {
     & $exe @argv
     if ($LASTEXITCODE -ne 0) { throw "$(Split-Path $exe -Leaf) failed (exit $LASTEXITCODE). Incomplete staging directory is not a package." }
 }
+function Assert-ManagerRole([string]$Manager) {
+    if (!(Test-Path -LiteralPath $Manager -PathType Leaf)) { throw 'Missing SCM manager.' }
+    # The application also rejects a reserved filename. Probe the same bytes
+    # under an ordinary name to catch a missing serviceImageRole linker flag.
+    $renamed = Join-Path $build 'role-probe.exe'
+    Copy-Item -LiteralPath $Manager -Destination $renamed
+    foreach ($image in @($Manager, $renamed)) {
+        $info = [Diagnostics.ProcessStartInfo]::new($image, 'desktop-bridge --help')
+        $info.UseShellExecute = $false
+        $info.CreateNoWindow = $true
+        $info.RedirectStandardInput = $true
+        $info.RedirectStandardOutput = $true
+        $info.RedirectStandardError = $true
+        $process = [Diagnostics.Process]::Start($info)
+        try {
+            $process.StandardInput.Close()
+            $stdout = $process.StandardOutput.ReadToEndAsync()
+            $stderr = $process.StandardError.ReadToEndAsync()
+            if (!$process.WaitForExit(10000)) {
+                $process.Kill()
+                throw 'SCM manager desktop rejection timed out.'
+            }
+            if ($process.ExitCode -ne 1 -or $stdout.Result -or $stderr.Result.Trim() -cne 'managed service unavailable') {
+                throw 'SCM manager failed desktop role isolation check.'
+            }
+        } finally {
+            $process.Dispose()
+        }
+    }
+}
 $oldPath = $env:Path
 Push-Location -LiteralPath $root
 try {
@@ -135,11 +187,29 @@ try {
     if ($DefaultSignalURL) { $link += " -X main.defaultSignalURL=$DefaultSignalURL" }
     if ($DefaultSignalCertPin) { $link += " -X main.defaultSignalCertPin=$DefaultSignalCertPin" }
     if ($defaultSignalToken) { $link += " -X main.defaultSignalToken=$defaultSignalToken" }
-    Invoke-Step "$PSScriptRoot\media-go.ps1" @('build','-trimpath','-ldflags',$link,'-o',"$stage\landremote.exe",'./cmd/landremote')
-    # media-go forces CGO on. Build the detached helper with the same Go and module cache,
-    # without any runtime dependency on the application files Setup replaces.
+    if ($B2Channel) {
+        $trust = "-X landremote/internal/winupdate.ReleasePublicKeys=$B2ReleasePublicKeys"
+        $link += " -X main.updateReleaseChannel=b2 $trust"
+    }
     . "$PSScriptRoot\go-toolchain.ps1"
     $go = Resolve-LandRemoteGo
+    if ($env:ZIG_GLOBAL_CACHE_DIR -and $env:ZIG_LOCAL_CACHE_DIR) {
+        # media-go.ps1 unconditionally uses a checkout-local Zig cache. Honor
+        # isolated builds without changing that script or the caller's toolchain.
+        $zig = if ($env:ZIG) { (Resolve-Path -LiteralPath $env:ZIG).Path } else { (Get-Command zig.exe -ErrorAction Stop).Source }
+        $savedCC, $savedCXX, $savedCgo = $env:CC, $env:CXX, $env:CGO_ENABLED
+        try {
+            $env:CC = '"' + $zig + '" cc'
+            $env:CXX = '"' + $zig + '" c++'
+            $env:CGO_ENABLED = '1'
+            Invoke-Step $go @('build','-trimpath','-ldflags',$link,'-o',"$stage\landremote.exe",'./cmd/landremote')
+        } finally {
+            $env:CC, $env:CXX, $env:CGO_ENABLED = $savedCC, $savedCXX, $savedCgo
+        }
+    } else {
+        Invoke-Step "$PSScriptRoot\media-go.ps1" @('build','-trimpath','-ldflags',$link,'-o',"$stage\landremote.exe",'./cmd/landremote')
+    }
+    # Build detached helpers without runtime dependencies on files Setup replaces.
     $oldCgo = $env:CGO_ENABLED
     $oldGoPath = $env:GOPATH
     try {
@@ -147,13 +217,25 @@ try {
         if (Test-Path -LiteralPath (Join-Path $root '.local\gopath') -PathType Container) {
             $env:GOPATH = Join-Path $root '.local\gopath'
         }
-        Invoke-Step $go @('build','-trimpath','-ldflags','-H=windowsgui -s -w','-o',"$stage\landremote-update.exe",'./cmd/landremote-update')
+        if ($B2Channel) {
+            Invoke-Step $go @('build','-trimpath','-ldflags',"$link -X main.serviceImageRole=manager",'-o',"$stage\landremote-service.exe",'./cmd/landremote')
+            Assert-ManagerRole "$stage\landremote-service.exe"
+            Invoke-Step $go @('build','-trimpath','-ldflags',"-H=windowsgui -s -w $trust",'-o',"$stage\landremote-update.exe",'./cmd/landremote-update')
+        } else {
+            Invoke-Step $go @('build','-trimpath','-ldflags','-H=windowsgui -s -w','-o',"$stage\landremote-update.exe",'./cmd/landremote-update')
+        }
         if ($OfficialRelease) {
             if (!(Test-Path -LiteralPath "$stage\landremote-update.exe" -PathType Leaf)) { throw 'Missing update helper.' }
             # Windows PowerShell needs a pipeline to wait for a GUI executable and capture stdout.
             $protocol = & "$stage\landremote-update.exe" --protocol-version | Out-String
             if ($LASTEXITCODE -ne 0 -or $protocol.Trim() -cne '2') {
                 throw 'OfficialRelease requires update helper protocol v2.'
+            }
+            if ($B2Channel) {
+                $managedProtocol = & "$stage\landremote-update.exe" --managed-protocol-version | Out-String
+                if ($LASTEXITCODE -ne 0 -or $managedProtocol.Trim() -cne '1') {
+                    throw 'Official B2 release requires managed update helper protocol v1.'
+                }
             }
         }
     } finally {
@@ -165,7 +247,8 @@ try {
         Copy-Item -LiteralPath "$root\$file" -Destination "$stage\$file"
     }
     $executables = @(Get-ChildItem -LiteralPath $stage -Recurse -File -Filter '*.exe')
-    if ($executables.Count -ne 3 -or
+    if ((!$B2Channel -and $executables.Count -ne 3) -or
+        ($B2Channel -and ($executables.Count -ne 4 -or $executables.FullName -notcontains "$stage\landremote-service.exe")) -or
         $executables.FullName -notcontains "$stage\landremote-qt.exe" -or
         $executables.FullName -notcontains "$stage\landremote.exe" -or
         $executables.FullName -notcontains "$stage\landremote-update.exe") {

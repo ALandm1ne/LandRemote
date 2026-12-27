@@ -12,7 +12,13 @@ PrivilegesRequired=admin
 ; Only an interactive or standalone install may change the Setup account's
 ; HKCU. A supervised upgrade can be authorized by a different administrator.
 UsedUserAreasWarning=no
+#ifdef B2Channel
+DefaultDirName={autopf}\LandRemote\{#MyAppVersion}
+UsePreviousAppDir=no
+DisableDirPage=yes
+#else
 DefaultDirName={autopf}\LandRemote
+#endif
 DefaultGroupName=LandRemote
 UsePreviousTasks=yes
 CloseApplications=yes
@@ -22,7 +28,11 @@ CloseApplications=yes
 CloseApplicationsFilter=landremote-qt.exe
 RestartApplications=no
 OutputDir={#OutputDir}
+#ifdef B2Channel
+OutputBaseFilename=LandRemote-B2-Setup-{#MyAppVersion}-x64
+#else
 OutputBaseFilename=LandRemote-Setup-{#MyAppVersion}-x64
+#endif
 UninstallDisplayIcon={app}\landremote-qt.exe
 Compression=lzma2
 SolidCompression=yes
@@ -44,7 +54,10 @@ english.ActiveSessionBlocked=A remote session or update is in progress. Wait for
 english.SessionGuardError=Setup cannot check for active LandRemote sessions. Check the state directory permissions and try again.
 english.WorkerNotReady=Warning: LandRemote could not confirm worker readiness within 15 seconds. Setup will continue.
 english.ServiceStopError=Cannot stop LandRemoteService.
-english.ServiceStopTimeout=LandRemoteService did not stop within 15 seconds.
+english.ServiceStopTimeout=LandRemoteService did not stop within 45 seconds plus up to 15 seconds for a pending stop.
+english.B2InvalidOperation=Invalid supervised update operation. Start the update again from LandRemote.
+english.B2Recovery=LandRemote could not verify the installation or service state. An administrator must review the offline recovery journal before retrying.
+english.B2InstallService=Install the managed LandRemoteService and protect this computer's device identity
 english.ServiceActionError=LandRemote %1 failed. Check the service configuration before continuing.
 english.ServiceUninstallConfigError=Cannot read LandRemoteService configuration for uninstall.
 english.UninstallAppRunning=LandRemote is currently running. Quit LandRemote from the system tray, then click Retry to continue uninstalling, or click Cancel to exit.
@@ -57,14 +70,20 @@ english.UninstallPurgeDataTitle=Also delete configuration and paired device data
 english.UninstallPurgeDataNote=Delete LandRemote folders under ProgramData, AppData, LocalAppData, and app-local state. You will need to pair again if you reinstall.
 english.UninstallPurgeIncomplete=Some configuration, cache, or pending system recovery files could not be removed automatically (they may be in use, access-restricted, or still awaiting system restoration). You can inspect and remove any remaining LandRemote folders manually.
 
+#ifndef B2Channel
 [Dirs]
 Name: "{commonappdata}\LandRemote"; Permissions: users-modify; Flags: uninsneveruninstall
+#endif
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:TaskDesktopIcon}"
 Name: "autostart"; Description: "{cm:TaskAutoStart}"
 
 [Files]
+#ifdef B2Channel
+Source: "{#B2Helper}"; Flags: dontcopy
+Source: "{#B2Helper}"; DestDir: "{app}"; Flags: ignoreversion
+#endif
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
@@ -84,6 +103,7 @@ const
   ServiceName = 'LandRemoteService';
   ServiceMissing = 1060;
   ServiceStopped = 1;
+  ServiceStopPending = 3;
   ServiceRunning = 4;
   ServiceDisabled = 4;
   GENERIC_READ = $80000000;
@@ -119,6 +139,11 @@ var
   ServiceWasInstalledBeforeUpgrade, RestoreOnAbort: Boolean;
   StateDir, SASJournal, ServiceArgs: String;
   SessionGuard: THandle;
+  PreviousImagePath: String;
+#ifdef B2Channel
+  B2Operation: String;
+  B2Failed: Boolean;
+#endif
 
 function CreateFileW(FileName: String; Access, Share: DWORD; Security: DWORD_PTR;
   Creation, Attributes: DWORD; Template: THandle): THandle;
@@ -148,6 +173,70 @@ function IsSupervisedUpdate: Boolean;
 begin
   Result := HasSetupSwitch('/SUPERVISEDUPDATE');
 end;
+
+#ifdef B2Channel
+function ValidB2Operation(Value: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  if Length(Value) <> 32 then exit;
+  for I := 1 to Length(Value) do
+    if Pos(Value[I], '0123456789abcdefABCDEF') = 0 then exit;
+  Result := Value <> '00000000000000000000000000000000';
+end;
+
+function ReadB2Operation: Boolean;
+var
+  I: Integer;
+  Arg: String;
+begin
+  Result := False;
+  B2Operation := '';
+  for I := 1 to ParamCount do begin
+    Arg := ParamStr(I);
+    if Pos('/B2OP', Uppercase(Arg)) = 1 then begin
+      if (B2Operation <> '') or (Pos('/B2OP=', Uppercase(Arg)) <> 1) then exit;
+      B2Operation := Lowercase(Copy(Arg, 7, Length(Arg)));
+      if not ValidB2Operation(B2Operation) then exit;
+    end;
+  end;
+  Result := IsSupervisedUpdate = (B2Operation <> '');
+end;
+
+function InitializeSetup: Boolean;
+begin
+  Result := ReadB2Operation;
+  if not Result then SuppressibleMsgBox(CustomMessage('B2InvalidOperation'), mbError, MB_OK, IDOK);
+end;
+
+function UpdateReadyMemo(Space, NewLine, UserInfo, DirInfo, TypeInfo, ComponentsInfo,
+  GroupInfo, TasksInfo: String): String;
+begin
+  Result := DirInfo + NewLine + GroupInfo + NewLine + TasksInfo + NewLine + Space +
+    CustomMessage('B2InstallService');
+end;
+
+{ The helper verifies UpdateIntent against the original Setup file, takes
+  only X0 under the supervisor's X1 and reconciles CURRENT before activation. }
+function RunB2Setup(Action: String): Boolean;
+var
+  Code: Integer;
+  Params: String;
+begin
+  Params := Action + ' "' + ExpandConstant('{srcexe}') + '" "' + B2Operation + '"';
+  Result := Exec(ExpandConstant('{tmp}\b2-setup.exe'), Params,
+    ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
+  if not Result then Log(Format('B2 %s stopped at stage %d', [Action, Code]));
+end;
+
+function GetCustomSetupExitCode: Integer;
+begin
+  Result := 0;
+  if B2Failed then Result := 1;
+  { /RESTARTEXITCODE=3010 stays under Inno's control on successful installs. }
+end;
+#endif
 
 function IsUpgrade: Boolean;
 begin
@@ -227,9 +316,7 @@ begin
   end;
 end;
 
-{ Read the arguments written by the Go service CLI. Only paths used by Setup
-  are decoded. Keep the original argument string for service-install, including
-  quotes, explicit false switches and the absence of --allow-temp-sas. }
+{ Accept the canonical Windows quoting used by the Go service CLI. }
 function NextServiceArgument(var Command: String): String;
 var
   I: Integer;
@@ -253,32 +340,56 @@ begin
   Command := Trim(Copy(Command, I, Length(Command)));
 end;
 
+function QuotedPath(Path: String): String;
+var
+  I: Integer;
+begin
+  I := Length(Path);
+  while Copy(Path, I, 1) = '\' do begin
+    Path := Path + '\';
+    I := I - 1;
+    if I = 0 then break;
+  end;
+  Result := '"' + Path + '"';
+end;
+
 function ReadServicePaths: Boolean;
 var
   P: Integer;
-  Command, Flag, Value: String;
+  Command, Flag, Value, Seen: String;
 begin
   Result := False;
   { sc.exe output can lose Unicode characters in paths. }
   if not RegQueryStringValue(HKLM, 'SYSTEM\CurrentControlSet\Services\' + ServiceName,
       'ImagePath', Command) then exit;
+  PreviousImagePath := Command;
   Command := Trim(Command);
   if NextServiceArgument(Command) = '' then exit;
   if NextServiceArgument(Command) <> 'service-run' then exit;
-  ServiceArgs := Command;
+  ServiceArgs := '';
+  Seen := '|';
   StateDir := ExpandConstant('{commonappdata}\LandRemote');
   SASJournal := '';
   while Command <> '' do begin
     Flag := NextServiceArgument(Command);
+    Value := '';
     if (Copy(Flag, 1, 1) = '-') and (Copy(Flag, 2, 1) <> '-') then Flag := '-' + Flag;
     P := Pos('=', Flag);
     if P > 0 then begin
       Value := Copy(Flag, P + 1, Length(Flag));
       Flag := Copy(Flag, 1, P - 1);
     end;
-    if (Flag = '--redact') or (Flag = '--allow-temp-sas') then continue;
+    if Pos('|' + Flag + '|', Seen) <> 0 then exit;
+    Seen := Seen + Flag + '|';
+    if (Flag = '--redact') or (Flag = '--allow-temp-sas') then begin
+      if P = 0 then Value := 'true';
+      if (Value <> 'true') and (Value <> 'false') then exit;
+      ServiceArgs := ServiceArgs + ' ' + Flag + '=' + Value;
+      continue;
+    end;
     if P = 0 then Value := NextServiceArgument(Command);
-    if Value = '' then RaiseException(CustomMessage('InvalidServicePath'));
+    if (Value = '') or (Pos('"', Value) <> 0) or (Pos(#13, Value) <> 0) or
+        (Pos(#10, Value) <> 0) then RaiseException(CustomMessage('InvalidServicePath'));
     if Flag = '--state-dir' then StateDir := Value
     else if Flag = '--sas-journal' then SASJournal := Value
     else if Flag = '--service-name' then begin
@@ -286,6 +397,7 @@ begin
     end else if (Flag <> '--worker') and (Flag <> '--signal') and
         (Flag <> '--cert-pin') and (Flag <> '--token-file') and (Flag <> '--host-log') then
       exit;
+    ServiceArgs := ServiceArgs + ' ' + Flag + '=' + QuotedPath(Value);
   end;
   Result := True;
 end;
@@ -375,6 +487,18 @@ var
   Started: Int64;
   Output: TExecOutput;
 begin
+#ifdef B2Channel
+  Result := CustomMessage('B2Recovery');
+  if CompareText(ExpandConstant('{app}'), ExpandConstant('{autopf}\LandRemote\{#MyAppVersion}')) <> 0 then exit;
+  ExtractTemporaryFile('b2-setup.exe');
+  if RunB2Setup('prepare') then Result := '';
+  exit;
+#else
+  if RegKeyExists(HKLM, 'Software\LandRemote\B2') then begin
+    Result := CustomMessage('B2Recovery');
+    exit;
+  end;
+#endif
   { The wizard can retry preparation after a stop failure. }
   ReleaseSessionGuard;
   State := ServiceState;
@@ -414,20 +538,20 @@ begin
     Result := CustomMessage('ServiceStopError');
     exit;
   end;
-  RestoreOnAbort := True;
-  while GetTickCount64 - Started < 15000 do begin
+  RestoreOnAbort := Code = 0;
+  while GetTickCount64 - Started < 45000 do begin
     if ServiceState = ServiceStopped then exit;
+    Sleep(200);
+  end;
+  while GetTickCount64 - Started < 45000 + 15000 do begin
+    State := ServiceState;
+    if State = ServiceStopped then exit;
+    if State <> ServiceStopPending then break;
     Sleep(200);
   end;
   ReleaseSessionGuard;
   Result := CustomMessage('ServiceStopTimeout');
   { Restart Manager handles graceful GUI shutdown via CloseApplications. }
-end;
-
-function QuotedPath(Path: String): String;
-begin
-  if Copy(Path, Length(Path), 1) = '\' then Path := Path + '\';
-  Result := '"' + Path + '"';
 end;
 
 function ShouldStartService: Boolean;
@@ -444,7 +568,7 @@ begin
     if ServiceWasInstalledBeforeUpgrade then
       Params := Action + ' ' + ServiceArgs + ' --preserve-start-type'
     else
-      Params := Action + ' --state-dir ' + QuotedPath(StateDir) + ' --allow-temp-sas --start-type auto';
+      Params := Action + ' --state-dir ' + QuotedPath(StateDir) + ' --start-type auto';
     if ShouldStartService then
       Params := Params + ' --start';
   end else begin
@@ -491,7 +615,11 @@ var
   Exe: String;
 begin
   Code := -1;
+#ifdef B2Channel
+  Exe := ExpandConstant('{app}\b2-setup.exe');
+#else
   Exe := ExpandConstant('{app}\landremote.exe');
+#endif
   if not FileExists(Exe) then begin
     Result := False;
     exit;
@@ -505,10 +633,21 @@ var
   Code: Integer;
 begin
   if CurStep = ssPostInstall then begin
+#ifndef B2Channel
     ReleaseSessionGuard;
+#endif
     if (not RunUninstallCleanup('--action setup-firewall --app-dir ' +
         QuotedPath(ExpandConstant('{app}')), Code)) or (Code <> 0) then
       Log(Format('LandRemote firewall setup returned %d', [Code]));
+#ifdef B2Channel
+    B2Failed := not RunB2Setup('commit');
+    if B2Failed then RaiseException(CustomMessage('B2Recovery'));
+    { The supervisor performs its own interactive probe after the handoff. }
+    if not IsSupervisedUpdate and (ServiceState = ServiceRunning) then
+      if not ExecAsOriginalUser(ExpandConstant('{app}\b2-setup.exe'), 'wait-ready',
+          ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
+        Log(CustomMessage('WorkerNotReady'));
+#else
     ManageService('service-install');
     if ServiceState <> ServiceRunning then
       RaiseException(FmtMessage(CustomMessage('ServiceActionError'), ['service-start']));
@@ -518,6 +657,7 @@ begin
       if not WaitForWorker then
         Log(CustomMessage('WorkerNotReady'));
     RestoreOnAbort := False;
+#endif
     if ShouldSilentRelaunch then begin
       if not ExecAsOriginalUser(ExpandConstant('{app}\landremote-qt.exe'), '',
           ExpandConstant('{app}'), SW_SHOWNORMAL, ewNoWait, Code) then
@@ -529,9 +669,11 @@ end;
 procedure DeinitializeSetup;
 var
   Output: TExecOutput;
+  CurrentPath: String;
 begin
   ReleaseSessionGuard;
-  if RestoreOnAbort then
+  if RestoreOnAbort and RegQueryStringValue(HKLM, 'SYSTEM\CurrentControlSet\Services\' + ServiceName,
+      'ImagePath', CurrentPath) and (CurrentPath = PreviousImagePath) then
     if ServiceState = ServiceStopped then RunSC('start', Output);
 end;
 
@@ -616,10 +758,24 @@ begin
   end;
 end;
 
+#ifdef B2Channel
+function InitializeUninstall: Boolean;
+var
+  Code: Integer;
+begin
+  Result := EnsureAppClosedForUninstall(True);
+  if not Result then exit;
+  { No service changes before the user confirms removal. }
+  Result := Exec(ExpandConstant('{app}\b2-setup.exe'), 'check-uninstall',
+    ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
+  if not Result then SuppressibleMsgBox(CustomMessage('B2Recovery'), mbError, MB_OK, IDOK);
+end;
+#else
 function InitializeUninstall: Boolean;
 begin
   Result := EnsureAppClosedForUninstall(True);
 end;
+#endif
 
 function HasLocalDataToPurge(const TargetStateDir: String): Boolean;
 var
@@ -656,6 +812,13 @@ var
   Params: String;
 begin
   if CurUninstallStep = usUninstall then begin
+#ifdef B2Channel
+    StateDir := ExpandConstant('{commonappdata}\LandRemote');
+    SASJournal := '';
+    if not Exec(ExpandConstant('{app}\b2-setup.exe'), 'uninstall',
+        ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
+      RaiseException(CustomMessage('B2Recovery'));
+#else
     State := ServiceState;
     if State = 0 then begin
       StateDir := ExpandConstant('{commonappdata}\LandRemote');
@@ -674,6 +837,7 @@ begin
       end;
       ManageService('service-uninstall');
     end;
+#endif
     CheckState := WaitForAppProcessesExit(5000);
     if CheckState = UninstallCheckFailed then
       AbortUninstall(CustomMessage('UninstallCheckFailed'))

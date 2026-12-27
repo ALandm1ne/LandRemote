@@ -208,6 +208,8 @@ def gui_cycle(package, cwd, state, env, crash, close_mode='exit', managed=False)
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('package', type=Path)
+    parser.add_argument('--b2-channel', action='store_true',
+                        help='require the dedicated B2 service manager in the staged package')
     parser.add_argument('--offline-version', metavar='VERSION',
                         help='check staged binaries and runtime files without starting GUI, bridge or SCM')
     args = parser.parse_args()
@@ -222,7 +224,10 @@ def main():
     ):
         check((package / 'fonts' / name).is_file() and (package / 'fonts' / name).stat().st_size > 0, f'missing font asset {name}')
     images = {p.relative_to(package).as_posix() for p in package.rglob('*.exe')}
-    check(images == {'landremote.exe', 'landremote-qt.exe', 'landremote-update.exe'}, 'unexpected packaged executables')
+    expected = {'landremote.exe', 'landremote-qt.exe', 'landremote-update.exe'}
+    if args.b2_channel:
+        expected.add('landremote-service.exe')
+    check(images == expected, 'unexpected packaged executables')
     for module in ('QtQuick/Controls/Basic', 'QtQuick/Layouts', 'QtQuick/Window'):
         check((package / 'qml' / module / 'qmldir').is_file(), f'missing viewer QML module {module}')
     if args.offline_version:

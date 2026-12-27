@@ -12,7 +12,27 @@ TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parent
 POWERSHELL = shutil.which('powershell.exe') or shutil.which('pwsh')
 VERSION = '0.2.6'
-ISS = (TOOLS / 'installer/LandRemote.iss').read_text(encoding='utf-8-sig')
+
+
+def installer_source(b2):
+    """Read the selected channel of the Inno script, including its Pascal code."""
+    lines = []
+    active = [True]
+    for line in (TOOLS / 'installer/LandRemote.iss').read_text(encoding='utf-8-sig').splitlines():
+        if line in ('#ifdef B2Channel', '#ifndef B2Channel'):
+            active.append(b2 == line.startswith('#ifdef'))
+        elif line == '#else':
+            active[-1] = not active[-1]
+        elif line == '#endif':
+            active.pop()
+        elif all(active):
+            lines.append(line)
+    if active != [True]:
+        raise ValueError('Unbalanced Inno channel directives')
+    return '\n'.join(lines)
+
+
+ISS = installer_source(False)
 CODE = ISS.split('[Code]', 1)[1]
 
 
@@ -51,16 +71,21 @@ class InstallerContract(unittest.TestCase):
 
     def test_upgrade_preserves_service_arguments(self):
         paths = CODE.split('function ReadServicePaths', 1)[1].split('function GetTickCount64', 1)[0]
-        # Keep the original Unicode argument string. Redact and allow-temp-sas can be
-        # absent, bare switches or explicit booleans. Do not silently opt in on upgrade.
+        # Reconstruct only recognized arguments. Never pass through the SCM tail.
+        self.assertNotIn('ServiceArgs := Command', paths)
         self.assert_order(paths, "RegQueryStringValue(HKLM", "'ImagePath', Command)",
-                          "NextServiceArgument(Command) <> 'service-run'", 'ServiceArgs := Command;',
+                          "NextServiceArgument(Command) <> 'service-run'", "ServiceArgs := '';",
                           "while Command <> '' do", "P := Pos('=', Flag);",
-                          "(Flag = '--redact') or (Flag = '--allow-temp-sas') then continue;",
+                          "if Pos('|' + Flag + '|', Seen) <> 0 then exit;",
+                          "(Flag = '--redact') or (Flag = '--allow-temp-sas') then begin",
+                          "if P = 0 then Value := 'true';",
+                          "if (Value <> 'true') and (Value <> 'false') then exit;",
+                          "Flag + '=' + Value;", "continue;",
                           'if P = 0 then Value := NextServiceArgument(Command);',
                           "if Flag = '--state-dir' then StateDir := Value",
                           "if Flag = '--sas-journal' then SASJournal := Value",
-                          "if Flag = '--service-name' then", "CompareText(Value, ServiceName)")
+                          "if Flag = '--service-name' then", "CompareText(Value, ServiceName)",
+                          "Flag + '=' + QuotedPath(Value);")
         for flag in ('--host-log', '--signal', '--cert-pin', '--token-file', '--worker'):
             self.assertIn(f"(Flag <> '{flag}')", paths)
         prepare = CODE.split('function PrepareToInstall', 1)[1].split('function QuotedPath', 1)[0]
@@ -71,11 +96,11 @@ class InstallerContract(unittest.TestCase):
         self.assert_order(manage, "if Action = 'service-install' then begin",
                           'if ServiceWasInstalledBeforeUpgrade then', "Params := Action + ' ' + ServiceArgs",
                           "+ ' --preserve-start-type'", "else",
-                          "QuotedPath(StateDir) + ' --allow-temp-sas --start-type auto';",
+                          "QuotedPath(StateDir) + ' --start-type auto';",
                           "if ShouldStartService then", "Params := Params + ' --start';", 'end else begin',
                           "Params := Action + ' --state-dir ' + QuotedPath(StateDir);",
                           "Params := Params + ' --sas-journal ' + QuotedPath(SASJournal);")
-        self.assertEqual(manage.count('--allow-temp-sas'), 1)
+        self.assertNotIn('--allow-temp-sas', manage)
         self.assertEqual(manage.count('ServiceArgs'), 1)
         self.assertEqual(manage.count('--start-type'), 1)
         self.assertEqual(manage.count("' --start'"), 1)
@@ -159,8 +184,10 @@ class InstallerContract(unittest.TestCase):
         self.assert_order(prepare, 'State := ServiceState;', 'if State = 0 then',
                           r"StateDir := ExpandConstant('{commonappdata}\LandRemote')", 'else if not ReadServicePaths',
                           'Result := AcquireSessionGuard;', "if Result <> '' then exit;",
-                          'if State <> ServiceRunning then exit;', "RunSC('stop'", 'RestoreOnAbort := True;',
-                          'while GetTickCount64 - Started < 15000', 'if ServiceState = ServiceStopped then exit;',
+                          'if State <> ServiceRunning then exit;', "RunSC('stop'", 'RestoreOnAbort := Code = 0;',
+                          'while GetTickCount64 - Started < 45000 do', 'if ServiceState = ServiceStopped then exit;',
+                          'while GetTickCount64 - Started < 45000 + 15000 do',
+                          'if State <> ServiceStopPending then break;',
                           "CustomMessage('ServiceStopTimeout')")
         before_stop = prepare.split('Result := AcquireSessionGuard;')[1].split("RunSC('stop'")[0]
         # Only failed startup checks may drop the guard before the stop call.
@@ -168,7 +195,8 @@ class InstallerContract(unittest.TestCase):
                             "", before_stop)
         self.assertNotIn('ReleaseSessionGuard', continuing)
         abort = CODE.split('procedure DeinitializeSetup', 1)[1].split('procedure CurUninstallStepChanged', 1)[0]
-        self.assert_order(abort, 'ReleaseSessionGuard;', 'if RestoreOnAbort then',
+        self.assert_order(abort, 'ReleaseSessionGuard;', 'if RestoreOnAbort and RegQueryStringValue',
+                          'CurrentPath = PreviousImagePath',
                           "if ServiceState = ServiceStopped then RunSC('start'")
 
     def test_first_run_launch_does_not_require_worker(self):
