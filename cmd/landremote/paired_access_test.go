@@ -578,3 +578,131 @@ func TestSASDispatchResultRedactsServiceErrors(t *testing.T) {
 		t.Fatalf("result = %q", got)
 	}
 }
+
+func TestPairedAccessManagedRevocation(t *testing.T) {
+	b := newRevocationBarrier(7, func() time.Duration { return time.Second }, nil, nil)
+	s := testExecutionGrant()
+	if !b.Publish(s) {
+		t.Fatal("missing grant")
+	}
+	d := &HostDaemon{execution: b}
+	cfg := PairedVideoHostConfig{Resident: d, ControlAllowed: func() bool {
+		t.Fatal("consulted standalone policy")
+		return false
+	}}
+	dev := new(inputtest.Memory)
+	h := &pairedHostInput{dev: dev}
+	// No peer store or policy reader is available to a managed worker.
+	h.configureAccess(cfg, rendezvous.PeerRecord{DeviceID: s.Peer, Role: rendezvous.RoleController, Revoked: new(bool)})
+	ih := input.NewHost(dev, nil)
+	h.activateEpoch(ih)
+	defer h.endEpoch(ih)
+	if !cfg.localControlAllowed() || h.selected(input.Rect{Width: 64, Height: 32}, input.CursorSeparate) != nil {
+		t.Fatal("managed capture or policy unavailable")
+	}
+	send := func(data []byte) error { return h.dispatch(ih, true, webrtc.DataChannelMessage{Data: data}) }
+	if err := send(inputwire.EncodeView(input.ViewState{Focused: true})); err != nil {
+		t.Fatal(err)
+	}
+	tag, ok := h.issue()
+	if !ok || send(inputwire.EncodePresented(input.Frame(tag))) != nil || h.sharingRevision(nil) == 0 {
+		t.Fatal("failed to establish managed presentation")
+	}
+	edge := inputwire.EncodeInput(inputwire.StampedEvent{Epoch: tag.Epoch, Event: input.Event{Kind: input.Key, Code: 4, Down: true}})
+	if send(edge) != nil || dev.State().Neutral() {
+		t.Fatal("positive input control failed")
+	}
+	h.sendSAS = func(context.Context) error {
+		t.Fatal("revoked SAS reached dispatch")
+		return nil
+	}
+	h.mu.Lock()
+	pendingSAS, err := h.authorizeSASLocked(ih, webrtc.DataChannelMessage{Data: inputwire.EncodeSAS(tag.Epoch)})
+	h.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A missing writer must leave the local gate closed.
+	if d.SetControlAllowed(t.Context(), false) == nil || d.SetControlAllowed(t.Context(), true) == nil {
+		t.Fatal("unpersisted restriction or unapproved expansion succeeded")
+	}
+	if pendingSAS(t.Context()) != input.ErrPaused || h.controlAvailable() || h.authorizedDesktop() != hostaccess.Unknown ||
+		send(edge) != input.ErrPaused || !dev.State().Neutral() || h.sharingRevision(nil) != 0 {
+		t.Fatal("revocation retained input, SAS, sharing or held keys")
+	}
+	if _, ok := h.issue(); ok || !h.isRevoked() || h.access.state.LocalDenyFloor != 8 {
+		t.Fatal("input receipt survived denial")
+	}
+}
+
+func TestHostDaemonManagedAdmission(t *testing.T) {
+	b := newRevocationBarrier(7, func() time.Duration { return time.Second }, nil, nil)
+	if !b.Publish(testExecutionGrant()) {
+		t.Fatal("missing grant")
+	}
+	d := &HostDaemon{execution: b}
+	var lease func()
+	if d.reserveInbound("", &lease) == nil || lease != nil {
+		t.Fatal("missing service admission acquired a local lease")
+	}
+	released := 0
+	d.managedAdmission = func(reconnect bool) (func(), error) {
+		if !d.mu.TryLock() {
+			t.Fatal("service call under host mutex")
+		}
+		d.mu.Unlock()
+		if reconnect {
+			return nil, errors.New("maintenance owns admission")
+		}
+		return func() { released++ }, nil
+	}
+	if err := d.reserveInbound("", &lease); err != nil || lease == nil {
+		t.Fatal("initial admission failed")
+	}
+	if err := d.reserveInbound("", &lease); err == nil || released != 0 || b.Allows(executeVideo) {
+		t.Fatal("failed reconnect revived execution or released before cleanup")
+	}
+	lease()
+	if released != 1 {
+		t.Fatal("lost lifetime release")
+	}
+}
+
+func TestPairedAccessManagedNeutralization(t *testing.T) {
+	now := time.Second
+	b := newRevocationBarrier(7, func() time.Duration { return now }, nil, nil)
+	s := testExecutionGrant()
+	s.Desktop = hostaccess.LoginScreen
+	if !b.Publish(s) {
+		t.Fatal("missing login grant")
+	}
+	dev := new(loginReleaseDevice)
+	h := &pairedHostInput{dev: dev}
+	dev.authorized = h.loginInputActive
+	cfg := PairedVideoHostConfig{Resident: &HostDaemon{execution: b}}
+	h.configureAccess(cfg, rendezvous.PeerRecord{DeviceID: s.Peer, Role: rendezvous.RoleController, Revoked: new(bool)})
+	ih := input.NewHost(dev, nil)
+	h.activateEpoch(ih)
+	if err := h.selectedDesktop(hostaccess.LoginScreen, input.Rect{Width: 64, Height: 32}, input.CursorSeparate); err != nil {
+		t.Fatal(err)
+	}
+	if err := ih.SetView(input.ViewState{Focused: true}); err != nil {
+		t.Fatal(err)
+	}
+	tag, ok := h.issue()
+	if !ok || ih.Presented(input.Frame(tag)) != nil {
+		t.Fatal("missing managed login presentation")
+	}
+	key := inputwire.EncodeInput(inputwire.StampedEvent{Epoch: tag.Epoch, Event: input.Event{Kind: input.Key, Code: 4, Down: true}})
+	if h.dispatch(ih, true, webrtc.DataChannelMessage{Data: key}) != nil || dev.State().Neutral() {
+		t.Fatal("failed to hold key")
+	}
+	now = s.Lease.Deadline
+	if h.loginInputActive() {
+		t.Fatal("expired login grant")
+	}
+	h.endEpoch(ih)
+	if !dev.releasedOnLogin || !dev.State().Neutral() || h.loginInputActive() {
+		t.Fatal("expired grant either blocked neutralization or reopened after release")
+	}
+}

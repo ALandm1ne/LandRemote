@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/webrtc/v4"
@@ -43,6 +44,8 @@ func sasDispatchResult(err error) string {
 // pairedHostInput.mu serializes authority changes, receipt issuance, and device
 // dispatch. instance is pinned at admission; viewer identifies a verified SCTP path.
 type pairedAccess struct {
+	execution                             *revocationBarrier // immutable for the authenticated binding
+	neutralizing                          atomic.Bool
 	peer, instance, viewer                string
 	session, desktop                      func() string
 	paired                                func() bool
@@ -71,6 +74,15 @@ func sameControllerPair(original, current rendezvous.PeerRecord) bool {
 func (h *pairedHostInput) configureAccess(cfg PairedVideoHostConfig, rec rendezvous.PeerRecord) {
 	a := &h.access
 	a.peer = rec.DeviceID
+	if cfg.Resident != nil && cfg.Resident.execution != nil {
+		a.execution = cfg.Resident.execution
+		s := a.execution.Snapshot()
+		a.instance = s.Session
+		a.state.GrantDenyFloor = s.GrantDenyFloor
+		a.peerLost = rec.Role != rendezvous.RoleController || rec.IsRevoked() || rec.DeviceID != s.Peer
+		h.observeManagedLocked()
+		return
+	}
 	a.session = hostLogonSession
 	a.desktop = cfg.desktopState
 	if cfg.Fixture != nil {
@@ -103,15 +115,33 @@ func (h *pairedHostInput) invalidateLocked() {
 	}
 	a.evidence = hostaccess.Evidence{}
 	if h.active != nil {
-		h.active.Revoke()
+		h.releaseInputLocked(h.active, false)
 	}
 	h.inputTarget.Store(uint32(hostaccess.Unknown))
+}
+
+// A disconnect can be the first observation after lease expiry. Keep the
+// old desktop target solely for synchronous cleanup of the active epoch.
+// Remote actions still need an enabled snapshot and cannot enter under mu.
+func (h *pairedHostInput) releaseInputLocked(ih *input.Host, disconnect bool) {
+	if h.access.execution != nil && ih == h.active {
+		h.access.neutralizing.Store(true)
+		defer h.access.neutralizing.Store(false)
+	}
+	if disconnect {
+		ih.Disconnect()
+	} else {
+		ih.Revoke()
+	}
 }
 
 // The expected logon instance remains pinned across transport reconnects. The
 // independently observed token, current pairing, policy and desktop form the grant.
 func (h *pairedHostInput) observeLocked() string {
 	a := &h.access
+	if a.execution != nil {
+		return h.observeManagedLocked()
+	}
 	if a.session == nil {
 		return hostDesktopUnknown
 	}
@@ -150,6 +180,43 @@ func (h *pairedHostInput) observeLocked() string {
 	return desktop
 }
 
+// Managed input never invokes the standalone peer, policy or session readers.
+// The authenticated snapshot pins their common generation for this connection.
+func (h *pairedHostInput) observeManagedLocked() string {
+	a := &h.access
+	b := a.execution
+	s := b.Snapshot()
+	valid := b.now != nil && s.validAt(b.now()) && s.Peer == a.peer && s.Session == a.instance
+	if !valid || !s.Paired {
+		a.peerLost = true
+	}
+	kind, desktop := hostaccess.Unknown, hostDesktopUnknown
+	if valid && !a.peerLost {
+		kind = s.Desktop
+		if kind == hostaccess.UserDesktop {
+			desktop = hostOrdinaryDesktop
+		} else {
+			desktop = hostLoginScreen
+		}
+	}
+	if a.peerLost || !s.Control || s.GrantDenyFloor != a.state.GrantDenyFloor {
+		h.revoked = true
+	}
+	grant := hostaccess.Grant{
+		Binding: hostaccess.Binding{Peer: a.peer, Viewer: a.viewer, Session: s.Session},
+		Paired:  !a.peerLost, OrdinaryInput: !h.revoked, UnattendedLogin: !h.revoked && s.Login,
+	}
+	if a.lastDesktop != desktop || a.state.Grant != grant || a.state.LocalDenyFloor != s.GrantDenyFloor {
+		if a.lastDesktop != desktop || h.revoked {
+			h.hasRect = false
+		}
+		h.invalidateLocked()
+		a.lastDesktop, a.state.Desktop, a.state.Grant = desktop, kind, grant
+		a.state.LocalDenyFloor = s.GrantDenyFloor
+	}
+	return desktop
+}
+
 func (h *pairedHostInput) refreshAccess() string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -168,6 +235,9 @@ func (h *pairedHostInput) peerRemoved() bool {
 }
 
 func (a *pairedAccess) allows(e hostaccess.Evidence) bool {
+	if a.execution != nil && !a.execution.Allows(executeInput) {
+		return false
+	}
 	switch a.state.Desktop {
 	case hostaccess.UserDesktop:
 		return a.state.Allows(e, hostaccess.RequestOrdinaryInput)
@@ -184,8 +254,9 @@ func (h *pairedHostInput) installGrantLocked() {
 		return
 	}
 	e := hostaccess.Evidence{
-		Binding:  hostaccess.Binding{Peer: a.peer, Viewer: a.viewer, Session: a.instance},
-		Revision: a.state.Revision,
+		Binding:        hostaccess.Binding{Peer: a.peer, Viewer: a.viewer, Session: a.instance},
+		Revision:       a.state.Revision,
+		GrantDenyFloor: a.state.GrantDenyFloor,
 	}
 	if a.allows(e) {
 		h.active.SelectCapture(h.rect, h.owner)
@@ -199,7 +270,7 @@ func (h *pairedHostInput) activateEpoch(ih *input.Host) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.active != nil {
-		h.active.Disconnect()
+		h.releaseInputLocked(h.active, true)
 		h.rememberLocked(h.active)
 	}
 	h.active = ih
@@ -214,7 +285,7 @@ func (h *pairedHostInput) endEpoch(ih *input.Host) {
 	if ih == nil {
 		return
 	}
-	ih.Disconnect()
+	h.releaseInputLocked(ih, true)
 	if h.active == ih {
 		h.rememberLocked(ih)
 		h.active = nil
@@ -247,6 +318,10 @@ func (h *pairedHostInput) loginInputActive() bool {
 }
 
 func (h *pairedHostInput) authorizedDesktop() hostaccess.Desktop {
+	a := &h.access
+	if a.execution != nil && !a.neutralizing.Load() && !a.execution.Allows(executeInput) {
+		return hostaccess.Unknown
+	}
 	return hostaccess.Desktop(h.inputTarget.Load())
 }
 
@@ -301,7 +376,8 @@ func (h *pairedHostInput) sharingRevision(station func() bool) uint64 {
 		}
 		return 0
 	}
-	if desktop != hostOrdinaryDesktop || a.capturePaused || !a.allows(a.evidence) {
+	if desktop != hostOrdinaryDesktop || a.capturePaused || !a.allows(a.evidence) ||
+		(a.execution != nil && !a.execution.Allows(executeSharing)) {
 		return 0
 	}
 	return a.state.Revision
@@ -390,5 +466,14 @@ func (h *pairedHostInput) authorizeSASLocked(ih *input.Host, m webrtc.DataChanne
 		return nil, errSASRateLimited
 	}
 	h.lastSAS = now
+	if b := h.access.execution; b != nil {
+		send := h.sendSAS
+		return func(ctx context.Context) error {
+			if !b.Allows(executeSAS) {
+				return input.ErrPaused
+			}
+			return send(ctx)
+		}, nil
+	}
 	return h.sendSAS, nil
 }

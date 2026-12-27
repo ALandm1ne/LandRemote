@@ -5,12 +5,17 @@ package winservice
 import (
 	"context"
 	"errors"
+	"os"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"landremote/internal/manageipc"
+	"landremote/internal/winmanage"
 )
 
 type fakeWinlogonEnv struct {
@@ -81,6 +86,9 @@ func (f *fakeWinlogonEnv) releaseExit() {
 func (f *fakeWinlogonEnv) ops() winlogonOps {
 	errInjected := errors.New("injected failure")
 	return winlogonOps{
+		activeConsoleUser: func() (winmanage.ConsoleUser, error) {
+			return winmanage.ConsoleUser{SessionID: 1, UserSID: "user", LogonSID: "logon", AuthID: 1}, nil
+		},
 		consoleSessionID: func() uint32 {
 			f.mu.Lock()
 			defer f.mu.Unlock()
@@ -189,7 +197,10 @@ func (f *fakeWinlogonEnv) ops() winlogonOps {
 			}
 			return f.allocHandle("worker-proc"), f.allocHandle("worker-thread"), nil
 		},
-		getExitCodeProcess: func(proc windows.Handle, code *uint32) error {
+		processIdentity: func(proc windows.Handle) (uint32, uint64, error) {
+			return 101, 42, nil
+		},
+		exitCode: func(proc windows.Handle, code *uint32) error {
 			f.mu.Lock()
 			defer f.mu.Unlock()
 			if _, ok := f.openHandles[proc]; !ok {
@@ -198,6 +209,9 @@ func (f *fakeWinlogonEnv) ops() winlogonOps {
 			*code = uint32(f.terminated)
 			return nil
 		},
+		createJob:    func() (windows.Handle, error) { return f.allocHandle("worker-job"), nil },
+		assignJob:    func(job, proc windows.Handle) error { return nil },
+		resumeThread: func(thread windows.Handle) (uint32, error) { return 1, nil },
 		waitProcess: func(proc windows.Handle) error {
 			f.mu.Lock()
 			ch := f.waitCh
@@ -285,8 +299,11 @@ func TestWinlogonWorkerRunnerLaunchAndGracefulStop(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("worker did not exit after graceful stop")
 	}
-	if !proc.(cleanExitWorker).CleanExit() || env.stopSignaled != 1 || env.terminated != 0 {
+	if env.stopSignaled != 1 || env.terminated != 0 {
 		t.Fatalf("stopSignaled=%d terminated=%d", env.stopSignaled, env.terminated)
+	}
+	if out := proc.ExitOutcome(); !out.Confirmed() || out.State != CleanExited || out.Cleanup != CleanupCompleted || out.Err() != nil {
+		t.Fatalf("graceful exit = %+v", out)
 	}
 	// Post-exit Stop/Terminate must be idempotent no-ops.
 	if err := proc.Stop(); err != nil {
@@ -318,16 +335,174 @@ func TestWinlogonWorkerRunnerTerminateFallback(t *testing.T) {
 	}
 	select {
 	case <-proc.Done():
-		if proc.(cleanExitWorker).CleanExit() {
-			t.Fatal("forced termination marked clean")
-		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("worker did not exit after Terminate")
 	}
 	if env.stopSignaled != 1 || env.terminated != 1 {
 		t.Fatalf("stopSignaled=%d terminated=%d", env.stopSignaled, env.terminated)
 	}
+	if out := proc.ExitOutcome(); !out.Confirmed() || out.State != ForcedExited || out.Cleanup != CleanupRequired || out.FailureCode == "" {
+		t.Fatalf("forced exit = %+v", out)
+	}
 	env.assertNoLeaks(t)
+}
+
+func TestWorkerExitUnconfirmedWindowsWait(t *testing.T) {
+	env := newFakeWinlogonEnv()
+	ops := env.ops()
+	waitErr := errors.New("wait failed")
+	ops.waitProcess = func(h windows.Handle) error {
+		<-env.waitCh
+		env.mu.Lock()
+		defer env.mu.Unlock()
+		if env.openHandles[h] != "worker-proc" {
+			return errors.New("wait on wrong handle")
+		}
+		return waitErr
+	}
+	r := &WinlogonWorkerRunner{Executable: "worker.exe", Args: []string{"managed-worker"}, Managed: true, ops: ops}
+	var p WorkerProcess
+	var out WorkerExitOutcome
+	s := Supervisor{
+		Runner: r,
+		OnStart: func(_ context.Context, worker WorkerProcess) error {
+			if p != nil {
+				return errors.New("unexpected second worker")
+			}
+			p = worker
+			env.releaseExit()
+			return nil
+		},
+		OnExit: func(o WorkerExitOutcome) { out = o },
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if err := s.Run(ctx, nil); !errors.Is(err, waitErr) || !errors.Is(err, ErrWorkerExitUnconfirmed) {
+		t.Fatalf("wait result = %v", err)
+	}
+	receive(t, p.WaitFailed())
+	select {
+	case <-p.Done():
+		t.Fatal("failed wait announced exit")
+	default:
+	}
+	if out.State != ExitUnconfirmed || out.Confirmed() || out.PID != 101 || out.ProcessCreated != 42 ||
+		out.FailureCode != "worker-wait-failed" || !errors.Is(out.Err(), waitErr) || !errors.Is(out.Err(), ErrWorkerExitUnconfirmed) {
+		t.Fatalf("outcome = %+v, err = %v", out, out.Err())
+	}
+	if len(out.WorkerEpoch) != 32 || !strings.Contains(env.lastCmdLine, "--worker-epoch "+out.WorkerEpoch) ||
+		env.lastFlags&windows.CREATE_SUSPENDED == 0 {
+		t.Fatalf("missing suspended epoch binding: %s", env.lastCmdLine)
+	}
+	env.assertNoLeaks(t)
+}
+
+func TestWorkerLoginChangeDuringLaunch(t *testing.T) {
+	env := newFakeWinlogonEnv()
+	ops := env.ops()
+	login := winmanage.ConsoleUser{SessionID: 1, UserSID: "user", LogonSID: "logon", AuthID: 1}
+	ops.activeConsoleUser = func() (winmanage.ConsoleUser, error) { return login, nil }
+	ops.assignJob = func(job, proc windows.Handle) error {
+		login.AuthID++
+		return nil
+	}
+	ops.resumeThread = func(windows.Handle) (uint32, error) {
+		t.Fatal("worker resumed after a same-session login change")
+		return 0, nil
+	}
+	r := &WinlogonWorkerRunner{Executable: "worker.exe", Managed: true, ops: ops}
+	var out WorkerExitOutcome
+	s := Supervisor{Runner: r, OnExit: func(o WorkerExitOutcome) { out = o }}
+	if err := s.Run(t.Context(), nil); !errors.Is(err, winmanage.ErrIdentity) || out.State != ForcedExited || !out.Confirmed() {
+		t.Fatalf("result=%v outcome=%+v", err, out)
+	}
+	env.assertNoLeaks(t)
+}
+
+func TestWorkerExitUnconfirmedOnPendingTermination(t *testing.T) {
+	env := newFakeWinlogonEnv()
+	env.autoExitOnTerm = false
+	r := &WinlogonWorkerRunner{Executable: "worker.exe", Managed: true, ops: env.ops()}
+	p, err := r.StartWorker(t.Context(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Terminate(); err != nil || p.ExitOutcome().Confirmed() {
+		t.Fatal("termination request treated as proof", err)
+	}
+	select {
+	case <-p.Done():
+		t.Fatal("termination announced exit")
+	default:
+	}
+	env.releaseExit()
+	receive(t, p.Done())
+	if out := p.ExitOutcome(); out.State != ForcedExited || !out.Confirmed() {
+		t.Fatalf("forced exit = %+v", out)
+	}
+	env.assertNoLeaks(t)
+}
+
+func TestWorkerExitPinnedProcess(t *testing.T) {
+	// Exercise the kernel wait, job, and process timestamps without requiring
+	// a SYSTEM token or interacting with the user's console session.
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	app, err := windows.UTF16PtrFromString(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args, err := windows.UTF16PtrFromString(windows.ComposeCommandLine([]string{exe, "-test.run=^$"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var si windows.StartupInfo
+	si.Cb = uint32(unsafe.Sizeof(si))
+	var pi windows.ProcessInformation
+	if err := windows.CreateProcess(app, args, nil, nil, false, windows.CREATE_SUSPENDED|windows.CREATE_NO_WINDOW, nil, nil, &si, &pi); err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(pi.Thread)
+	p := &winWorkerProcess{ops: defaultWinlogonOps(), proc: pi.Process, done: make(chan struct{}), failed: make(chan struct{})}
+	watching := false
+	defer func() {
+		_ = p.Terminate()
+		if !watching {
+			_ = windows.CloseHandle(pi.Process)
+			if p.job != 0 {
+				_ = windows.CloseHandle(p.job)
+			}
+		}
+	}()
+	pid, created, err := workerProcessIdentity(pi.Process)
+	if err != nil || pid != pi.ProcessId || created == 0 {
+		t.Fatalf("pid=%d created=%d err=%v", pid, created, err)
+	}
+	p.outcome = WorkerExitOutcome{PID: pid, ProcessCreated: created, WorkerEpoch: manageipc.NewID()}
+	p.job, err = createWorkerJob()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := windows.AssignProcessToJobObject(p.job, pi.Process); err != nil {
+		t.Fatal(err)
+	}
+	watching = true
+	go p.watch()
+	if _, err := windows.ResumeThread(pi.Thread); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-p.Done():
+		if out := p.ExitOutcome(); out.Err() != nil || out.ProcessCreated != created || out.PID != pid {
+			t.Fatalf("kernel exit proof = %+v", out)
+		}
+	case <-p.WaitFailed():
+		t.Fatal(p.ExitOutcome().Err())
+	case <-time.After(10 * time.Second):
+		t.Fatal("child exit did not complete")
+	}
 }
 
 func TestWinlogonWorkerRunnerErrorCleanupZeroLeaks(t *testing.T) {

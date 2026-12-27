@@ -185,7 +185,17 @@ func parseServiceManagementFlags(f *flag.FlagSet, args []string, name *string) e
 	return nil
 }
 
+// The Windows process guard installs this only for a verified managed
+// invocation. Dispatch before parsing any of the legacy path flags.
+var managedServiceEntry func(context.Context, io.Writer) error
+
 func serviceRunCommand(ctx context.Context, args []string, out io.Writer) error {
+	if managedServiceEntry != nil {
+		if len(args) != 0 {
+			return errManagedUnavailable
+		}
+		return managedServiceEntry(ctx, out)
+	}
 	o, err := parseServiceRunOptions(args)
 	if err != nil {
 		return err

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -20,8 +21,21 @@ import (
 
 	"golang.org/x/sys/windows"
 
+	"landremote/internal/managedstate"
+	"landremote/internal/manageipc"
+	"landremote/internal/winmanage"
 	"landremote/internal/winservice"
 )
+
+// The test binary has its own main. Install its machine probe before package
+// init so running tests never dispatches SCM commands or depends on the local
+// installation. Production has no command-line or environment bypass.
+var _ = func() bool {
+	processProbe = func([]string) (ModeProbe, installationLocator) {
+		return ModeProbe{Role: clientRole, Anchor: absent, Service: absent}, installationLocator{}
+	}
+	return true
+}()
 
 type stubWorkerRunner struct{}
 
@@ -108,11 +122,20 @@ func TestServiceRunOwnsSASLifecycle(t *testing.T) {
 			if name != o.serviceName || s.Supervisor.Runner == nil || request() != nil {
 				t.Fatal("wrong SCM handler or IPC callback")
 			}
+			outcome := winservice.WorkerExitOutcome{WorkerEpoch: manageipc.NewID(), ProcessCreated: 42,
+				State: winservice.ForcedExited, Cleanup: winservice.CleanupRequired, FailureCode: "worker-exit-nonzero"}
+			if err := s.Supervisor.VerifyRecovery(ctx, outcome); !errors.Is(err, recoveryErr) {
+				t.Fatalf("failed SAS recovery allowed a replacement: %v", err)
+			}
+			outcome.State = winservice.ExitUnconfirmed
+			if err := s.Supervisor.VerifyRecovery(ctx, outcome); err == nil {
+				t.Fatal("unconfirmed exit allowed a replacement")
+			}
 			s.Supervisor.Report(fmt.Errorf("create worker process on host.example using secret: %w", windows.ERROR_ACCESS_DENIED))
 			return runErr
 		},
 	})
-	if want := []string{"reconcile", "pipe", "runner", "scm", "send", "close", "reconcile"}; !slices.Equal(order, want) {
+	if want := []string{"reconcile", "pipe", "runner", "scm", "send", "reconcile", "close", "reconcile"}; !slices.Equal(order, want) {
 		t.Fatalf("lifecycle order = %v, want %v", order, want)
 	}
 	if !errors.Is(err, runErr) || !errors.Is(err, closeErr) || !errors.Is(err, recoveryErr) {
@@ -431,5 +454,260 @@ func TestProtectedResidentMutex(t *testing.T) {
 	}
 	if release, busy, err := residentLock(dir, false); err != nil || !busy || release != nil {
 		t.Fatal("protected mutex not recognized", err)
+	}
+}
+
+func TestServiceCLIManagedRoleIsolation(t *testing.T) {
+	id := manageipc.NewID()
+	original := serviceImageRole
+	defer func() { serviceImageRole = original }()
+	serviceImageRole = "manager"
+	good := []string{"service-manager", "--installation-id", id}
+	if startupImageRole("renamed.exe", good) != managerRole {
+		t.Fatal("manager rejected fixed SCM arguments")
+	}
+	for _, argv := range [][]string{nil, {"app"}, {"host-daemon"}, {"service-run"}, {"desktop-bridge"},
+		{"managed-worker"}, {"service-recover"}, {"service-manager", "--installation-id", "bad"},
+		append(slices.Clone(good), "--state-dir", "alternate")} {
+		if startupImageRole("renamed.exe", argv) != 0 {
+			t.Fatalf("manager accepted %q", argv)
+		}
+	}
+	serviceImageRole = "application"
+	if startupImageRole("landremote.exe", good) != 0 || startupImageRole("LANDREMOTE-SERVICE.EXE", nil) != 0 {
+		t.Fatal("unmarked executable accepted as manager or desktop")
+	}
+	for _, args := range [][]string{{"service-migrate", "--state-dir", t.TempDir()}, {"service-recover", "--transaction-id", "invalid"}} {
+		if err := offlineServiceCommand(installationLocator{State: "maintenance"}, args, io.Discard); !errors.Is(err, managedstate.ErrReview) {
+			t.Fatalf("accepted offline override: %v", err)
+		}
+	}
+	for _, op := range []string{"app", "host-daemon", "service-run", "desktop-bridge", "service-install", "peers"} {
+		if err := dispatchManagedStartup(t.Context(), ManagedClient, clientRole, installationLocator{}, []string{op}, io.Discard); !errors.Is(err, errManagedUnavailable) {
+			t.Fatalf("legacy command %q reached from managed mode: %v", op, err)
+		}
+	}
+}
+
+func TestExecutionSnapshotWorkerWire(t *testing.T) {
+	worker, service := manageipc.NewID(), manageipc.NewID()
+	hello := manageipc.NewHello(manageipc.Worker, manageipc.NewID(), "")
+	welcome := manageipc.NewWelcome(hello, service, worker)
+	server, err := manageipc.NewSession(hello, welcome, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receiver, err := manageipc.NewSession(hello, welcome, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gate := newRevocationBarrier(0, windows.DurationSinceBoot, nil, nil)
+	if !gate.BindWorker(service, worker) {
+		t.Fatal("bind failed")
+	}
+	h := workerEndpoint{service: service, epoch: worker, userSID: "actor", gate: gate, drain: func(context.Context) ReleaseReceipts {
+		checkExecution(t, gate, false)
+		return ReleaseReceipts{AudioDone: true, InputNeutral: true}
+	}}
+	caller := winmanage.Caller{ProcessClass: winmanage.ServiceProcess}
+	exchange := func(op, session string, v any) manageipc.Reply {
+		t.Helper()
+		body, err := jsonv2.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var stream bytes.Buffer
+		q := manageipc.Request{Operation: op, TargetSession: session, Body: body}
+		if session != "" {
+			q.OperationID = manageipc.NewID()
+		}
+		if err = server.WriteRequest(&stream, manageipc.ToClient, q); err != nil {
+			t.Fatal(err)
+		}
+		cmd, err := receiver.ReadRequest(&stream, manageipc.ToClient)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = h.Authorize(t.Context(), winmanage.Caller{ProcessClass: winmanage.ConsoleProcess}, cmd); err == nil {
+			t.Fatal("non-service caller could push worker authority")
+		}
+		r := h.Execute(t.Context(), caller, cmd)
+		r.Operation, r.OperationID = op, q.OperationID
+		if err := receiver.WriteReply(&stream, manageipc.ToServer, r); err != nil {
+			t.Fatal(err)
+		}
+		reply, err := server.ReadReply(&stream, manageipc.ToServer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return reply
+	}
+	now := windows.DurationSinceBoot()
+	snapshot := func(s ExecutionSnapshot, offset time.Duration) {
+		s.Lease = winservice.WorkerLease{ServiceEpoch: service, WorkerEpoch: worker, IssuedAt: now - offset, Deadline: now - offset + time.Second}
+		s.ServiceEpoch, s.WorkerEpoch = service, worker
+		raw, err := jsonv2.Marshal(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var index uint32
+		frame := manageipc.Snapshot{Lease: manageipc.Lease{GrantRevision: &s.GrantRevision, DenyRevision: &s.GrantDenyFloor},
+			SnapshotID: manageipc.NewID(), Index: &index, Count: 1, Data: raw}
+		r := exchange("state.snapshot", "", frame)
+		if r.Code != "ok" || r.Phase != frame.SnapshotID || r.Revision != s.GrantDenyFloor {
+			t.Fatalf("snapshot reply %+v", r)
+		}
+	}
+	snapshot(ExecutionSnapshot{GrantDenyFloor: 7}, 2*time.Millisecond)
+	checkExecution(t, gate, false)
+	grant := testExecutionGrant()
+	grant.Session = manageipc.NewID()
+	snapshot(grant, time.Millisecond)
+	checkExecution(t, gate, true)
+	floor := grant.GrantDenyFloor + 1
+	ack := exchange("worker.restrict", grant.Session, manageipc.Lease{GrantRevision: &grant.GrantRevision, DenyRevision: &floor})
+	if ack.Code != "ok" || ack.Revision != floor || len(ack.Body.Page) != 2 || gate.Snapshot().GrantDenyFloor != floor {
+		t.Fatalf("partial ACK: %+v", ack)
+	}
+	checkExecution(t, gate, false)
+}
+
+func TestRevocationBarrierServiceDispatch(t *testing.T) {
+	current := managedstate.CurrentGeneration{Schema: 2, InstallationID: manageipc.NewID(), Generation: 1, ManifestSHA256: manageipc.NewNonce(), TransactionID: manageipc.NewID()}
+	raw, err := jsonv2.Marshal(current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := &denyJournalFixture{current: raw}
+	state := managedstate.Snapshot{History: managedstate.HistoryDocument{DenyRevision: 7}, Policy: managedstate.PolicyDocument{
+		Schema: 2, Revision: 1, Policies: map[string]managedstate.PolicyRow{managedstate.ControllerPolicy: {UnattendedLogin: true}}}}
+	if err = initializeDenials(db, current, state); err != nil {
+		t.Fatal(err)
+	}
+	writer, err := openServiceWriter(db, current, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := testExecutionGrant()
+	gate := newRevocationBarrier(7, func() time.Duration { return time.Second }, nil, nil)
+	if !gate.Publish(s) {
+		t.Fatal("grant failed")
+	}
+	user := winmanage.ConsoleUser{UserSID: "operator", LogonSID: "logon", AuthID: 75, SessionID: 2}
+	w := workerControl{serviceEpoch: s.ServiceEpoch, worker: winservice.WorkerExitOutcome{WorkerEpoch: s.WorkerEpoch}, user: user, consoleEpoch: 11, gate: gate, state: state, writer: writer}
+	h := serviceDispatch{&w}
+	who := winmanage.Caller{ProcessClass: winmanage.ConsoleProcess, AuthID: user.AuthID, UserSID: user.UserSID, LogonSID: user.LogonSID, SessionID: 2, ConsoleEpoch: 11, PID: 9, ProcessCreated: 83}
+	rule, _ := manageipc.Lookup(manageipc.Emergency, manageipc.ToServer, "policy.revoke")
+	cmd := manageipc.Command{Rule: rule, Request: manageipc.Request{ServiceEpoch: s.ServiceEpoch, Operation: rule.Operation, OperationID: manageipc.NewID()}, Body: manageipc.Empty{}}
+	stale := who
+	stale.ConsoleEpoch--
+	if r := h.Execute(t.Context(), stale, cmd); r.Code != "access-denied" || db.writes != 1 {
+		t.Fatal("stale login committed")
+	}
+	checkExecution(t, gate, true)
+	for range 2 {
+		r := h.Execute(t.Context(), who, cmd)
+		if !r.Committed || r.Applied || r.RuntimeReady || r.Code != "ok" || r.Revision != 8 || db.writes != 3 {
+			t.Fatalf("receipt %+v, writes=%d", r, db.writes)
+		}
+		checkExecution(t, gate, false)
+	}
+}
+
+func TestServiceCLIManagedEntryBeforeLegacyFlags(t *testing.T) {
+	old := managedServiceEntry
+	defer func() { managedServiceEntry = old }()
+	calls := 0
+	managedServiceEntry = func(context.Context, io.Writer) error {
+		calls++
+		return managedstate.ErrRecovery
+	}
+	if err := serviceRunCommand(t.Context(), nil, io.Discard); !errors.Is(err, managedstate.ErrRecovery) || calls != 1 {
+		t.Fatal("service callback did not receive the prepared invocation", err)
+	}
+	dir := filepath.Join(t.TempDir(), "alternate")
+	if err := serviceRunCommand(t.Context(), []string{"--state-dir", dir}, io.Discard); !errors.Is(err, errManagedUnavailable) || calls != 1 {
+		t.Fatal("managed entry parsed legacy flags", err)
+	}
+	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("legacy state discovery ran", err)
+	}
+}
+
+func TestExecutionSnapshotAdmissionUsesPumpDeadline(t *testing.T) {
+	now := time.Second
+	s := testExecutionGrant()
+	issued := s.Lease
+	s.Lease = winservice.WorkerLease{}
+	g := newRevocationBarrier(s.GrantDenyFloor, func() time.Duration { return now }, nil, nil)
+	if !g.BindWorker(s.ServiceEpoch, s.WorkerEpoch) || g.registerGrant(s, false) {
+		t.Fatal("grant accepted before the authenticated control pump")
+	}
+	if standby, ok := g.heartbeat(issued); !ok || standby.State != executionDisabled {
+		t.Fatal("missing standby")
+	}
+	now += 900 * time.Millisecond
+	if g.registerGrant(testExecutionGrant(), false) || !g.registerGrant(s, false) || !g.registerGrant(s, true) {
+		t.Fatal("accepted session timestamps or lost the issuer's grant")
+	}
+	replaced := s
+	replaced.Peer = "other"
+	if g.registerGrant(replaced, true) || g.Snapshot().Lease.Deadline-now != 100*time.Millisecond {
+		t.Fatal("reconnect altered binding or renewed a lease")
+	}
+	now = issued.Deadline
+	issued.IssuedAt, issued.Deadline = now, now+time.Second
+	if _, ok := g.heartbeat(issued); ok || g.registerGrant(s, true) {
+		t.Fatal("expired session regained authority")
+	}
+	g.Invalidate()
+	if g.registerGrant(s, false) {
+		t.Fatal("new admission after fencing")
+	}
+	checkExecution(t, g, false)
+}
+
+func TestMandatoryServiceStartupBeforeB2Migration(t *testing.T) {
+	exe := "C:\\Program Files\\LandRemote\\landremote.exe"
+	opts := serviceRunOptions{serviceName: defaultServiceName, stateDir: t.TempDir(),
+		worker: exe, sasJournal: "C:\\ProgramData\\LandRemote\\sas.json", allowTempSAS: true}
+	legacy := append([]string{exe}, opts.serviceArgs()...)
+	id := manageipc.NewID()
+	loc := installationLocator{ID: id, Manager: winmanage.Image{Path: filepath.Join(t.TempDir(), "landremote-service.exe")}}
+	managed := ModeProbe{Role: clientRole, Anchor: present, InstallationID: id, MinimumReader: managedstate.MinimumReader, SupportedImage: true, ProtectedAnchor: true}
+	cmd := windows.ComposeCommandLine([]string{loc.Manager.Path, "service-manager", "--installation-id", id})
+	probeManagedService(&managed, winservice.ServiceStatusInfo{Installed: true, State: "running", BinaryPath: cmd}, exe, loc)
+	if DetectManagedMode(managed) != ManagedClient {
+		t.Fatal("managed installation did not select B2")
+	}
+
+	for _, state := range []string{"running", "start-pending", "stopped"} {
+		status := winservice.ServiceStatusInfo{Installed: true, State: state, BinaryPath: windows.ComposeCommandLine(legacy)}
+		probe := ModeProbe{Role: clientRole, Anchor: absent}
+		probeManagedService(&probe, status, exe, installationLocator{})
+		if DetectManagedMode(probe) != Standalone || matchingWorker(status, opts.stateDir) != (state != "stopped") {
+			t.Fatalf("pre-B2 service not recognized: %s", state)
+		}
+	}
+	for _, tc := range []struct {
+		anchor presence
+		role   startupRole
+		argv   []string
+	}{
+		{present, clientRole, legacy},
+		{undetermined, clientRole, legacy},
+		{absent, workerRole, legacy},
+		{absent, managerRole, legacy},
+		{absent, clientRole, append([]string{"C:\\other.exe"}, opts.serviceArgs()...)},
+		{absent, clientRole, append(slices.Clone(legacy), "--installation-id", manageipc.NewID())},
+		{absent, clientRole, []string{exe, "service-run", "--state-dir", opts.stateDir}},
+		{absent, clientRole, []string{exe, "service-manager", "--installation-id", manageipc.NewID()}},
+	} {
+		probe := ModeProbe{Role: tc.role, Anchor: tc.anchor}
+		status := winservice.ServiceStatusInfo{Installed: true, State: "running", BinaryPath: windows.ComposeCommandLine(tc.argv)}
+		probeManagedService(&probe, status, exe, installationLocator{})
+		if probe.Service != present || DetectManagedMode(probe) == Standalone {
+			t.Fatalf("ambiguous or managed service fell through: %+v", tc)
+		}
 	}
 }

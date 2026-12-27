@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"unsafe"
 
@@ -72,10 +73,17 @@ func inspectClipboardToken(token windows.Token) (ClipboardTokenInfo, error) {
 		return info, err
 	}
 	sid := label.Label.Sid
-	if sid == nil || !sid.IsValid() || sid.IdentifierAuthority() != windows.SECURITY_MANDATORY_LABEL_AUTHORITY || sid.SubAuthorityCount() != 1 {
+	if sid == nil || !sid.IsValid() {
 		return info, errClipboardIdentity
 	}
-	info.Integrity = IntegrityLevel(sid.SubAuthority(0))
+	// Parse the canonical single-RID label. x/sys's IdentifierAuthority
+	// returns an interior pointer into a Go token buffer across a syscall.
+	level, ok := strings.CutPrefix(sid.String(), "S-1-16-")
+	rid, err := strconv.ParseUint(level, 10, 32)
+	if !ok || err != nil {
+		return info, errClipboardIdentity
+	}
+	info.Integrity = IntegrityLevel(rid)
 	if info.SessionID, err = tokenDWORD(token, windows.TokenSessionId); err != nil {
 		return info, err
 	}

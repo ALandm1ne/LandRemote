@@ -13,6 +13,9 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"landremote/internal/manageipc"
+	"landremote/internal/winmanage"
 )
 
 const (
@@ -31,6 +34,7 @@ const (
 
 type winlogonOps struct {
 	consoleSessionID    func() uint32
+	activeConsoleUser   func() (winmanage.ConsoleUser, error)
 	findWinlogonPID     func(sessionID uint32) (uint32, error)
 	openProcess         func(access uint32, inherit bool, pid uint32) (windows.Handle, error)
 	openProcessToken    func(proc windows.Handle, access uint32, token *windows.Token) error
@@ -41,8 +45,12 @@ type winlogonOps struct {
 	createEnvironment   func(token windows.Token) (*uint16, error)
 	destroyEnvironment  func(env *uint16) error
 	createProcessAsUser func(token windows.Token, appName, cmdLine, desktop, workDir string, env *uint16, flags uint32) (proc, thread windows.Handle, err error)
+	processIdentity     func(proc windows.Handle) (pid uint32, created uint64, err error)
+	exitCode            func(proc windows.Handle, code *uint32) error
+	createJob           func() (windows.Handle, error)
+	assignJob           func(job, proc windows.Handle) error
+	resumeThread        func(thread windows.Handle) (uint32, error)
 	waitProcess         func(proc windows.Handle) error
-	getExitCodeProcess  func(windows.Handle, *uint32) error
 	terminateProcess    func(proc windows.Handle, exitCode uint32) error
 	closeHandle         func(h windows.Handle) error
 	closeToken          func(t windows.Token) error
@@ -54,11 +62,12 @@ func defaultWinlogonOps() winlogonOps {
 	createEnvProc := userenv.NewProc("CreateEnvironmentBlock")
 	destroyEnvProc := userenv.NewProc("DestroyEnvironmentBlock")
 	return winlogonOps{
-		consoleSessionID: windows.WTSGetActiveConsoleSessionId,
-		findWinlogonPID:  findSessionWinlogonPID,
-		openProcess:      windows.OpenProcess,
-		openProcessToken: windows.OpenProcessToken,
-		duplicateTokenEx: windows.DuplicateTokenEx,
+		consoleSessionID:  windows.WTSGetActiveConsoleSessionId,
+		activeConsoleUser: ActiveConsoleUser,
+		findWinlogonPID:   findSessionWinlogonPID,
+		openProcess:       windows.OpenProcess,
+		openProcessToken:  windows.OpenProcessToken,
+		duplicateTokenEx:  windows.DuplicateTokenEx,
 		setTokenSessionID: func(token windows.Token, sessionID uint32) error {
 			return windows.SetTokenInformation(
 				token,
@@ -100,7 +109,11 @@ func defaultWinlogonOps() winlogonOps {
 			return nil
 		},
 		createProcessAsUser: createWinlogonProcessAsUser,
-		getExitCodeProcess:  windows.GetExitCodeProcess,
+		processIdentity:     workerProcessIdentity,
+		exitCode:            windows.GetExitCodeProcess,
+		createJob:           createWorkerJob,
+		assignJob:           windows.AssignProcessToJobObject,
+		resumeThread:        windows.ResumeThread,
 		waitProcess: func(proc windows.Handle) error {
 			event, err := windows.WaitForSingleObject(proc, windows.INFINITE)
 			if err != nil {
@@ -126,6 +139,7 @@ type WinlogonWorkerRunner struct {
 	Args          []string
 	WorkingDir    string
 	StopEventFlag string // defaults to "--stop-event"; set "-" to omit
+	Managed       bool   // bind a fresh epoch and contain the worker in a private job
 	ops           winlogonOps
 }
 
@@ -153,6 +167,13 @@ func (r *WinlogonWorkerRunner) ConsoleSessionID() uint32 {
 	if r == nil {
 		return invalidConsoleSession
 	}
+	if r.Managed {
+		user, err := r.runnerOps().activeConsoleUser()
+		if err != nil {
+			return invalidConsoleSession
+		}
+		return user.SessionID
+	}
 	return r.runnerOps().consoleSessionID()
 }
 
@@ -171,6 +192,14 @@ func (r *WinlogonWorkerRunner) StartWorker(ctx context.Context, sessionID uint32
 		return nil, fmt.Errorf("invalid console session id %d", sessionID)
 	}
 	ops := r.runnerOps()
+	var login winmanage.ConsoleUser
+	if r.Managed {
+		var err error
+		login, err = ops.activeConsoleUser()
+		if err != nil || login.SessionID != sessionID {
+			return nil, winmanage.ErrIdentity
+		}
+	}
 
 	winlogonPID, err := ops.findWinlogonPID(sessionID)
 	if err != nil {
@@ -206,9 +235,13 @@ func (r *WinlogonWorkerRunner) StartWorker(ctx context.Context, sessionID uint32
 	}
 
 	var stopEvent windows.Handle
+	epoch := manageipc.NewID()
 	argv := make([]string, 0, 1+len(r.Args)+2)
 	argv = append(argv, exe)
 	argv = append(argv, r.Args...)
+	if r.Managed {
+		argv = append(argv, "--worker-epoch", epoch)
+	}
 	stopFlag := r.StopEventFlag
 	if stopFlag == "" {
 		stopFlag = defaultStopEventFlag
@@ -249,6 +282,14 @@ func (r *WinlogonWorkerRunner) StartWorker(ctx context.Context, sessionID uint32
 		return nil, ctx.Err()
 	}
 
+	var job windows.Handle
+	if r.Managed {
+		job, err = ops.createJob()
+		if err != nil {
+			return nil, fmt.Errorf("create worker job: %w", err)
+		}
+		flags |= windows.CREATE_SUSPENDED
+	}
 	cmdLine := windows.ComposeCommandLine(argv)
 	workerProc, workerThread, err := ops.createProcessAsUser(
 		primaryToken,
@@ -260,38 +301,74 @@ func (r *WinlogonWorkerRunner) StartWorker(ctx context.Context, sessionID uint32
 		flags,
 	)
 	if err != nil {
+		if job != 0 {
+			_ = ops.closeHandle(job)
+		}
 		return nil, fmt.Errorf("create worker process in session %d: %w", sessionID, err)
 	}
 	if workerThread != 0 {
-		_ = ops.closeHandle(workerThread)
+		defer ops.closeHandle(workerThread)
 	}
 	closeStopEvent = false
+	pid, created, err := ops.processIdentity(workerProc)
 	p := &winWorkerProcess{
 		ops:       ops,
 		proc:      workerProc,
 		stopEvent: stopEvent,
+		job:       job,
+		outcome:   WorkerExitOutcome{WorkerEpoch: epoch, ProcessCreated: created, PID: pid},
 		done:      make(chan struct{}),
+		failed:    make(chan struct{}),
+	}
+	if err == nil && (pid == 0 || created == 0) {
+		err = errors.New("missing worker process identity")
+	}
+	if err == nil && r.Managed {
+		err = ops.assignJob(job, workerProc)
+		if err == nil {
+			if current, e := ops.activeConsoleUser(); e != nil || current != login {
+				err = winmanage.ErrIdentity
+			}
+		}
+		if err == nil && ctx != nil {
+			err = ctx.Err()
+		}
+		if err == nil {
+			var previous uint32
+			previous, err = ops.resumeThread(workerThread)
+			if err == nil && previous != 1 {
+				err = fmt.Errorf("unexpected worker thread suspend count %d", previous)
+			}
+		}
 	}
 	go p.watch()
+	if err != nil {
+		// Return the pin even on a post-create error. The supervisor must
+		// account for this process instead of retrying a normal launch.
+		return p, errors.Join(fmt.Errorf("bind worker process: %w", err), p.Terminate())
+	}
 	return p, nil
 }
 
 type winWorkerProcess struct {
-	ops       winlogonOps
-	mu        sync.Mutex
-	proc      windows.Handle
-	stopEvent windows.Handle
-	closed    bool
-	cleanExit bool
-	done      chan struct{}
+	ops        winlogonOps
+	mu         sync.Mutex
+	proc       windows.Handle
+	stopEvent  windows.Handle
+	job        windows.Handle
+	closed     bool
+	terminated bool
+	outcome    WorkerExitOutcome
+	done       chan struct{}
+	failed     chan struct{}
 }
 
-func (p *winWorkerProcess) Done() <-chan struct{} { return p.done }
-
-func (p *winWorkerProcess) CleanExit() bool {
+func (p *winWorkerProcess) Done() <-chan struct{}       { return p.done }
+func (p *winWorkerProcess) WaitFailed() <-chan struct{} { return p.failed }
+func (p *winWorkerProcess) ExitOutcome() WorkerExitOutcome {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.cleanExit
+	return p.outcome
 }
 
 func (p *winWorkerProcess) Stop() error {
@@ -312,25 +389,48 @@ func (p *winWorkerProcess) Terminate() error {
 	if p.closed || p.proc == 0 {
 		return nil
 	}
-	return p.ops.terminateProcess(p.proc, 1)
+	if err := p.ops.terminateProcess(p.proc, 1); err != nil {
+		return err
+	}
+	p.terminated = true
+	return nil
 }
 
 func (p *winWorkerProcess) watch() {
-	waitErr := p.ops.waitProcess(p.proc)
+	err := p.ops.waitProcess(p.proc)
 	p.mu.Lock()
-	var code uint32
-	p.cleanExit = waitErr == nil && p.ops.getExitCodeProcess(p.proc, &code) == nil && code == 0
+	defer p.mu.Unlock()
 	p.closed = true
-	proc := p.proc
-	ev := p.stopEvent
-	p.proc = 0
-	p.stopEvent = 0
-	p.mu.Unlock()
-	if proc != 0 {
-		_ = p.ops.closeHandle(proc)
+	var code uint32
+	switch {
+	case err != nil:
+		p.outcome = p.outcome.unconfirmed("worker-wait-failed", err)
+		if p.stopEvent != 0 {
+			_ = p.ops.signalEvent(p.stopEvent)
+		}
+	case p.terminated:
+		p.outcome.FailureCode = "worker-terminated"
+	case p.ops.exitCode(p.proc, &code) != nil:
+		p.outcome.FailureCode = "worker-exit-code-unknown"
+	case code != 0:
+		p.outcome.FailureCode = "worker-exit-nonzero"
 	}
-	if ev != 0 {
-		_ = p.ops.closeHandle(ev)
+	for _, h := range []windows.Handle{p.stopEvent, p.job, p.proc} {
+		if h != 0 {
+			if closeErr := p.ops.closeHandle(h); closeErr != nil && p.outcome.FailureCode == "" {
+				p.outcome.FailureCode = "worker-close-failed"
+			}
+		}
+	}
+	p.proc, p.stopEvent, p.job = 0, 0, 0
+	if err != nil {
+		close(p.failed)
+		return
+	}
+	if p.outcome.FailureCode != "" {
+		p.outcome.State, p.outcome.Cleanup = ForcedExited, CleanupRequired
+	} else {
+		p.outcome.State, p.outcome.Cleanup = CleanExited, CleanupCompleted
 	}
 	close(p.done)
 }

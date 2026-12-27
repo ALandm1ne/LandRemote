@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"landremote/internal/hostaccess"
 	"landremote/internal/rendezvous"
 )
 
@@ -71,6 +72,13 @@ func maintenanceUnavailable(err error) MaintenanceStatus {
 // HostDaemon has no HWND, registry, or service-manager dependencies. Its media
 // event loop serializes admission, permission changes and encrypted broadcasts.
 type HostDaemon struct {
+	// Bound before Run. A managed host must never fall through to the
+	// standalone lock file or local policy writer when a service is offline.
+	execution          *revocationBarrier
+	managedAdmission   func(reconnect bool) (release func(), err error)
+	persistRestriction func(ExecutionSnapshot) error
+	admissionPending   bool // protected by mu
+
 	// Presentation only; this callback never grants input or authorizes capture.
 	hostControlsAvailable func() bool
 
@@ -129,7 +137,7 @@ func (d *HostDaemon) Snapshot() rendezvous.HostStatusPayload {
 	if d.maintenance.Active {
 		p.Ready = false
 	}
-	if time.Since(d.observedAt) >= localObservationLease {
+	if time.Since(d.observedAt) >= localObservationLease || d.execution != nil && !d.execution.Allows(executeVideo) {
 		p.SessionState, p.Ready, p.ControlMode = hostDesktopUnknown, false, ""
 	}
 	return p
@@ -322,6 +330,9 @@ func (c *sessionActivityClock) activityChangedLocked(admission bool) {
 // Publish a reservation or replacement epoch under the same mutex used for
 // v2 Compare-and-Begin. The file lease alone cannot identify a reconnect.
 func (d *HostDaemon) reserveInbound(dir string, lease *func()) error {
+	if d != nil && d.execution != nil {
+		return d.reserveManagedInbound(lease)
+	}
 	if d != nil {
 		d.mu.Lock()
 		defer d.mu.Unlock()
@@ -349,6 +360,46 @@ func (d *HostDaemon) reserveInbound(dir string, lease *func()) error {
 	return err
 }
 
+// Keep the route lock free while the service acquires S1/S0. On reconnect the
+// service already holds S0 and must use ReconnectAdmissionTryOnly. Recheck the
+// local round and live grant before publishing either kind of reservation.
+func (d *HostDaemon) reserveManagedInbound(lease *func()) error {
+	d.mu.Lock()
+	if d.maintenance.Active || d.admissionPending || d.managedAdmission == nil || !d.execution.Allows(executeVideo) {
+		d.mu.Unlock()
+		return errUpdateMaintenanceActive
+	}
+	d.admissionPending = true
+	round, reconnect := d.activityRevision, *lease != nil
+	d.mu.Unlock()
+
+	release, err := d.managedAdmission(reconnect)
+	d.mu.Lock()
+	d.admissionPending = false
+	if err == nil && (d.maintenance.Active || round != d.activityRevision || !d.execution.Allows(executeVideo) ||
+		(release == nil) != reconnect) {
+		err = errUpdateMaintenanceActive
+	}
+	if err == nil {
+		if reconnect {
+			d.activityChangedLocked(true)
+		} else {
+			*lease = release
+			d.setInboundStateLocked("connecting")
+		}
+	}
+	d.mu.Unlock()
+	if err != nil {
+		if reconnect {
+			d.execution.Invalidate()
+		}
+		if release != nil {
+			release()
+		}
+	}
+	return err
+}
+
 func (d *HostDaemon) command(ctx context.Context, kind hostAction, allow bool) error {
 	c := hostCommand{kind, allow, make(chan error, 1)}
 	select {
@@ -367,6 +418,9 @@ func (d *HostDaemon) command(ctx context.Context, kind hostAction, allow bool) e
 }
 
 func (cfg PairedVideoHostConfig) localControlAllowed() bool {
+	if d := cfg.Resident; d != nil && d.execution != nil {
+		return !d.blockControl.Load() && d.execution.Allows(executeInput)
+	}
 	return (cfg.Resident == nil || !cfg.Resident.blockControl.Load()) &&
 		(cfg.ControlAllowed == nil || cfg.ControlAllowed())
 }
@@ -374,10 +428,19 @@ func (cfg PairedVideoHostConfig) localControlAllowed() bool {
 // configuredControlAllowed is the last local policy decision before availability
 // and negotiated session constraints. Reading the tray checkbox never does I/O.
 func (d *HostDaemon) configuredControlAllowed() bool {
+	if d.execution != nil {
+		return !d.blockControl.Load() && d.execution.Allows(executeInput)
+	}
 	return d.configuredControl.Load() && !d.blockControl.Load()
 }
 
 func (d *HostDaemon) SetControlAllowed(ctx context.Context, allow bool) error {
+	if d.execution != nil {
+		if allow {
+			return errors.New("managed control requires administrator approval")
+		}
+		return d.execution.Restrict(revokeControl, d.persistRestriction)
+	}
 	// Do not wait for a pending network write or SDP gather to release held keys.
 	if !allow {
 		d.blockControl.Store(true)
@@ -395,6 +458,9 @@ func (d *HostDaemon) ActivePeerID() string {
 }
 
 func (d *HostDaemon) DisconnectSession(ctx context.Context) error {
+	if d.execution != nil {
+		return d.execution.Restrict(revokeSession, d.persistRestriction)
+	}
 	return d.command(ctx, hostDisconnect, false)
 }
 
@@ -406,6 +472,16 @@ func (d *HostDaemon) notifyPolicy() {
 }
 
 func (d *HostDaemon) desktopState() string {
+	if b := d.execution; b != nil {
+		s := b.Snapshot()
+		if b.now == nil || !s.allows(executeVideo, b.now()) {
+			return hostDesktopUnknown
+		}
+		if s.Desktop == hostaccess.UserDesktop {
+			return hostOrdinaryDesktop
+		}
+		return hostLoginScreen
+	}
 	if d.probeDesktop != nil {
 		switch state := d.probeDesktop(); state {
 		case hostOrdinaryDesktop, hostDesktopSwitching, hostLoginScreen:

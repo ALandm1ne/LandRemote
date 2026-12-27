@@ -40,13 +40,20 @@ type State struct {
 	Grant    Grant
 	Desktop  Desktop
 	Revision uint64
+
+	// GrantDenyFloor is the last denial incorporated into this grant.
+	// LocalDenyFloor can advance before a replacement policy is durable.
+	// Standalone uses only Revision and leaves both floors at zero.
+	GrantDenyFloor uint64
+	LocalDenyFloor uint64
 }
 
 // Evidence is supplied by the trusted channel/session verifier, NOT decoded
 // from a viewer assertion. Revision identifies the snapshot it verified.
 type Evidence struct {
-	Binding  Binding
-	Revision uint64
+	Binding        Binding
+	Revision       uint64
+	GrantDenyFloor uint64
 }
 
 // Allows answers only for this action at this snapshot; true is not a lease.
@@ -55,7 +62,8 @@ func (s State) Allows(e Evidence, action Action) bool {
 	if !s.Grant.OrdinaryInput || !s.Grant.Paired || b.Peer == "" || b.Viewer == "" || b.Session == "" || b != e.Binding {
 		return false
 	}
-	if s.Revision == 0 || s.Revision != e.Revision {
+	if s.Revision == 0 || s.Revision != e.Revision ||
+		s.GrantDenyFloor < s.LocalDenyFloor || e.GrantDenyFloor != s.GrantDenyFloor {
 		return false
 	}
 	switch action {

@@ -3,16 +3,150 @@
 package winservice
 
 import (
+	"bytes"
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
+
+	"landremote/internal/winsecurestore"
 )
+
+func TestRunJournalDurableRecord(t *testing.T) {
+	const install = "33333333333333333333333333333333"
+	state := RunState{ServiceEpoch: leaseService, WorkerEpoch: leaseWorker, ProcessCreated: 42, Dirty: true}
+	raw, err := encodeRunRecord(install, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, invalid := range [][]byte{
+		nil, raw[:len(raw)-1], append(bytes.Clone(raw), ' '), bytes.Repeat([]byte{' '}, maxRunRecord+1),
+		bytes.Replace(raw, []byte("true"), []byte("false"), 1),
+		bytes.Replace(raw, []byte(`"dirty":true`), []byte(`"dirty":false,"dirty":true`), 1),
+		bytes.Replace(raw, []byte(`"42"`), []byte(`"43"`), 1),
+	} {
+		if _, err := decodeRunRecord(install, invalid); !errors.Is(err, ErrRunState) {
+			t.Fatal("accepted invalid or torn journal", err)
+		}
+	}
+	if _, err := decodeRunRecord(leaseWorker, raw); !errors.Is(err, ErrRunState) {
+		t.Fatal("accepted another installation's record", err)
+	}
+
+	// Exercise real seek, truncate, bounded read and flush without requiring
+	// permission to assign a machine owner to the fixture.
+	f, err := os.CreateTemp(t.TempDir(), "record-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	h := windows.Handle(f.Fd())
+	clean := state
+	clean.Dirty = false
+	for _, want := range []RunState{{}, state, clean} {
+		if err := writeRunRecord(h, install, want); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := readRunRecord(h, install); err != nil || got != want {
+			t.Fatal("readback", got, err)
+		}
+	}
+	if err := f.Truncate(9); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readRunRecord(h, install); !errors.Is(err, ErrRunState) {
+		t.Fatal("accepted torn on-disk record", err)
+	}
+}
+
+func TestRunJournalProtectedBinding(t *testing.T) {
+	for _, sddl := range []string{
+		winsecurestore.MachineFileSDDL, winsecurestore.DirectorySDDL,
+		"O:SY" + winsecurestore.MachineLockDACL, "O:BA", "O:BAD:P(A;;FA;;;SY)",
+		winsecurestore.MachineFileSDDL + "(A;;GR;;;AU)",
+	} {
+		sd, err := windows.SecurityDescriptorFromString(sddl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if (verifyRunDescriptor(sd, false) == nil) != (sddl == winsecurestore.MachineFileSDDL) ||
+			(verifyRunDescriptor(sd, true) == nil) != (sddl == winsecurestore.DirectorySDDL) {
+			t.Fatalf("unexpected descriptor verdict on %s (%s)", sddl, sd.String())
+		}
+	}
+	base := t.TempDir()
+	if j, err := bindRunJournal(base, winsecurestore.FileIdentity{}, leaseService, true); err == nil {
+		j.Close()
+		t.Fatal("created run journal under unbound directory")
+	}
+	if _, err := os.Stat(filepath.Join(base, runFileName)); !os.IsNotExist(err) {
+		t.Fatal("unbound directory was modified", err)
+	}
+	if !windows.GetCurrentProcessToken().IsElevated() {
+		t.Log("standard token verified descriptor rejection and parent binding; BA owner creation requires elevation")
+		return
+	}
+	dir := filepath.Join(base, "runtime")
+	name, err := windows.UTF16PtrFromString(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sd, err := windows.SecurityDescriptorFromString(winsecurestore.DirectorySDDL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sa := windows.SecurityAttributes{SecurityDescriptor: sd}
+	sa.Length = uint32(unsafe.Sizeof(sa))
+	if err := windows.CreateDirectory(name, &sa); err != nil {
+		t.Fatal(err)
+	}
+	h, err := windows.CreateFile(name, windows.FILE_READ_ATTRIBUTES, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE,
+		nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(h)
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		t.Fatal(err)
+	}
+	id := winsecurestore.FileIdentity{VolumeSerialNumber: info.VolumeSerialNumber, FileIndexHigh: info.FileIndexHigh, FileIndexLow: info.FileIndexLow}
+	j, err := bindRunJournal(dir, id, leaseService, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	if other, err := bindRunJournal(dir, id, leaseService, false); err == nil {
+		other.Close()
+		t.Fatal("second writer admitted")
+	}
+	if err := j.WriteRunState(RunState{ServiceEpoch: leaseService, WorkerEpoch: leaseWorker, ProcessCreated: 42, Dirty: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if other, err := bindRunJournal(dir, id, leaseService, true); err == nil {
+		other.Close()
+		t.Fatal("accepted existing journal during fresh creation")
+	}
+	reopened, err := bindRunJournal(dir, id, leaseService, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if got, err := reopened.ReadRunState(); err != nil || !got.Dirty {
+		t.Fatal("dirty marker lost across reopen", got, err)
+	}
+}
 
 type fakeSCM struct {
 	service                        fakeSCMService

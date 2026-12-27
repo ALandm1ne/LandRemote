@@ -12,14 +12,29 @@ import (
 type fakeWorker struct {
 	done         chan struct{}
 	graceful     bool
-	clean        bool
+	crashed      bool
 	stopErr      error
 	stuck        bool
 	stops, kills int
 }
 
-func (w *fakeWorker) CleanExit() bool       { return w.clean }
-func (w *fakeWorker) Done() <-chan struct{} { return w.done }
+func (w *fakeWorker) Done() <-chan struct{}       { return w.done }
+func (w *fakeWorker) WaitFailed() <-chan struct{} { return nil }
+func (w *fakeWorker) ExitOutcome() WorkerExitOutcome {
+	out := WorkerExitOutcome{WorkerEpoch: "0123456789abcdef0123456789abcdef", ProcessCreated: 42, PID: 101}
+	select {
+	case <-w.done:
+		if w.kills != 0 {
+			out.State, out.Cleanup, out.FailureCode = ForcedExited, CleanupRequired, "worker-terminated"
+		} else if w.crashed {
+			out.State, out.Cleanup, out.FailureCode = ForcedExited, CleanupRequired, "worker-exit-nonzero"
+		} else {
+			out.State, out.Cleanup = CleanExited, CleanupCompleted
+		}
+	default:
+	}
+	return out
+}
 func (w *fakeWorker) Stop() error {
 	w.stops++
 	if w.graceful {
@@ -133,7 +148,11 @@ func TestConsoleReplacementAndShutdown(t *testing.T) {
 	r.id.Store(1)
 	events := make(chan struct{})
 	alarms := make(chan alarm, 8)
-	s := Supervisor{Runner: r, after: func(d time.Duration) <-chan time.Time {
+	var recovered bool
+	s := Supervisor{Runner: r, VerifyRecovery: func(_ context.Context, out WorkerExitOutcome) error {
+		recovered = out.State == ForcedExited && out.Cleanup == CleanupRequired && out.Confirmed()
+		return nil
+	}, after: func(d time.Duration) <-chan time.Time {
 		c := make(chan time.Time, 1)
 		alarms <- alarm{d, c}
 		return c
@@ -162,7 +181,7 @@ func TestConsoleReplacementAndShutdown(t *testing.T) {
 	}
 	wait.fire <- time.Now()
 	next := receive(t, r.starts)
-	if old.id != 1 || next.id != 2 || old.w.stops != 1 || old.w.kills != 1 {
+	if old.id != 1 || next.id != 2 || old.w.stops != 1 || old.w.kills != 1 || !recovered {
 		t.Fatal("replacement before confirmed exit")
 	}
 	next.w.graceful = true
@@ -172,13 +191,20 @@ func TestConsoleReplacementAndShutdown(t *testing.T) {
 	}
 }
 
+func verifyTestCrash(_ context.Context, out WorkerExitOutcome) error {
+	if !out.Confirmed() || out.State != ForcedExited || out.Cleanup != CleanupRequired || out.FailureCode != "worker-exit-nonzero" {
+		return errors.New("unexpected crash outcome")
+	}
+	return nil
+}
+
 func TestRestartBackoffCooldownAndHealthyReset(t *testing.T) {
 	p := RestartPolicy{Initial: time.Second, Maximum: 2 * time.Second, CrashThreshold: 4, Cooldown: time.Minute, Healthy: 10 * time.Second, StopTimeout: time.Second}
 	times := make(chan time.Time, 2)
 	r := &fakeRunner{starts: make(chan launch, 1), graceful: true}
 	r.id.Store(7)
 	alarms := make(chan alarm, 3)
-	s := Supervisor{Runner: r, Policy: p, now: func() time.Time { return <-times },
+	s := Supervisor{Runner: r, Policy: p, VerifyRecovery: verifyTestCrash, now: func() time.Time { return <-times },
 		after: func(d time.Duration) <-chan time.Time { c := make(chan time.Time, 1); alarms <- alarm{d, c}; return c }}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -192,6 +218,7 @@ func TestRestartBackoffCooldownAndHealthyReset(t *testing.T) {
 			start = start.Add(p.Healthy)
 		}
 		times <- start
+		worker.w.crashed = true
 		close(worker.w.done)
 		wait := receive(t, alarms)
 		if wait.delay != want {
@@ -243,12 +270,12 @@ func TestCleanRestartsResetCrashBudget(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		done := make(chan error, 1)
-		go func() { done <- (Supervisor{Runner: r, Policy: p}).Run(ctx, nil) }()
+		go func() { done <- (Supervisor{Runner: r, Policy: p, VerifyRecovery: verifyTestCrash}).Run(ctx, nil) }()
 		w := (<-r.starts).w
 		exit := func(clean bool, want time.Duration) {
 			t.Helper()
 			start := time.Now()
-			w.clean = clean
+			w.crashed = !clean
 			close(w.done)
 			w = (<-r.starts).w
 			if got := time.Since(start); got != want {

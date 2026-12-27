@@ -54,6 +54,12 @@ func TestBindingAndFreshness(t *testing.T) {
 		{"unknown revision on both sides", func(s *State, e *Evidence) { s.Revision, e.Revision = 0, 0 }},
 		{"previous revision", func(s *State, _ *Evidence) { s.Revision++ }},
 		{"future revision", func(_ *State, e *Evidence) { e.Revision++ }},
+		{"denial ahead of grant", func(s *State, e *Evidence) {
+			s.LocalDenyFloor, s.GrantDenyFloor, e.GrantDenyFloor = 9, 8, 8
+		}},
+		{"evidence before denial", func(s *State, e *Evidence) {
+			s.LocalDenyFloor, s.GrantDenyFloor, e.GrantDenyFloor = 9, 9, 8
+		}},
 	} {
 		for _, da := range []struct {
 			d Desktop

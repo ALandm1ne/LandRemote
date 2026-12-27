@@ -22,6 +22,31 @@ import (
 )
 
 func init() {
+	// main.go starts all Windows roles through the same legacy CLI. Resolve
+	// the process role before installing even the desktop service adapters.
+	// SCM callbacks from native threads need package initialization to have
+	// finished. Capture the validated invocation and use main's service entry
+	// for dispatch. No managed argument reaches the legacy CLI parser.
+	args := os.Args[1:]
+	probe, locator := processProbe(args)
+	err := selectStartup(probe, func() error { return nil }, func(mode ManagedMode) error {
+		managedServiceEntry = func(ctx context.Context, out io.Writer) error {
+			if err := dispatchManagedStartup(ctx, mode, probe.Role, locator, args, out); err != nil {
+				return errors.New(managedStartupFailure(err))
+			}
+			return nil
+		}
+		os.Args = []string{os.Args[0], "service-run"}
+		return nil
+	})
+	if err != nil {
+		// Never print protected paths, values or wrapped syscall details.
+		fmt.Fprintln(os.Stderr, managedStartupFailure(err))
+		os.Exit(1)
+	}
+	if managedServiceEntry != nil {
+		return
+	}
 	desktopWorker = func(dir string) workbenchDialer {
 		info, err := winservice.QueryServiceStatus(defaultServiceName)
 		if err == nil && matchingWorker(info, dir) {
@@ -221,6 +246,18 @@ func runServiceWithDeps(ctx context.Context, o serviceRunOptions, out io.Writer,
 		Supervisor: winservice.Supervisor{
 			Runner: runner,
 			Policy: winservice.DefaultRestartPolicy(),
+			// Only the pre-B2 service owns this SAS journal. Its next worker
+			// performs display recovery before admitting a session.
+			VerifyRecovery: func(ctx context.Context, out winservice.WorkerExitOutcome) error {
+				if !out.Confirmed() || out.State != winservice.ForcedExited ||
+					(out.FailureCode != "worker-exit-nonzero" && out.FailureCode != "worker-terminated") {
+					return errors.New("worker cleanup cannot be verified")
+				}
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				return ctl.Reconcile()
+			},
 			Report: func(err error) {
 				if err != nil {
 					logLine("service worker error: " + serviceWorkerErrorDetail(err))
@@ -364,16 +401,23 @@ func matchingWorker(s winservice.ServiceStatusInfo, dir string) bool {
 	return s.Installed && (s.State == "running" || s.State == "start-pending") && serviceUsesStateDir(s.BinaryPath, dir)
 }
 
-func serviceUsesStateDir(binaryPath, dir string) bool {
-	argv, err := windows.DecomposeCommandLine(binaryPath)
-	if err != nil || len(argv) < 3 || argv[1] != "service-run" {
-		return false
-	}
+// Parse SCM configuration without resolving defaults or opening user state.
+func installedServiceOptions(argv []string) (serviceRunOptions, bool) {
 	var opts serviceRunOptions
+	if len(argv) < 3 || argv[1] != "service-run" {
+		return opts, false
+	}
 	flags := flag.NewFlagSet("service-run", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	opts.bindFlags(flags)
-	if flags.Parse(argv[2:]) != nil || flags.NArg() != 0 || !filepath.IsAbs(opts.stateDir) {
+	ok := flags.Parse(argv[2:]) == nil && flags.NArg() == 0 && filepath.IsAbs(opts.stateDir)
+	return opts, ok
+}
+
+func serviceUsesStateDir(binaryPath, dir string) bool {
+	argv, err := windows.DecomposeCommandLine(binaryPath)
+	opts, ok := installedServiceOptions(argv)
+	if err != nil || !ok {
 		return false
 	}
 	a, err := canonicalWorkbenchDir(opts.stateDir)

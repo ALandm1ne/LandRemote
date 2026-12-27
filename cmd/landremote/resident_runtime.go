@@ -349,7 +349,7 @@ func (r *residentRun) beginRound(ctx context.Context, id string, expected *Sessi
 	s, err := d.beginMaintenanceLocked(id, legacyIPC)
 	if err == nil && r.router != nil {
 		r.router.maintenance = true
-		if r.router.dir != "" && r.maintenanceWatch == nil {
+		if d.execution == nil && r.router.dir != "" && r.maintenanceWatch == nil {
 			watch := make(chan struct{})
 			r.maintenanceWatch = watch
 			round := d.maintenance.ID
@@ -407,7 +407,7 @@ func (r *residentRun) clearOrphanedMaintenance(watch <-chan struct{}, round stri
 	d := r.host
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if !d.maintenance.Active || round == "" || d.maintenance.ID != round {
+	if d.execution != nil || !d.maintenance.Active || round == "" || d.maintenance.ID != round {
 		return ""
 	}
 	r.maintenanceWatch = nil

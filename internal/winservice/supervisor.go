@@ -16,18 +16,16 @@ const (
 	terminationWait    = 2 * time.Second
 )
 
-var errWorkerForced = errors.New("worker shutdown timed out, forced exit with display recovery unconfirmed")
-
 type WorkerProcess interface {
-	// Done closes after the process has exited and its handles are released.
+	// Only a successful wait on the pinned process may close Done.
 	Done() <-chan struct{}
+	// WaitFailed closes on a wait error and never implies exit.
+	WaitFailed() <-chan struct{}
+	ExitOutcome() WorkerExitOutcome
 	// Stop requests a graceful exit without blocking.
 	Stop() error
 	Terminate() error
 }
-
-// CleanExit is consulted only after Done closes. Unknown exits count as crashes.
-type cleanExitWorker interface{ CleanExit() bool }
 
 type WorkerRunner interface {
 	ConsoleSessionID() uint32
@@ -48,8 +46,19 @@ type Supervisor struct {
 	Runner WorkerRunner
 	Policy RestartPolicy
 	Report func(error)
-	now    func() time.Time
-	after  func(time.Duration) <-chan time.Time
+	// BeforeStart must confirm the service is running and no recovery
+	// remains outstanding before creating another process.
+	BeforeStart func(context.Context) error
+	// OnStart binds the pinned process to its control channel. A binding
+	// error stops the process and ends supervision without retry.
+	OnStart func(context.Context, WorkerProcess) error
+	OnExit  func(WorkerExitOutcome)
+	// Only an explicit recovery verification permits a replacement after
+	// an unclean exit. Unknown exit is terminal even with this callback.
+	VerifyRecovery      func(context.Context, WorkerExitOutcome) error
+	resetOnNotification bool
+	now                 func() time.Time
+	after               func(time.Duration) <-chan time.Time
 }
 
 func (s Supervisor) restartPolicy() RestartPolicy {
@@ -59,53 +68,88 @@ func (s Supervisor) restartPolicy() RestartPolicy {
 	return s.Policy
 }
 
-func (s Supervisor) waitForExit(p WorkerProcess, timeout time.Duration) bool {
+func observeExit(p WorkerProcess, timeout <-chan time.Time) (WorkerExitOutcome, bool) {
 	select {
 	case <-p.Done():
-		return true
-	case <-s.after(timeout):
+	case <-p.WaitFailed():
+	case <-timeout:
 	}
-	// Prefer a confirmed exit if both notifications were ready.
+	// Prefer an observation if the timer was ready simultaneously.
+	return pollExit(p)
+}
+
+func pollExit(p WorkerProcess) (WorkerExitOutcome, bool) {
 	select {
 	case <-p.Done():
-		return true
+		return p.ExitOutcome(), true
+	case <-p.WaitFailed():
+		out := p.ExitOutcome()
+		return out.unconfirmed("worker-wait-failed", out.cause), true
 	default:
-		return false
+		return WorkerExitOutcome{}, false
 	}
 }
 
-func (s Supervisor) stop(p WorkerProcess) error {
+// StopWorker reports a bounded shutdown attempt. Never treat a successful
+// Terminate call as equivalent to observing the process object signaled.
+func (s Supervisor) StopWorker(p WorkerProcess) (out WorkerExitOutcome) {
 	if p == nil {
-		return nil
+		return WorkerExitOutcome{FailureCode: "missing-worker"}
 	}
-	select {
-	case <-p.Done():
-		return nil
-	default:
+	defer func() {
+		if s.OnExit != nil {
+			s.OnExit(out)
+		}
+		if err := out.Err(); err != nil && s.Report != nil {
+			s.Report(err)
+		}
+	}()
+	if observed, ok := pollExit(p); ok {
+		return observed
+	}
+	if s.after == nil {
+		s.after = time.After
 	}
 	// Even if signaling fails, the worker may already be restoring the
 	// desktop in response to a disconnect or a previous stop request.
 	if err := p.Stop(); err != nil && s.Report != nil {
 		s.Report(err)
 	}
-	if s.waitForExit(p, s.Policy.StopTimeout) {
-		return nil
+	if observed, ok := observeExit(p, s.after(s.restartPolicy().StopTimeout)); ok {
+		return observed
 	}
 	if err := p.Terminate(); err != nil {
-		select {
-		case <-p.Done():
-			return nil
-		default:
-			return fmt.Errorf("terminate worker: %w", err)
+		if observed, ok := pollExit(p); ok {
+			return observed
 		}
+		return p.ExitOutcome().unconfirmed("terminate-failed", err)
 	}
-	if !s.waitForExit(p, terminationWait) {
-		return errors.New("worker exit unconfirmed after termination")
+	if observed, ok := observeExit(p, s.after(terminationWait)); ok {
+		return observed
 	}
-	if s.Report != nil {
-		s.Report(errWorkerForced)
+	return p.ExitOutcome().unconfirmed("termination-timeout", nil)
+}
+
+func (s Supervisor) stop(p WorkerProcess) error {
+	if p == nil {
+		return nil
 	}
-	return errWorkerForced
+	return s.StopWorker(p).Err()
+}
+
+func (s Supervisor) beforeReplacement(ctx context.Context, p WorkerProcess) (WorkerExitOutcome, error) {
+	if p == nil {
+		return WorkerExitOutcome{}, nil
+	}
+	out := s.StopWorker(p)
+	err := out.Err()
+	if err != errWorkerForced || ctx.Err() != nil || s.VerifyRecovery == nil {
+		return out, err
+	}
+	if err := s.VerifyRecovery(ctx, out); err != nil {
+		return out, fmt.Errorf("worker recovery: %w", err)
+	}
+	return out, nil
 }
 
 // Run owns all mutable state. Notifications are hints: always query the active
@@ -124,7 +168,7 @@ func (s Supervisor) Run(ctx context.Context, consoleConnect <-chan struct{}) err
 		s.after = time.After
 	}
 	var worker WorkerProcess
-	var exited <-chan struct{}
+	var exited, failed <-chan struct{}
 	var retry <-chan time.Time
 	var id uint32
 	var started time.Time
@@ -143,18 +187,28 @@ func (s Supervisor) Run(ctx context.Context, consoleConnect <-chan struct{}) err
 		active := s.Runner.ConsoleSessionID()
 		if active != 0 && active != ^uint32(0) {
 			if active != id {
-				// A confirmed forced exit permits a new console worker to
-				// recover pending journals, but is never a clean shutdown.
-				if err := s.stop(worker); err != nil && (err != errWorkerForced || ctx.Err() != nil) {
+				if _, err := s.beforeReplacement(ctx, worker); err != nil {
 					return err
 				}
-				worker, exited, retry = nil, nil, nil
+				worker, exited, failed, retry = nil, nil, nil, nil
 				failures, delay, id = 0, p.Initial, active
 				continue
 			}
 			if worker == nil && retry == nil && ctx.Err() == nil {
+				if s.BeforeStart != nil {
+					if err := s.BeforeStart(ctx); err != nil {
+						if ctx.Err() != nil {
+							return nil
+						}
+						return err
+					}
+				}
 				w, err := s.Runner.StartWorker(ctx, id)
 				if err != nil {
+					// A post-create failure may have left a process behind.
+					if w != nil {
+						return errors.Join(err, s.stop(w))
+					}
 					if s.Report != nil {
 						s.Report(err)
 					}
@@ -163,7 +217,12 @@ func (s Supervisor) Run(ctx context.Context, consoleConnect <-chan struct{}) err
 					if w == nil {
 						return errors.New("launcher returned an empty worker")
 					}
-					worker, exited, started = w, w.Done(), s.now()
+					worker, exited, failed, started = w, w.Done(), w.WaitFailed(), s.now()
+					if _, terminal := pollExit(w); !terminal && s.OnStart != nil && ctx.Err() == nil {
+						if err := s.OnStart(ctx, w); err != nil {
+							return errors.Join(err, s.stop(w))
+						}
+					}
 				}
 			}
 		}
@@ -173,13 +232,28 @@ func (s Supervisor) Run(ctx context.Context, consoleConnect <-chan struct{}) err
 		case _, ok := <-consoleConnect:
 			if !ok {
 				consoleConnect = nil
+			} else if s.resetOnNotification {
+				// Even the same session number may now represent a different
+				// login. Never renew the old epoch after lock, switch or resume.
+				if _, err := s.beforeReplacement(ctx, worker); err != nil {
+					return err
+				}
+				worker, exited, failed, retry = nil, nil, nil, nil
+				id = 0
 			}
 		case <-retry:
 			retry = nil
+		case <-failed:
+			return s.stop(worker)
 		case <-exited:
-			w, ok := worker.(cleanExitWorker)
-			worker, exited = nil, nil
-			if ok && w.CleanExit() {
+			out, err := s.beforeReplacement(ctx, worker)
+			if err != nil {
+				return err
+			}
+			worker, exited, failed = nil, nil, nil
+			// A proven clean workbench reload resets the crash budget.
+			// A recovered forced exit still counts toward backoff.
+			if out.Err() == nil {
 				failures, delay = 0, p.Initial
 				retry = s.after(p.Initial)
 				continue
