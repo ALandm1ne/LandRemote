@@ -899,6 +899,50 @@ func TestPairedVideoFirstRTPRecoveryAndSilentDecoderPLI(t *testing.T) {
 	sharingWait(t, "decoder PLI without more RTP", func() bool { return src.force.Load() })
 }
 
+func TestRetiredTrackAfterJoin(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		next *videoTrack
+	}{{"retired", nil}, {"replacement", new(videoTrack)}} {
+		t.Run(tc.name, func(t *testing.T) {
+			var active atomic.Pointer[videoTrack]
+			tornDown, published, finish := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			e := &activeVideoHostEpoch{
+				track: new(videoTrack), activeTrack: &active, done: make(chan struct{}),
+				cancel: func() {}, closePeer: func() {},
+				onTearDown: func(string) { close(tornDown) },
+			}
+			go func() {
+				defer close(e.done)
+				<-tornDown // eager CAS has already missed this publication
+				active.Store(e.track)
+				close(published)
+				<-finish
+				e.TearDown("worker_exit")
+			}()
+			joined := make(chan struct{})
+			go func() {
+				e.clearActiveEpoch("host_exit")
+				close(joined)
+			}()
+			<-published
+			if tc.next != nil {
+				active.Store(tc.next)
+			}
+			close(finish)
+			<-joined
+			s := asyncVideoSender{active: &active, wake: make(chan struct{}, 1)}
+			if err := s.enqueue(winmedia.Sample{Data: pairedTestIDR(1)}); err != nil {
+				t.Fatal(err)
+			}
+			if active.Load() != tc.next || tc.next == nil && len(s.queue) != 0 ||
+				tc.next != nil && (len(s.queue) != 1 || s.queue[0].track != tc.next) {
+				t.Fatalf("after join: active=%p want=%p queued=%d", active.Load(), tc.next, len(s.queue))
+			}
+		})
+	}
+}
+
 func TestAsyncVideoSender(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())

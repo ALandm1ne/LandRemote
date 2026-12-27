@@ -31,11 +31,18 @@ func TestStartupCaptureSwitch(t *testing.T) {
 				}()
 				synctest.Wait()
 				resume, err := s.beforeTopologyChange(false)
-				if err != nil || starts != 1 || h.captureDone != nil {
-					t.Fatal(err, starts)
+				if err != nil {
+					t.Fatal(err)
 				}
+				h.mu.Lock()
+				capturePublished := h.captureDone != nil
+				h.mu.Unlock()
+				firstStarts := starts
 				resume(false)
 				got := <-stopped
+				if firstStarts != 1 || capturePublished {
+					t.Fatalf("before resume: starts=%d published=%t", firstStarts, capturePublished)
+				}
 				if sourceErr == winmedia.ErrWindowClosed || sourceErr == fatal {
 					if got != sourceErr || starts != 1 {
 						t.Fatal(got, starts)

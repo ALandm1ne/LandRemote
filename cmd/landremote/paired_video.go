@@ -858,6 +858,18 @@ func (e *activeVideoHostEpoch) TearDown(reason string) {
 	})
 }
 
+func (cur *activeVideoHostEpoch) clearActiveEpoch(reason string) {
+	if cur != nil {
+		cur.TearDown(reason)
+		<-cur.done
+		// Setup can publish after the eager clear in TearDown. Once joined
+		// it cannot publish again, and a replacement must stay installed.
+		if cur.activeTrack != nil && cur.track != nil {
+			cur.activeTrack.CompareAndSwap(cur.track, nil)
+		}
+	}
+}
+
 func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error {
 	if !validControlMode(cfg.ControlMode) {
 		return errControlMode
@@ -1163,14 +1175,9 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 	hellos := make(map[string]helloCapabilities)
 
 	clearActiveEpoch := func(reason string) {
-
 		cur := activeEp
 		activeEp = nil
-
-		if cur != nil {
-			cur.TearDown(reason)
-			<-cur.done
-		}
+		cur.clearActiveEpoch(reason)
 	}
 	defer clearActiveEpoch("host_exit")
 
