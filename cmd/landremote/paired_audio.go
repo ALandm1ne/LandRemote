@@ -19,7 +19,7 @@ type renderAudio func(context.Context, winaudio.LogFunc, func([]float32) bool) (
 // At path verification the remote SDP has configured the receivers, even
 // when the sender is silent and OnTrack has not delivered a packet yet.
 func pairedAudioAvailable(pc *webrtc.PeerConnection) bool {
-	if pc != nil {
+	if pc != nil && validAudioDescriptions(pc.LocalDescription(), pc.RemoteDescription()) {
 		for _, rx := range pc.GetReceivers() {
 			if track := rx.Track(); track != nil && track.Kind() == webrtc.RTPCodecTypeAudio {
 				return true
@@ -84,7 +84,7 @@ type pairedPlayout struct {
 	previous   audio.JitterStats
 }
 
-func (p *pairedPlayout) open(ctx context.Context, render renderAudio, logLine func(string)) {
+func (p *pairedPlayout) open(ctx context.Context, render renderAudio, logLine func(string)) bool {
 	c := p.control
 	p.logLine = logLine
 	decoder, err := audio.NewDecoder()
@@ -96,7 +96,7 @@ func (p *pairedPlayout) open(ctx context.Context, render renderAudio, logLine fu
 		c.state = winaudio.PlaybackDecoderUnavailable
 		c.mu.Unlock()
 		logLine("audio: decoder unavailable")
-		return
+		return false
 	}
 	p.decoder, p.wasSilent = decoder, true
 	if render != nil {
@@ -144,6 +144,28 @@ func (p *pairedPlayout) open(ctx context.Context, render renderAudio, logLine fu
 	if err != nil {
 		logLine("audio: render unavailable " + winaudio.OutputDiagnostic(err))
 	}
+	return err == nil && (render != nil || p.sink != nil)
+}
+
+// On a native shutdown timeout the reservation inherits the wait. Signal
+// its completion only after the render permit has actually been released.
+func shutdownAudioRoute(stop context.CancelFunc, workerDone <-chan struct{}, sink shutdownSink, pending func(<-chan struct{}), route *hostAudioRoute) {
+	var handoff func(<-chan struct{})
+	if pending != nil {
+		handoff = func(done <-chan struct{}) {
+			held := route
+			route = nil
+			released := make(chan struct{})
+			go func() {
+				<-done
+				held.Close()
+				close(released)
+			}()
+			pending(released)
+		}
+	}
+	shutdownAudio(stop, workerDone, sink, handoff)
+	route.Close()
 }
 
 func (p *pairedPlayout) pull(dst []float32) bool {

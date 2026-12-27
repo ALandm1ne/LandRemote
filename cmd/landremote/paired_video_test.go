@@ -693,8 +693,9 @@ func TestPairedVideoWorkbenchRecovery(t *testing.T) {
 						}
 						return ep, nil
 					},
-					Fixture:    &videoFixture{testRect: &input.Rect{Width: 640, Height: 480}, testDevice: new(inputtest.Memory)},
-					OnVerified: func(epoch uint64, _ string, _ videoPath) { verified <- epoch },
+					Fixture:     &videoFixture{testRect: &input.Rect{Width: 640, Height: 480}, testDevice: new(inputtest.Memory)},
+					OnVerified:  func(epoch uint64, _ string, _ videoPath) { verified <- epoch },
+					AudioPolicy: newTestHostAudioPolicy(),
 					AudioCapture: func(ctx context.Context, _ winaudio.LogFunc, _ func([]float32, bool) error) error {
 						<-ctx.Done()
 						return ctx.Err()
@@ -1988,4 +1989,240 @@ func TestPairedVideoV2SignedLoopback(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAudioUnverifiedOfferReleasesReservation(t *testing.T) {
+	ep := loopEndpoint(t)
+	pc, closePeer, err := newVideoPeerWithFactory(loopbackVideoPeerFactory(), ep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closePeer()
+	for _, kind := range []webrtc.RTPCodecType{webrtc.RTPCodecTypeVideo, webrtc.RTPCodecTypeAudio} {
+		if _, err := pc.AddTransceiverFromKind(kind, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	offer, err := pc.CreateOffer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gather := webrtc.GatheringCompletePromise(pc)
+	if err := pc.SetLocalDescription(offer); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	simAwait(t, ctx, gather)
+	host, _ := rendezvous.NewEphemeralIdentity()
+	viewer, _ := rendezvous.NewEphemeralIdentity()
+	hs, _ := pairStores(t, host, viewer)
+	sig := newTestSignal()
+	authority := newTestHostAudioPolicy()
+	cfg := PairedVideoHostConfig{
+		Identity: host, Store: hs, Client: sig, Source: "pattern", Policy: tempPolicy(t),
+		AudioPolicy: authority, AllowLoopback: true, NewPeer: loopbackVideoPeerFactory(),
+		SampleEndpoint: func(context.Context) (endpoint, error) { return ep, nil },
+		SetupTimeout:   100 * time.Millisecond, ReconnectGrace: time.Hour,
+	}
+	done := make(chan error, 1)
+	go func() { done <- RunPairedVideoHost(ctx, cfg) }()
+	defer func() { cancel(); <-done }()
+	send := func(kind string, payload any, want string) {
+		t.Helper()
+		e, err := rendezvous.SignEnvelope(viewer, host.DeviceID, kind, "unverified", 1, 1, payload, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		sig.in <- rendezvous.RelayMessage{From: viewer.DeviceID, Envelope: e}
+		if r := simAwait(t, ctx, sig.out).Envelope; r.Kind != want {
+			t.Fatal("unexpected response", r.Kind)
+		}
+	}
+	send(rendezvous.KindHello, rendezvous.VideoHelloPayload{Video: true, Audio: true, ReadOnly: true}, rendezvous.KindReady)
+	send(rendezvous.KindOffer, rendezvous.SDPPayload{SDP: pc.LocalDescription().SDP, Caps: map[string]bool{"audio": true}}, rendezvous.KindAnswer)
+	// Never install the answer or sign a path. Local Bind alone is insufficient.
+	if r := simAwait(t, ctx, sig.out).Envelope; r.Kind != rendezvous.KindBye {
+		t.Fatal("unverified offer retained", r.Kind)
+	}
+	sharingWait(t, "unverified reservation release", func() bool {
+		release, err := acquireExclusiveSessionGuard(filepath.Dir(hs.path))
+		if err != nil {
+			return false
+		}
+		release()
+		return true
+	})
+	if authority.generation.Load() != 0 {
+		t.Fatal("grant acquired before path verification")
+	}
+}
+
+func TestAudioCeilingCannotWiden(t *testing.T) {
+	t.Run("pending Hello", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		host, _ := rendezvous.NewEphemeralIdentity()
+		viewer, _ := rendezvous.NewEphemeralIdentity()
+		hs, _ := pairStores(t, host, viewer)
+		sig := newTestSignal()
+		policy := newTestHostAudioPolicy()
+		var generation atomic.Uint64
+		generation.Store(1)
+		policy.readPolicy = func() hostAudioCeiling {
+			return hostAudioCeiling{Enabled: true, Mode: hostAudioEndpoint, PolicyGeneration: generation.Load(), OwnerGeneration: 1}
+		}
+		rejected := make(chan string, 4)
+		done := make(chan error, 1)
+		cfg := PairedVideoHostConfig{
+			Identity: host, Store: hs, Client: sig, Source: "pattern", Fixture: &videoFixture{}, Policy: tempPolicy(t),
+			AudioPolicy: policy, OnRejected: func(reason string) { rejected <- reason },
+		}
+		go func() { done <- RunPairedVideoHost(ctx, cfg) }()
+		defer func() { cancel(); <-done }()
+		send := func(sid, kind string, payload any) {
+			t.Helper()
+			e, err := rendezvous.SignEnvelope(viewer, host.DeviceID, kind, sid, 1, 1, payload, time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			sig.in <- rendezvous.RelayMessage{From: viewer.DeviceID, Envelope: e}
+		}
+		hello := func(sid string, request, want bool) {
+			t.Helper()
+			send(sid, rendezvous.KindHello, rendezvous.VideoHelloPayload{Video: true, Audio: request, ReadOnly: true})
+			e := simAwait(t, ctx, sig.out).Envelope
+			var r rendezvous.VideoReady
+			if e.Kind != rendezvous.KindReady || e.SessionID != sid ||
+				rendezvous.VerifyEnvelope(e, host.Public, host.DeviceID, viewer.DeviceID, time.Now()) != nil ||
+				json.Unmarshal(e.Payload, &r) != nil || r.Audio != want {
+				t.Fatalf("session %s requested %t, got %s audio=%t, want signed Ready audio=%t", sid, request, e.Kind, r.Audio, want)
+			}
+		}
+		hello("initially-off", false, false)
+		hello("initially-off", true, false)
+		hello("narrowed", true, true)
+		hello("narrowed", false, false)
+		hello("narrowed", true, false)
+		hello("replacement", true, true)
+		send("narrowed", rendezvous.KindOffer, rendezvous.SDPPayload{SDP: "must be rejected before SDP processing"})
+		if got := simAwait(t, ctx, rejected); got != "offer_"+rendezvous.ErrSessionClosed.Error() {
+			t.Fatalf("late Offer reached a retired SID: %s", got)
+		}
+		hello("replacement", true, true)
+		generation.Store(2)
+		hello("replacement", true, false)
+		generation.Store(1)
+		hello("replacement", true, false)
+		hello("fresh", true, true)
+	})
+
+	t.Run("baseline after revocation", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+		host, _ := rendezvous.NewEphemeralIdentity()
+		viewer, _ := rendezvous.NewEphemeralIdentity()
+		hs, vs := pairStores(t, host, viewer)
+		hc := &workbenchTestSignal{testSignal: newTestSignal()}
+		vc := &workbenchTestSignal{testSignal: newTestSignal()}
+		ep, caps := loopEndpoint(t), hevcTestCaps(true)
+		sample := func(context.Context) (endpoint, error) { return ep, nil }
+		policy := newTestHostAudioPolicy()
+		var off atomic.Bool
+		initial := policy.readPolicy()
+		policy.readPolicy = func() hostAudioCeiling {
+			if off.Load() {
+				return hostAudioCeiling{Mode: hostAudioOff}
+			}
+			return initial
+		}
+		ready := make(chan rendezvous.VideoReady, 4)
+		hc.send = func(_ string, e rendezvous.Envelope) error {
+			if e.Kind == rendezvous.KindReady {
+				var r rendezvous.VideoReady
+				if err := json.Unmarshal(e.Payload, &r); err != nil {
+					return err
+				}
+				ready <- r
+				if e.Attempt == videoBaselineAttempt {
+					// Even restoring the exact original policy before the next
+					// Offer cannot resurrect a revoked grant for this SID.
+					off.Store(false)
+				}
+			}
+			if e.Kind == rendezvous.KindAnswer && e.Epoch == 2 {
+				var p rendezvous.SDPPayload
+				if err := json.Unmarshal(e.Payload, &p); err != nil {
+					return err
+				}
+				if _, sending := parseAudioSection(p.SDP, false); sending {
+					t.Error("baseline Answer reopened the revoked sender")
+				}
+			}
+			vc.in <- rendezvous.RelayMessage{From: e.From, Envelope: e}
+			return nil
+		}
+		vc.send = func(_ string, e rendezvous.Envelope) error {
+			if e.Kind == rendezvous.KindOffer {
+				var p rendezvous.SDPPayload
+				if err := json.Unmarshal(e.Payload, &p); err != nil {
+					return err
+				}
+				if _, ok := hostAudioOffer(p.SDP); !ok || !p.Caps["audio"] {
+					t.Errorf("epoch %d lost the viewer audio request", e.Epoch)
+				}
+			}
+			hc.in <- rendezvous.RelayMessage{From: e.From, Envelope: e}
+			return nil
+		}
+		started, stopped := make(chan struct{}, 4), make(chan struct{}, 4)
+		verified, connected, rejected := make(chan uint64, 4), make(chan uint64, 4), make(chan uint64, 1)
+		h := PairedVideoHostConfig{
+			Identity: host, Store: hs, Client: hc, Policy: tempPolicy(t), Source: "pattern", Fixture: &videoFixture{},
+			NewPeer: loopbackVideoPeerFactory(), SampleEndpoint: sample, AllowLoopback: true, LocalEncodeCaps: &caps,
+			ReconnectGrace: 8 * time.Second, AudioPolicy: policy,
+			AudioCapture: func(ctx context.Context, _ winaudio.LogFunc, _ func([]float32, bool) error) error {
+				started <- struct{}{}
+				<-ctx.Done()
+				stopped <- struct{}{}
+				return ctx.Err()
+			},
+			RunSource: func(ctx context.Context, _ string, _ *atomic.Bool, _ func(winmedia.Sample) error, _ winmedia.LogFunc, _ winmedia.SourceControl) error {
+				<-ctx.Done()
+				return ctx.Err()
+			},
+			OnVerified: func(epoch uint64, _ string, _ videoPath) { verified <- epoch },
+		}
+		v := PairedVideoControllerConfig{
+			Identity: viewer, Store: vs, PeerID: host.DeviceID, Client: vc, AllowLoopback: true, ReadOnly: true,
+			NewPeer: loopbackVideoPeerFactory(), SampleEndpoint: sample, LocalDecodeCaps: &caps, VideoCodec: "hevc",
+			formatRejected: rejected, OnConnected: func(epoch uint64, _ videoPath, _ string) { connected <- epoch },
+			AudioRender: func(context.Context, winaudio.LogFunc, func([]float32) bool) (*winaudio.RenderSink, error) {
+				return new(winaudio.RenderSink), nil
+			},
+			RunSink: func(ctx context.Context, _ bool, _ <-chan winmedia.Sample, _ winmedia.SinkControl, _ winmedia.LogFunc) error {
+				<-ctx.Done()
+				return ctx.Err()
+			},
+		}
+		hostDone, viewerDone := make(chan error, 1), make(chan error, 1)
+		go func() { hostDone <- RunPairedVideoHost(ctx, h) }()
+		go func() { viewerDone <- RunPairedVideoController(ctx, v) }()
+		defer func() { cancel(); <-viewerDone; <-hostDone }()
+		first := simAwait(t, ctx, ready)
+		if !first.Audio || selectedVideoFormat(first.VideoV2).Codec != "hevc" ||
+			simAwait(t, ctx, verified) != 1 || simAwait(t, ctx, connected) != 1 {
+			t.Fatalf("missing verified HEVC audio session: %+v", first)
+		}
+		simAwait(t, ctx, started)
+		off.Store(true)
+		simAwait(t, ctx, stopped) // policy re-verification, while the original PC is still live
+		rejected <- 1
+		next := simAwait(t, ctx, ready)
+		if !next.SameBaselineSessionScope(first) || next.VideoV2 == nil || next.VideoV2.Format.Codec != "h264" ||
+			simAwait(t, ctx, verified) != 2 || simAwait(t, ctx, connected) != 2 {
+			t.Fatalf("fallback lost video or changed signed consent: %+v", next)
+		}
+		if off.Load() || policy.generation.Load() != 1 || len(started) != 0 {
+			t.Fatal("baseline renegotiation attempted another audio grant")
+		}
+	})
 }

@@ -119,6 +119,9 @@ func newHostDaemon(id *rendezvous.Identity, store *localPeerStore, c signalTrans
 	return &HostDaemon{id: id, store: store, client: c, guard: rendezvous.NewReplayGuard(), commands: make(chan hostCommand), policyChanged: make(chan struct{}, 1), networkChanged: make(chan struct{}, 1), done: make(chan struct{}), status: rendezvous.HostStatusPayload{Hostname: name, SessionState: hostDesktopUnknown}}
 }
 
+// The daemon constructs its local authority once, across all video epochs.
+var daemonAudioPolicy = func(*HostDaemon) HostAudioAuthorizer { return newHostAudioPolicy() }
+
 // Run serves successive sessions until shutdown. Call once per daemon. A future
 // service can inject its own endpoint sampler, input device and capture source.
 func (d *HostDaemon) Run(ctx context.Context, cfg PairedVideoHostConfig) error {
@@ -127,6 +130,9 @@ func (d *HostDaemon) Run(ctx context.Context, cfg PairedVideoHostConfig) error {
 	cfg.Store = d.store
 	cfg.Client = d.client
 	cfg.Resident = d
+	if cfg.AudioPolicy == nil {
+		cfg.AudioPolicy = daemonAudioPolicy(d)
+	}
 	d.runErr = RunPairedVideoHost(ctx, cfg)
 	return d.runErr
 }

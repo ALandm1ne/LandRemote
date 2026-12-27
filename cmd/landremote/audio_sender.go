@@ -19,6 +19,19 @@ func adaptAudioCapture(legacy captureAudio) epochAudioCapture {
 		return nil
 	}
 	return func(ctx context.Context, cfg winaudio.CaptureConfig) (winaudio.CaptureStats, error) {
+		// The legacy fixture has no Prepare/Start split. Model its start
+		// boundary here, without holding a ticket for the whole callback.
+		if err := cfg.Hooks.AuthorizeStart(); err != nil {
+			return winaudio.CaptureStats{}, err
+		}
+		leave, ok := cfg.Hooks.EnterStart()
+		if !ok {
+			return winaudio.CaptureStats{}, context.Canceled
+		}
+		leave()
+		if err := cfg.Hooks.ValidateAfterStart(); err != nil {
+			return winaudio.CaptureStats{}, err
+		}
 		return winaudio.CaptureStats{}, legacy(ctx, cfg.Logf, cfg.Hooks.OnSamples)
 	}
 }
@@ -43,54 +56,122 @@ type epochAudioSender struct {
 	wake       chan struct{}
 	mu         sync.Mutex
 	stopped    bool
-	inFlight   sync.WaitGroup
+	policy     HostAudioAuthorizer
+	grant      *hostAudioGrant
+	gate       *audioCommitGate
 	items      [4]epochAudioItem
 	head, size int
 }
 
-func newEpochAudioSender(parent context.Context, generation uint64) *epochAudioSender {
+func newPendingAudioSender(parent context.Context) *epochAudioSender {
 	ctx, cancel := context.WithCancel(parent)
-	return &epochAudioSender{ctx: ctx, cancel: cancel, generation: generation, wake: make(chan struct{}, 1)}
+	return &epochAudioSender{ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1)}
+}
+
+// Only called by the verified path owner, after final SDP and unique
+// binding proof. A concurrent Unbind may cancel us even during Acquire.
+func (s *epochAudioSender) runAuthorized(a *sessionAudio, policy HostAudioAuthorizer, epoch uint64, track *audioTrack, capture epochAudioCapture, bitrate *atomic.Uint32, logLine func(string)) {
+	if s.ctx.Err() != nil || !track.bound(epoch) || a.denied.Load() {
+		return
+	}
+	g, err := policy.Acquire(s.ctx, a.ceiling, epoch)
+	if err != nil || !g.valid() || g.Ceiling != a.ceiling || g.Epoch != epoch {
+		if g != nil {
+			policy.Revoke(g, "invalid")
+		}
+		if s.ctx.Err() == nil {
+			a.denied.Store(true)
+		}
+		return
+	}
+	gate := g.lease.gate
+	s.mu.Lock()
+	if s.stopped || s.ctx.Err() != nil || a.denied.Load() || !gate.attach() {
+		s.mu.Unlock()
+		policy.Revoke(g, audioEpochEnded)
+		<-g.lease.done
+		if gate.reason != audioEpochEnded {
+			a.denied.Store(true)
+		}
+		return
+	}
+	s.policy, s.grant, s.gate, s.generation = policy, g, gate, g.GrantGeneration
+	s.mu.Unlock()
+	stopped := make(chan struct{})
+	go func() {
+		<-g.Revoked
+		s.revoke()
+		close(stopped)
+	}()
+	if track.bound(epoch) && policy.CheckActive(g) == nil {
+		s.run(track, capture, bitrate, logLine)
+	}
+	s.revoke()
+	gate.nativeClosed()
+	<-stopped
+	<-g.lease.done
+	if gate.reason != audioEpochEnded {
+		a.denied.Store(true)
+	}
 }
 
 func (s *epochAudioSender) activeLocked() bool {
-	return s.generation != 0 && !s.stopped && s.ctx.Err() == nil
+	return s.generation != 0 && !s.stopped && s.ctx.Err() == nil && s.gate.active()
 }
 
 func (s *epochAudioSender) check() error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.activeLocked() {
+	ok := s.activeLocked()
+	s.mu.Unlock()
+	if !ok {
 		return context.Canceled
 	}
-	return nil
+	return s.policy.CheckActive(s.grant)
 }
 
-func (s *epochAudioSender) enter() (func(), bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.activeLocked() {
-		return nil, false
+func (s *epochAudioSender) authorizeStart() error {
+	if err := s.check(); err != nil {
+		return err
 	}
-	s.inFlight.Add(1)
-	return s.inFlight.Done, true
+	return s.policy.AuthorizeStart(s.grant)
+}
+
+func (s *epochAudioSender) validateStart() error {
+	if err := s.check(); err != nil {
+		return err
+	}
+	return s.policy.ValidateAfterStart(s.grant)
 }
 
 func (s *epochAudioSender) revoke() {
 	s.mu.Lock()
 	if !s.stopped {
+		if s.gate != nil {
+			s.gate.beginRevoke(audioEpochEnded)
+		}
 		s.stopped = true
 		clear(s.items[:])
 		s.head, s.size = 0, 0
+		policy, grant := s.policy, s.grant
+		s.mu.Unlock()
+		s.cancel()
+		if policy != nil {
+			policy.Revoke(grant, audioEpochEnded)
+		}
+		return
 	}
 	s.mu.Unlock()
-	s.cancel()
 }
 
 func (s *epochAudioSender) samples(pcm []float32, silent bool) error {
 	if len(pcm) != audio.FrameFloats {
 		return errors.New("audio: invalid capture frame")
 	}
+	leave, ok := s.gate.TryEnter(commitRead, s.generation)
+	if !ok {
+		return context.Canceled
+	}
+	defer leave()
 	return s.enqueue(pcm, silent, 0)
 }
 
@@ -104,6 +185,11 @@ func (s *epochAudioSender) gap(n uint64) error {
 var errGapOverflow = errors.New("audio: unrepresentable capture gap")
 
 func (s *epochAudioSender) enqueue(pcm []float32, silent bool, gap uint64) error {
+	leave, ok := s.gate.TryEnter(commitEnqueue, s.generation)
+	if !ok {
+		return context.Canceled
+	}
+	defer leave()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.activeLocked() {
@@ -174,28 +260,30 @@ type epochAudioWriter struct {
 	packet       [opusPayloadBudget]byte
 }
 
-func (w *epochAudioWriter) advance(n uint64) {
+func (w *epochAudioWriter) advance(n uint64) error {
+	leave, ok := w.sender.gate.TryEnter(commitGap, w.sender.generation)
+	if !ok {
+		return context.Canceled
+	}
+	defer leave()
 	w.silentFrames += min(n, math.MaxUint64-w.silentFrames)
 	w.track.advanceSilence(uint32(n * audio.FrameSamples))
+	return nil
 }
 
 func (w *epochAudioWriter) send(item *epochAudioItem) error {
 	if item.Generation != w.sender.generation {
 		return context.Canceled
 	}
-	leave, ok := w.sender.enter()
-	if !ok {
-		return context.Canceled
-	}
 	if item.GapFrames > 0 || time.Since(item.queuedAt) > maxAudioBacklog {
-		w.advance(max(1, item.GapFrames))
-		leave()
-		return nil
+		return w.advance(max(1, item.GapFrames))
 	}
 	if item.Silent && w.silentFrames >= 5 {
-		w.advance(1)
-		leave()
-		return nil
+		return w.advance(1)
+	}
+	leave, ok := w.sender.gate.TryEnter(commitEncode, item.Generation)
+	if !ok {
+		return context.Canceled
 	}
 	if w.bitrate != nil {
 		bps := int(w.bitrate.Load())
@@ -212,15 +300,14 @@ func (w *epochAudioWriter) send(item *epochAudioItem) error {
 		return err
 	}
 	// Revocation during Encode must still prevent Packetize/WriteRTP.
-	leave, ok = w.sender.enter()
+	if time.Since(item.queuedAt) > maxAudioBacklog {
+		return w.advance(1)
+	}
+	leave, ok = w.sender.gate.TryEnter(commitWriteRTP, item.Generation)
 	if !ok {
 		return context.Canceled
 	}
 	defer leave()
-	if time.Since(item.queuedAt) > maxAudioBacklog {
-		w.advance(1)
-		return nil
-	}
 	if item.Silent {
 		w.silentFrames++
 	} else {
@@ -270,8 +357,10 @@ func (s *epochAudioSender) run(track epochAudioTrack, capture epochAudioCapture,
 		Backend: winaudio.CaptureBackendEndpoint,
 		Logf:    audioEndpointLog(logLine),
 		Hooks: winaudio.CaptureHooks{
-			AuthorizeStart: s.check, EnterStart: s.enter, ValidateAfterStart: s.check,
-			CheckActive: s.check, OnSamples: s.samples, OnGap: s.gap,
+			AuthorizeStart:     s.authorizeStart,
+			EnterStart:         func() (func(), bool) { return s.gate.TryEnter(commitStart, s.generation) },
+			ValidateAfterStart: s.validateStart,
+			CheckActive:        s.check, OnSamples: s.samples, OnGap: s.gap,
 		},
 	}
 	if capture == nil {
@@ -281,7 +370,6 @@ func (s *epochAudioSender) run(track epochAudioTrack, capture epochAudioCapture,
 	}
 	s.revoke()
 	writeErr := <-done
-	s.inFlight.Wait()
 	if (err != nil && !errors.Is(err, context.Canceled)) || (writeErr != nil && !errors.Is(writeErr, context.Canceled)) {
 		logLine("audio: capture or encode stopped")
 	}

@@ -129,6 +129,7 @@ const opusPayloadBudget = videoMTU - (28 + 12 + 8 + 16)
 
 type audioTrack struct {
 	*webrtc.TrackLocalStaticRTP
+	binding audioBinding
 	packets rtp.Packetizer
 	stamp   uint32
 }

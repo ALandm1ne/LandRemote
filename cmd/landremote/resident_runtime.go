@@ -232,6 +232,7 @@ func startResident(parent context.Context, o residentOptions, cfg runtimeSignal)
 			return
 		}
 		_ = d.Run(ctx, PairedVideoHostConfig{Sharing: nativeSharing(),
+			AudioPolicy:    newHostAudioPolicy(),
 			Display:        windisplay.NewManager(store.displayJournal().Path),
 			SampleEndpoint: residentEndpoint, Source: "desktop", ControlMode: "desktop", Policy: o.policy,
 			DisableAudio: o.disableAudio, SendSAS: residentSASSender(o.sasPipe), headlessDesktop: o.headlessDesktop,

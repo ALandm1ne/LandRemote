@@ -64,7 +64,8 @@ func testAudioReplacement(t *testing.T, initiallyMuted bool) {
 	ep := loopEndpoint(t)
 	sample := func(context.Context) (endpoint, error) { return ep, nil }
 	hostCfg := PairedVideoHostConfig{
-		Identity: host, Store: hs, Client: hc, AllowLoopback: true,
+		AudioPolicy: newTestHostAudioPolicy(),
+		Identity:    host, Store: hs, Client: hc, AllowLoopback: true,
 		NewPeer: loopbackVideoPeerFactory(), SampleEndpoint: sample,
 		Source: "pattern", Fixture: &videoFixture{}, Policy: tempPolicy(t),
 		RunSource: func(c context.Context, _ string, _ *atomic.Bool, _ func(winmedia.Sample) error, _ winmedia.LogFunc, _ winmedia.SourceControl) error {
@@ -170,6 +171,7 @@ func TestPairedAudioSilenceTimestamps(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	bindTestAudioTrack(t, track)
 	trace := &audioPacketTrace{Packetizer: track.packets}
 	track.packets = trace
 	// Exercise packetization deterministically without simulating a
@@ -602,7 +604,7 @@ func TestPairedAudio(t *testing.T) {
 				hDone <- RunPairedVideoHost(ctx, PairedVideoHostConfig{
 					Identity: host, Store: hs, Client: hc, SampleEndpoint: func(context.Context) (endpoint, error) { return ep, nil },
 					Source: "pattern", ControlMode: mode, Policy: policy, Fixture: fixture, NewPeer: loopbackVideoPeerFactory(), AllowLoopback: true, ExitOnPeerClose: true,
-					DisableAudio: scenario == "host-disabled", AudioCapture: capture, Out: &hostLog,
+					DisableAudio: scenario == "host-disabled", AudioPolicy: newTestHostAudioPolicy(), AudioCapture: capture, Out: &hostLog,
 				})
 			}()
 			go func() {

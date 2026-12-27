@@ -569,6 +569,7 @@ type PairedVideoHostConfig struct {
 	Display         *windisplay.Manager
 	Sharing         *sharingBackend
 	DisableAudio    bool
+	AudioPolicy     HostAudioAuthorizer
 	AudioCapture    captureAudio
 	headlessDesktop bool
 	RunSource       captureSource
@@ -1176,6 +1177,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 	var sessionEpoch uint64
 	// HELLOs can interleave before the first offer reserves the host.
 	type helloCapabilities struct {
+		audio       *sessionAudio
 		peerVersion rendezvous.AppVersion
 		session     string
 		pair        rendezvous.PeerRecord
@@ -1468,7 +1470,11 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 			}
 		case <-epochDone:
 			epochDone = nil
-			startGrace()
+			if activeEp != nil && !activeEp.verified.Load() {
+				reset("setup_rejected", rendezvous.ByeReconnectTimeout)
+			} else {
+				startGrace()
+			}
 		case s := <-verified:
 			if cfg.Resident != nil {
 				refresh("")
@@ -1597,12 +1603,27 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					continue
 				}
 				if sessionID != "" {
-					// Ignore delayed Hello retries. Only the current peer can
-					// narrow the selection for the next epoch, never change consent.
+					// Only the current peer may withdraw audio. Ignore stale
+					// retries and keep non-video fields frozen on the wire.
 					h := hellos[msg.From]
+					if h.session != sessionID || !sameControllerPair(h.pair, rec) {
+						continue
+					}
+					narrowAudio := func(requested bool) {
+						if !h.audio.narrow(&cfg, requested) && activeEp != nil && activeEp.audio != nil {
+							activeEp.audio.revoke()
+						}
+					}
+					if env.Attempt != videoBaselineAttempt && env.Epoch == sessionEpoch {
+						var retry rendezvous.VideoHello
+						if json.Unmarshal(env.Payload, &retry) == nil && retry.Video {
+							narrowAudio(retry.Audio)
+						}
+					}
 					if env.Attempt == videoBaselineAttempt && env.Epoch == sessionEpoch+1 &&
-						h.session == sessionID && h.baseline != nil && sameControllerPair(h.pair, rec) && sha256.Sum256(env.Payload) == h.helloDigest {
+						h.baseline != nil && sha256.Sum256(env.Payload) == h.helloDigest {
 						h.ready.VideoV2 = h.baseline
+						narrowAudio(h.ready.Audio)
 						hellos[msg.From] = h
 						reply, err := rendezvous.SignEnvelope(cfg.Identity, msg.From, rendezvous.KindReady, sessionID, env.Epoch, env.Attempt, h.ready, cfg.Now())
 						if err == nil {
@@ -1623,9 +1644,9 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					sendBye(msg.From, env.SessionID, env.Epoch, why)
 					continue
 				}
-				audioOn := hp.Audio && !cfg.DisableAudio && (winaudio.Available || cfg.AudioCapture != nil)
 				mode := allowedMode()
 				previous := hellos[msg.From]
+				scope := previous.audio
 				if previous.session == env.SessionID {
 					if !sameControllerPair(previous.pair, rec) {
 						delete(hellos, msg.From)
@@ -1636,7 +1657,13 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					hp = agreedVideoCapabilities(hp, previous.ready)
 					// Retries retain the original signed session metadata.
 					hp.AppVersion = previous.peerVersion
+				} else {
+					if previous.session != "" {
+						guard.MarkTerminal(msg.From, previous.session, guard.CurrentEpoch(msg.From, previous.session))
+					}
+					scope = &sessionAudio{}
 				}
+				audioOn := scope.narrow(&cfg, hp.Audio)
 				if hp.ReadOnly {
 					mode = ""
 				}
@@ -1667,7 +1694,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 						}
 					}
 				}
-				hellos[msg.From] = helloCapabilities{peerVersion: hp.AppVersion, session: env.SessionID, pair: rec, ready: ready, baseline: baseline, helloDigest: digest}
+				hellos[msg.From] = helloCapabilities{audio: scope, peerVersion: hp.AppVersion, session: env.SessionID, pair: rec, ready: ready, baseline: baseline, helloDigest: digest}
 				readyEnv, err := rendezvous.SignEnvelope(
 					cfg.Identity, msg.From, rendezvous.KindReady, env.SessionID, env.Epoch, 0, ready, cfg.Now(),
 				)
@@ -1856,10 +1883,20 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 				if sessionID != "" {
 					startGrace()
 				}
+				// No uncommitted offer may strand a machine admission.
+				abortOffer := func() {
+					if sessionID != "" {
+						reset("offer_rejected", rendezvous.ByeReconnectTimeout)
+					} else {
+						dropInput()
+						releaseLease()
+					}
+				}
 				if mode != "" && sessionInput == nil {
 					sessionInput, err = newPairedHostInput(cfg.Source, mode, cfg.Policy, cfg.LiveDevice, cfg.Fixture, logLine)
 					if err != nil {
 						reject("control_unavailable")
+						abortOffer()
 						continue
 					}
 					sessionInput.sendSAS, sessionInput.now = cfg.SendSAS, cfg.Now
@@ -1891,26 +1928,30 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 				pc, closePeer, err := newVideoPeerForCodec(cfg.NewPeer, localEP, format.Codec)
 				if err != nil {
 					reject("peer_init:" + err.Error())
+					abortOffer()
 					continue
 				}
 				track, err := newVideoTrackForCodec(format.Codec)
 				if err != nil {
 					closePeer()
 					reject("track_init:" + err.Error())
+					abortOffer()
 					continue
 				}
 				tr, err := pc.AddTransceiverFromTrack(track, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionSendonly})
 				if err != nil {
 					closePeer()
 					reject("transceiver_init:" + err.Error())
+					abortOffer()
 					continue
 				}
 				tx := tr.Sender()
 				var aTrack *audioTrack
 				var audioTx *webrtc.RTPSender
-				if hello.ready.Audio && payload.Caps["audio"] && strings.Contains("\n"+payload.SDP, "\nm=audio ") {
+				if spec, ok := hostAudioOffer(payload.SDP); ok && hello.ready.Audio && payload.Caps["audio"] && hello.audio.narrow(&cfg, true) {
 					t, err := newAudioTrack()
 					if err == nil {
+						t.expectBinding(env.Epoch, spec)
 						var at *webrtc.RTPTransceiver
 						at, err = pc.AddTransceiverFromTrack(t, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionSendonly})
 						if err == nil {
@@ -1926,7 +1967,8 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 				epCtx, epCancel := context.WithCancel(ctx)
 				var audioSender *epochAudioSender
 				if aTrack != nil {
-					audioSender = newEpochAudioSender(epCtx, env.Epoch)
+					audioSender = newPendingAudioSender(epCtx)
+					aTrack.onBindingLoss(audioSender.revoke)
 				}
 				var inputBound atomic.Bool
 				var epochIH *input.Host
@@ -1948,6 +1990,10 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					switch st {
 					case webrtc.PeerConnectionStateConnected:
 						connOnce.Do(func() { close(connected) })
+					case webrtc.PeerConnectionStateClosed:
+						if audioSender != nil {
+							audioSender.revoke()
+						}
 					case webrtc.PeerConnectionStateFailed, webrtc.PeerConnectionStateDisconnected:
 						if hostIn != nil && epochIH != nil {
 							hostIn.endEpoch(epochIH)
@@ -2032,40 +2078,35 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					})
 				}
 
-				if err := pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: payload.SDP}); err != nil {
+				closeOffer := func() {
 					if hostIn != nil && epochIH != nil {
 						hostIn.endEpoch(epochIH)
 					}
 					epCancel()
 					closePeer()
+				}
+				cancelOffer := func() {
+					closeOffer()
+					abortOffer()
+				}
+				if err := pc.SetRemoteDescription(hostRemoteOffer(payload.SDP, aTrack != nil)); err != nil {
+					cancelOffer()
 					reject("set_remote:" + err.Error())
 					continue
 				}
 				ans, err := pc.CreateAnswer(nil)
 				if err != nil {
-					if hostIn != nil && epochIH != nil {
-						hostIn.endEpoch(epochIH)
-					}
-					epCancel()
-					closePeer()
+					cancelOffer()
 					continue
 				}
 				gatherDone := webrtc.GatheringCompletePromise(pc)
 				if err := pc.SetLocalDescription(ans); err != nil {
-					if hostIn != nil && epochIH != nil {
-						hostIn.endEpoch(epochIH)
-					}
-					epCancel()
-					closePeer()
+					cancelOffer()
 					continue
 				}
 				select {
 				case <-ctx.Done():
-					if hostIn != nil && epochIH != nil {
-						hostIn.endEpoch(epochIH)
-					}
-					epCancel()
-					closePeer()
+					cancelOffer()
 					return nil
 				case <-gatherDone:
 				}
@@ -2073,15 +2114,17 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 				current, _, checkErr := cfg.Store.CheckAllowed(msg.From)
 				blocked := checkErr != nil || !sameControllerPair(rec, current) || maintenanceActive() || cfg.Resident.admissionBlocked(dir, msg.From, env.SessionID)
 				if full == nil || localEP.checkLocal(full.SDP) != nil || blocked {
-					if hostIn != nil && epochIH != nil {
-						hostIn.endEpoch(epochIH)
+					closeOffer()
+					if !blocked || sessionID == "" {
+						abortOffer()
 					}
-					epCancel()
-					closePeer()
 					if blocked {
 						refuse(env, byeHostUnavailable)
 					}
 					continue
+				}
+				if aTrack != nil {
+					aTrack.confirmBindingSDP(pc.RemoteDescription(), full)
 				}
 
 				epSess := &activeVideoHostEpoch{
@@ -2121,8 +2164,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 				)
 				if err != nil || cfg.Client.SendRelay(msg.From, ansEnv) != nil {
 					epSess.finish("send_answer_failed")
-					clearActiveEpoch("send_answer_failed")
-					startGrace()
+					reset("send_answer_failed", rendezvous.ByeReconnectTimeout)
 					continue
 				}
 
@@ -2157,6 +2199,14 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					if !verifyPathPayload(lEP, ownPath, otherPP) || !ownPath.pinPair(sender.Transport(), failEp) {
 						reject("video_path_mismatch")
 						return
+					}
+					if s.audio != nil && !ownPath.wan {
+						// WAN pinPair already revokes via failEp. On a local
+						// transport a new nomination invalidates just audio.
+						sender.Transport().ICETransport().OnSelectedCandidatePairChange(func(*webrtc.ICECandidatePair) { s.audio.revoke() })
+						if current, err := observeTransport(sender.Transport(), lEP, pIP); err != nil || current.video() != ownPath {
+							s.audio.revoke()
+						}
 					}
 					vpEnv, err := rendezvous.SignEnvelope(cfg.Identity, s.peerID, rendezvous.KindVideoPath, s.sessionID, s.epoch, 0, makePathPayload(ownPath), cfg.Now())
 					if err != nil || cfg.Client.SendRelay(s.peerID, vpEnv) != nil {
@@ -2256,7 +2306,9 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 						epochWorkers.Add(2)
 						go func() {
 							defer epochWorkers.Done()
-							s.audio.run(aTrack, adaptAudioCapture(cfg.AudioCapture), &audioBitrateBps, logLine)
+							if aTrack.awaitBinding(s.audio.ctx, s.epoch, audioTx, sender.Transport()) {
+								s.audio.runAuthorized(hello.audio, cfg.AudioPolicy, s.epoch, aTrack, adaptAudioCapture(cfg.AudioCapture), &audioBitrateBps, logLine)
+							}
 						}()
 						go func() {
 							defer epochWorkers.Done()
@@ -2653,6 +2705,12 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 	var clipOn, clipV2, lazyFiles, filesOn, filesV2, displayOn bool
 	var currentSharing atomic.Pointer[sharingEpoch]
 	requestAudio := !cfg.DisableAudio && (winaudio.Available || cfg.AudioRender != nil)
+	var renderPermit *hostAudioRoute
+	if requestAudio {
+		renderPermit, err = acquireRenderAudioRoute()
+		requestAudio = err == nil
+		defer func() { renderPermit.Close() }()
+	}
 	var audioOn bool
 	sharing := !cfg.ReadOnly && cfg.Sharing != nil
 	if cfg.playback == nil {
@@ -2764,6 +2822,9 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 		return err
 	}
 
+	if !audioOn {
+		renderPermit.Close()
+	}
 	if displayOn && cfg.OnDisplayClient != nil {
 		cfg.OnDisplayClient(&displayClient)
 	}
@@ -2771,7 +2832,9 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 		renderCtx, stopRender := context.WithCancel(ctx)
 		var target outputSink
 		if audioOn {
-			playout.open(renderCtx, cfg.AudioRender, logLine)
+			if !playout.open(renderCtx, cfg.AudioRender, logLine) && playout.sink == nil {
+				renderPermit.Close()
+			}
 			if cfg.AudioRender == nil && playout.sink != nil {
 				target = playout.sink
 			}
@@ -2785,7 +2848,8 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 			if playout.sink != nil {
 				backend = playout.sink
 			}
-			shutdownAudio(stopRender, playout.output.done, backend, cfg.pendingAudio)
+			shutdownAudioRoute(stopRender, playout.output.done, backend, cfg.pendingAudio, renderPermit)
+			renderPermit = nil
 			if negotiated {
 				s := playout.stats()
 				logf("audio: rx=%d played=%d fec=%d plc=%d silence=%d late=%d dup=%d overrun=%d", s.PacketsReceived, s.PacketsPlayed, s.FECFrames, s.PLCFrames, s.SilenceFrames, s.DroppedLate, s.DroppedDuplicate, s.DroppedOverrun)
@@ -3170,7 +3234,9 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 		incomingTrack := make(chan *webrtc.TrackRemote, 1)
 		pc.OnTrack(func(t *webrtc.TrackRemote, r *webrtc.RTPReceiver) {
 			if r == audioRx {
-				if !strings.EqualFold(t.Codec().MimeType, webrtc.MimeTypeOpus) {
+				spec, ok := negotiatedAudio(pc.LocalDescription(), pc.RemoteDescription())
+				if !ok || !strings.EqualFold(t.Codec().MimeType, webrtc.MimeTypeOpus) || t.PayloadType() != spec.pt ||
+					t.Codec().ClockRate != opus.ClockRate || t.Codec().Channels != opus.Channels {
 					return
 				}
 				select {
@@ -3642,7 +3708,7 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 				})
 			}()
 		}
-		if audioRx != nil {
+		if audioRx != nil && audioRx.Transport() == rx.Transport() && validAudioDescriptions(pc.LocalDescription(), pc.RemoteDescription()) {
 			epWorkers.Add(1)
 			go func() { defer epWorkers.Done(); playout.receive(epCtx, audioToken, incomingAudioTrack) }()
 		}
