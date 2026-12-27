@@ -1,7 +1,7 @@
 # Build release files only. The compiler never runs the installer.
 [CmdletBinding()]
 param(
-    [string]$Version = '0.2.0',
+    [string]$Version = '0.2.1',
     [string]$Commit = '',
     [string]$DefaultUpdateRepo = '',
     [string]$DefaultUpdateMirror = '',
@@ -11,9 +11,24 @@ param(
     [Parameter(Mandatory)][string]$OutputDir,
     [switch]$Archive,
     [string]$DefaultUpdatePublicKey = '',
-    [string]$ReleaseSigningKey = ''
+    [string]$ReleaseSigningKey = '',
+    [switch]$OfficialRelease,
+    [switch]$DefaultUpdateRepoPublic
 )
 $ErrorActionPreference = 'Stop'
+# Validate the same inputs as direct packaging before opening a signing key or creating files.
+$package = @{
+    Version = $Version
+    Commit = $Commit  # package-qt-windows resolves an empty revision once for Qt and Go
+    OfficialRelease = $OfficialRelease
+    DefaultUpdateRepo = $DefaultUpdateRepo
+    DefaultUpdateRepoPublic = $DefaultUpdateRepoPublic
+    DefaultUpdateMirror = $DefaultUpdateMirror
+    DefaultUpdatePublicKey = $DefaultUpdatePublicKey
+}
+& "$PSScriptRoot\package-qt-windows.ps1" @package -ValidateOnly
+$Version = $Version -creplace '^v', ''
+
 if ([string]::IsNullOrWhiteSpace($QtRoot) -or !(Test-Path -LiteralPath $QtRoot -PathType Container)) {
     throw 'Provide -QtRoot or set QT_ROOT to an existing Qt SDK directory (see BUILDING.md).'
 }
@@ -29,11 +44,6 @@ if (!$InnoCompiler) {
 $compiler = (Resolve-Path -LiteralPath $InnoCompiler).Path
 $output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDir)
 if (Test-Path -LiteralPath $output) { throw 'OutputDir must be a new directory.' }
-if ($Version -notmatch '\Av?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\z') {
-    throw 'Expected a release version such as 1.2.3 or 1.2.3-dev.'
-}
-
-$Version = $Version -creplace '^v', ''
 
 function Invoke-ReleaseSign([string[]]$Arguments) {
     $oldCgo = $env:CGO_ENABLED
@@ -62,6 +72,7 @@ if ($ReleaseSigningKey) {
     $derivedPublicKey = Invoke-ReleaseSign @('pubkey', '-key', $resolvedKey)
     if (!$DefaultUpdatePublicKey) {
         $DefaultUpdatePublicKey = $derivedPublicKey
+        $package.DefaultUpdatePublicKey = $derivedPublicKey
     } elseif (($DefaultUpdatePublicKey -split ',') -cnotcontains $derivedPublicKey) {
         throw 'ReleaseSigningKey does not match DefaultUpdatePublicKey.'
     }
@@ -73,18 +84,11 @@ $scratch = Join-Path $temp ("landremote-build-" + [guid]::NewGuid().ToString('N'
 $null = New-Item -ItemType Directory -Path $scratch
 try {
     $stage = Join-Path $scratch "LandRemote-$Version-x64"
-    $package = @{
-        Version = $Version
-        Commit = $Commit  # package-qt-windows resolves an empty revision once for Qt and Go
-        DefaultUpdateRepo = $DefaultUpdateRepo
-        DefaultUpdateMirror = $DefaultUpdateMirror
-        DefaultUpdatePublicKey = $DefaultUpdatePublicKey
-        QtRoot = $QtRoot
-        MingwBin = $MingwBin
-        BuildDirectory = (Join-Path $scratch 'build')
-        PackageDirectory = $stage
-        Archive = $Archive
-    }
+    $package.QtRoot = $QtRoot
+    $package.MingwBin = $MingwBin
+    $package.BuildDirectory = Join-Path $scratch 'build'
+    $package.PackageDirectory = $stage
+    $package.Archive = $Archive
     & "$PSScriptRoot\package-qt-windows.ps1" @package
     $null = New-Item -ItemType Directory -Path $output
     & $compiler "/DMyAppVersion=$Version" "/DSourceDir=$stage" "/DOutputDir=$output" "$PSScriptRoot\installer\LandRemote.iss"
@@ -103,6 +107,7 @@ try {
     Set-Content -LiteralPath $sums -Value $lines -Encoding Ascii
     if ($ReleaseSigningKey) {
         $signature = Join-Path $output 'SHA256SUMS.txt.sig'
+        # Keep the V1 default so v0.2.0 clients can verify this upgrade.
         Invoke-ReleaseSign @('sign', '-key', $resolvedKey, '-version', $Version, '-sums', $sums, '-out', $signature)
         Invoke-ReleaseSign @('verify', '-pub', $DefaultUpdatePublicKey, '-version', $Version, '-sums', $sums, '-sig', $signature)
     }

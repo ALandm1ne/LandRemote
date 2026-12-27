@@ -11,6 +11,7 @@ import unittest
 TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parent
 POWERSHELL = shutil.which('powershell.exe') or shutil.which('pwsh')
+VERSION = '0.2.1'
 ISS = (TOOLS / 'installer/LandRemote.iss').read_text(encoding='utf-8-sig')
 CODE = ISS.split('[Code]', 1)[1]
 
@@ -51,7 +52,10 @@ class InstallerContract(unittest.TestCase):
         for flag in ('--host-log', '--signal', '--cert-pin', '--token-file', '--worker'):
             self.assertIn(f"(Flag <> '{flag}')", paths)
         prepare = CODE.split('function PrepareToInstall', 1)[1].split('function QuotedPath', 1)[0]
-        self.assert_order(prepare, 'if State = 0 then', "ServiceArgs := '';", 'else if not ReadServicePaths')
+        self.assert_order(prepare, 'State := ServiceState;', 'ServiceWasInstalledBeforeUpgrade := State <> 0;',
+                          'if State = 0 then', "ServiceArgs := '';", 'else if not ReadServicePaths',
+                          'if State <> ServiceRunning then exit;', 'WasRunning := True;', "RunSC('stop'")
+        self.assertEqual(CODE.count('WasRunning :='), 1)
         manage = CODE.split('procedure ManageService', 1)[1].split('function WaitForWorker', 1)[0]
         self.assert_order(manage, "if Action = 'service-install' then begin",
                           'if ServiceWasInstalledBeforeUpgrade then', "Params := Action + ' ' + ServiceArgs",
@@ -63,22 +67,26 @@ class InstallerContract(unittest.TestCase):
         self.assertEqual(manage.count('--allow-temp-sas'), 1)
         self.assertEqual(manage.count('ServiceArgs'), 1)
         self.assertEqual(manage.count('--start-type'), 1)
+        self.assertEqual(manage.count("' --start'"), 1)
         start = CODE.split('function ShouldStartService: Boolean;', 1)[1].split('end;', 1)[0]
         self.assert_order(' '.join(start.split()), 'if ServiceWasInstalledBeforeUpgrade then Result := WasRunning else',
                           "Result := not IsSupervisedUpdate and WizardIsTaskSelected('installservice');")
 
     def test_run_and_autostart(self):
         entries = [line for line in section('Registry') if line.startswith('Root: HKCU;')]
-        self.assertEqual(len(entries), 2)
+        self.assertCountEqual([entry.split('Tasks: ')[1].split(';')[0] for entry in entries],
+                              ['autostart', 'not autostart'])
         for entry in entries:
+            self.assertIn(r'Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "LandRemote";', entry)
             self.assertIn("Check: not IsSupervisedUpdate;", entry)
+        self.assertIn('Flags: deletevalue', next(entry for entry in entries if 'Tasks: not autostart;' in entry))
         run = section('Run')
         self.assertEqual(len(run), 1)
         self.assertIn(r'Filename: "{app}\landremote-qt.exe"', run[0])
         for flag in ('postinstall', 'skipifsilent', 'runasoriginaluser'):
             self.assertIn(flag, run[0].split('Flags:')[1].split())
         self.assertIn(r'ValueData: """{app}\landremote-qt.exe"" --autostart"; Tasks: autostart',
-                      next(line for line in section('Registry') if line.startswith('Root: HKCU;') and 'ValueData:' in line))
+                      next(entry for entry in entries if 'ValueData:' in entry))
 
     def test_lock_abi_and_range(self):
         for name in ('CreateFileW', 'LockFileEx', 'UnlockFileEx', 'CloseHandle'):
@@ -195,53 +203,79 @@ class InstallerContract(unittest.TestCase):
                           '$executables.Count -ne 3')
         for name in ('landremote.exe', 'landremote-qt.exe', 'landremote-update.exe'):
             self.assertIn(rf'$executables.FullName -notcontains "$stage\{name}"', package)
+        self.assert_order(package, "'./cmd/landremote-update'", 'if ($OfficialRelease)',
+                          r'if (!(Test-Path -LiteralPath "$stage\landremote-update.exe" -PathType Leaf))', 'throw ',
+                          r'& "$stage\landremote-update.exe" --protocol-version | Out-String',
+                          '$LASTEXITCODE -ne 0 -or', ".Trim() -cne '2'", 'throw ', 'Compress-Archive')
         self.assertTrue(any(r'Source: "{#SourceDir}\*"; DestDir: "{app}"' in line for line in section('Files')))
 
-    def test_default_update_mirror_is_forwarded_to_go(self):
+    def test_default_update_settings_are_forwarded_to_go(self):
         build = (TOOLS / 'build-installer.ps1').read_text(encoding='utf-8-sig')
         package = (TOOLS / 'package-qt-windows.ps1').read_text(encoding='utf-8-sig')
-        for script in (build, package):
-            self.assertIn("[string]$DefaultUpdateMirror = ''", script)
-        self.assert_order(build, 'DefaultUpdateMirror = $DefaultUpdateMirror',
-                          'package-qt-windows.ps1" @package')
-        self.assert_order(package, '$link = "', '-X main.defaultUpdateMirror=$DefaultUpdateMirror',
+        for suffix in ('Repo', 'Mirror', 'PublicKey'):
+            name = f'DefaultUpdate{suffix}'
+            for script in (build, package):
+                self.assertIn(f"[string]${name} = ''", script)
+            self.assert_order(build, '$package = @{', f'{name} = ${name}', 'package-qt-windows.ps1" @package')
+            self.assert_order(package, '$link = "', f'-X main.defaultUpdate{suffix}=${name}',
+                              "'-ldflags',$link", "'./cmd/landremote'")
+        for switch in ('OfficialRelease', 'DefaultUpdateRepoPublic'):
+            for script in (build, package):
+                self.assertIn(f'[switch]${switch}', script)
+            self.assert_order(build, '$package = @{', f'{switch} = ${switch}', 'package-qt-windows.ps1" @package')
+        self.assert_order(package, 'if ($OfficialRelease)', '$DefaultUpdateRepoPublic = $true',
+                          '$link = "', 'if ($DefaultUpdateRepoPublic)', '$link +=', '-X main.updateRepoPublicCapability=true',
                           "'-ldflags',$link", "'./cmd/landremote'")
-
-    def test_default_update_public_key_is_forwarded_to_go(self):
-        build = (TOOLS / 'build-installer.ps1').read_text(encoding='utf-8-sig')
-        package = (TOOLS / 'package-qt-windows.ps1').read_text(encoding='utf-8-sig')
-        for script in (build, package):
-            self.assertIn("[string]$DefaultUpdatePublicKey = ''", script)
-        self.assert_order(build, 'DefaultUpdatePublicKey = $DefaultUpdatePublicKey',
-                          'package-qt-windows.ps1" @package')
-        self.assert_order(package, '$link = "', '-X main.defaultUpdatePublicKey=$DefaultUpdatePublicKey',
-                          "'-ldflags',$link", "'./cmd/landremote'")
+        source = (ROOT / 'cmd/landremote/update_source.go').read_text(encoding='utf-8')
+        self.assertIn('var defaultUpdateRepoPublic = updateRepoPublicCapability == "true"', source)
 
     def test_release_signing_key_derivation_and_self_verification(self):
         build = (TOOLS / 'build-installer.ps1').read_text(encoding='utf-8-sig')
         self.assertIn("[string]$ReleaseSigningKey = ''", build)
-        self.assert_order(build, "$env:CGO_ENABLED = '0'", r"$env:GOPATH = Join-Path $root '.local\gopath'",
+        self.assertEqual(build.count("Invoke-ReleaseSign @('sign'"), 1)
+        self.assert_order(build, 'DefaultUpdatePublicKey = $DefaultUpdatePublicKey',
+                          'package-qt-windows.ps1" @package -ValidateOnly',
+                          "$env:CGO_ENABLED = '0'", r"$env:GOPATH = Join-Path $root '.local\gopath'",
                           '& $go run ./tools/release-sign @Arguments',
                           'Test-Path -LiteralPath $ReleaseSigningKey -PathType Leaf',
                           "Invoke-ReleaseSign @('pubkey', '-key', $resolvedKey)",
                           '$DefaultUpdatePublicKey = $derivedPublicKey',
+                          '$package.DefaultUpdatePublicKey = $derivedPublicKey',
                           "($DefaultUpdatePublicKey -split ',') -cnotcontains $derivedPublicKey",
-                          'DefaultUpdatePublicKey = $DefaultUpdatePublicKey',
+                          'package-qt-windows.ps1" @package\n',
                           "Join-Path $output 'SHA256SUMS.txt'", 'Set-Content -LiteralPath $sums',
                           "Join-Path $output 'SHA256SUMS.txt.sig'",
                           "Invoke-ReleaseSign @('sign', '-key', $resolvedKey, '-version', $Version, '-sums', $sums, '-out', $signature)",
                           "Invoke-ReleaseSign @('verify', '-pub', $DefaultUpdatePublicKey, '-version', $Version, '-sums', $sums, '-sig', $signature)")
 
-    def assert_package_setting(self, name, invalid, valid, error):
-        # Reusing the directory guarantees the script stops before invoking build tools or writing files.
+    def test_release_sign_defaults_to_v1_and_reserves_security_critical_for_v2(self):
+        # The installer invokes sign without a format so v0.2.0 can verify this release.
+        signer = (TOOLS / 'release-sign/main.go').read_text(encoding='utf-8')
+        flags = signer.split('case "sign":', 1)[1].split('case "verify":', 1)[0]
+        self.assert_order(flags, 'flags.String("format", "v1",', 'flags.Visit(',
+                          'if f.Name == "security-critical" {', 'specified = true',
+                          'if *format != "v1" && *format != "v2" {',
+                          'if *format == "v1" && specified {',
+                          'return errors.New("-security-critical requires -format v2")', 'return sign(')
+        self.assert_order(signer, 'func sign(', 'if format == "v2" {', 'releasesig.SignManifestV2(',
+                          '} else {', 'releasesig.SignSums(')
+
+    def validation_messages(self, filename, cases):
+        # A missing SDK and existing output paths stop valid cases before any build or file write.
         script = r'''
-            $directories = @{ QtRoot = '.'; MingwBin = '.'; BuildDirectory = '.'; PackageDirectory = '.'; Commit = 'test' }
             $settings = ConvertFrom-Json -InputObject ([Console]::In.ReadToEnd())
-            $options = @{}
-            $messages = foreach ($value in $settings.values) {
-                $options[$settings.name] = $value
+            $directories = @{ Commit = 'test' }
+            if ($settings.filename -eq 'build-installer.ps1') {
+                $directories.OutputDir = '.'
+            } else {
+                $directories.BuildDirectory = '.'
+                $directories.PackageDirectory = '.'
+            }
+            $messages = foreach ($case in $settings.cases) {
+                $options = @{ QtRoot = '' }
+                foreach ($param in $case.PSObject.Properties) { $options[$param.Name] = $param.Value }
                 try {
-                    & .\package-qt-windows.ps1 @directories @options
+                    & (Join-Path . $settings.filename) @directories @options
                     'Packaging unexpectedly succeeded.'
                 } catch {
                     $_.Exception.Message
@@ -251,16 +285,47 @@ class InstallerContract(unittest.TestCase):
         '''
         result = subprocess.run(
             [POWERSHELL, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script],
-            cwd=TOOLS, input=json.dumps({'name': name, 'values': invalid + valid}),
+            cwd=TOOLS, input=json.dumps({'filename': filename, 'cases': cases}),
             capture_output=True, text=True, timeout=15,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        messages = json.loads(result.stdout)
+        return json.loads(result.stdout)
+
+    def assert_package_setting(self, name, invalid, valid, error):
+        cases = [{name: value, 'QtRoot': '.', 'MingwBin': '.'} for value in invalid + valid]
+        messages = self.validation_messages('package-qt-windows.ps1', cases)
         expected = ([error] * len(invalid) +
                     ['Build and package must be separate, non-nested directories.'] * len(valid))
         for value, actual, wanted in zip(invalid + valid, messages, expected, strict=True):
             with self.subTest(value=value):
                 self.assertEqual(actual, wanted)
+
+    @unittest.skipUnless(POWERSHELL, 'PowerShell is required to exercise official release validation')
+    def test_official_release_requires_stable_version_and_valid_update_defaults(self):
+        official = dict(OfficialRelease=True, DefaultUpdateRepo='owner/project',
+                        DefaultUpdateMirror='https://updates.example.com/latest.json',
+                        DefaultUpdatePublicKey=base64.b64encode(bytes(32)).decode('ascii'))
+        cases = [
+            ({'Version': f'{VERSION}-dev'}, 'Provide -QtRoot'),
+            ({'DefaultUpdateRepo': 'owner/project', 'DefaultUpdateRepoPublic': True}, 'Provide -QtRoot'),
+            (official, 'Provide -QtRoot'),
+            (dict(official, Version=f'v{VERSION}+build-42'), 'Provide -QtRoot'),
+            (dict(official, Version=f'v{VERSION}-rc.1+build.42'), 'prerelease'),
+            (dict(official, Version='0.02.1'), 'Invalid semantic version'),
+            (dict(official, DefaultUpdateRepo='owner/..'), 'Invalid update repository'),
+            (dict(official, DefaultUpdatePublicKey='bad'), 'Invalid update public key'),
+        ]
+        for mirror in ('http://updates.example.com/latest.json', 'https://github.com/latest.json',
+                       'https://API.GitHub.com./latest.json', 'https://updates.example.com/a%2flatest.json',
+                       'https://updates.example.com/a%252flatest.json'):
+            cases.append((dict(official, DefaultUpdateMirror=mirror), 'Invalid update mirror'))
+        for name in ('DefaultUpdateRepo', 'DefaultUpdateMirror', 'DefaultUpdatePublicKey'):
+            cases.append(({k: v for k, v in official.items() if k != name}, name))
+        for filename in ('package-qt-windows.ps1', 'build-installer.ps1'):
+            messages = self.validation_messages(filename, [args for args, _ in cases])
+            for (args, expected), actual in zip(cases, messages, strict=True):
+                with self.subTest(filename=filename, args=args):
+                    self.assertIn(expected, actual)
 
     @unittest.skipUnless(POWERSHELL, 'PowerShell is required to exercise public key validation')
     def test_package_validates_default_update_public_key(self):
@@ -350,6 +415,7 @@ class InstallerContract(unittest.TestCase):
     def test_updater_skips_desktop_task(self):
         process = (ROOT / 'internal/winupdate/process_windows.go').read_text(encoding='utf-8')
         args = process.split('var setupArgs = []string{', 1)[1].split('}', 1)[0]
+        self.assertIn('"/SUPERVISEDUPDATE"', args)
         self.assertIn('"/MERGETASKS=!desktopicon"', args)
         service = (ROOT / 'cmd/landremote/service_cli_windows.go').read_text(encoding='utf-8')
         launch = service.split('func launchInstallerWith(', 1)[1].split('\n}', 1)[0]
@@ -371,9 +437,11 @@ class InstallerContract(unittest.TestCase):
         go = (ROOT / 'cmd/landremote/version.go').read_text(encoding='utf-8')
         qt = (ROOT / 'desktop/qt/CMakeLists.txt').read_text(encoding='utf-8')
         default = re.search(r'var appVersion = "([^"]+)"', go).group(1)
-        self.assertIn(f'set(LANDREMOTE_VERSION "{default}"', qt)
+        self.assertEqual(default, VERSION)
+        self.assertIn(f'project(landremote_qt VERSION {default} LANGUAGES CXX)', qt)
+        self.assertIn('set(LANDREMOTE_VERSION "${PROJECT_VERSION}" CACHE STRING', qt)
         for script in (package, build):
-            self.assertIn(f"$Version = '{default}'", script)
+            self.assertIn(f"[string]$Version = '{default}'", script)
             self.assertIn("$Version = $Version -creplace '^v', ''", script)
         for item in ('Version = $Version', 'package-qt-windows.ps1" @package', '/DMyAppVersion=$Version',
                      'LandRemote-Setup-$Version-x64.exe', 'SHA256SUMS.txt'):

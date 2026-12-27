@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
-project(LandRemoteDesktop VERSION 1.0 LANGUAGES CXX)
-set(LANDREMOTE_VERSION "0.2.0" CACHE STRING "LandRemote application version")
+project(landremote_qt VERSION 0.2.1 LANGUAGES CXX)
+set(LANDREMOTE_VERSION "${PROJECT_VERSION}" CACHE STRING "LandRemote application version")
 set(LANDREMOTE_COMMIT "" CACHE STRING "LandRemote source revision")
 if(NOT WIN32)
     message(FATAL_ERROR "This management shell requires Windows")

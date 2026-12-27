@@ -5,6 +5,7 @@ Creates a separate desktop (without switch access) for each real GUI. Only the e
 window / process handles created by this fixture can be closed or terminated.
 """
 import argparse
+import base64
 import ctypes
 import hashlib
 import json
@@ -44,14 +45,59 @@ def until(fn, description, timeout=10):
     raise TimeoutError(description)
 
 
-def bridge(backend, cwd, state, env, *ops):
+def bridge(backend, cwd, state, env, *ops, canary=None):
     run = subprocess.run([str(backend), 'desktop-bridge', '--state-dir', str(state)],
                          input=b''.join(json.dumps({'v': 1, **op}).encode() + b'\n' for op in ops),
                          cwd=cwd, env=env, capture_output=True, timeout=8, check=True,
                          creationflags=subprocess.CREATE_NO_WINDOW)
+    if canary:
+        check(canary.encode() not in run.stdout and canary.encode() not in run.stderr,
+              'plaintext update token in bridge output')
     replies = [json.loads(line) for line in run.stdout.splitlines()]
     check(len(replies) == len(ops), 'bridge reply count')
     return replies
+
+
+def update_config_cycle(backend, cwd, state, env):
+    import win32crypt
+    import win32cryptcon
+
+    canary = uuid.uuid4().hex
+    snapshot = {'op': 'snapshot', 'updateSchema': 4}
+
+    def check_disk(enabled):
+        raw = (state / 'update-config.json').read_text(encoding='utf-8')
+        disk = json.loads(raw)
+        check(disk['schema_version'] == 4 and disk['auto_check'] is enabled and disk['auto_download'] is enabled,
+              'expected explicit V4 automation preferences on disk')
+        check('token' not in disk and canary not in raw and disk['protected_token'], 'unsafe update config')
+        blob = base64.b64decode(disk['protected_token'], validate=True)
+        _, plain = win32crypt.CryptUnprotectData(blob, None, None, None, win32cryptcon.CRYPTPROTECT_UI_FORBIDDEN)
+        check(plain == canary.encode(), 'DPAPI update token round trip failed')
+
+    # Seed a custom repository before negotiating so no official channel is polled.
+    config, = bridge(backend, cwd, state, env,
+                     {'op': 'set-update-config', 'repo': 'fixture/private', 'token': canary}, canary=canary)
+    check(config['ok'] and config['update']['hasToken'], 'could not save update token')
+    check_disk(True)
+    action = {'op': 'set-update-automation', 'requestId': 'disable',
+              'configRevision': config['update']['configRevision'], 'autoCheck': False, 'autoDownload': False}
+    before, saved = bridge(backend, cwd, state, env, snapshot, action, canary=canary)
+    check(before['ok'] and before['update']['updateNegotiated'] and before['update']['updateSchema'] == 4
+          and before['update']['configRevision'] == action['configRevision'], 'V4 negotiation failed')
+    receipt = saved['updateReceipt']
+    check(saved['ok'] and receipt['operation'] == action['op'] and receipt['requestId'] == action['requestId']
+          and receipt['applied'] and receipt['persisted'], 'automation preferences not saved')
+    check_disk(False)
+    # Each bridge() starts a fresh process. Re-negotiate to read the persisted preferences.
+    restarted, = bridge(backend, cwd, state, env, snapshot, canary=canary)
+    for reply in (saved, restarted):
+        update = reply['update']
+        check(reply['ok'] and update['updateNegotiated'] and update['configValid'] and update['hasToken']
+              and update['autoCheck'] is False and update['autoDownload'] is False,
+              'V4 update settings did not survive bridge restart')
+    check_disk(False)
+    print('PASS: V4 update preferences disabled and DPAPI token preserved across bridge restart')
 
 
 def gui_cycle(package, cwd, state, env, crash, close_mode='exit', managed=False):
@@ -200,14 +246,7 @@ def main():
         snap, pref = bridge(package / 'landremote.exe', cwd, state, env, {'op': 'snapshot'}, {'op': 'set-close', 'mode': 'exit'})
         check(snap['ok'] and snap['devices'] == [] and snap['closeMode'] == 'hide' and not snap['canDisconnect'], 'bad first snapshot')
         check(pref['ok'] and pref['closeMode'] == 'exit', 'could not persist close mode')
-        canary = uuid.uuid4().hex
-        config, = bridge(package / 'landremote.exe', cwd, state, env,
-                         {'op': 'set-update-config', 'repo': 'fixture/private', 'token': canary})
-        raw = (state / 'update-config.json').read_text(encoding='utf-8')
-        disk = json.loads(raw)
-        check(config['ok'] and config['update']['hasToken'] and canary not in json.dumps(config)
-              and canary not in raw and disk['schema_version'] in (2, 3, 4) and disk['protected_token'],
-              'unsafe update config or bridge reply')
+        update_config_cycle(package / 'landremote.exe', cwd, state, env)
         gui_cycle(package, cwd, state, env, crash=False)
         gui_cycle(package, cwd, state, env, crash=True)
         pref = bridge(package / 'landremote.exe', cwd, state, env, {'op': 'set-close', 'mode': 'hide'})[0]

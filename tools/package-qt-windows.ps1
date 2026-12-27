@@ -1,17 +1,20 @@
-# Build a local Windows x64 test package. Never install, stop a resident, or copy pairing state.
-[CmdletBinding()]
+# Build a Windows x64 package. Never install, stop a resident, or copy pairing state.
+[CmdletBinding(DefaultParameterSetName = 'Build')]
 param(
     [string]$QtRoot = $env:QT_ROOT,
     [string]$MingwBin = $env:MINGW_BIN,
-    [Parameter(Mandatory)][string]$BuildDirectory,
-    [Parameter(Mandatory)][string]$PackageDirectory,
+    [Parameter(Mandatory, ParameterSetName = 'Build')][string]$BuildDirectory,
+    [Parameter(Mandatory, ParameterSetName = 'Build')][string]$PackageDirectory,
+    [Parameter(Mandatory, ParameterSetName = 'Validate')][switch]$ValidateOnly,
     [switch]$Archive,
     [ValidatePattern('\Av?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\z')]
-    [string]$Version = '0.2.0',
+    [string]$Version = '0.2.1',
     [ValidatePattern('\A[A-Za-z0-9._-]*\z')][string]$Commit = '',
     [ValidatePattern('\A(?:[A-Za-z0-9._-]{1,100}/[A-Za-z0-9._-]{1,100})?\z')][string]$DefaultUpdateRepo = '',
     [string]$DefaultUpdateMirror = '',
-    [string]$DefaultUpdatePublicKey = ''
+    [string]$DefaultUpdatePublicKey = '',
+    [switch]$OfficialRelease,
+    [switch]$DefaultUpdateRepoPublic
 )
 $ErrorActionPreference = 'Stop'
 # Use the same unprefixed SemVer in CMake, Go and the installer filename.
@@ -19,8 +22,16 @@ $Version = $Version -creplace '^v', ''
 if ($Version.Length -gt 127 -or $Version -cnotmatch '\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\z') {
     throw 'Invalid semantic version.'
 }
-foreach ($identifier in ($Matches[4] -split '\.')) {
+$prerelease = $Matches[4]
+foreach ($identifier in ($prerelease -split '\.')) {
     if ($identifier -match '^0[0-9]+$') { throw 'Invalid numeric prerelease identifier.' }
+}
+if ($OfficialRelease) {
+    if ($prerelease) { throw 'OfficialRelease does not allow prerelease versions.' }
+    if ([string]::IsNullOrWhiteSpace($DefaultUpdateRepo)) { throw 'OfficialRelease requires -DefaultUpdateRepo.' }
+    if ([string]::IsNullOrWhiteSpace($DefaultUpdateMirror)) { throw 'OfficialRelease requires -DefaultUpdateMirror.' }
+    if ([string]::IsNullOrWhiteSpace($DefaultUpdatePublicKey)) { throw 'OfficialRelease requires -DefaultUpdatePublicKey.' }
+    $DefaultUpdateRepoPublic = $true
 }
 $root = Split-Path $PSScriptRoot -Parent
 if ($DefaultUpdateRepo.Contains('..') -or $DefaultUpdateRepo -match '(^|/)\.(/|$)') { throw 'Invalid update repository.' }
@@ -32,9 +43,13 @@ if ($DefaultUpdateMirror) {
         !$mirror.Host -or !$mirror.IsWellFormedOriginalString()) {
         throw 'Invalid update mirror URL.'
     }
-    # Check the input path before System.Uri normalization can hide dot segments.
+    # Auto mode cannot use GitHub as its mirror. Match policyFor in update_source.go.
+    if ($OfficialRelease -and $mirror.Host.TrimEnd('.') -in @('github.com', 'api.github.com')) {
+        throw 'Invalid update mirror URL.'
+    }
+    # Check the original path before normalization hides dot segments or encoded separators.
     $mirrorPath = [Uri]::UnescapeDataString($Matches['path'])
-    if ($mirrorPath -match '\\|//|(?:^|/)\.{1,2}(?:/|$)' -or
+    if ($Matches['path'] -match '%2f' -or $mirrorPath -match '[\\%]|//|(?:^|/)\.{1,2}(?:/|$)' -or
         !$mirrorPath.EndsWith('.json', [StringComparison]::Ordinal)) {
         throw 'Invalid update mirror URL.'
     }
@@ -48,6 +63,7 @@ if ($DefaultUpdatePublicKey) {
         }
     }
 }
+if ($ValidateOnly) { return }
 if (!$Commit -and (Get-Command git.exe -ErrorAction SilentlyContinue)) {
     try {
         $sha = & git.exe -C $root rev-parse --short HEAD 2>$null
@@ -84,6 +100,7 @@ try {
     Invoke-Step "$qt\bin\windeployqt.exe" @('--release','--no-translations','--compiler-runtime','--skip-plugin-types','qmltooling','--qmldir','desktop/qt/ui',"$stage\landremote-qt.exe")
     # Always build the real CGO backend from this tree. Never copy an exe from CTest or bin/.
     $link = "-X main.appVersion=$Version -X main.appCommit=$Commit -X main.defaultUpdateRepo=$DefaultUpdateRepo -X main.defaultUpdateMirror=$DefaultUpdateMirror -X main.defaultUpdatePublicKey=$DefaultUpdatePublicKey"
+    if ($DefaultUpdateRepoPublic) { $link += ' -X main.updateRepoPublicCapability=true' }
     Invoke-Step "$PSScriptRoot\media-go.ps1" @('build','-trimpath','-ldflags',$link,'-o',"$stage\landremote.exe",'./cmd/landremote')
     # media-go forces CGO on. Build the detached helper with the same Go and module cache,
     # without any runtime dependency on the application files Setup replaces.
@@ -97,6 +114,14 @@ try {
             $env:GOPATH = Join-Path $root '.local\gopath'
         }
         Invoke-Step $go @('build','-trimpath','-ldflags','-H=windowsgui -s -w','-o',"$stage\landremote-update.exe",'./cmd/landremote-update')
+        if ($OfficialRelease) {
+            if (!(Test-Path -LiteralPath "$stage\landremote-update.exe" -PathType Leaf)) { throw 'Missing update helper.' }
+            # Windows PowerShell needs a pipeline to wait for a GUI executable and capture stdout.
+            $protocol = & "$stage\landremote-update.exe" --protocol-version | Out-String
+            if ($LASTEXITCODE -ne 0 -or $protocol.Trim() -cne '2') {
+                throw 'OfficialRelease requires update helper protocol v2.'
+            }
+        }
     } finally {
         $env:CGO_ENABLED = $oldCgo
         $env:GOPATH = $oldGoPath

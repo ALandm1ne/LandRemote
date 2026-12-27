@@ -68,20 +68,20 @@ go build -trimpath -o bin/landremote.exe ./cmd/landremote
 ## 4. Qt 桌面与 CTest
 
 ```powershell
-cmake -S desktop/qt -B build/qt-tests -G Ninja "-DCMAKE_PREFIX_PATH=$env:QT_ROOT" -DCMAKE_CXX_COMPILER=g++ -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+$version = '0.2.1'
+cmake -S desktop/qt -B build/qt-tests -G Ninja "-DCMAKE_PREFIX_PATH=$env:QT_ROOT" -DCMAKE_CXX_COMPILER=g++ -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON "-DLANDREMOTE_VERSION=$version"
 cmake --build build/qt-tests
 ctest --test-dir build/qt-tests --output-on-failure --no-tests=error
 ```
 
-CTest 使用隔离的模拟后端。不要发布 `build/qt-tests/tests` 中的程序。若要验证完整桌面包，请用两个全新、互不嵌套的目录。下例使用示例版本号，发布时换成实际版本。
+CTest 使用隔离的模拟后端。不要发布 `build/qt-tests/tests` 中的程序。若要验证完整桌面包，请用两个全新、互不嵌套的目录。
 
 ```powershell
-$version = '0.2.0'
 .\tools\package-qt-windows.ps1 -Version $version -BuildDirectory build/qt-release -PackageDirectory build/stage
 python tools/test_qt_package.py build/stage --offline-version $version
 ```
 
-打包脚本会重新编译 Qt、Zig/cgo 后端和无 cgo 更新助手。`landremote-qt.exe` 是启动入口，需保留相邻的两个 Go 程序、DLL、QML、插件、字体和许可文件。离线检查不启动 GUI 或服务。省略 `--offline-version` 的完整 GUI 冒烟测试另需 pywin32 和 psutil。
+打包脚本会重新编译 Qt、Zig/cgo 后端和无 cgo 更新助手。`landremote-qt.exe` 是启动入口，需保留相邻的两个 Go 程序、DLL、QML、插件、字体和许可文件。离线检查不启动 GUI 或服务。省略 `--offline-version` 的完整冒烟测试另需 pywin32 和 psutil，会检查 V4 更新设置在桥接进程重启后仍然生效，以及令牌受 DPAPI 保护。
 
 ## 5. Inno Setup 安装包
 
@@ -94,7 +94,7 @@ python tools/test_qt_package.py build/stage --offline-version $version
 ## 6. 可选的离线 Ed25519 发布签名
 
 1. 将上文编译的 `release-sign.exe` 送到离线签名机，在受限目录生成密钥。私钥只保留在签名机，公钥文件可复制到构建机。
-2. 在构建机将公钥嵌入后端。将仓库名替换成自己的发布仓库。若使用镜像，可额外传入 `-DefaultUpdateMirror`，值应为 HTTPS JSON 地址。
+2. 在构建机将公钥嵌入后端。将仓库名换成实际的公开发布仓库，并把 `LANDREMOTE_RELEASE_MIRROR` 设为正式镜像的 HTTPS 网址（路径以 `.json` 结尾）。
 3. 把安装包和原始清单送到离线机，核对版本与安装包摘要后签名并验签。签名覆盖版本与清单，签名后保持清单字节不变。
 
 ```powershell
@@ -103,10 +103,10 @@ python tools/test_qt_package.py build/stage --offline-version $version
 
 # 构建机，使用新的输出目录
 $pub = (Get-Content -Raw .\release.pub).Trim()
-.\tools\build-installer.ps1 -Version $version -DefaultUpdateRepo 'ALandm1ne/LandRemote' -DefaultUpdatePublicKey $pub -OutputDir "build/signed-$version"
+.\tools\build-installer.ps1 -Version $version -OfficialRelease -DefaultUpdateRepo 'ALandm1ne/LandRemote' -DefaultUpdateMirror $env:LANDREMOTE_RELEASE_MIRROR -DefaultUpdatePublicKey $pub -OutputDir "build/signed-$version"
 
 # 离线机，在含待签名文件的受限目录运行
-$version = '0.2.0'
+$version = '0.2.1'
 $pub = (Get-Content -Raw .\release.pub).Trim()
 Get-FileHash ".\LandRemote-Setup-$version-x64.exe" -Algorithm SHA256
 Get-Content .\SHA256SUMS.txt
@@ -115,7 +115,11 @@ Get-Content .\SHA256SUMS.txt
 .\release-sign.exe verify -pub $pub -version $version -sums SHA256SUMS.txt -sig SHA256SUMS.txt.sig
 ```
 
-在可信离线构建机也可直接传 `-ReleaseSigningKey`，脚本会推导公钥并执行签名和自验。不要把私钥放入仓库、安装包或常规 CI。发布时同时提供安装包、清单、签名、对应版本的完整源码和构建材料，以及所分发 Qt 二进制对应的源码。核对 [第三方声明](THIRD_PARTY_NOTICES.md) 和实际分发的运行库。发布清单签名与 Windows Authenticode 是两项独立机制。
+`package-qt-windows.ps1` 和 `build-installer.ps1` 的 `-OfficialRelease` 要求稳定版 SemVer、有效的仓库名、镜像地址和显式指定的 Ed25519 公钥。该模式自动启用 `-DefaultUpdateRepoPublic`，并检查更新助手的 `--protocol-version` 是否返回 `2`。其他构建可单独启用 `-DefaultUpdateRepoPublic` 来声明默认仓库公开。
+
+为让 v0.2.0 客户端能验证并升级到 v0.2.1，清单签名沿用默认 V1 格式。请勿添加 `-format v2` 或仅适用于 V2 的 `-security-critical`。在可信离线构建机也可向安装包脚本传入 `-ReleaseSigningKey`，脚本会核对公钥并执行签名和自验。
+
+不要把私钥放入仓库、安装包或常规 CI。发布时同时提供安装包、清单、签名、对应版本的完整源码和构建材料，以及所分发 Qt 二进制对应的源码。核对 [第三方声明](THIRD_PARTY_NOTICES.md) 和实际分发的运行库。发布清单签名与 Windows Authenticode 是两项独立机制。
 
 ## 7. 可选的旧版 SSH 引导
 
