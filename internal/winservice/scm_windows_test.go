@@ -151,6 +151,34 @@ func TestSCMUpgradeFailureDoesNotStartOrDelete(t *testing.T) {
 	}
 }
 
+func TestSCMUpgradePreservesStartupPolicy(t *testing.T) {
+	for _, cfg := range []mgr.Config{
+		{StartType: mgr.StartManual},
+		{StartType: mgr.StartAutomatic},
+		{StartType: mgr.StartAutomatic, DelayedAutoStart: true},
+		{StartType: mgr.StartDisabled},
+	} {
+		m := fakeSCM{service: fakeSCMService{states: []svc.State{svc.Stopped}, config: cfg}}
+		spec := ServiceSpec{Name: "LandRemote", ExePath: `C:\App\landremote.exe`, PreserveStartType: true}
+		if err := installService(m.connect, spec, false); err != nil {
+			t.Fatal(err)
+		}
+		if m.managerAccess != windows.SC_MANAGER_CONNECT || slices.Contains(m.calls, "create") ||
+			slices.Contains(m.calls, "start") || m.service.config.StartType != cfg.StartType ||
+			m.service.config.DelayedAutoStart != cfg.DelayedAutoStart {
+			t.Fatalf("changed policy %#v -> %#v, calls %v", cfg, m.service.config, m.calls)
+		}
+		got, err := queryServiceStatus(m.connect, spec.Name)
+		if err != nil || got.StartType != serviceStartTypeName(cfg) || got.DelayedAutoStart != cfg.DelayedAutoStart {
+			t.Fatal(got, err)
+		}
+		m.openErr = windows.ERROR_SERVICE_DOES_NOT_EXIST
+		if err := installService(m.connect, spec, false); !errors.Is(err, m.openErr) {
+			t.Fatal("recreated missing service", err)
+		}
+	}
+}
+
 func TestSCMUninstall(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

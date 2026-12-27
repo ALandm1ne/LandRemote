@@ -25,6 +25,22 @@ var defaultUpdateRepo = ""
 var defaultUpdateMirror = ""
 var defaultUpdatePublicKey = ""
 
+// A partial set of linker flags can still enforce signature verification for
+// manual updates. It cannot opt a development binary into background work.
+func buildAllowsAutomation() bool {
+	repo := strings.TrimSpace(defaultUpdateRepo)
+	p, err := policyFor(updateConfig{Source: "auto"})
+	return repo != "" && validUpdateRepo(repo) && err == nil && p.AutomaticAllowed
+}
+
+func buildAllowsAutoDownload() bool    { return buildAllowsAutomation() && buildAllowsPersistentCache() }
+func buildAllowsPublicFallback() bool  { return buildAllowsAutomation() }
+func buildAllowsPersistentCache() bool { return buildAllowsAutomation() }
+
+// Publishing a v2 manifest is a separate release-tool decision. A desktop
+// build may verify v2 evidence, but does not publish releases.
+func buildAllowsV2Publishing() bool { return false }
+
 const (
 	updateConfigName = "update-config.json"
 	maxUpdateConfig  = 32 << 10
@@ -218,14 +234,18 @@ func operationID() string {
 }
 
 func (u *appUpdater) beginLocked(kind string, origin updateOrigin, timeout time.Duration) *updateOperation {
+	return u.beginContextLocked(u.ctx, kind, origin, timeout)
+}
+
+func (u *appUpdater) beginContextLocked(parent context.Context, kind string, origin updateOrigin, timeout time.Duration) *updateOperation {
 	u.observeAutomationLocked()
 	u.generation++
 	var ctx context.Context
 	var cancel context.CancelFunc
 	if timeout > 0 {
-		ctx, cancel = context.WithTimeout(u.ctx, timeout)
+		ctx, cancel = context.WithTimeout(parent, timeout)
 	} else {
-		ctx, cancel = context.WithCancel(u.ctx)
+		ctx, cancel = context.WithCancel(parent)
 	}
 	op := &updateOperation{
 		ID: operationID(), Kind: kind, Origin: origin, ReleaseID: u.status.ReleaseID,
@@ -235,6 +255,10 @@ func (u *appUpdater) beginLocked(kind string, origin updateOrigin, timeout time.
 	u.current = op
 	u.status.OperationOrigin = string(origin)
 	if kind == "download" {
+		u.status.DownloadDeferred = false
+		if origin == originManual && u.scheduler != nil {
+			u.scheduler.manualDownload(op.ReleaseID)
+		}
 		op.DownloadID = op.ID
 		u.activeDownload = op
 		u.status.DownloadID = op.ID
@@ -254,7 +278,7 @@ func (u *appUpdater) automationStillAllowed(kind string) bool {
 	case "check":
 		return p.BackgroundCheckAllowed && u.config.AutoCheck && u.stopping[0] == 0
 	case "download":
-		return p.AutomaticAllowed && u.capabilities.download && u.config.AutoDownload && u.stopping[1] == 0
+		return p.AutomaticAllowed && u.capabilities.download && u.cache != nil && u.config.AutoDownload && u.stopping[1] == 0
 	}
 	return false
 }
@@ -265,6 +289,7 @@ func (u *appUpdater) observeAutomationLocked() {
 	if u.automationRevision != u.config.revision {
 		u.automationRevision = u.config.revision
 		u.autoRev++
+		u.wakeUpdatesLocked()
 	}
 }
 
@@ -284,8 +309,14 @@ func (u *appUpdater) currentLocked(op *updateOperation) bool {
 // Done is closed by the worker, after all of its resources have been released.
 func (u *appUpdater) detachLocked() {
 	if u.current != nil {
+		// cancelDownload invalidates the generation before detaching a live
+		// transfer. Config replacement and shutdown cancel its context first.
+		if op := u.activeDownload; op != nil && u.generation != op.Generation && op.ctx.Err() == nil && u.scheduler != nil {
+			u.scheduler.suppress(op.ReleaseID)
+		}
 		u.current.Cancel()
 		u.current, u.activeDownload = nil, nil
+		u.wakeUpdatesLocked()
 	}
 	u.status.CheckingInBackground, u.status.Revalidating = false, false
 }
@@ -296,19 +327,24 @@ func (u *appUpdater) finish(op *updateOperation) {
 }
 
 type appUpdater struct {
-	current, activeDownload, installing *updateOperation
-	sourceRev, autoRev                  uint64
-	automationRevision                  string
-	stopNetworkWatch                    func()
-	closed                              bool
-	stable                              stableUpdate
-	cache                               *updateCache
-	probes                              updateProbes
-	cooldowns                           updateCooldowns
-	logQueue                            []updateLogEntry
-	capabilities                        updateCapabilities
-	configValid, pending                bool
-	stopping                            [2]int
+	installOutcome, installNotice, transactionPhase string
+	negotiated                                      bool
+	scheduler                                       *updateScheduler
+	automationAdmitting                             bool
+	lastSuccessfulCheck                             time.Time
+	current, activeDownload, installing             *updateOperation
+	sourceRev, autoRev                              uint64
+	automationRevision                              string
+	stopNetworkWatch                                func()
+	closed                                          bool
+	stable                                          stableUpdate
+	cache                                           *updateCache
+	probes                                          updateProbes
+	cooldowns                                       updateCooldowns
+	logQueue                                        []updateLogEntry
+	capabilities                                    updateCapabilities
+	configValid, pending                            bool
+	stopping                                        [2]int
 
 	mu                     sync.Mutex
 	ctx                    context.Context
@@ -344,7 +380,9 @@ func newAppUpdater(parent context.Context, dir string) *appUpdater {
 	// A later V4 config refresh can repair an invalid configuration without
 	// restarting the process. Only restoration depends on a valid config.
 	u.cache, _ = openUpdaterCache(dir)
-	u.capabilities.cache = u.cache != nil
+	u.capabilities.automation = u.capabilities.automation || buildAllowsAutomation()
+	u.capabilities.download = u.capabilities.download || buildAllowsAutoDownload()
+	u.capabilities.cache = u.cache != nil && (u.capabilities.cache || buildAllowsPersistentCache())
 	if u.cache != nil {
 		u.tempDir = filepath.Join(u.cache.root, "staging")
 	}
@@ -359,7 +397,6 @@ func newAppUpdater(parent context.Context, dir string) *appUpdater {
 	} else {
 		u.configValid = true
 		u.resetLocked(cfg)
-		u.restoreLocked()
 	}
 	return u
 }
@@ -378,7 +415,11 @@ func (u *appUpdater) Close() {
 		}
 	}
 	stopWatch := u.stopNetworkWatch
+	scheduler := u.scheduler
 	u.mu.Unlock()
+	if scheduler != nil {
+		<-scheduler.done
+	}
 	// Wait outside u.mu. An in-flight IP notification invalidates its round
 	// using the same mutex.
 	if stopWatch != nil {
@@ -401,16 +442,21 @@ func (u *appUpdater) Snapshot() desktopUpdateStatus {
 func (u *appUpdater) snapshotLocked() desktopUpdateStatus {
 	u.observeAutomationLocked()
 	s := u.status
+	s.InstallOutcome, s.InstallNotice = u.installOutcome, u.installNotice
+	s.UpdateNegotiated = u.negotiated
 	s.publicDisabled = false
 	s.UpdateSchema = 4
 	s.BoundInstallSupported, s.SourceProbeSupported = true, true
-	s.AutomationSupported, s.CacheSupported = u.capabilities.automation, u.capabilities.cache
+	s.AutomationSupported, s.CacheSupported = u.negotiated && u.capabilities.automation, u.capabilities.cache
 	s.ConfigValid, s.ConfigRevision = u.configValid, u.config.revision
 	s.AutoCheck, s.AutoDownload = u.config.AutoCheck, u.config.AutoDownload
 	s.AutomationPending = u.pending || u.stopping[0] > 0 || u.stopping[1] > 0
 	s.AutomationPersisted = u.configValid && u.config.revision != revisionOf(nil)
-	s.AutoCheckEffective = u.automationStillAllowed("check") && u.ctx.Err() == nil
-	s.AutoDownloadEffective = u.automationStillAllowed("download") && u.ctx.Err() == nil
+	s.AutoCheckEffective = u.negotiated && u.automationStillAllowed("check") && u.ctx.Err() == nil
+	s.AutoDownloadEffective = u.negotiated && u.automationStillAllowed("download") && u.ctx.Err() == nil
+	if !s.AutoDownloadEffective {
+		s.DownloadDeferred = false
+	}
 	s.ResolvedSource = u.config.effectiveSource()
 	u.probeSnapshotLocked(&s)
 	// Release text is supplied by the remote endpoint. Do not echo credentials
@@ -430,6 +476,8 @@ func (u *appUpdater) snapshotLocked() desktopUpdateStatus {
 
 func (u *appUpdater) resetLocked(cfg updateConfig) {
 	u.detachLocked()
+	u.lastSuccessfulCheck = time.Time{}
+	u.wakeUpdatesLocked()
 	u.sourceRev++
 	u.autoRev++
 	u.automationRevision = cfg.revision
@@ -453,10 +501,11 @@ func (u *appUpdater) failLocked(msg string) error {
 
 func (u *appUpdater) busyLocked() bool {
 	switch u.status.State {
-	case "checking", "downloading", "applying", "authorizing", "draining", "launching":
+	case "checking", "downloading", "applying", "authorizing", "draining", "launching", "outcome_unknown":
 		return true
 	}
-	return u.saving || u.current != nil || u.installing != nil || u.closed || u.ctx.Err() != nil
+	return u.saving || u.current != nil || u.installing != nil || u.closed || u.ctx.Err() != nil ||
+		u.transactionPhase == "outcome_unknown" || u.transactionPhase == "committed"
 }
 
 type updateConfigChange struct {
@@ -582,6 +631,12 @@ func (u *appUpdater) startCheck() (desktopUpdateStatus, error) {
 		return desktopUpdateStatus{}, errors.New("更新操作进行中")
 	}
 	op := u.beginLocked("check", originManual, 15*time.Minute)
+	u.runCheckLocked(op, func() {})
+	return u.snapshotLocked(), nil
+}
+
+func (u *appUpdater) runCheckLocked(op *updateOperation, release func()) {
+	previous := u.status
 	cfg, prior := u.config, u.stable
 	if u.stable.Release != nil && (u.status.State == "available" || u.status.State == "ready") {
 		u.status.CheckingInBackground = true
@@ -590,9 +645,17 @@ func (u *appUpdater) startCheck() (desktopUpdateStatus, error) {
 	}
 	u.workers.Go(func() {
 		defer u.finish(op)
+		defer release()
 		u.check(op, cfg, prior)
+		// A revision change can invalidate an admitted worker while leaving
+		// the release intact. Never strand its slot or a checking overlay.
+		u.mu.Lock()
+		if u.current == op {
+			u.detachLocked()
+			u.status = previous
+		}
+		u.mu.Unlock()
 	})
-	return u.snapshotLocked(), nil
 }
 
 func initialUpdateStatus(cfg updateConfig) DesktopUpdateStatus {
@@ -678,13 +741,14 @@ func (u *appUpdater) check(op *updateOperation, cfg updateConfig, prior stableUp
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if !u.currentLocked(op) {
+	if !u.currentLocked(op) || op.Origin == originAutomatic && op.ctx.Err() == context.Canceled {
 		if lease != nil {
 			lease.Close()
 		}
 		return
 	}
 	u.detachLocked()
+	u.recordCheckLocked(op, err)
 	u.logUpdate(op, p.DiscoverySource, "check", err)
 	if err != nil {
 		if lease != nil {
@@ -725,6 +789,9 @@ func (u *appUpdater) check(op *updateOperation, cfg updateConfig, prior stableUp
 }
 
 func (u *appUpdater) readyLocked(lease *cachedRelease) {
+	if r := u.stable.Release; r != nil {
+		u.status.ReleaseID = r.ReleaseID
+	}
 	if lease != nil {
 		u.stable.Cache = lease
 		u.verifiedPath, u.expected = lease.Path, lease.Release.Expected
@@ -738,7 +805,7 @@ func (u *appUpdater) readyLocked(lease *cachedRelease) {
 // matching approval. An absent or damaged approval requires online discovery.
 func (u *appUpdater) restoreLocked() {
 	p, err := policyFor(u.config)
-	if err != nil || !u.configValid || u.busyLocked() || u.cache == nil ||
+	if err != nil || !u.negotiated || !u.capabilities.cache || !u.configValid || u.busyLocked() || u.cache == nil ||
 		!persistentAuthority(p) || u.stable.Release != nil {
 		return
 	}
@@ -771,6 +838,7 @@ func (u *appUpdater) restoreLocked() {
 			return
 		}
 		r := lease.Release
+		u.status.DownloadID = ""
 		u.stable.Release = r
 		u.status.ReleaseID, u.status.LatestVersion, u.status.AssetName = r.ReleaseID, r.Tag, r.Installer.Name
 		u.status.SignatureVerified, u.status.SecurityCritical = true, r.SecurityCritical
@@ -810,7 +878,7 @@ func openVerifiedInstaller(ctx context.Context, path string, expected [sha256.Si
 }
 
 func (u *appUpdater) installAllowedLocked() bool {
-	return u.configValid && !u.stable.frozen && !u.status.Revalidating && u.status.State == "ready" && !u.busyLocked()
+	return u.configValid && !u.automationAdmitting && !u.stable.frozen && !u.status.Revalidating && u.status.State == "ready" && !u.busyLocked()
 }
 
 // The installed helper still owns the final protected copy. Keep the local
@@ -895,16 +963,17 @@ func (u *appUpdater) PreparedInstaller() (installerPath, expectedSHA256, targetV
 	return u.verifiedPath, hex.EncodeToString(u.expected[:]), u.status.LatestVersion, true
 }
 
-// The existing helper protocol reports phases without an operation ID. Hold
-// its slot through rollback so a delayed phase cannot target another install.
-func (u *appUpdater) startInstall(run func(context.Context)) (DesktopUpdateStatus, error) {
+// Reserve the exact source and release under the same lock as the install
+// slot. A concurrent re-check must never substitute a different package.
+func (u *appUpdater) startInstall(permit installPermit, run func(context.Context)) (DesktopUpdateStatus, error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if !u.installAllowedLocked() {
+	if !u.installAllowedLocked() || permit.SourceRev != u.sourceRev || permit.ReleaseID != u.status.ReleaseID {
 		return DesktopUpdateStatus{}, errors.New("请先下载并校验安装包")
 	}
 	op := u.beginLocked("install", originManual, 0)
 	u.installing = op
+	u.transactionPhase = "preparing"
 	initial := u.setInstallPhaseLocked("authorizing", "正在请求 Windows 管理员授权…", false)
 	u.workers.Go(func() {
 		defer u.finish(op)
@@ -941,8 +1010,12 @@ func (u *appUpdater) setInstallPhaseLocked(state, message string, handoffCommitt
 }
 
 func (u *appUpdater) Apply() error {
+	return u.applyInstaller(nil)
+}
+
+func (u *appUpdater) applyInstaller(permit *installPermit) error {
 	u.mu.Lock()
-	if !u.installAllowedLocked() {
+	if !u.installAllowedLocked() || permit != nil && (permit.SourceRev != u.sourceRev || permit.ReleaseID != u.status.ReleaseID) {
 		u.mu.Unlock()
 		return errors.New("请先下载并校验安装包")
 	}

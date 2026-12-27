@@ -56,6 +56,7 @@ type hostCommand struct {
 // LeaseReleased describes the host's reservation. The updater must still
 // acquire the exclusive lifetime guard to account for other processes.
 type MaintenanceStatus struct {
+	ID              string `json:",omitempty"`
 	Active          bool
 	State           string // idle, draining, drained, failed
 	DisplayRestored bool
@@ -95,6 +96,11 @@ type HostDaemon struct {
 	mu                sync.RWMutex
 	status            rendezvous.HostStatusPayload
 	maintenance       MaintenanceStatus
+	legacyIPC         bool
+	boundRound        bool
+	recovering        bool
+	recoveryID        string
+	sessionActivityClock
 	inboundState      string
 	superScreenActive bool
 }
@@ -128,24 +134,53 @@ func (d *HostDaemon) Snapshot() rendezvous.HostStatusPayload {
 	return p
 }
 
-// The media loop owns teardown. Never wait on that loop, a display lock or
-// network I/O while acknowledging a maintenance request.
-// There is only one update operation. The caller's reason is never forwarded
-// to an IPC peer, to the remote controller or to a diagnostic log.
-func (d *HostDaemon) BeginMaintenance(reason string) (MaintenanceStatus, error) {
+func newMaintenanceID() string { return operationID() }
+
+var errMaintenanceBusy = errors.New("另一轮更新维护或显示恢复尚未结束")
+
+// The media loop owns teardown. The legacy reason requests an automatically
+// generated round. A supplied round ID is never forwarded to a remote peer.
+func (d *HostDaemon) BeginMaintenance(reason string, round ...string) (MaintenanceStatus, error) {
+	id := ""
+	if len(round) != 0 {
+		id = round[0]
+	} else if reason != "update_maintenance" {
+		id = reason
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	return d.beginMaintenanceLocked(id, false)
+}
+
+func (d *HostDaemon) beginMaintenanceLocked(id string, legacyIPC bool) (MaintenanceStatus, error) {
 	select {
 	case <-d.done:
 		err := errors.New("主机已停止，无法确认会话清理状态")
 		return maintenanceUnavailable(err), err
 	default:
 	}
-	if !d.maintenance.Active {
-		d.maintenance = MaintenanceStatus{Active: true, State: "draining"}
-		d.notifyPolicy()
+	if d.maintenance.Active {
+		if id != "" && id != d.maintenance.ID || legacyIPC && !d.legacyIPC {
+			return d.maintenance, errMaintenanceBusy
+		}
+		return d.maintenanceStatusLocked(), nil
 	}
-	return d.maintenance, nil
+	if d.recoveryID != "" {
+		return maintenanceUnavailable(errMaintenanceBusy), errMaintenanceBusy
+	}
+	d.boundRound = id != ""
+	if !d.boundRound {
+		id = newMaintenanceID()
+	}
+	d.legacyIPC = legacyIPC
+	d.maintenance = MaintenanceStatus{ID: id, Active: true, State: "draining"}
+	if d.recovering {
+		// A normal disconnect already in progress belongs to this round.
+		d.recoveryID = id
+	}
+	d.notifyPolicy()
+	d.activityChangedLocked(false)
+	return d.maintenanceStatusLocked(), nil
 }
 
 func (d *HostDaemon) MaintenanceStatus() MaintenanceStatus {
@@ -158,23 +193,77 @@ func (d *HostDaemon) maintenanceStatusLocked() MaintenanceStatus {
 	if !d.maintenance.Active {
 		return MaintenanceStatus{State: "idle"}
 	}
-	return d.maintenance
+	s := d.maintenance
+	if d.legacyIPC {
+		// Older workbench decoders reject unknown fields, including nested ID.
+		s.ID = ""
+	}
+	return s
 }
 
-func (d *HostDaemon) AbortMaintenance() MaintenanceStatus {
+func (d *HostDaemon) AbortMaintenance(round ...string) MaintenanceStatus {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if len(round) != 0 && d.maintenance.ID != round[0] {
+		return d.maintenanceStatusLocked()
+	}
+	return d.abortMaintenanceLocked()
+}
+
+func (d *HostDaemon) abortMaintenanceLocked() MaintenanceStatus {
+	if d.maintenance.Active {
+		d.activityChangedLocked(false)
+	}
 	d.maintenance = MaintenanceStatus{State: "idle"}
 	d.notifyPolicy()
 	return d.maintenance
 }
 
-// Called only by the media loop, after input, media, agents and the lease
-// have been closed. An abort never interrupts an in-progress restoration.
-func (d *HostDaemon) completeMaintenance(display DisplayCleanupResult, agentErr error) {
+// The media loop claims the round before starting any blocking teardown.
+// Abort may reopen admission but a second round cannot claim the same work.
+func (d *HostDaemon) startRecovery(maintenance bool) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.maintenance.State != "draining" {
+	draining := d.maintenance.Active && d.maintenance.State == "draining"
+	if maintenance && !draining {
+		return false
+	}
+	d.recovering = true
+	if draining {
+		d.recoveryID = d.maintenance.ID
+	}
+	return true
+}
+
+func (d *HostDaemon) finishRecovery() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	id := d.recoveryID
+	d.recovering, d.recoveryID = false, ""
+	return id
+}
+
+// Called only by the media loop, after input, media, agents and the lease
+// have been closed. An abort never interrupts an in-progress restoration.
+func (d *HostDaemon) completeMaintenance(display DisplayCleanupResult, agentErr error, round ...string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	completedID := d.maintenance.ID
+	if len(round) != 0 {
+		completedID = round[0]
+	} else if d.boundRound {
+		// Old, unbound callers cannot finish a supervised round.
+		return
+	}
+	if !d.maintenance.Active || d.maintenance.State != "draining" || d.maintenance.ID != completedID {
+		// Preserve orphan diagnostics without publishing a completion.
+		if !d.maintenance.Active && d.maintenance.State == "draining" && d.maintenance.ID == completedID {
+			if display.Pending || display.Err() != nil {
+				d.maintenance.Error = "显示器恢复未完成"
+			} else if agentErr != nil {
+				d.maintenance.Error = errAgentExit.Error()
+			}
+		}
 		return
 	}
 	var problems []string
@@ -199,9 +288,64 @@ func (d *HostDaemon) completeMaintenance(display DisplayCleanupResult, agentErr 
 func (d *HostDaemon) setInboundState(state string) {
 	if d != nil {
 		d.mu.Lock()
-		d.inboundState = state
+		d.setInboundStateLocked(state)
 		d.mu.Unlock()
 	}
+}
+
+func (d *HostDaemon) setInboundStateLocked(state string) {
+	if state != d.inboundState || state == "reconnecting" {
+		d.inboundState = state
+		d.activityChangedLocked(state != "")
+	}
+}
+
+// Each owner serializes this clock with the state it describes. A second
+// counter distinguishes just closing a session from admitting and closing a
+// replacement between two observations, including during a UAC prompt.
+type sessionActivityClock struct {
+	activityRevision, admissionRevision uint64
+	activityWake                        func() // nonblocking signal only, called under the owner's mutex
+}
+
+func (c *sessionActivityClock) activityChangedLocked(admission bool) {
+	c.activityRevision++
+	if admission {
+		c.admissionRevision++
+	}
+	if c.activityWake != nil {
+		c.activityWake()
+	}
+}
+
+// Publish a reservation or replacement epoch under the same mutex used for
+// v2 Compare-and-Begin. The file lease alone cannot identify a reconnect.
+func (d *HostDaemon) reserveInbound(dir string, lease *func()) error {
+	if d != nil {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if d.maintenance.Active {
+			return errUpdateMaintenanceActive
+		}
+	}
+	if *lease != nil {
+		admit, err := acquireSessionAdmission(dir)
+		if err == nil {
+			if d != nil {
+				d.activityChangedLocked(true)
+			}
+			admit()
+		}
+		return err
+	}
+	release, err := acquireSessionLease(dir)
+	if err == nil {
+		*lease = release
+		if d != nil {
+			d.setInboundStateLocked("connecting")
+		}
+	}
+	return err
 }
 
 func (d *HostDaemon) command(ctx context.Context, kind hostAction, allow bool) error {
@@ -278,6 +422,9 @@ func (d *HostDaemon) report(state, peer, mode string, desktopReady, superActive 
 	d.status.LANIP = d.lanIP
 	d.status.Busy = peer != ""
 	d.status.ActivePeer = rendezvous.ShortID(peer)
+	if old.Busy != d.status.Busy || old.ActivePeer != d.status.ActivePeer || d.superScreenActive != superActive {
+		d.activityChangedLocked(peer != "" && old.ActivePeer != d.status.ActivePeer)
+	}
 	d.status.Ready = available && !d.status.Busy && !d.maintenance.Active
 	d.superScreenActive = superActive
 	d.status.ControlMode = mode

@@ -28,12 +28,23 @@ type controllerBackend interface {
 // Busy is the inbound reservation. A worker may also see another
 // workbench's outbound route, which this model cannot cancel.
 type SessionActivitySnapshot struct {
-	Busy, SessionBusy                     bool
-	ActiveSessions                        int
-	InboundState, OutboundState           string
-	SuperScreenActive                     bool
-	CanDisconnectInbound, CanStopOutbound bool
+	ModelID, WorkerID                         string
+	ModelRevision, ActivityRevision           uint64
+	ModelAdmissionRevision, AdmissionRevision uint64
+	Busy, SessionBusy                         bool
+	ActiveSessions                            int
+	InboundState, OutboundState               string
+	SuperScreenActive                         bool
+	CanDisconnectInbound, CanStopOutbound     bool
 }
+
+type maintenanceBackendV2 interface {
+	maintenanceStatusV2(context.Context) (MaintenanceStatus, SessionActivitySnapshot, error)
+	beginMaintenanceV2(context.Context, string, SessionActivitySnapshot) (MaintenanceStatus, error)
+	abortMaintenanceV2(context.Context, string) MaintenanceStatus
+}
+
+var errActivityChanged = errors.New("远程会话状态已变化，请重新确认更新")
 
 var errMaintenanceOwner = errors.New("无法确认远程会话归属，请在管理此主机的 LandRemote 实例中操作")
 
@@ -49,12 +60,15 @@ func (m *trayModel) backendLocked() controllerBackend {
 
 func initTrayModel(ctx context.Context, o residentOptions, id *rendezvous.Identity, external controllerBackend) *trayModel {
 	ctx, cancel := context.WithCancel(ctx)
-	return &trayModel{ctx: ctx, cancel: cancel, o: o, id: id, external: external}
+	return &trayModel{ModelID: operationID(), ctx: ctx, cancel: cancel, o: o, id: id, external: external}
 }
 
 // Only snapshots cross onto the Win32 thread. Native capture, WSS I/O and
 // pairing never call into HWNDs or wait for the window message pump.
 type trayModel struct {
+	ModelID string
+	sessionActivityClock
+	startFailed   bool
 	outputs       outputCache
 	audioMuted    atomic.Bool
 	ctx           context.Context
@@ -64,6 +78,7 @@ type trayModel struct {
 	mu            sync.Mutex
 	maintenanceMu sync.Mutex // serialize begin/abort without holding mu over IPC
 	maintenance   bool
+	maintenanceID string
 	r             *residentRun
 	external      controllerBackend
 	runController func(context.Context, PairedVideoControllerConfig) error // optional alternate media backend; fixed at construction
@@ -77,13 +92,40 @@ type trayModel struct {
 	workers       sync.WaitGroup
 }
 
+// Wake functions may only signal a buffered channel. Register the signal on a
+// replacement resident too, so pairing or a refresh cannot silence preemption.
+func (m *trayModel) setActivityWake(wake func()) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.activityWake = wake
+	m.bindActivityWakeLocked()
+}
+
+func (m *trayModel) bindActivityWakeLocked() {
+	if r := m.r; r != nil {
+		if router := r.router; router != nil {
+			router.mu.Lock()
+			router.activityWake = m.activityWake
+			router.mu.Unlock()
+		}
+		if d := r.host; d != nil {
+			d.mu.Lock()
+			d.activityWake = m.activityWake
+			d.mu.Unlock()
+		}
+	}
+}
+
 // A nil model is the bridge's resident-in-use mode. Never attempt to
 // manage that instance via the read-only resident status pipe.
 func (m *trayModel) maintenanceBackend(begin bool) (controllerBackend, error) {
 	if m != nil {
 		m.mu.Lock()
 		defer m.mu.Unlock()
-		if b := m.backendLocked(); b != nil && !m.pairing {
+		if b := m.backendLocked(); b != nil && !m.pairing && (!begin || m.maintenanceID == "") {
 			if begin {
 				// Reserve against pairing, restarts and new viewers before IPC.
 				// A lost reply may mean the worker already began draining.
@@ -106,6 +148,16 @@ func (m *trayModel) maintenanceSnapshot() (MaintenanceStatus, SessionActivitySna
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.mergeViewerLocked(&s, &a)
+	return s, a, nil
+}
+
+func (m *trayModel) mergeViewerLocked(s *MaintenanceStatus, a *SessionActivitySnapshot) {
+	if m.ModelID == "" {
+		m.ModelID = operationID()
+	}
+	a.ModelID, a.ModelRevision = m.ModelID, m.activityRevision
+	a.ModelAdmissionRevision = m.admissionRevision
 	if v := m.viewer; v != nil {
 		a.SessionBusy = true
 		a.CanStopOutbound = v.cancel != nil && v.done != nil
@@ -124,7 +176,143 @@ func (m *trayModel) maintenanceSnapshot() (MaintenanceStatus, SessionActivitySna
 	if s.State == "drained" && a.SessionBusy {
 		s.State, s.LeaseReleased = "draining", false
 	}
+}
+
+// A service observation is a fresh RPC. Keep the viewer revision separate
+// from the worker's counter so the server can compare its own exact value.
+func (m *trayModel) maintenanceSnapshotV2(ctx context.Context) (MaintenanceStatus, SessionActivitySnapshot, error) {
+	if m == nil || ctx.Err() != nil {
+		return maintenanceUnavailable(errMaintenanceOwner), SessionActivitySnapshot{}, errMaintenanceOwner
+	}
+	m.mu.Lock()
+	b := m.backendLocked()
+	if m.pairing || b == nil && m.startFailed {
+		m.mu.Unlock()
+		return maintenanceUnavailable(errMaintenanceOwner), SessionActivitySnapshot{}, errMaintenanceOwner
+	}
+	s := MaintenanceStatus{State: "idle"}
+	var a SessionActivitySnapshot
+	if b == nil {
+		// An unconfigured workbench owns no host. The install path must
+		// separately prove that no display journal or foreign lease remains.
+		a.ActiveSessions = int(localSessions.Load())
+		a.SessionBusy = a.ActiveSessions != 0
+		if m.maintenance {
+			s = MaintenanceStatus{ID: m.maintenanceID, Active: true, State: "drained", DisplayRestored: true, LeaseReleased: true}
+		}
+	} else {
+		revision := m.activityRevision
+		m.mu.Unlock()
+		backend, ok := b.(maintenanceBackendV2)
+		if !ok {
+			return maintenanceUnavailable(errMaintenanceOwner), SessionActivitySnapshot{}, errMaintenanceOwner
+		}
+		var err error
+		s, a, err = backend.maintenanceStatusV2(ctx)
+		if err != nil {
+			return s, a, err
+		}
+		m.mu.Lock()
+		if m.pairing || b != m.backendLocked() || revision != m.activityRevision || ctx.Err() != nil {
+			m.mu.Unlock()
+			return maintenanceUnavailable(errActivityChanged), SessionActivitySnapshot{}, errActivityChanged
+		}
+	}
+	m.mergeViewerLocked(&s, &a)
+	m.mu.Unlock()
 	return s, a, nil
+}
+
+func (m *trayModel) beginMaintenanceV2(ctx context.Context, id string, expected SessionActivitySnapshot) (MaintenanceStatus, error) {
+	if m == nil || id == "" || ctx.Err() != nil {
+		return maintenanceUnavailable(errMaintenanceOwner), errMaintenanceOwner
+	}
+	m.maintenanceMu.Lock()
+	defer m.maintenanceMu.Unlock()
+	m.mu.Lock()
+	if m.maintenance && m.maintenanceID != id {
+		m.mu.Unlock()
+		return maintenanceUnavailable(errMaintenanceBusy), errMaintenanceBusy
+	}
+	if m.pairing || expected.ModelID == "" || expected.ModelID != m.ModelID ||
+		!m.maintenance && expected.ModelRevision != m.activityRevision {
+		m.mu.Unlock()
+		return maintenanceUnavailable(errActivityChanged), errActivityChanged
+	}
+	b := m.backendLocked()
+	if b == nil {
+		defer m.mu.Unlock()
+		if m.startFailed || m.viewer != nil || localSessions.Load() != 0 || expected.WorkerID != "" {
+			return maintenanceUnavailable(errActivityChanged), errActivityChanged
+		}
+		m.maintenance, m.maintenanceID = true, id
+		return MaintenanceStatus{ID: id, Active: true, State: "drained", DisplayRestored: true, LeaseReleased: true}, nil
+	}
+	backend, ok := b.(maintenanceBackendV2)
+	if !ok {
+		m.mu.Unlock()
+		return maintenanceUnavailable(errMaintenanceOwner), errMaintenanceOwner
+	}
+	// Reserve locally before IPC. Keep the gate on an ambiguous transport
+	// error until a matching Abort confirms the worker is no longer draining.
+	m.maintenance, m.maintenanceID = true, id
+	m.mu.Unlock()
+	s, err := backend.beginMaintenanceV2(ctx, id, expected)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if errors.Is(err, errActivityChanged) || errors.Is(err, errMaintenanceBusy) {
+		m.maintenance, m.maintenanceID = false, ""
+	}
+	if err == nil {
+		if !s.Active || s.ID != id {
+			return maintenanceUnavailable(errMaintenanceOwner), errMaintenanceOwner
+		}
+		// A viewer can enter reconnect while the authenticated worker RPC
+		// is pending. Do not cancel it using the previous confirmation.
+		if m.admissionRevision != expected.ModelAdmissionRevision {
+			return maintenanceUnavailable(errActivityChanged), errActivityChanged
+		}
+		if v := m.viewer; v != nil && v.cancel != nil {
+			v.cancel()
+			if s.State == "drained" {
+				s.State, s.LeaseReleased = "draining", false
+			}
+		}
+	}
+	return s, err
+}
+
+func (m *trayModel) abortMaintenanceV2(ctx context.Context, id string) MaintenanceStatus {
+	if m == nil || id == "" || ctx.Err() != nil {
+		return maintenanceUnavailable(errMaintenanceOwner)
+	}
+	m.maintenanceMu.Lock()
+	defer m.maintenanceMu.Unlock()
+	m.mu.Lock()
+	if !m.maintenance {
+		m.mu.Unlock()
+		return MaintenanceStatus{State: "idle"}
+	}
+	if m.maintenanceID != id {
+		m.mu.Unlock()
+		return maintenanceUnavailable(errMaintenanceBusy)
+	}
+	b := m.backendLocked()
+	m.mu.Unlock()
+	s := MaintenanceStatus{State: "idle"}
+	if b != nil {
+		backend, ok := b.(maintenanceBackendV2)
+		if !ok {
+			return maintenanceUnavailable(errMaintenanceOwner)
+		}
+		s = backend.abortMaintenanceV2(ctx, id)
+	}
+	if s.State == "idle" && !s.Active {
+		m.mu.Lock()
+		m.maintenance, m.maintenanceID = false, ""
+		m.mu.Unlock()
+	}
+	return s
 }
 
 func (m *trayModel) SessionActivity() (SessionActivitySnapshot, error) {
@@ -167,6 +355,12 @@ func (m *trayModel) AbortMaintenance() MaintenanceStatus {
 	}
 	m.maintenanceMu.Lock()
 	defer m.maintenanceMu.Unlock()
+	m.mu.Lock()
+	bound := m.maintenanceID != ""
+	m.mu.Unlock()
+	if bound {
+		return maintenanceUnavailable(errMaintenanceBusy)
+	}
 	b, err := m.maintenanceBackend(false)
 	if err != nil {
 		return maintenanceUnavailable(err)
@@ -218,12 +412,16 @@ func (m *trayModel) start() {
 		return
 	}
 	cfg, e := m.o.config(m.id)
+	m.startFailed = false
 	if e != nil {
+		m.startFailed = !errors.Is(e, errMissingSignal)
 		m.msg = "未配置信令服务器，请先运行 landremote signal-config"
 		return
 	}
 	m.r, e = startResident(m.ctx, m.o, cfg)
+	m.bindActivityWakeLocked()
 	if e != nil {
+		m.startFailed = true
 		m.msg = "无法启动主机，请检查媒体组件和信令配置"
 		if errors.Is(e, errDirectListen) || errors.Is(e, errDirectTLS) {
 			m.msg = e.Error()
@@ -480,6 +678,7 @@ func (m *trayModel) viewSession(peer, rate string, readOnly, qt bool) (string, *
 			v.output.RequestedID = resolveAudioOutput(v.ui, v.media)
 			v.publishOutput(m.outputs.snapshot())
 			m.viewer = v // reserve before returning to the UI, not on first RTP
+			m.activityChangedLocked(true)
 			m.msg = "正在连接所选设备…"
 			m.action(func() { m.runViewer(ctx, r, v, release) })
 			return "ok", descriptor
@@ -511,6 +710,7 @@ func (m *trayModel) runViewer(ctx context.Context, r controllerBackend, v *local
 		m.msg = viewerEndMessage(err, v.verified)
 		releaseLease()
 		m.viewer = nil
+		m.activityChangedLocked(false)
 		close(v.done)
 		m.mu.Unlock()
 	}()
@@ -525,6 +725,9 @@ func (m *trayModel) runViewer(ctx context.Context, r controllerBackend, v *local
 	onConnected := func(_ uint64, _ videoPath, mode string) {
 		handshake.Stop()
 		m.mu.Lock()
+		if !v.verified || v.reconnecting {
+			m.activityChangedLocked(true)
+		}
 		v.verified = true
 		v.reconnecting = false
 		if mode == "" {
@@ -580,16 +783,25 @@ func (m *trayModel) runViewer(ctx context.Context, r controllerBackend, v *local
 					}
 					m.mu.Lock()
 					v.reconnecting = v.verified && ctx.Err() == nil
+					if v.reconnecting {
+						m.activityChangedLocked(true)
+					}
 					m.mu.Unlock()
 				},
 				OnDisplayState: func(state displayWireState) {
 					m.mu.Lock()
+					if v.superScreenActive != state.SuperScreenActive {
+						m.activityChangedLocked(false)
+					}
 					v.superScreenActive = state.SuperScreenActive
 					m.mu.Unlock()
 				},
 				OnDisplayResult: func(result displayWireResult) {
 					if result.State != nil {
 						m.mu.Lock()
+						if v.superScreenActive != result.State.SuperScreenActive {
+							m.activityChangedLocked(false)
+						}
 						v.superScreenActive = result.State.SuperScreenActive
 						m.mu.Unlock()
 					}

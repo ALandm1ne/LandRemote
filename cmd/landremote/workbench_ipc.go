@@ -24,10 +24,13 @@ type workbenchDialer func(context.Context) (workbenchConn, error)
 const workbenchTimeout = 2500 * time.Millisecond
 
 type workbenchRequest struct {
-	Version int
-	Op      string
-	Peer    string
-	Allowed *bool
+	Version                  int
+	Op                       string
+	Peer                     string
+	Allowed                  *bool
+	MaintenanceID            string  `json:",omitempty"`
+	ExpectedWorkerID         string  `json:",omitempty"`
+	ExpectedActivityRevision *uint64 `json:",omitempty"`
 }
 
 type workbenchSnapshot struct {
@@ -52,12 +55,59 @@ type workbenchReply struct {
 	InboundState      string             `json:",omitempty"`
 	OutboundState     string             `json:",omitempty"`
 	SuperScreenActive bool               `json:",omitempty"`
+	WorkerID          string             `json:",omitempty"`
+	ActivityRevision  uint64             `json:",omitempty"`
+	AdmissionRevision uint64             `json:",omitempty"`
+	MaintenanceID     string             `json:",omitempty"`
+}
+
+// Use a dedicated wire projection: v2 always sends zero values and cannot
+// serialize the workbench's peer list, addresses, or local device identity.
+type maintenanceReplyV2 struct {
+	Version                     int
+	Code                        string
+	WorkerID                    string
+	ActivityRevision            uint64
+	AdmissionRevision           uint64
+	MaintenanceID               string
+	Maintenance                 MaintenanceStatus
+	Busy, SessionBusy           bool
+	ActiveSessions              int
+	InboundState, OutboundState string
+	SuperScreenActive           bool
 }
 
 var errWorkbench = errors.New("workbench unavailable")
 
 func maintenanceOperation(op string) bool {
 	return op == "begin-maintenance" || op == "maintenance-status" || op == "abort-maintenance"
+}
+
+func maintenanceOperationV2(op string) bool {
+	return op == "begin-maintenance-v2" || op == "maintenance-status-v2" || op == "abort-maintenance-v2"
+}
+
+func validMaintenanceID(id string) bool {
+	if len(id) != 32 {
+		return false
+	}
+	for _, ch := range id {
+		if !(ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func (q workbenchRequest) validMaintenanceFields() bool {
+	switch q.Op {
+	case "begin-maintenance-v2":
+		return validMaintenanceID(q.MaintenanceID) && validMaintenanceID(q.ExpectedWorkerID) && q.ExpectedActivityRevision != nil
+	case "abort-maintenance-v2":
+		return validMaintenanceID(q.MaintenanceID) && q.ExpectedWorkerID == "" && q.ExpectedActivityRevision == nil
+	default:
+		return q.MaintenanceID == "" && q.ExpectedWorkerID == "" && q.ExpectedActivityRevision == nil
+	}
 }
 
 func writeWorkbench(c workbenchConn, v any) error {
@@ -97,11 +147,17 @@ func serveWorkbenchConn(ctx context.Context, c workbenchConn, r *residentRun, ve
 	stop := context.AfterFunc(ctx, func() { c.Close() })
 	defer stop()
 	var q workbenchRequest
-	if c.SetDeadline(time.Now().Add(workbenchTimeout)) != nil || readWorkbench(c, &q, 1024) != nil || q.Version != 1 || r.stopped() || (q.Op == "set-control") != (q.Allowed != nil) || (q.Op == "open-viewer") != (q.Peer != "") {
+	if c.SetDeadline(time.Now().Add(workbenchTimeout)) != nil || readWorkbench(c, &q, 1024) != nil || q.Version != 1 || r.stopped() || !q.validMaintenanceFields() || (q.Op == "set-control") != (q.Allowed != nil) || (q.Op == "open-viewer") != (q.Peer != "") {
 		return
 	}
 	reply := workbenchReply{Version: 1, Code: "ok"}
 	switch q.Op {
+	case "begin-maintenance-v2", "maintenance-status-v2", "abort-maintenance-v2":
+		if ctx.Err() != nil || !verifyClient() {
+			return
+		}
+		serveMaintenanceV2(ctx, c, r, q)
+		return
 	case "begin-maintenance", "maintenance-status", "abort-maintenance":
 		// A console switch during the handshake must not transfer authority.
 		if ctx.Err() != nil || !verifyClient() {
@@ -111,9 +167,9 @@ func serveWorkbenchConn(ctx context.Context, c workbenchConn, r *residentRun, ve
 		var err error
 		switch q.Op {
 		case "begin-maintenance":
-			s, err = r.beginMaintenance()
+			s, err = r.beginRound(ctx, "", nil, true)
 		case "abort-maintenance":
-			s = r.abortMaintenance()
+			s = r.abortRound(ctx, "", true)
 		case "maintenance-status":
 			var a SessionActivitySnapshot
 			s, a, err = r.maintenanceStatus()
@@ -124,6 +180,7 @@ func serveWorkbenchConn(ctx context.Context, c workbenchConn, r *residentRun, ve
 		if err != nil || r.stopped() {
 			return
 		}
+		s.ID = ""
 		reply.Maintenance = &s
 	case "open-viewer":
 		serveWorkbenchViewer(ctx, c, r, q.Peer)
@@ -155,6 +212,38 @@ func serveWorkbenchConn(ctx context.Context, c workbenchConn, r *residentRun, ve
 	_ = writeWorkbench(c, reply)
 }
 
+func serveMaintenanceV2(ctx context.Context, c workbenchConn, r *residentRun, q workbenchRequest) {
+	code := "ok"
+	switch q.Op {
+	case "begin-maintenance-v2":
+		_, err := r.beginMaintenanceV2(ctx, q.MaintenanceID, SessionActivitySnapshot{
+			WorkerID: q.ExpectedWorkerID, ActivityRevision: *q.ExpectedActivityRevision,
+		})
+		switch {
+		case errors.Is(err, errActivityChanged):
+			code = "activity-changed"
+		case errors.Is(err, errMaintenanceBusy):
+			code = "maintenance-busy"
+		case err != nil:
+			return
+		}
+	case "abort-maintenance-v2":
+		if r.abortMaintenanceV2(ctx, q.MaintenanceID).State != "idle" {
+			code = "maintenance-busy"
+		}
+	}
+	s, a, err := r.roundStatus(ctx, q.Op != "abort-maintenance-v2" || code != "ok")
+	if err != nil || r.stopped() {
+		return
+	}
+	_ = writeWorkbench(c, maintenanceReplyV2{
+		Version: 1, Code: code, WorkerID: a.WorkerID, ActivityRevision: a.ActivityRevision, AdmissionRevision: a.AdmissionRevision,
+		MaintenanceID: s.ID, Maintenance: s, Busy: a.Busy, SessionBusy: a.SessionBusy,
+		ActiveSessions: a.ActiveSessions, InboundState: a.InboundState, OutboundState: a.OutboundState,
+		SuperScreenActive: a.SuperScreenActive,
+	})
+}
+
 // On success the caller owns the pipe. The handshake is bounded even when
 // a client connects to a stalled or restarting worker.
 func requestWorkbench(parent context.Context, dial workbenchDialer, q workbenchRequest) (workbenchReply, workbenchConn, error) {
@@ -168,7 +257,9 @@ func requestWorkbench(parent context.Context, dial workbenchDialer, q workbenchR
 	deadline, _ := ctx.Deadline()
 	q.Version = 1
 	var fields []string
-	if maintenanceOperation(q.Op) {
+	if maintenanceOperationV2(q.Op) {
+		fields = []string{"Maintenance", "Busy", "ActiveSessions", "SessionBusy", "MaintenanceID", "WorkerID", "ActivityRevision", "AdmissionRevision", "InboundState", "OutboundState", "SuperScreenActive"}
+	} else if maintenanceOperation(q.Op) {
 		fields = []string{"Maintenance", "Busy", "ActiveSessions", "SessionBusy"}
 	} else if q.Op != "open-viewer" {
 		fields = []string{"Busy", "ActiveSessions", "SessionBusy", "ControlAllowed", "Host", "Peers", "DeviceID"}
@@ -268,6 +359,65 @@ func (w *workbenchBackend) maintenanceStatus() (MaintenanceStatus, SessionActivi
 
 func (w *workbenchBackend) abortMaintenance() MaintenanceStatus {
 	s, _, _ := w.maintenanceRequest("abort-maintenance")
+	return s
+}
+
+func (w *workbenchBackend) maintenanceRequestV2(ctx context.Context, q workbenchRequest) (MaintenanceStatus, SessionActivitySnapshot, error) {
+	fail := func(err error) (MaintenanceStatus, SessionActivitySnapshot, error) {
+		return maintenanceUnavailable(err), SessionActivitySnapshot{}, err
+	}
+	if ctx.Err() != nil || w.dial == nil || !maintenanceOperationV2(q.Op) || !q.validMaintenanceFields() {
+		return fail(errMaintenanceOwner)
+	}
+	reply, c, err := requestWorkbench(ctx, w.dial, q)
+	if err != nil {
+		return fail(errMaintenanceOwner)
+	}
+	defer c.Close()
+	if reply.Maintenance == nil || !validMaintenanceID(reply.WorkerID) {
+		return fail(errMaintenanceOwner)
+	}
+	s := *reply.Maintenance
+	if !validMaintenanceStatus(s) || s.ID != reply.MaintenanceID ||
+		s.Active && !validMaintenanceID(s.ID) || !s.Active && s.ID != "" ||
+		reply.ActiveSessions < 0 || reply.Busy != (reply.InboundState != "") ||
+		reply.SessionBusy != (reply.Busy || reply.ActiveSessions > 0 || reply.OutboundState != "") {
+		return fail(errMaintenanceOwner)
+	}
+	switch reply.Code {
+	case "activity-changed":
+		return fail(errActivityChanged)
+	case "maintenance-busy":
+		return fail(errMaintenanceBusy)
+	case "ok":
+		if q.Op == "begin-maintenance-v2" && (!s.Active || s.ID != q.MaintenanceID || reply.WorkerID != q.ExpectedWorkerID) ||
+			q.Op == "abort-maintenance-v2" && s.State != "idle" {
+			return fail(errMaintenanceOwner)
+		}
+	default:
+		return fail(errMaintenanceOwner)
+	}
+	return s, SessionActivitySnapshot{
+		WorkerID: reply.WorkerID, ActivityRevision: reply.ActivityRevision, AdmissionRevision: reply.AdmissionRevision,
+		Busy: reply.Busy, ActiveSessions: reply.ActiveSessions, SessionBusy: reply.SessionBusy,
+		InboundState: reply.InboundState, OutboundState: reply.OutboundState,
+		SuperScreenActive: reply.SuperScreenActive, CanDisconnectInbound: reply.Busy,
+	}, nil
+}
+
+func (w *workbenchBackend) maintenanceStatusV2(ctx context.Context) (MaintenanceStatus, SessionActivitySnapshot, error) {
+	return w.maintenanceRequestV2(ctx, workbenchRequest{Op: "maintenance-status-v2"})
+}
+
+func (w *workbenchBackend) beginMaintenanceV2(ctx context.Context, id string, expected SessionActivitySnapshot) (MaintenanceStatus, error) {
+	s, _, err := w.maintenanceRequestV2(ctx, workbenchRequest{
+		Op: "begin-maintenance-v2", MaintenanceID: id, ExpectedWorkerID: expected.WorkerID, ExpectedActivityRevision: &expected.ActivityRevision,
+	})
+	return s, err
+}
+
+func (w *workbenchBackend) abortMaintenanceV2(ctx context.Context, id string) MaintenanceStatus {
+	s, _, _ := w.maintenanceRequestV2(ctx, workbenchRequest{Op: "abort-maintenance-v2", MaintenanceID: id})
 	return s
 }
 

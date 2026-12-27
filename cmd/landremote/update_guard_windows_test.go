@@ -88,11 +88,12 @@ func TestMaintenanceOrphanAfterBridgeEOF(t *testing.T) {
 			}
 			synctest.Test(t, func(t *testing.T) {
 				r := maintenanceResident(t, dir)
+				id := r.host.MaintenanceStatus().ID
 				switch state {
 				case "drained":
-					r.host.completeMaintenance(DisplayCleanupResult{}, nil)
+					r.host.completeMaintenance(DisplayCleanupResult{}, nil, id)
 				case "failed":
-					r.host.completeMaintenance(DisplayCleanupResult{Pending: true}, nil)
+					r.host.completeMaintenance(DisplayCleanupResult{Pending: true}, nil, id)
 				}
 				synctest.Sleep(10 * time.Second)
 				s := r.host.MaintenanceStatus()
@@ -110,7 +111,7 @@ func TestMaintenanceOrphanAfterBridgeEOF(t *testing.T) {
 					t.Fatal("orphan recovery erased the display failure")
 				}
 				if state == "draining" {
-					r.host.completeMaintenance(DisplayCleanupResult{Pending: true}, nil)
+					r.host.completeMaintenance(DisplayCleanupResult{Pending: true}, nil, id)
 					if r.host.maintenance.Error == "" || r.host.MaintenanceStatus().Active {
 						t.Fatal("late restoration failure lost or gate reactivated")
 					}
@@ -237,6 +238,7 @@ func TestMaintenanceStaleProbeCannotClearNextBegin(t *testing.T) {
 		defer session()
 		r := maintenanceResident(t, dir)
 		first := r.maintenanceWatch
+		firstID := r.host.MaintenanceStatus().ID
 		// Model a probe waiting for router.mu while an abort and a fresh
 		// request are processed. Its proof belongs only to the first Begin.
 		release, err := winupdate.LockMaintenanceRecovery(dir)
@@ -252,7 +254,8 @@ func TestMaintenanceStaleProbeCannotClearNextBegin(t *testing.T) {
 		if _, err := r.beginMaintenance(); err != nil {
 			t.Fatal(err)
 		}
-		if first == nil || first == r.maintenanceWatch || r.clearOrphanedMaintenance(first) != "" {
+		if first == nil || first == r.maintenanceWatch || firstID == "" || firstID == r.host.MaintenanceStatus().ID ||
+			r.clearOrphanedMaintenance(first, firstID) != "" || r.clearOrphanedMaintenance(r.maintenanceWatch, firstID) != "" {
 			t.Fatal("retired probe cleared the next gate")
 		}
 		checkMaintenanceGates(t, r, true)

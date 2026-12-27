@@ -23,10 +23,9 @@ func TestRecoverService(t *testing.T) {
 		starts, probes int
 	}{
 		{"standalone", "", []string{""}, nil, nil, 0, 0},
-		{"new service", "", []string{"running"}, nil, nil, 0, 1},
 		{"already online", "running", []string{"running"}, nil, nil, 0, 1},
 		{"stopped during setup", "running", []string{"stop-pending", "stopped", "start-pending", "running"}, nil, nil, 1, 1},
-		{"already installed", "stopped", []string{"stopped", "running"}, nil, nil, 1, 1},
+		{"already installed", "stopped", []string{"stopped"}, nil, nil, 0, 0},
 		{"start race", "running", []string{"stopped", "running"}, windows.ERROR_SERVICE_ALREADY_RUNNING, nil, 1, 1},
 		{"start failed", "running", []string{"stopped"}, windows.ERROR_ACCESS_DENIED, windows.ERROR_ACCESS_DENIED, 1, 0},
 		{"service disappeared", "running", []string{""}, nil, windows.ERROR_SERVICE_DOES_NOT_EXIST, 0, 0},
@@ -93,8 +92,46 @@ func TestRecoveryReportsRunningWithoutWorker(t *testing.T) {
 			return context.Canceled
 		},
 	}
-	if err := r.run(ctx, serviceSnapshot{}, `C:\State`); !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "running, worker readiness unconfirmed") {
+	if err := r.run(ctx, serviceSnapshot{Installed: true, State: "running"}, `C:\State`); !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "running, worker readiness unconfirmed") {
 		t.Fatalf("expected worker-specific failure, got %v", err)
+	}
+}
+
+func TestServicePolicyValidationAndRecovery(t *testing.T) {
+	const dir = `C:\Program Files\LandRemote`
+	before := serviceSnapshot{Installed: true, State: "stopped", StartType: "manual",
+		BinaryPath: `"C:\Program Files\LandRemote\landremote.exe" service-run --state-dir "C:\Managed State"`}
+	for _, kind := range []string{"manual", "auto", "disabled", "delayed-auto"} {
+		before.StartType = kind
+		before.DelayedAutoStart = kind == "delayed-auto"
+		if err := validateService(before, dir); err != nil {
+			t.Fatal(kind, err)
+		}
+		current := before
+		// Any attempt to start or probe a stopped service panics.
+		r := serviceRecovery{installDir: dir, query: func() (serviceSnapshot, error) { return current, nil }}
+		if err := r.run(t.Context(), before, `C:\Managed State`); err != nil {
+			t.Fatal(err)
+		}
+		current.DelayedAutoStart = !before.DelayedAutoStart
+		if err := r.run(t.Context(), before, `C:\Managed State`); err == nil {
+			t.Fatal("changed delayed start was ignored")
+		}
+		current = before
+		current.State = "running"
+		if err := r.run(t.Context(), before, `C:\Managed State`); err == nil {
+			t.Fatal("unexpected service start was ignored")
+		}
+		if kind == "disabled" && validateService(current, dir) == nil {
+			t.Fatal("running disabled service accepted")
+		}
+	}
+	if validateService(before, `C:\Other`) == nil {
+		t.Fatal("different installation accepted")
+	}
+	before.StartType = "unknown"
+	if validateService(before, dir) == nil {
+		t.Fatal("unknown startup policy accepted")
 	}
 }
 

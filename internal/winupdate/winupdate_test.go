@@ -407,6 +407,7 @@ func TestApplyLifecycle(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req, sd := stageFixture(t)
+			req.InstallDir = t.TempDir()
 			req.StateDir = t.TempDir()
 			stageRoot := t.TempDir()
 			var ran, recovered bool
@@ -414,7 +415,10 @@ func TestApplyLifecycle(t *testing.T) {
 				stage: func(r TransactionRequest, id string) (*stagedInstaller, error) {
 					return stageInstallerAt(r, id, stageRoot, sd)
 				},
-				snapshot: func() (serviceSnapshot, error) { return serviceSnapshot{Installed: true, State: "running"}, nil },
+				snapshot: func() (serviceSnapshot, error) {
+					return serviceSnapshot{Installed: true, State: "running", StartType: "manual",
+						BinaryPath: windows.ComposeCommandLine([]string{filepath.Join(req.InstallDir, "landremote.exe"), "service-run", "--state-dir", req.StateDir})}, nil
+				},
 				setup: func(path, dir string, args []string, d time.Duration) (uint32, error) {
 					ran = true
 					const want = "/VERYSILENT /SUPPRESSMSGBOXES /SP- /NORESTART /NORESTARTAPPLICATIONS /NOCLOSEAPPLICATIONS /SUPERVISEDUPDATE /RESTARTEXITCODE=3010 /MERGETASKS=!desktopicon"
@@ -471,6 +475,8 @@ func TestApplyLifecycle(t *testing.T) {
 				}
 				if m, err := receive(a); err != nil || m.Kind != "handoff_committed" {
 					t.Fatal(m, err)
+				} else if remaining := time.Until(time.UnixMilli(m.ExitDeadline)); remaining > 40*time.Second || remaining < 35*time.Second {
+					t.Fatal("unexpected desktop exit budget", remaining)
 				}
 				m, err := receive(a)
 				if err != nil || m.Kind != "install_done" || m.RebootRequired != (tc.code == 3010) ||
@@ -479,6 +485,9 @@ func TestApplyLifecycle(t *testing.T) {
 				}
 				if tc.launchErr == nil && (m.ExitCode == nil || *m.ExitCode != tc.code) {
 					t.Fatal("exit code lost")
+				}
+				if !m.ServiceRequired || !m.WorkerReady || !m.ServiceRestored || tc.code == 3010 && m.Outcome != "reboot_required" {
+					t.Fatal("recovery result lost", m)
 				}
 			}
 			err = <-done
@@ -532,10 +541,11 @@ func TestWatchRelaunch(t *testing.T) {
 			go func() {
 				defer watch.Close()
 				defer client.Close()
-				done <- watchUpdate(watch, client, req, func(path string, args ...string) error {
+				_, err := watchUpdate(watch, client, req, func(path string, args ...string) error {
 					launched = append([]string{path}, args...)
 					return nil
 				})
+				done <- err
 			}()
 			go func() {
 				defer elevated.Close()

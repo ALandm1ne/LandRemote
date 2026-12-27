@@ -12,7 +12,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -98,6 +100,38 @@ func copyPrivate(src, dst string) error {
 	return errors.Join(err, out.Close())
 }
 
+func startKind(version uint32) string {
+	if version == ProtocolVersionV2 {
+		// A legacy helper ignores unknown JSON fields. A distinct operation
+		// prevents it from continuing with an unbound request.
+		return "start_v2"
+	}
+	return "start"
+}
+
+// CheckHelperV2 probes the installed helper without elevating or starting
+// maintenance. The copied watcher also requires a v2-specific start frame.
+func CheckHelperV2(ctx context.Context, path string) error {
+	if !filepath.IsAbs(path) || !strings.EqualFold(filepath.Base(path), helperName) {
+		return errors.New("invalid update helper path")
+	}
+	image, err := stageOpenSource(path)
+	if err != nil {
+		return err
+	}
+	defer image.Close()
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path, "--protocol-version")
+	cmd.Dir = filepath.Dir(path)
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
+	output, err := cmd.Output()
+	if err != nil || strings.TrimSpace(string(output)) != fmt.Sprint(ProtocolVersionV2) {
+		return errors.New("incompatible update helper")
+	}
+	return nil
+}
+
 func launchWatcher(ctx context.Context, req TransactionRequest, sid string) (net.Conn, error) {
 	ln, t, err := listenUpdate(randomHex(16), sid)
 	if err != nil {
@@ -129,7 +163,7 @@ func launchWatcher(ctx context.Context, req TransactionRequest, sid string) (net
 	if err != nil {
 		return nil, err
 	}
-	if err = send(c, message{Kind: "start", Request: &req}); err != nil {
+	if err = send(c, message{Kind: startKind(req.ProtocolVersion), Request: &req}); err != nil {
 		c.Close()
 		return nil, err
 	}
@@ -177,6 +211,11 @@ func runAs(exe, pipe string) (windows.Handle, error) {
 		return 0, errors.New("no elevated process handle")
 	}
 	return si.Process, nil
+}
+
+type elevatedPeer struct {
+	net.Conn
+	exited <-chan struct{}
 }
 
 func launchElevated(exe, sid, opID string, req TransactionRequest) (net.Conn, error) {
@@ -231,11 +270,11 @@ func launchElevated(exe, sid, opID string, req TransactionRequest) (net.Conn, er
 	if err != nil {
 		return nil, err
 	}
-	if err = send(c, message{Kind: "start", Request: &req}); err != nil {
+	if err = send(c, message{Kind: startKind(req.ProtocolVersion), Request: &req}); err != nil {
 		c.Close()
 		return nil, err
 	}
-	return c, nil
+	return &elevatedPeer{Conn: c, exited: exited}, nil
 }
 
 func relaunchQt(path string, args ...string) error {

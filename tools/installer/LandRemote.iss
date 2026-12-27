@@ -9,8 +9,8 @@ SetupIconFile=..\..\desktop\qt\landremote.ico
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
-; Autostart intentionally uses HKCU for the account running elevated Setup.
-; Supplying another administrator's credentials selects that account's hive.
+; Only an interactive or standalone install may change the Setup account's
+; HKCU. A supervised upgrade can be authorized by a different administrator.
 UsedUserAreasWarning=no
 DefaultDirName={autopf}\LandRemote
 DefaultGroupName=LandRemote
@@ -64,8 +64,8 @@ Name: "{group}\LandRemote"; Filename: "{app}\landremote-qt.exe"
 Name: "{autodesktop}\LandRemote"; Filename: "{app}\landremote-qt.exe"; Tasks: desktopicon; Check: ShouldCreateDesktopIcon
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "LandRemote"; ValueType: string; ValueData: """{app}\landremote-qt.exe"" --autostart"; Tasks: autostart; Flags: uninsdeletevalue
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "LandRemote"; Tasks: not autostart; Flags: deletevalue
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "LandRemote"; ValueType: string; ValueData: """{app}\landremote-qt.exe"" --autostart"; Tasks: autostart; Check: not IsSupervisedUpdate; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "LandRemote"; Tasks: not autostart; Check: not IsSupervisedUpdate; Flags: deletevalue
 
 [Run]
 Filename: "{app}\landremote-qt.exe"; Description: "{cm:LaunchAfterInstall}"; Check: not IsSupervisedUpdate; Flags: postinstall nowait skipifsilent runasoriginaluser
@@ -404,8 +404,10 @@ end;
 
 function ShouldStartService: Boolean;
 begin
-  Result := WasRunning or IsSupervisedUpdate or (not ServiceWasInstalledBeforeUpgrade) or
-    WizardIsTaskSelected('installservice');
+  if ServiceWasInstalledBeforeUpgrade then
+    Result := WasRunning
+  else
+    Result := not IsSupervisedUpdate and WizardIsTaskSelected('installservice');
 end;
 
 procedure ManageService(Action: String);
@@ -415,10 +417,9 @@ var
 begin
   if Action = 'service-install' then begin
     if ServiceWasInstalledBeforeUpgrade then
-      Params := Action + ' ' + ServiceArgs
+      Params := Action + ' ' + ServiceArgs + ' --preserve-start-type'
     else
-      Params := Action + ' --state-dir ' + QuotedPath(StateDir) + ' --allow-temp-sas';
-    Params := Params + ' --start-type auto';
+      Params := Action + ' --state-dir ' + QuotedPath(StateDir) + ' --allow-temp-sas --start-type auto';
     if ShouldStartService then
       Params := Params + ' --start';
   end else begin

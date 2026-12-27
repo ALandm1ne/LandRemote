@@ -126,6 +126,7 @@ func ipNotifications(ctx context.Context) <-chan struct{} {
 }
 
 type residentRun struct {
+	WorkerID   string // immutable after construction (host.mu for zero-value fixtures)
 	host       *HostDaemon
 	tracker    *PeerStatusTracker
 	router     *SignalRouter
@@ -157,7 +158,7 @@ func startResident(parent context.Context, o residentOptions, cfg runtimeSignal)
 	d := newHostDaemon(cfg.Identity, store, mux.host)
 	t := newPeerStatusTracker(cfg.Identity, store, mux.status)
 	diagOut, closeDiag := openHostDiagLog(hostDiagPath(o.hostLog))
-	r := &residentRun{host: d, tracker: t, router: mux, client: c, ctx: ctx, cancel: cancel, trackerErr: make(chan error, 1), closeLog: closeDiag, diag: diagOut}
+	r := &residentRun{WorkerID: operationID(), host: d, tracker: t, router: mux, client: c, ctx: ctx, cancel: cancel, trackerErr: make(chan error, 1), closeLog: closeDiag, diag: diagOut}
 	redact := o.redact || diagOut != nil
 	diag := endpointDiagnostics{out: diagOut, redact: redact}
 	sample := profileSampler(c, "", residentEndpoint, netip.Addr{})
@@ -263,17 +264,41 @@ func (r *residentRun) stopped() bool {
 // Serialize the local and workbench route gates with the host transition.
 // Existing routes stay open for the controller's signed close.
 func (r *residentRun) beginMaintenance() (MaintenanceStatus, error) {
+	return r.beginRound(context.Background(), "", nil, false)
+}
+
+func (r *residentRun) beginMaintenanceV2(ctx context.Context, id string, expected SessionActivitySnapshot) (MaintenanceStatus, error) {
+	return r.beginRound(ctx, id, &expected, false)
+}
+
+// router.mu -> host.mu is the control domain for both the snapshot and
+// compare-and-begin. No route or inbound reservation can race this check.
+func (r *residentRun) beginRound(ctx context.Context, id string, expected *SessionActivitySnapshot, legacyIPC bool) (MaintenanceStatus, error) {
 	if r.router != nil {
 		r.router.mu.Lock()
 		defer r.router.mu.Unlock()
 	}
-	s, err := r.host.BeginMaintenance("update_maintenance")
+	d := r.host
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if ctx.Err() != nil {
+		return maintenanceUnavailable(errMaintenanceOwner), errMaintenanceOwner
+	}
+	if expected != nil {
+		activeRetry := d.maintenance.Active && d.maintenance.ID == id
+		if id == "" || expected.WorkerID == "" || expected.WorkerID != r.WorkerID ||
+			!activeRetry && expected.ActivityRevision != r.activityRevisionLocked() {
+			return d.maintenanceStatusLocked(), errActivityChanged
+		}
+	}
+	s, err := d.beginMaintenanceLocked(id, legacyIPC)
 	if err == nil && r.router != nil {
 		r.router.maintenance = true
 		if r.router.dir != "" && r.maintenanceWatch == nil {
 			watch := make(chan struct{})
 			r.maintenanceWatch = watch
-			r.workers.Go(func() { r.watchMaintenance(watch) })
+			round := d.maintenance.ID
+			r.workers.Go(func() { r.watchMaintenance(watch, round) })
 		}
 	}
 	return s, err
@@ -282,7 +307,7 @@ func (r *residentRun) beginMaintenance() (MaintenanceStatus, error) {
 // Begin is a one-shot RPC. Its connection closes even on success, whereas
 // the elevated helper holds byte 1 continuously from before Begin through
 // Setup. A timer only schedules a probe, it never authorizes admission.
-func (r *residentRun) watchMaintenance(watch <-chan struct{}) {
+func (r *residentRun) watchMaintenance(watch <-chan struct{}, round string) {
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	var ctxDone <-chan struct{}
@@ -307,7 +332,7 @@ func (r *residentRun) watchMaintenance(watch <-chan struct{}) {
 		if err != nil {
 			continue
 		}
-		state := r.clearOrphanedMaintenance(watch)
+		state := r.clearOrphanedMaintenance(watch, round)
 		release()
 		if state != "" && r.diag != nil {
 			fmt.Fprintf(r.diag, "maintenance: owner released update locks during %s, reopened admission\n", state)
@@ -318,41 +343,80 @@ func (r *residentRun) watchMaintenance(watch <-chan struct{}) {
 
 // Called with both shared locks held. An Abort followed by another Begin
 // may have retired this watch while we were opening the lock file.
-func (r *residentRun) clearOrphanedMaintenance(watch <-chan struct{}) string {
+func (r *residentRun) clearOrphanedMaintenance(watch <-chan struct{}, round string) string {
 	r.router.mu.Lock()
 	defer r.router.mu.Unlock()
 	if r.maintenanceWatch != watch {
 		return ""
 	}
-	r.maintenanceWatch = nil
 	d := r.host
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if !d.maintenance.Active || round == "" || d.maintenance.ID != round {
+		return ""
+	}
+	r.maintenanceWatch = nil
 	r.router.maintenance = false
 	// Preserve diagnostics and let the media loop finish any restoration.
 	// Inactive maintenance is exposed as idle, including on the status pipe.
 	d.maintenance.Active = false
+	d.activityChangedLocked(false)
 	d.notifyPolicy()
 	return d.maintenance.State
 }
 
 func (r *residentRun) abortMaintenance() MaintenanceStatus {
+	return r.abortRound(context.Background(), "", false)
+}
+
+func (r *residentRun) abortMaintenanceV2(ctx context.Context, id string) MaintenanceStatus {
+	if id == "" {
+		return maintenanceUnavailable(errMaintenanceOwner)
+	}
+	return r.abortRound(ctx, id, false)
+}
+
+func (r *residentRun) abortRound(ctx context.Context, id string, legacyIPC bool) MaintenanceStatus {
 	if r.router != nil {
 		r.router.mu.Lock()
 		defer r.router.mu.Unlock()
+	}
+	d := r.host
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if ctx.Err() != nil || d.maintenance.Active && (id != "" && d.maintenance.ID != id || legacyIPC && !d.legacyIPC) {
+		return maintenanceUnavailable(errMaintenanceOwner)
+	}
+	if r.router != nil {
 		if r.maintenanceWatch != nil {
 			close(r.maintenanceWatch)
 			r.maintenanceWatch = nil
 		}
 		r.router.maintenance = false
 	}
-	return r.host.AbortMaintenance()
+	return d.abortMaintenanceLocked()
+}
+
+func (r *residentRun) activityRevisionLocked() uint64 {
+	revision := r.host.activityRevision
+	if r.router != nil {
+		revision += r.router.activityRevision
+	}
+	return revision
 }
 
 // This snapshot must remain available while the host loop is blocked on
 // display recovery. Do not consult input, display, tracker or network state.
 func (r *residentRun) maintenanceStatus() (MaintenanceStatus, SessionActivitySnapshot, error) {
-	if r.stopped() {
+	return r.roundStatus(context.Background(), false)
+}
+
+func (r *residentRun) maintenanceStatusV2(ctx context.Context) (MaintenanceStatus, SessionActivitySnapshot, error) {
+	return r.roundStatus(ctx, true)
+}
+
+func (r *residentRun) roundStatus(ctx context.Context, v2 bool) (MaintenanceStatus, SessionActivitySnapshot, error) {
+	if r.host == nil || r.stopped() || ctx.Err() != nil {
 		return maintenanceUnavailable(errMaintenanceOwner), SessionActivitySnapshot{}, errMaintenanceOwner
 	}
 	if r.router != nil {
@@ -360,10 +424,22 @@ func (r *residentRun) maintenanceStatus() (MaintenanceStatus, SessionActivitySna
 		defer r.router.mu.Unlock()
 	}
 	d := r.host
-	d.mu.RLock()
-	defer d.mu.RUnlock()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if r.WorkerID == "" {
+		r.WorkerID = operationID()
+	}
 	s := d.maintenanceStatusLocked()
+	if v2 {
+		if d.recoveryID != "" && !s.Active {
+			return maintenanceUnavailable(errMaintenanceBusy), SessionActivitySnapshot{}, errMaintenanceBusy
+		}
+		if s.Active {
+			s.ID = d.maintenance.ID
+		}
+	}
 	a := SessionActivitySnapshot{
+		WorkerID: r.WorkerID, ActivityRevision: r.activityRevisionLocked(), AdmissionRevision: d.admissionRevision,
 		Busy: d.status.Busy || d.inboundState != "", InboundState: d.inboundState,
 		SuperScreenActive: d.superScreenActive, ActiveSessions: int(localSessions.Load()),
 	}
@@ -371,8 +447,11 @@ func (r *residentRun) maintenanceStatus() (MaintenanceStatus, SessionActivitySna
 		a.InboundState = "connected"
 	}
 	a.CanDisconnectInbound = a.Busy
-	if r.router != nil && r.router.viewer != nil {
-		a.OutboundState = "active"
+	if r.router != nil {
+		a.AdmissionRevision += r.router.admissionRevision
+		if r.router.viewer != nil {
+			a.OutboundState = "active"
+		}
 	}
 	a.SessionBusy = a.Busy || a.ActiveSessions > 0 || a.OutboundState != ""
 	return s, a, nil

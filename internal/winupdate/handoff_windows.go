@@ -2,7 +2,6 @@ package winupdate
 
 import (
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,19 +19,13 @@ import (
 )
 
 const (
-	drainTimeout    = 5 * time.Minute
-	recoveryTimeout = 25 * time.Second
+	drainTimeout      = 5 * time.Minute
+	recoveryTimeout   = 25 * time.Second
+	desktopExitBudget = 40 * time.Second
+	watcherBudget     = 7 * time.Minute
 )
 
 var releaseVersion = regexp.MustCompile(`^v?[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)*)?(\+[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)*)?$`)
-
-func validHex(s string, n int) bool {
-	if len(s) != 2*n || strings.ToLower(s) != s {
-		return false
-	}
-	_, err := hex.DecodeString(s)
-	return err == nil
-}
 
 // GetFinalPathNameByHandle (used by canonicalWorkbenchDir) returns extended
 // paths. Use the drive spelling for the lock and Inno, but pass the exact
@@ -42,10 +35,28 @@ func statePath(dir string) string {
 }
 
 func validateRequest(r TransactionRequest) error {
+	switch r.ProtocolVersion {
+	case 0:
+		if r.TransactionID != "" || r.ReleaseID != "" || r.MaintenanceID != "" || r.ResultPath != "" || len(r.StateDirs) > 0 {
+			return errors.New("missing update protocol version")
+		}
+	case ProtocolVersionV2:
+		if !validHex(r.TransactionID, 16) || !validHex(r.MaintenanceID, 16) || !validHex(r.ReleaseID, 32) ||
+			len(r.StateDirs) < 1 || len(r.StateDirs) > 2 || !filepath.IsAbs(r.ResultPath) ||
+			filepath.Base(r.ResultPath) != r.TransactionID+".bin" {
+			return errors.New("invalid bound update transaction")
+		}
+	default:
+		return errors.New("unsupported update protocol version")
+	}
 	if !validHex(r.ExpectedSHA256, 32) || len(r.TargetVersion) > 128 || !releaseVersion.MatchString(r.TargetVersion) {
 		return errors.New("invalid release version or SHA-256")
 	}
-	for _, p := range []string{r.InstallDir, statePath(r.StateDir), r.InstallerPath, r.HelperSourcePath} {
+	paths := []string{r.InstallDir, statePath(r.StateDir), r.InstallerPath, r.HelperSourcePath}
+	for _, dir := range r.StateDirs {
+		paths = append(paths, statePath(dir))
+	}
+	for _, p := range paths {
 		if !filepath.IsAbs(p) || len(filepath.VolumeName(p)) != 2 || filepath.Clean(p) != p ||
 			strings.ContainsAny(p[2:], ":\x00") {
 			return errors.New("update paths must be canonical absolute local paths")
@@ -58,6 +69,9 @@ func validateRequest(r TransactionRequest) error {
 	}
 	if len(r.WatchPIDs) == 0 || len(r.WatchPIDs) > 64 {
 		return errors.New("invalid update watch list")
+	}
+	if slices.Contains(r.WatchPIDs, 0) {
+		return errors.New("invalid update watch PID")
 	}
 	return nil
 }
@@ -96,6 +110,20 @@ func interactiveUser() (string, error) {
 	return user.User.Sid.String(), nil
 }
 
+// InteractiveSession requires both the medium interactive token and a
+// positively identified active console, including after the UAC prompt.
+func InteractiveSession() (uint32, error) {
+	if _, err := interactiveUser(); err != nil {
+		return 0, err
+	}
+	var session uint32
+	if windows.ProcessIdToSessionId(windows.GetCurrentProcessId(), &session) != nil ||
+		session == 0 || session == ^uint32(0) || session != windows.WTSGetActiveConsoleSessionId() {
+		return 0, errors.New("active interactive session unconfirmed")
+	}
+	return session, nil
+}
+
 // BeginTransaction starts a detached medium-integrity watcher. The caller
 // must wait for WaitElevationReady before requesting any disconnections.
 // ctx bounds startup only. Closing the bridge before commit cancels the update.
@@ -117,6 +145,16 @@ func BeginTransaction(ctx context.Context, req TransactionRequest) (*Transaction
 	if req.QtExeName == "" {
 		req.QtExeName = "landremote-qt.exe"
 	}
+	if req.ProtocolVersion == ProtocolVersionV2 {
+		if _, err = InteractiveSession(); err != nil {
+			return nil, err
+		}
+		path, e := ResultPath(req.TransactionID)
+		if e != nil || req.ResultPath != "" && req.ResultPath != path {
+			return nil, errInvalidResult
+		}
+		req.ResultPath = path
+	}
 	req.WatchPIDs = slices.Clone(req.WatchPIDs)
 	pid := windows.GetCurrentProcessId()
 	if !slices.Contains(req.WatchPIDs, pid) {
@@ -134,7 +172,7 @@ func BeginTransaction(ctx context.Context, req TransactionRequest) (*Transaction
 	if err != nil {
 		return nil, err
 	}
-	return &TransactionHandle{conn: c}, nil
+	return &TransactionHandle{conn: c, version: req.ProtocolVersion}, nil
 }
 
 func readTicket(r io.Reader) (ticket, error) {
@@ -146,6 +184,10 @@ func readTicket(r io.Reader) (ticket, error) {
 // RunHelper is the entry point of the copied landremote-update executable.
 // The only public command-line data is a mode and, for runas, a pipe name.
 func RunHelper(args []string) error {
+	if len(args) == 1 && args[0] == "--protocol-version" {
+		_, err := fmt.Fprintln(os.Stdout, ProtocolVersionV2)
+		return err
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		return err
@@ -205,7 +247,7 @@ func RunHelper(args []string) error {
 	if err != nil {
 		return err
 	}
-	if start.Kind != "start" || start.Request == nil {
+	if start.Request == nil || start.Kind != startKind(start.Request.ProtocolVersion) {
 		return errors.New("missing update request")
 	}
 	req := *start.Request
@@ -217,12 +259,18 @@ func RunHelper(args []string) error {
 			return applyUpdate(c, req, t.OpID, productionOps())
 		}
 		// Only this process owns the original user's logon token.
+		if err = persistResult(req, "preparing", InstallResult{Outcome: "unknown"}); err != nil {
+			send(c, failure(err))
+			return err
+		}
 		var admin net.Conn
 		admin, err = launchElevated(exe, sid, t.OpID, req)
 		if err == nil {
 			defer admin.Close()
-			return watchUpdate(c, admin, req, relaunchQt)
+			_, err = watchUpdate(c, admin, req, relaunchQt)
+			return err
 		}
+		err = errors.Join(err, discardPreparing(req))
 	}
 	c.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	send(c, failure(err))
@@ -231,17 +279,28 @@ func RunHelper(args []string) error {
 
 type launcher func(string, ...string) error
 
-func watchUpdate(bridge, admin net.Conn, req TransactionRequest, launch launcher) error {
+func watchUpdate(bridge, admin net.Conn, req TransactionRequest, launch launcher) (result InstallResult, err error) {
+	result.Outcome = "unknown"
+	precommit := true
+	defer func() {
+		if precommit {
+			err = errors.Join(err, discardPreparing(req))
+		}
+	}()
 	bridge.SetDeadline(time.Now().Add(drainTimeout))
 	admin.SetDeadline(time.Now().Add(drainTimeout))
 	reply, err := receive(admin)
 	if err == nil {
 		err = reply.expect("elevation_ready")
+		if err == nil && reply.ProtocolVersion != req.ProtocolVersion {
+			err = errors.New("incompatible elevated helper")
+		}
 	}
 	if err != nil {
 		send(bridge, failure(err))
-		return err
+		return result, err
 	}
+	result.ServiceRequired = reply.ServiceRequired
 	// Pin the original desktop here too. A crash between commit and
 	// desktop exit must not race Qt's still-live single-instance mutex.
 	// Other users' processes are watched by the administrator only.
@@ -253,72 +312,162 @@ func watchUpdate(bridge, admin net.Conn, req TransactionRequest, launch launcher
 	bridge.SetDeadline(time.Now().Add(drainTimeout))
 	admin.SetDeadline(time.Now().Add(drainTimeout + 20*time.Second))
 	if err = send(bridge, reply); err != nil {
-		return err
+		return result, err
 	}
 	action, err := receive(bridge)
 	if err != nil {
-		return err
+		return result, err
+	}
+	if action.ProtocolVersion != req.ProtocolVersion {
+		return result, errors.New("unexpected bridge protocol version")
 	}
 	expected := "aborted"
 	if action.Kind == "commit" {
 		expected = "handoff_committed"
+		if err = persistResult(req, "commit_pending", result); err != nil {
+			send(bridge, failure(err))
+			return result, err
+		}
+		precommit = false
 	} else if action.Kind != "abort" {
-		return errors.New("unexpected update decision")
+		return result, errors.New("unexpected update decision")
 	}
+	watchDeadline := time.Now().Add(watcherBudget)
+	admin.SetDeadline(time.Now().Add(15 * time.Second))
 	if err = send(admin, action); err == nil {
 		reply, err = receive(admin)
 		if err == nil {
-			err = reply.expect(expected)
+			if reply.Kind == "error" {
+				// The administrator rejected the request. If the desktop
+				// missed that reply it still needs a terminal record.
+				forwardErr := send(bridge, reply)
+				if forwardErr == nil || precommit {
+					precommit = true
+					return result, reply.expect(expected)
+				}
+				bridge.Close()
+				admin.Close()
+				return result, errors.Join(forwardErr, finishUnacknowledged(admin, req, result, watchDeadline))
+			}
+			if reply.ProtocolVersion != req.ProtocolVersion {
+				err = errors.New("unexpected elevated protocol version")
+			} else {
+				err = reply.expect(expected)
+			}
 		}
 	}
 	if err != nil {
-		send(bridge, failure(err))
-		return err
+		if !precommit {
+			// No positive rejection. Signal ambiguity immediately, then
+			// publish a terminal unknown only with all gates proven free.
+			bridge.Close()
+			admin.Close()
+			err = errors.Join(err, finishUnacknowledged(admin, req, result, watchDeadline))
+		}
+		return result, err
 	}
-	ackErr := send(bridge, reply)
 	if action.Kind == "abort" {
-		return ackErr
+		return result, send(bridge, reply)
 	}
+	now := time.Now()
+	watchCtx, cancel := context.WithDeadline(context.Background(), watchDeadline)
+	defer cancel()
+	admin.SetDeadline(watchDeadline)
+	exitDeadline := now.Add(desktopExitBudget)
+	if reply.ExitDeadline != 0 {
+		exitDeadline = now.Add(min(desktopExitBudget, time.UnixMilli(reply.ExitDeadline).Sub(now)))
+	}
+	recordErr := persistResult(req, "committed", result)
+	bridge.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	ackErr := send(bridge, reply)
 	// The elevated process has committed. Even if the bridge has already
 	// exited, keep watching Setup and bring Qt back on any subsequent error.
 	bridge.Close()
-	admin.SetDeadline(time.Now().Add(7 * time.Minute))
-	exitDeadline := time.Now().Add(15 * time.Second)
-	result := awaitInstall(admin, req)
-	if remaining := time.Until(exitDeadline); result != nil && remaining > 0 {
-		result = errors.Join(result, desktop.wait(remaining))
+	required := result.ServiceRequired
+	result, err = awaitInstall(watchCtx, admin, req)
+	result.ServiceRequired = required
+	recordErr = errors.Join(recordErr, persistResult(req, "install_done", result))
+	if err != nil {
+		if exitErr := desktop.wait(max(0, time.Until(exitDeadline))); exitErr != nil {
+			// A desktop that never received the handoff may still own its
+			// single-instance mutex. Leave reconciliation to that desktop.
+			return result, errors.Join(ackErr, recordErr, err, exitErr)
+		}
 	}
 	var args []string
 	if req.CustomStateDir {
 		args = []string{"--state-dir", req.StateDir}
 	}
-	return errors.Join(ackErr, result, launch(filepath.Join(req.InstallDir, req.QtExeName), args...))
+	return result, errors.Join(ackErr, recordErr, err, launch(filepath.Join(req.InstallDir, req.QtExeName), args...))
 }
 
-func awaitInstall(admin net.Conn, req TransactionRequest) error {
+func finishUnacknowledged(admin net.Conn, req TransactionRequest, result InstallResult, deadline time.Time) error {
+	peer, ok := admin.(*elevatedPeer)
+	if !ok || req.ProtocolVersion != ProtocolVersionV2 || len(req.StateDirs) == 0 {
+		return nil
+	}
+	select {
+	case <-peer.exited:
+	case <-time.After(time.Until(deadline)):
+		return nil // no terminal result while the administrator may still be applying
+	}
+	var release []func()
+	defer func() {
+		for i := len(release) - 1; i >= 0; i-- {
+			release[i]()
+		}
+	}()
+	for _, dir := range req.StateDirs {
+		unlock, err := LockMaintenanceRecovery(dir)
+		if err != nil {
+			return err // keep commit_pending while the helper could still be running
+		}
+		release = append(release, unlock)
+	}
+	return persistResult(req, "install_done", result)
+}
+
+func awaitInstall(parent context.Context, admin net.Conn, req TransactionRequest) (InstallResult, error) {
+	unknown := InstallResult{Outcome: "unknown"}
 	for {
 		m, err := receive(admin)
 		if err != nil {
-			return fmt.Errorf("elevated update supervisor exited: %w", err)
+			return unknown, fmt.Errorf("elevated update supervisor exited: %w", err)
 		}
 		switch m.Kind {
 		case "probe_worker":
 			if m.TimeoutMS <= 0 || m.TimeoutMS > recoveryTimeout.Milliseconds() {
-				return errors.New("invalid worker probe timeout")
+				return unknown, errors.New("invalid worker probe timeout")
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), time.Duration(m.TimeoutMS)*time.Millisecond)
+			ctx, cancel := context.WithTimeout(parent, time.Duration(m.TimeoutMS)*time.Millisecond)
 			err = waitWorker(ctx, req.InstallDir, m.StateDir)
 			cancel()
 			if err = send(admin, message{Kind: "worker_status", Success: err == nil}); err != nil {
-				return err
+				return unknown, err
 			}
 		case "install_done":
-			if !m.Success {
-				return fmt.Errorf("update failed: %s", m.Detail)
+			if m.ProtocolVersion != req.ProtocolVersion {
+				return unknown, errors.New("unexpected completion protocol")
 			}
-			return nil
+			result := InstallResult{ExitCode: m.ExitCode, RebootRequired: m.RebootRequired || m.ExitCode != nil && *m.ExitCode == 3010,
+				ServiceRequired: m.ServiceRequired, ServiceRestored: m.ServiceRestored, WorkerReady: m.WorkerReady,
+				Outcome: m.Outcome, Detail: m.Detail}
+			if result.Outcome == "" {
+				switch {
+				case !m.Success:
+					result.Outcome = "setup_failed"
+				case result.RebootRequired:
+					result.Outcome = "reboot_required"
+				default:
+					result.Outcome = "installed"
+				}
+			}
+			if !m.Success {
+				return result, fmt.Errorf("update failed: %s", m.Detail)
+			}
+			return result, nil
 		default:
-			return errors.New("unexpected update completion message")
+			return unknown, errors.New("unexpected update completion message")
 		}
 	}
 }

@@ -36,8 +36,9 @@ type SignalRouter struct {
 	host, status *signalRoute
 	mu           sync.Mutex
 	viewer       *viewerRoute
-	maintenance  bool
-	dir          string // set before the resident starts accepting routes
+	sessionActivityClock
+	maintenance bool
+	dir         string // set before the resident starts accepting routes
 }
 
 type viewerRoute struct {
@@ -80,11 +81,13 @@ func (r *SignalRouter) reserveViewer(ctx context.Context, peer string, remote bo
 		v.overflow = cancel
 	}
 	r.viewer = v
+	r.activityChangedLocked(true)
 	return v, func() {
 		cancel()
 		r.mu.Lock()
 		if r.viewer == v {
 			r.viewer = nil
+			r.activityChangedLocked(false)
 		}
 		r.mu.Unlock()
 	}, nil
@@ -99,7 +102,13 @@ func (v *viewerRoute) SendRelay(to string, e rendezvous.Envelope) error {
 			return errUpdateMaintenanceActive
 		}
 		if e.Kind == rendezvous.KindHello && to == v.peer {
+			if v.session != "" && v.session != e.SessionID {
+				v.router.activityChangedLocked(true)
+			}
 			v.session = e.SessionID
+		}
+		if e.Kind == rendezvous.KindOffer && to == v.peer {
+			v.router.activityChangedLocked(true)
 		}
 		v.router.mu.Unlock()
 	}

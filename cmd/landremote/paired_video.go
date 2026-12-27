@@ -1273,6 +1273,9 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 		}
 	}
 	reset := func(reason, bye string) {
+		if d := cfg.Resident; d != nil && !d.startRecovery(reason == "update_maintenance") {
+			return // the requested maintenance was aborted before teardown
+		}
 		var cleanup DisplayCleanupResult
 		// A terminal source failure is already classified. Deliver it before
 		// WebRTC teardown and potentially slow physical topology recovery.
@@ -1334,8 +1337,11 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 		releaseLease()
 		// A normal disconnect may already have been restoring the display
 		// when maintenance began. Do not lose its failure to an idle retry.
-		if d := cfg.Resident; d != nil && (reason == "update_maintenance" || cleanup.Err() != nil) {
-			d.completeMaintenance(cleanup, clipboardExitErr())
+		if d := cfg.Resident; d != nil {
+			id := d.finishRecovery()
+			if id != "" && (reason == "update_maintenance" || cleanup.Pending || cleanup.Err() != nil) {
+				d.completeMaintenance(cleanup, clipboardExitErr(), id)
+			}
 		}
 	}
 	defer func() {
@@ -1819,22 +1825,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 				}
 
 				dir := filepath.Dir(cfg.Store.path)
-				if maintenanceActive() {
-					err = errUpdateMaintenanceActive
-				} else if releaseSession == nil {
-					releaseSession, err = acquireSessionLease(dir)
-					if err == nil {
-						cfg.Resident.setInboundState("connecting")
-					}
-				} else {
-					// A reconnect keeps byte 0, but must pass byte 1 again.
-					var admit func()
-					admit, err = acquireSessionAdmission(dir)
-					if err == nil {
-						admit()
-					}
-				}
-				if err != nil {
+				if err = cfg.Resident.reserveInbound(dir, &releaseSession); err != nil {
 					reject("session_lease_unavailable")
 					refuse(env, byeHostUnavailable)
 					continue

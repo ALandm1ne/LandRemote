@@ -236,7 +236,7 @@ func serviceInstallCommand(args []string) error {
 }
 
 func serviceInstallWith(args []string, install func(winservice.ServiceSpec, bool) error) error {
-	o, err := parseServiceInstallOptions(args)
+	o, preserve, err := parseWindowsInstallOptions(args)
 	if err != nil {
 		return err
 	}
@@ -252,7 +252,32 @@ func serviceInstallWith(args []string, install func(winservice.ServiceSpec, bool
 		Name: o.serviceName, DisplayName: "LandRemote Service",
 		Description: "Runs the LandRemote console-session host worker.",
 		ExePath:     exe, Args: o.serviceArgs(), StartAutomatic: o.automatic,
+		PreserveStartType: preserve,
 	}, o.start)
+}
+
+func parseWindowsInstallOptions(args []string) (serviceInstallOptions, bool, error) {
+	for _, arg := range args {
+		key, _, _ := strings.Cut(arg, "=")
+		if key != "--preserve-start-type" && key != "-preserve-start-type" {
+			continue
+		}
+		// Upgrade mode is mutually exclusive with --start-type. Parse the
+		// original argument vector so flag-like option values stay intact.
+		var o serviceInstallOptions
+		f := flag.NewFlagSet("service-install", flag.ContinueOnError)
+		o.bindFlags(f)
+		preserve := f.Bool("preserve-start-type", false, "preserve the existing service startup policy")
+		f.BoolVar(&o.start, "start", false, "start the service after installation")
+		if err := parseServiceManagementFlags(f, args, &o.serviceName); err != nil {
+			return o, false, err
+		}
+		var err error
+		o.serviceRunOptions, err = resolveServiceRunOptions(o.serviceRunOptions)
+		return o, *preserve, err
+	}
+	o, err := parseServiceInstallOptions(args)
+	return o, false, err
 }
 
 func serviceUninstallCommand(args []string, out io.Writer) error {

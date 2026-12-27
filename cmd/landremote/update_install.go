@@ -3,8 +3,15 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
 	"time"
 
+	"landremote/internal/windisplay"
 	"landremote/internal/winupdate"
 )
 
@@ -28,6 +35,10 @@ type updateTransaction interface {
 }
 
 type desktopUpdatePreflight struct {
+	RequestID            string `json:"requestId,omitempty"`
+	PreflightID          string `json:"preflightId,omitempty"`
+	ReleaseID            string `json:"releaseId,omitempty"`
+	ExpiresAt            string `json:"expiresAt,omitempty"`
 	NeedsConfirmation    bool   `json:"needsConfirmation"`
 	InboundActive        bool   `json:"inboundActive"`
 	OutboundActive       bool   `json:"outboundActive"`
@@ -40,71 +51,235 @@ type desktopUpdatePreflight struct {
 	SessionSummary       string `json:"sessionSummary,omitempty"`
 }
 
-func (b *desktopBridge) updatePreflight() desktopUpdatePreflight {
-	p := b.inspectUpdateSessions()
-	if !p.Blocked && isMaintenanceAdmissionActive(b.dir) {
-		p.Blocked, p.BlockReason = true, updateMaintenanceBusy
-	}
-	return p
+// A permit belongs to this bridge connection only. Nothing from the client
+// can supply an activity revision, path, session identity or consent scope.
+type installPermit struct {
+	ID, ReleaseID, BridgeEpoch string
+	SourceRev                  uint64
+	Activity                   installActivityScope
+	ExpiresAt                  time.Time
+	NeedsConsent, Consumed     bool
 }
 
-func (b *desktopBridge) modelUpdateActivity() desktopUpdatePreflight {
+type installControl struct {
+	mu      sync.Mutex
+	epoch   string
+	permit  *installPermit
+	pending *installRound
+	checked time.Time
+}
+
+type installEnvironment struct {
+	SessionID      uint32
+	StateDirs      []string
+	ServiceDir     string
+	ServiceRunning bool
+}
+
+type installActivityScope struct {
+	installEnvironment
+	Domains []installDomain
+}
+
+type installDomain struct {
+	dir      string
+	model    *trayModel
+	worker   *workbenchBackend // additional service domain only
+	activity SessionActivitySnapshot
+	status   MaintenanceStatus
+}
+
+type installRound struct {
+	id, maintenanceID, releaseID string
+	stateDirs                    []string
+	domains                      []installDomain
+}
+
+var errInstallPermit = errors.New("安装确认无效或已过期，请重新确认更新")
+
+const (
+	updateReadOnly           = "此窗口仅可查看状态，请在管理本机的 LandRemote 窗口中安装更新"
+	updateConsoleUnknown     = "无法确认当前 Windows 用户和控制台会话，请解锁本机后重新确认"
+	updateDomainUnknown      = "无法确认所有主机的维护和显示恢复状态，请检查后台服务后重试"
+	updateHelperIncompatible = "缺少兼容的更新助手，请修复 LandRemote 安装后重试"
+)
+
+var queryInstallEnvironment = platformInstallEnvironment
+
+func (u *appUpdater) installInProgress() bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.installing != nil || u.transactionPhase == "committed" || u.transactionPhase == "outcome_unknown"
+}
+
+func (b *desktopBridge) prepareUpdate(ctx context.Context, q desktopRequest) (*desktopUpdatePreflight, error) {
+	u := b.updater
+	u.mu.Lock()
+	ready := u.installAllowedLocked()
+	id, rev := u.status.ReleaseID, u.sourceRev
+	matched := validUpdateID(q.UpdateRequestID) && cacheHex(q.ReleaseID, 64) && id == q.ReleaseID &&
+		u.stable.Release != nil && u.stable.Release.ReleaseID == id
+	u.mu.Unlock()
+	if !ready {
+		return nil, errors.New("请先下载并校验安装包")
+	}
+	if b.updateNegotiated && !matched {
+		return nil, errInstallPermit
+	}
+	p, scope := b.inspectInstall(ctx, false)
+	if !b.updateNegotiated {
+		return &p, nil
+	}
+	p.RequestID, p.ReleaseID = q.UpdateRequestID, id
+	ctl := &b.install
+	ctl.mu.Lock()
+	defer ctl.mu.Unlock()
+	ctl.permit = nil
+	if p.Blocked {
+		return &p, nil
+	}
+	if ctl.epoch == "" {
+		ctl.epoch = operationID()
+	}
+	permit := &installPermit{ID: operationID(), ReleaseID: id, SourceRev: rev, BridgeEpoch: ctl.epoch,
+		Activity: scope, ExpiresAt: time.Now().Add(time.Minute), NeedsConsent: p.NeedsConfirmation}
+	ctl.permit = permit
+	p.PreflightID, p.ExpiresAt = permit.ID, permit.ExpiresAt.UTC().Format(time.RFC3339Nano)
+	return &p, nil
+}
+
+func (b *desktopBridge) consumePermit(q desktopRequest) (installPermit, error) {
+	c := &b.install
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	p := c.permit
+	if p == nil || p.Consumed || p.ID != q.PreflightID || p.BridgeEpoch != c.epoch || !time.Now().Before(p.ExpiresAt) ||
+		!validUpdateID(q.UpdateRequestID) || q.ClientPID == 0 || q.ReleaseID != p.ReleaseID {
+		return installPermit{}, errInstallPermit
+	}
+	p.Consumed = true
+	u := b.updater
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if !u.installAllowedLocked() || u.sourceRev != p.SourceRev || u.status.ReleaseID != p.ReleaseID ||
+		u.stable.Release == nil || u.stable.Release.ReleaseID != p.ReleaseID {
+		return installPermit{}, errInstallPermit
+	}
+	if p.NeedsConsent && !q.AllowDisconnect {
+		return installPermit{}, errUpdateSessionActive
+	}
+	return *p, nil
+}
+
+func (d installDomain) snapshot(ctx context.Context) (MaintenanceStatus, SessionActivitySnapshot, error) {
+	switch {
+	case d.model != nil:
+		return d.model.maintenanceSnapshotV2(ctx)
+	case d.worker != nil:
+		return d.worker.maintenanceStatusV2(ctx)
+	default:
+		// A stopped service has no media loop to restore either journal.
+		return MaintenanceStatus{State: "idle"}, SessionActivitySnapshot{}, nil
+	}
+}
+
+func displayJournalsClear(dir string) bool {
+	for _, name := range []string{windisplay.JournalFilename, windisplay.SuperScreenJournalFilename} {
+		if _, err := os.Lstat(filepath.Join(dir, name)); !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+	}
+	return true
+}
+
+func (b *desktopBridge) inspectInstall(ctx context.Context, elevated bool) (desktopUpdatePreflight, installActivityScope) {
+	var scope installActivityScope
 	p := desktopUpdatePreflight{ServiceManaged: b.worker != nil}
-	m := b.model
-	a, err := m.SessionActivity()
-	if err != nil {
-		// A lost worker reply does not make our local viewer disappear.
-		m.mu.Lock()
-		if v := m.viewer; v != nil {
-			a.OutboundState = "active"
-			a.SuperScreenActive = a.SuperScreenActive || v.superScreenActive
-			a.CanStopOutbound = v.cancel != nil && v.done != nil
-		}
-		m.mu.Unlock()
+	block := func(reason string) (desktopUpdatePreflight, installActivityScope) {
+		p.Blocked, p.BlockReason = true, reason
+		return p, scope
 	}
-	p.InboundActive = a.Busy || a.InboundState != "" && a.InboundState != "idle"
-	p.OutboundActive = a.OutboundState != "" && a.OutboundState != "idle" || a.SessionBusy && !p.InboundActive
-	p.SuperScreenActive = a.SuperScreenActive
-	p.CanDisconnectInbound, p.CanStopOutbound = a.CanDisconnectInbound, a.CanStopOutbound
-	p.NeedsConfirmation = p.InboundActive || p.OutboundActive || a.ActiveSessions > 0 || a.SessionBusy
-	// An authenticated service may also report a different workbench's route.
-	if errors.Is(err, errMaintenanceOwner) || p.InboundActive && !p.CanDisconnectInbound ||
-		p.OutboundActive && !p.CanStopOutbound || p.NeedsConfirmation && !p.InboundActive && !p.OutboundActive {
-		p.Blocked, p.BlockReason = true, updateForeignSession
-	} else if err != nil {
-		p.Blocked, p.BlockReason = true, "无法确认远程会话状态，请稍后重试"
+	if b.model == nil {
+		if b.residentActive != nil && b.residentActive() == sessionActive {
+			p.NeedsConfirmation = true
+			return block(updateForeignSession)
+		}
+		return block(updateReadOnly)
 	}
-	return p
-}
-
-func (b *desktopBridge) inspectUpdateSessions() desktopUpdatePreflight {
-	var p desktopUpdatePreflight
-	if b.model != nil {
-		p = b.modelUpdateActivity()
-	} else {
-		// resident-in-use has only a read-only status pipe, never a control backend.
-		activity := sessionUnknown
-		if b.residentActive != nil {
-			activity = b.residentActive()
-		}
-		p.NeedsConfirmation = activity == sessionActive
-		if activity != sessionIdle {
-			p.Blocked, p.BlockReason = true, updateForeignSession
-		}
+	env, err := queryInstallEnvironment(b.dir)
+	if err != nil || len(env.StateDirs) == 0 {
+		return block(updateDomainUnknown)
 	}
-	if !p.NeedsConfirmation {
-		// A lease invisible to the model belongs to another process. Release
-		// this probe immediately, especially before UAC or helper commit.
-		release, activity := b.updateGuard()
-		if release != nil {
-			release()
+	if env.SessionID == 0 || env.SessionID == ^uint32(0) {
+		return block(updateConsoleUnknown)
+	}
+	// A service can start, stop or move after the bridge chose its backend.
+	// The local model cannot attest to a worker newly sharing its directory.
+	if (b.worker != nil) != (env.ServiceRunning && len(env.StateDirs) == 1) {
+		return block(updateDomainUnknown)
+	}
+	scope.installEnvironment = env
+	// All domains must be known before the first disconnect. The helper
+	// independently pins this exact directory set and holds byte 1 on each.
+	for _, dir := range env.StateDirs {
+		d := installDomain{dir: dir}
+		if len(env.StateDirs) > 1 && strings.EqualFold(dir, env.ServiceDir) {
+			if env.ServiceRunning {
+				dial := desktopWorker(dir)
+				if dial == nil {
+					return block(updateDomainUnknown)
+				}
+				d.worker = &workbenchBackend{dial: dial, ctx: ctx}
+				p.ServiceManaged = true
+			}
+		} else {
+			d.model = b.model
 		}
-		if activity == sessionActive || activity != sessionIdle && b.model == nil {
-			p.NeedsConfirmation = activity == sessionActive
-			p.Blocked, p.BlockReason = true, updateForeignSession
-		} else if activity != sessionIdle && !p.Blocked {
-			p.Blocked, p.BlockReason = true, "无法确认远程会话状态，请稍后重试"
+		if !elevated && isMaintenanceAdmissionActive(dir) {
+			return block(updateMaintenanceBusy)
 		}
+		d.status, d.activity, err = d.snapshot(ctx)
+		a := d.activity
+		if err != nil {
+			if errors.Is(err, errMaintenanceOwner) {
+				return block(updateForeignSession)
+			}
+			return block(updateDomainUnknown)
+		}
+		if d.status.Active || d.status.State != "idle" || d.status.ID != "" {
+			return block(updateMaintenanceBusy)
+		}
+		if a.WorkerID == "" && (d.worker != nil || d.model != nil && b.worker != nil || !displayJournalsClear(dir)) {
+			return block(updateDomainUnknown)
+		}
+		in, out := activeDirections(a)
+		p.InboundActive = p.InboundActive || in
+		p.OutboundActive = p.OutboundActive || out
+		p.SuperScreenActive = p.SuperScreenActive || a.SuperScreenActive
+		p.CanDisconnectInbound = p.CanDisconnectInbound || a.CanDisconnectInbound
+		p.CanStopOutbound = p.CanStopOutbound || a.CanStopOutbound
+		p.NeedsConfirmation = p.NeedsConfirmation || in || out || a.ActiveSessions > 0 || a.SessionBusy
+		if in && !a.CanDisconnectInbound || out && !a.CanStopOutbound || !in && !out && (a.ActiveSessions > 0 || a.SuperScreenActive) {
+			return block(updateForeignSession)
+		}
+		if !in && !out {
+			guard := b.guard
+			if guard == nil {
+				guard = guardUpdate
+			}
+			release, activity := guard(dir)
+			if release != nil {
+				release()
+			}
+			if activity == sessionActive {
+				p.NeedsConfirmation = true
+				return block(updateForeignSession)
+			}
+			if activity != sessionIdle || release == nil {
+				return block(updateDomainUnknown)
+			}
+		}
+		scope.Domains = append(scope.Domains, d)
 	}
 	switch {
 	case p.InboundActive && p.OutboundActive:
@@ -113,13 +288,48 @@ func (b *desktopBridge) inspectUpdateSessions() desktopUpdatePreflight {
 		p.SessionSummary = "当前正在共享本机屏幕"
 	case p.OutboundActive:
 		p.SessionSummary = "当前已连接到远程设备"
-	case p.NeedsConfirmation:
-		p.SessionSummary = "当前有活动远程会话"
 	}
 	if p.SuperScreenActive && p.SessionSummary != "" {
 		p.SessionSummary += "（超级屏已开启）"
 	}
-	return p
+	return p, scope
+}
+
+func activeDirections(a SessionActivitySnapshot) (bool, bool) {
+	in := a.Busy || a.InboundState != "" && a.InboundState != "idle"
+	return in, a.OutboundState != "" && a.OutboundState != "idle" || a.SessionBusy && !in
+}
+
+// Once all formerly active sessions have ended, no consent is needed to
+// disconnect them. A different worker or even one new reservation requires
+// a fresh user decision, including a transient reconnect during UAC.
+func (s installActivityScope) permits(next installActivityScope) bool {
+	if s.SessionID != next.SessionID || !strings.EqualFold(s.ServiceDir, next.ServiceDir) || s.ServiceRunning != next.ServiceRunning ||
+		!slices.EqualFunc(s.StateDirs, next.StateDirs, strings.EqualFold) || len(s.Domains) != len(next.Domains) {
+		return false
+	}
+	wasActive, idle, changed := false, true, false
+	for i, d := range s.Domains {
+		n := next.Domains[i]
+		a, b := d.activity, n.activity
+		if a.ModelID != b.ModelID || a.WorkerID != b.WorkerID || d.status != n.status || d.model != n.model ||
+			a.AdmissionRevision != b.AdmissionRevision || a.ModelAdmissionRevision != b.ModelAdmissionRevision ||
+			(d.worker == nil) != (n.worker == nil) || !strings.EqualFold(d.dir, n.dir) {
+			return false
+		}
+		ai, ao := activeDirections(a)
+		bi, bo := activeDirections(b)
+		wasActive = wasActive || ai || ao
+		idle = idle && !bi && !bo
+		different := ai != bi || ao != bo || a.ActivityRevision != b.ActivityRevision || a.ModelRevision != b.ModelRevision ||
+			a.SuperScreenActive != b.SuperScreenActive || a.CanDisconnectInbound != b.CanDisconnectInbound ||
+			a.CanStopOutbound != b.CanStopOutbound || a.ActiveSessions != b.ActiveSessions
+		if different && !ai && !ao {
+			return false
+		}
+		changed = changed || different
+	}
+	return !changed || wasActive && idle
 }
 
 func (p desktopUpdatePreflight) checkConsent(allowDisconnect bool) error {
@@ -133,61 +343,121 @@ func (p desktopUpdatePreflight) checkConsent(allowDisconnect bool) error {
 }
 
 func (b *desktopBridge) startUpdate(q desktopRequest) (DesktopUpdateStatus, error) {
-	if b.updater.Snapshot().State != "ready" {
-		return DesktopUpdateStatus{}, errors.New("请先下载并校验安装包")
+	u := b.updater
+	var permit installPermit
+	var err error
+	if b.updateNegotiated {
+		permit, err = b.consumePermit(q)
+		if err != nil {
+			return DesktopUpdateStatus{}, err
+		}
+	} else {
+		u.mu.Lock()
+		ok := u.installAllowedLocked()
+		permit.SourceRev, permit.ReleaseID = u.sourceRev, u.status.ReleaseID
+		u.mu.Unlock()
+		if !ok {
+			return DesktopUpdateStatus{}, errors.New("请先下载并校验安装包")
+		}
 	}
 	supervisor := b.supervisor
 	if supervisor == nil {
-		var err error
 		supervisor, err = installedUpdateSupervisor()
 		if err != nil {
-			return DesktopUpdateStatus{}, b.updater.rejectApply(err.Error())
+			return DesktopUpdateStatus{}, u.rejectApply(err.Error())
 		}
 	}
+	if supervisor == nil && (strings.TrimSpace(defaultUpdatePublicKey) != "" || strings.TrimSpace(defaultUpdateRepo) != "" || strings.TrimSpace(defaultUpdateMirror) != "") {
+		return DesktopUpdateStatus{}, u.rejectApply(updateHelperIncompatible)
+	}
+	// Preserve the legacy idle-only development launcher for old Qt builds.
+	if supervisor == nil && !b.updateNegotiated && b.worker == nil {
+		return DesktopUpdateStatus{}, b.launchDevelopmentUpdate(q, nil)
+	}
+	p, scope := b.inspectInstall(u.ctx, false)
+	if err := p.checkConsent(q.AllowDisconnect); err != nil {
+		return DesktopUpdateStatus{}, u.rejectApply(err.Error())
+	}
+	if b.updateNegotiated && !permit.Activity.permits(scope) {
+		return DesktopUpdateStatus{}, u.rejectApply(errActivityChanged.Error())
+	}
+	permit.Activity = scope
 	if supervisor == nil {
-		err := b.applyUpdate()
-		if errors.Is(err, errUpdateSessionActive) {
-			message := err.Error()
-			if q.AllowDisconnect {
-				message = updateMissingHelper
-			}
-			err = b.updater.rejectApply(message)
+		if p.NeedsConfirmation || len(scope.Domains) != 1 || b.worker != nil {
+			return DesktopUpdateStatus{}, u.rejectApply(updateMissingHelper)
 		}
-		return DesktopUpdateStatus{}, err
+		return DesktopUpdateStatus{}, b.launchDevelopmentUpdate(q, &permit)
 	}
-	if err := b.updatePreflight().checkConsent(q.AllowDisconnect); err != nil {
-		return DesktopUpdateStatus{}, b.updater.rejectApply(err.Error())
-	}
-	return b.updater.startInstall(func(ctx context.Context) {
-		path, sum, version, ok := b.updater.PreparedInstaller()
+	return u.startInstall(permit, func(ctx context.Context) {
+		path, sum, version, ok := u.PreparedInstaller()
 		if !ok {
+			u.setTransactionPhase("aborted")
 			return
 		}
+		id := permit.ReleaseID
+		if id == "" {
+			// Legacy checksum-only releases still need a nonempty binding in
+			// the helper journal. They cannot authorize a negotiated permit.
+			id = updateDigest("legacy-installer", version, sum)
+		}
 		req := winupdate.TransactionRequest{
-			InstallerPath: path, ExpectedSHA256: sum, TargetVersion: version, StateDir: b.dir,
+			ProtocolVersion: winupdate.ProtocolVersionV2, TransactionID: operationID(), MaintenanceID: operationID(), ReleaseID: id,
+			InstallerPath: path, ExpectedSHA256: sum, TargetVersion: version, StateDir: b.dir, StateDirs: scope.StateDirs,
 		}
 		if q.ClientPID != 0 {
 			req.WatchPIDs = []uint32{q.ClientPID}
 		}
-		if err := b.superviseUpdate(ctx, supervisor, req, q.AllowDisconnect); err != nil {
-			b.updater.SetInstallPhase("ready", err.Error(), false)
-			return
+		err := b.superviseUpdate(ctx, supervisor, req, permit, q.AllowDisconnect)
+		switch {
+		case errors.Is(err, winupdate.ErrCommitUnknown):
+			u.mu.Lock()
+			u.transactionPhase = "outcome_unknown"
+			u.installOutcome, u.installNotice = "unknown", installNotice("unknown")
+			u.setInstallPhaseLocked("outcome_unknown", u.installNotice, false)
+			u.mu.Unlock()
+		case err != nil:
+			u.setTransactionPhase("aborted")
+			u.SetInstallPhase("ready", err.Error(), false)
+		default:
+			u.setTransactionPhase("committed")
+			u.SetInstallPhase("launching", "正在启动安装程序并重启 LandRemote…", true)
 		}
-		b.updater.SetInstallPhase("launching", "正在启动安装程序并重启 LandRemote…", true)
 	})
 }
 
-// Only this worker drives the transaction. Close cancels its context and
-// joins it, so Abort can never race Commit or undo an acknowledged handoff.
-func (b *desktopBridge) superviseUpdate(ctx context.Context, supervisor updateSupervisor, req winupdate.TransactionRequest, allowDisconnect bool) (result error) {
+func (b *desktopBridge) launchDevelopmentUpdate(q desktopRequest, permit *installPermit) error {
+	err := b.applyDevelopmentUpdate(permit)
+	if errors.Is(err, errUpdateSessionActive) {
+		if q.AllowDisconnect {
+			return b.updater.rejectApply(updateMissingHelper)
+		}
+		return b.updater.rejectApply(err.Error())
+	}
+	return err
+}
+
+func (u *appUpdater) setTransactionPhase(phase string) {
+	u.mu.Lock()
+	u.transactionPhase = phase
+	u.mu.Unlock()
+}
+
+// Only this worker decides between Commit and Abort. The detached watcher
+// continues independently of the desktop once commit may have been received.
+func (b *desktopBridge) superviseUpdate(ctx context.Context, supervisor updateSupervisor, req winupdate.TransactionRequest, permit installPermit, allowDisconnect bool) (result error) {
 	tx, err := supervisor.Begin(ctx, req)
+	round := &installRound{id: req.TransactionID, maintenanceID: req.MaintenanceID, releaseID: req.ReleaseID, stateDirs: req.StateDirs}
 	if tx != nil {
 		defer func() {
-			if result != nil {
-				abortCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-				defer cancel()
-				_ = tx.Abort(abortCtx)
+			if result == nil || errors.Is(result, winupdate.ErrCommitUnknown) {
+				return
 			}
+			if !round.abort() {
+				result = errors.New(result.Error() + "。无法确认已退出维护模式，请检查主机服务")
+			}
+			abortCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			_ = tx.Abort(abortCtx)
 		}()
 	}
 	if err == nil && tx != nil {
@@ -199,73 +469,121 @@ func (b *desktopBridge) superviseUpdate(ctx context.Context, supervisor updateSu
 	if err != nil || tx == nil || ctx.Err() != nil {
 		return errors.New("无法启动更新助手或获得管理员授权，请检查安装目录和系统权限后重试")
 	}
+	u := b.updater
+	u.setTransactionPhase("elevation_ready")
+	p, scope := b.inspectInstall(ctx, true)
+	if err := p.checkConsent(allowDisconnect); err != nil {
+		return err
+	}
+	if !permit.Activity.permits(scope) {
+		return errActivityChanged
+	}
+	if ctx.Err() != nil {
+		return errors.New("更新操作已取消")
+	}
 
-	// The elevated helper already holds byte 1. Recheck ownership and
-	// consent under that admission barrier, without taking it a second time.
-	b.updater.SetInstallPhase("draining", "已获得授权，正在安全断开远程会话并恢复显示…", false)
-	if err := b.inspectUpdateSessions().checkConsent(allowDisconnect); err != nil {
+	u.setTransactionPhase("maintenance")
+	u.SetInstallPhase("draining", "已获得授权，正在安全断开远程会话并恢复显示…", false)
+	if err := round.drain(ctx, scope.Domains); err != nil {
 		return err
 	}
 	if ctx.Err() != nil {
 		return errors.New("更新操作已取消")
 	}
-	if m := b.model; m != nil {
-		// Begin reserves the local model even if its IPC reply is lost.
-		defer func() {
-			if result != nil && !b.abortUpdateMaintenance() {
-				result = errors.New(result.Error() + "。无法确认已退出维护模式，请检查主机服务")
-			}
-		}()
-		if err := drainUpdateSessions(ctx, m); err != nil {
-			return err
-		}
-	}
 	commitCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	if ctx.Err() != nil || tx.Commit(commitCtx, nil) != nil {
-		return errors.New("更新助手未能接管安装，请确认远程会话已断开后重试")
+	u.setTransactionPhase("commit_sent")
+	err = tx.Commit(commitCtx, nil)
+	if err == nil {
+		return nil
 	}
-	return nil
+	if errors.Is(err, winupdate.ErrCommitUnknown) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		b.install.mu.Lock()
+		b.install.pending = round
+		b.install.mu.Unlock()
+		return winupdate.ErrCommitUnknown
+	}
+	return errors.New("更新助手未能接管安装，请确认远程会话已断开后重试")
 }
 
-func (b *desktopBridge) abortUpdateMaintenance() bool {
-	status := b.model.AbortMaintenance()
-	if w := b.worker; status.State != "idle" && w != nil && w.ctx != nil && w.ctx.Err() != nil {
-		// The service outlives the desktop. Parent cancellation also
-		// cancelled its IPC context, so retry with a fresh bounded RPC.
-		cleanup := workbenchBackend{ctx: context.Background(), dial: w.dial}
-		status = cleanup.abortMaintenance()
+func (r *installRound) abort() bool {
+	ok := true
+	for i := len(r.domains) - 1; i >= 0; i-- {
+		d := r.domains[i]
+		ctx, cancel := context.WithTimeout(context.Background(), workbenchTimeout)
+		var s MaintenanceStatus
+		if d.model != nil {
+			s = d.model.abortMaintenanceV2(ctx, r.maintenanceID)
+		} else {
+			s = d.worker.abortMaintenanceV2(ctx, r.maintenanceID)
+		}
+		cancel()
+		ok = ok && s.State == "idle" && !s.Active
 	}
-	return status.State == "idle"
+	return ok
 }
 
-func drainUpdateSessions(parent context.Context, m *trayModel) error {
-	if _, err := m.BeginMaintenance("update_maintenance"); err != nil {
-		return errors.New("无法进入更新维护模式，已中止更新")
+func (r *installRound) drain(parent context.Context, domains []installDomain) error {
+	for _, d := range domains {
+		if d.model == nil && d.worker == nil {
+			continue
+		}
+		// Even a lost begin acknowledgement may have reserved this round.
+		r.domains = append(r.domains, d)
+		var s MaintenanceStatus
+		var err error
+		if d.model != nil {
+			s, err = d.model.beginMaintenanceV2(parent, r.maintenanceID, d.activity)
+		} else {
+			s, err = d.worker.beginMaintenanceV2(parent, r.maintenanceID, d.activity)
+		}
+		if errors.Is(err, errActivityChanged) {
+			return errActivityChanged
+		}
+		if err != nil || !s.Active || s.ID != r.maintenanceID {
+			return errors.New("无法进入更新维护模式，已中止更新")
+		}
 	}
 	stopCtx, stop := context.WithTimeout(parent, 20*time.Second)
-	err := m.StopOutbound(stopCtx)
-	stop()
-	if errors.Is(err, context.DeadlineExceeded) {
-		return errors.New(updateDrainTimeout)
-	}
-	if err != nil {
-		return errors.New("未能确认远程查看器已关闭，已中止更新")
+	defer stop()
+	for _, d := range r.domains {
+		if d.model == nil {
+			continue
+		}
+		err := d.model.StopOutbound(stopCtx)
+		if errors.Is(err, context.DeadlineExceeded) {
+			return errors.New(updateDrainTimeout)
+		}
+		if err != nil {
+			return errors.New("未能确认远程查看器已关闭，已中止更新")
+		}
 	}
 	ctx, cancel := context.WithTimeout(parent, 25*time.Second)
 	defer cancel()
 	tick := time.NewTicker(150 * time.Millisecond)
 	defer tick.Stop()
 	for ctx.Err() == nil {
-		ms, a, err := m.maintenanceSnapshot()
-		if err != nil {
-			return errors.New("无法确认远程会话和显示器恢复状态，已中止更新")
+		drained := true
+		for _, d := range domains {
+			if d.activity.WorkerID == "" && !displayJournalsClear(d.dir) {
+				return errors.New(updateDomainUnknown)
+			}
+			if d.model == nil && d.worker == nil {
+				continue
+			}
+			ms, a, err := d.snapshot(ctx)
+			if err != nil || !ms.Active || ms.ID != r.maintenanceID || a.WorkerID != d.activity.WorkerID || a.ModelID != d.activity.ModelID {
+				return errors.New("无法确认远程会话和显示器恢复状态，已中止更新")
+			}
+			if ms.State == "failed" {
+				return errors.New(ms.Error)
+			}
+			in, out := activeDirections(a)
+			drained = drained && ms.State == "drained" && ms.DisplayRestored && ms.LeaseReleased &&
+				!in && !out && !a.SessionBusy && a.ActiveSessions == 0 && !a.SuperScreenActive
 		}
-		if ms.State == "failed" {
-			return errors.New(ms.Error)
-		}
-		if ms.Active && ms.State == "drained" && ms.DisplayRestored && ms.LeaseReleased &&
-			!a.Busy && !a.SessionBusy && a.ActiveSessions == 0 && ctx.Err() == nil {
+		if drained && ctx.Err() == nil {
 			return nil
 		}
 		select {

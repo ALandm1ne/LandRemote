@@ -26,7 +26,10 @@ func applyUpdate(c net.Conn, req TransactionRequest, opID string, ops applyOps) 
 	if err != nil {
 		if reply.Kind == "install_done" {
 			reply.Success = false
-			reply.Detail = err.Error()
+			if reply.Outcome == "installed" || reply.Outcome == "reboot_required" {
+				reply.Outcome = "recovery_failed"
+			}
+			reply.Detail = reply.Outcome
 		} else {
 			reply = failure(err)
 		}
@@ -50,23 +53,30 @@ func apply(c net.Conn, req TransactionRequest, opID string, ops applyOps) (reply
 	if err != nil {
 		return reply, err
 	}
-	locks, err := reserveMaintenance(req.StateDir, initial)
+	if err = validateService(initial, req.InstallDir); err != nil {
+		return reply, err
+	}
+	locks, err := reserveMaintenance(req.StateDir, initial, req.StateDirs...)
 	if err != nil {
 		return reply, err
 	}
 	defer func() { err = errors.Join(err, locks.close()) }()
 
 	c.SetDeadline(time.Now().Add(drainTimeout))
-	if err = send(c, message{Kind: "elevation_ready"}); err != nil {
+	required := initial.Installed && initial.State == "running"
+	if err = send(c, message{Kind: "elevation_ready", ProtocolVersion: req.ProtocolVersion, ServiceRequired: required}); err != nil {
 		return reply, err
 	}
 	decision, err := receive(c)
 	if err != nil {
 		return reply, err
 	}
+	if decision.ProtocolVersion != req.ProtocolVersion {
+		return reply, errors.New("incompatible supervisor protocol")
+	}
 	switch decision.Kind {
 	case "abort":
-		return message{Kind: "aborted"}, nil
+		return message{Kind: "aborted", ProtocolVersion: req.ProtocolVersion}, nil
 	case "commit":
 		if err = procs.add(decision.WatchPIDs); err != nil {
 			return reply, err
@@ -80,43 +90,53 @@ func apply(c net.Conn, req TransactionRequest, opID string, ops applyOps) (reply
 			return reply, err
 		}
 	}
-	if err = send(c, message{Kind: "handoff_committed"}); err != nil {
+	exitDeadline := time.Now().Add(desktopExitBudget)
+	if err = send(c, message{Kind: "handoff_committed", ProtocolVersion: req.ProtocolVersion, ExitDeadline: exitDeadline.UnixMilli()}); err != nil {
 		return reply, err
 	}
 
-	reply.Kind = "install_done"
-	before := initial
-	if err = procs.wait(15 * time.Second); err == nil {
+	reply = message{Kind: "install_done", ProtocolVersion: req.ProtocolVersion, ServiceRequired: required, Outcome: "setup_failed"}
+	if err = procs.wait(max(0, time.Until(exitDeadline))); err == nil {
 		var snapshot serviceSnapshot
 		snapshot, err = ops.snapshot()
-		if err == nil {
-			if snapshot.Installed != initial.Installed || snapshot.BinaryPath != initial.BinaryPath {
-				err = errors.New("service configuration changed during update")
-			} else {
-				before = snapshot
-			}
+		if err == nil && snapshot != initial {
+			err = errors.New("service configuration changed during update")
 		}
 	}
 	// Setup takes its own exclusive byte 0 in PrepareToInstall. Keep byte
 	// 1 throughout, including the gap between these two acquisitions.
-	for _, l := range locks {
-		err = errors.Join(err, l.release(activeByte))
+	for i := len(locks) - 1; i >= 0; i-- {
+		err = errors.Join(err, locks[i].release(activeByte))
 	}
+	if err != nil {
+		// Setup never ran. Do not undo an independent SCM policy change.
+		return reply, err
+	}
+	code, err := ops.setup(stage.path, statePath(req.StateDir), setupArgs, 5*time.Minute)
 	if err == nil {
-		var code uint32
-		code, err = ops.setup(stage.path, statePath(req.StateDir), setupArgs, 5*time.Minute)
-		if err == nil {
-			reply.ExitCode = &code
-			reply.RebootRequired = code == 3010
-			if code != 0 && !reply.RebootRequired {
-				err = fmt.Errorf("Setup exited with code %d", code)
-			}
+		reply.ExitCode = &code
+		reply.RebootRequired = code == 3010
+		if code != 0 && !reply.RebootRequired {
+			err = fmt.Errorf("Setup exited with code %d", code)
 		}
 	}
-	err = errors.Join(err, locks.close())
+	unlockErr := locks.close()
 	ctx, cancel := context.WithTimeout(context.Background(), recoveryTimeout)
 	defer cancel()
-	err = errors.Join(err, ops.recover(ctx, before, req, workerProbe(c)))
+	recoveryErr := ops.recover(ctx, initial, req, workerProbe(c))
+	reply.ServiceRestored = recoveryErr == nil || errors.Is(recoveryErr, errWorkerNotReady)
+	reply.WorkerReady = required && recoveryErr == nil
+	if err == nil {
+		switch {
+		case unlockErr != nil || recoveryErr != nil:
+			reply.Outcome = "recovery_failed"
+		case reply.RebootRequired:
+			reply.Outcome = "reboot_required"
+		default:
+			reply.Outcome = "installed"
+		}
+	}
+	err = errors.Join(err, unlockErr, recoveryErr)
 	reply.Success = err == nil
 	return reply, err
 }

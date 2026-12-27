@@ -1,0 +1,223 @@
+package winupdate
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func resultFixture(t *testing.T) TransactionRequest {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "LandRemote", "updates", "results")
+	old := resultDirectory
+	resultDirectory = func() (string, error) { return dir, nil }
+	t.Cleanup(func() { resultDirectory = old })
+	req := TransactionRequest{ProtocolVersion: ProtocolVersionV2, TransactionID: randomHex(16),
+		MaintenanceID: randomHex(16), ReleaseID: randomHex(32), TargetVersion: "v0.2.1"}
+	var err error
+	req.ResultPath, err = ResultPath(req.TransactionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return req
+}
+
+func TestResultDPAPIAndStrictSchema(t *testing.T) {
+	req := resultFixture(t)
+	if records, err := ReadResults(); err != nil || len(records) != 0 {
+		t.Fatal(records, err)
+	}
+	for _, phase := range []string{"preparing", "commit_pending", "committed", "install_done"} {
+		code := uint32(3010)
+		result := InstallResult{Outcome: "unknown", Detail: `C:\private\omitted.exe`, ServiceRequired: true}
+		if phase == "install_done" {
+			result.ExitCode = &code
+			result.ServiceRestored = true
+			result.WorkerReady = true
+			result.RebootRequired = true
+			result.Outcome = "reboot_required"
+		}
+		if err := persistResult(req, phase, result); err != nil {
+			t.Fatal(phase, err)
+		}
+		if phase == "preparing" {
+			// Simulate the desktop cache's long-lived read lease. The
+			// directory chain remains pinned while the journal is updated.
+			pins, err := stagePinDirectory(filepath.Dir(req.ResultPath))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pins.close()
+		}
+		records, err := ReadResults()
+		if err != nil || len(records) != 1 || records[0].Phase != phase || records[0].Outcome != result.Outcome ||
+			records[0].TransactionID != req.TransactionID || records[0].ReleaseID != req.ReleaseID ||
+			records[0].RebootRequired != result.RebootRequired || result.RebootRequired && *records[0].SetupExitCode != 3010 {
+			t.Fatal(records, err)
+		}
+	}
+	sealed, err := os.ReadFile(req.ResultPath)
+	if err != nil || len(sealed) > maxResultSize || bytes.Contains(sealed, []byte(req.ReleaseID)) {
+		t.Fatal("unprotected transaction", err)
+	}
+	raw, err := resultDPAPI(sealed, true)
+	if err != nil || bytes.Contains(raw, []byte("private")) || bytes.Contains(raw, []byte("detail")) {
+		t.Fatal("sensitive data in record", err)
+	}
+	for _, bad := range []string{
+		strings.Replace(string(raw), "{", `{"extra":1,`, 1),
+		strings.Replace(string(raw), "{", `{"schema_version":1,`, 1),
+		strings.Replace(string(raw), `"schema_version":1`, `"schema_version":2`, 1),
+		strings.Replace(string(raw), req.TransactionID, randomHex(16), 1),
+		strings.Replace(string(raw), "reboot_required", "installed", 1),
+	} {
+		data, err := resultDPAPI([]byte(bad), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(req.ResultPath, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if records, err := ReadResults(); !errors.Is(err, errInvalidResult) || len(records) > 0 {
+			t.Fatal("accepted invalid result", bad, records, err)
+		}
+	}
+	if err := os.WriteFile(req.ResultPath, make([]byte, maxResultSize+1), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadResults(); !errors.Is(err, errInvalidResult) {
+		t.Fatal("accepted oversized result", err)
+	}
+}
+
+func TestWatcherCommitOwnership(t *testing.T) {
+	for _, mode := range []string{"abort", "rejected", "lost-rejection", "lost-admin-ack", "lost-admin-exit", "lost-bridge-ack", "reboot"} {
+		t.Run(mode, func(t *testing.T) {
+			req := resultFixture(t)
+			req.StateDirs = []string{t.TempDir()}
+			if mode == "lost-admin-ack" {
+				locks, err := reserveMaintenance(req.StateDirs[0], serviceSnapshot{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer locks.close()
+			}
+			if err := persistResult(req, "preparing", InstallResult{Outcome: "unknown"}); err != nil {
+				t.Fatal(err)
+			}
+			bridge, watch := net.Pipe()
+			admin, client := net.Pipe()
+			exited := make(chan struct{})
+			defer bridge.Close()
+			defer admin.Close()
+			done := make(chan error, 1)
+			var result InstallResult
+			var launched bool
+			go func() {
+				defer watch.Close()
+				defer client.Close()
+				var err error
+				result, err = watchUpdate(watch, &elevatedPeer{Conn: client, exited: exited}, req, func(string, ...string) error {
+					launched = true
+					return nil
+				})
+				done <- err
+			}()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			h := TransactionHandle{conn: bridge, version: ProtocolVersionV2}
+			go func() {
+				defer close(exited)
+				defer admin.Close()
+				send(admin, message{Kind: "elevation_ready", ProtocolVersion: ProtocolVersionV2})
+				action, err := receive(admin)
+				if err != nil {
+					return
+				}
+				if action.Kind == "abort" {
+					send(admin, message{Kind: "aborted", ProtocolVersion: ProtocolVersionV2})
+					return
+				}
+				if strings.HasPrefix(mode, "lost-admin-") {
+					return
+				}
+				if mode == "rejected" || mode == "lost-rejection" {
+					send(admin, failure(errors.New("rejected")))
+					return
+				}
+				send(admin, message{Kind: "handoff_committed", ProtocolVersion: ProtocolVersionV2})
+				code := uint32(3010)
+				send(admin, message{Kind: "install_done", ProtocolVersion: ProtocolVersionV2, Success: true,
+					ExitCode: &code, RebootRequired: true, ServiceRestored: true, Outcome: "reboot_required"})
+			}()
+			if err := h.WaitElevationReady(ctx); err != nil {
+				t.Fatal(err)
+			}
+			var err error
+			switch mode {
+			case "abort":
+				err = h.Abort(ctx)
+			case "lost-bridge-ack", "lost-rejection":
+				err = send(bridge, message{Kind: "commit", ProtocolVersion: ProtocolVersionV2})
+				bridge.Close()
+			default:
+				err = h.Commit(ctx, nil)
+			}
+			unknown := strings.HasPrefix(mode, "lost-admin-")
+			if errors.Is(err, ErrCommitUnknown) != unknown || (err != nil) != (unknown || mode == "rejected") {
+				t.Fatal("wrong acknowledgement outcome", err)
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatal("watcher hung")
+			case err = <-done:
+			}
+			records, readErr := ReadResults()
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			switch mode {
+			case "abort", "rejected":
+				if len(records) != 0 || launched {
+					t.Fatal("precommit did not clean up", records, launched, err)
+				}
+			case "lost-admin-ack":
+				if len(records) != 1 || records[0].Phase != "commit_pending" || launched {
+					t.Fatal("lost uncertain result", records, launched, err)
+				}
+			case "lost-admin-exit", "lost-rejection":
+				if len(records) != 1 || records[0].Phase != "install_done" || records[0].Outcome != "unknown" || launched {
+					t.Fatal("lost terminal unknown", records, launched, err)
+				}
+			default:
+				if len(records) != 1 || records[0].Outcome != "reboot_required" || !launched ||
+					!result.RebootRequired || result.ExitCode == nil || *result.ExitCode != 3010 {
+					t.Fatal("lost reboot result", records, launched, err)
+				}
+			}
+		})
+	}
+}
+
+func TestV2RejectsLegacyAndChangedDomains(t *testing.T) {
+	bridge, watch := net.Pipe()
+	h := TransactionHandle{conn: bridge, version: ProtocolVersionV2}
+	go func() { defer watch.Close(); send(watch, message{Kind: "elevation_ready"}) }()
+	if err := h.WaitElevationReady(t.Context()); err == nil {
+		t.Fatal("accepted a legacy helper")
+	}
+	if startKind(0) == startKind(ProtocolVersionV2) {
+		t.Fatal("legacy helper would ignore v2 fields")
+	}
+	desktop, other := t.TempDir(), t.TempDir()
+	if locks, err := reserveMaintenance(desktop, serviceSnapshot{}, other); err == nil {
+		locks.close()
+		t.Fatal("accepted a changed state directory")
+	}
+}

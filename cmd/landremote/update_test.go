@@ -1177,8 +1177,13 @@ func TestUpdateStableRecheckAndRestore(t *testing.T) {
 	u.Close()
 	reopened := newAppUpdater(t.Context(), dir)
 	defer reopened.Close()
+	if s := reopened.Snapshot(); s.State != "idle" || s.Revalidating || s.AutoCheckEffective || s.AutoDownloadEffective {
+		t.Fatal("unnegotiated updater activated", s)
+	}
+	bridge := desktopBridge{updater: reopened, updateNegotiated: true}
+	bridge.startUpdateScheduler()
 	reopened.workers.Wait()
-	if s := reopened.Snapshot(); s.State != "ready" || !s.SecurityCritical || s.ReleaseID != r.ReleaseID || s.OperationOrigin != "recovery" || !s.SignatureVerified || s.DownloadSource != "" {
+	if s := reopened.Snapshot(); s.State != "ready" || !s.SecurityCritical || s.ReleaseID != r.ReleaseID || s.OperationOrigin != "recovery" || !s.SignatureVerified || s.DownloadSource != "" || s.DownloadID != "" {
 		t.Fatal("offline restore", s)
 	}
 	conflict := f.release(t, f.mirror, r.Tag, "different bytes", true)

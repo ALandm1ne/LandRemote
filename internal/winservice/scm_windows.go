@@ -19,10 +19,12 @@ type ServiceSpec struct {
 	ExePath                        string
 	Args                           []string
 	StartAutomatic                 bool
+	PreserveStartType              bool
 }
 
 type ServiceStatusInfo struct {
 	Installed                    bool
+	DelayedAutoStart             bool
 	State, BinaryPath, StartType string
 }
 
@@ -80,7 +82,11 @@ func installService(connect connectSCM, spec ServiceSpec, startNow bool) error {
 	if strings.TrimSpace(spec.Name) == "" || !filepath.IsAbs(spec.ExePath) {
 		return errors.New("installation requires a service name and an absolute executable path")
 	}
-	scm, err := connect(windows.SC_MANAGER_CONNECT | windows.SC_MANAGER_CREATE_SERVICE)
+	access := uint32(windows.SC_MANAGER_CONNECT)
+	if !spec.PreserveStartType {
+		access |= windows.SC_MANAGER_CREATE_SERVICE
+	}
+	scm, err := connect(access)
 	if err != nil {
 		return err
 	}
@@ -93,8 +99,13 @@ func installService(connect connectSCM, spec ServiceSpec, startNow bool) error {
 		cfg.StartType = mgr.StartAutomatic
 	}
 	// The default service account for an empty ServiceStartName is LocalSystem.
-	service, err := scm.create(spec.Name, spec.ExePath, cfg, spec.Args...)
-	if errors.Is(err, windows.ERROR_SERVICE_EXISTS) {
+	// A missing service in a preserve operation means the SCM snapshot
+	// changed during the upgrade. Never recreate it with a guessed policy.
+	var service scmService
+	if !spec.PreserveStartType {
+		service, err = scm.create(spec.Name, spec.ExePath, cfg, spec.Args...)
+	}
+	if spec.PreserveStartType || errors.Is(err, windows.ERROR_SERVICE_EXISTS) {
 		access := uint32(windows.SERVICE_QUERY_CONFIG | windows.SERVICE_CHANGE_CONFIG)
 		if startNow {
 			access |= windows.SERVICE_START | windows.SERVICE_QUERY_STATUS
@@ -110,7 +121,9 @@ func installService(connect connectSCM, spec ServiceSpec, startNow bool) error {
 		}
 		current.BinaryPathName = windows.ComposeCommandLine(append([]string{spec.ExePath}, spec.Args...))
 		current.DisplayName, current.Description = cfg.DisplayName, cfg.Description
-		current.StartType, current.DelayedAutoStart = cfg.StartType, false
+		if !spec.PreserveStartType {
+			current.StartType, current.DelayedAutoStart = cfg.StartType, false
+		}
 		current.ServiceStartName = "" // nil in ChangeServiceConfig keeps the existing account
 		if err := service.UpdateConfig(current); err != nil {
 			return fmt.Errorf("upgrade service %q: %w", spec.Name, err)
@@ -242,13 +255,15 @@ func queryServiceStatus(connect connectSCM, name string) (ServiceStatusInfo, err
 	if err != nil {
 		return ServiceStatusInfo{}, fmt.Errorf("query service %q status: %w", name, err)
 	}
+	// mgr.Service.Config queries SERVICE_CONFIG_DELAYED_AUTO_START_INFO
+	// via QueryServiceConfig2 as part of the same read-only operation.
 	cfg, err := service.Config()
 	if err != nil {
 		return ServiceStatusInfo{}, fmt.Errorf("query service %q configuration: %w", name, err)
 	}
 	return ServiceStatusInfo{
 		Installed: true, State: serviceStateName(status.State), BinaryPath: cfg.BinaryPathName,
-		StartType: serviceStartTypeName(cfg),
+		StartType: serviceStartTypeName(cfg), DelayedAutoStart: cfg.DelayedAutoStart,
 	}, nil
 }
 

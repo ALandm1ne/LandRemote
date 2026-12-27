@@ -55,14 +55,23 @@ class InstallerContract(unittest.TestCase):
         manage = CODE.split('procedure ManageService', 1)[1].split('function WaitForWorker', 1)[0]
         self.assert_order(manage, "if Action = 'service-install' then begin",
                           'if ServiceWasInstalledBeforeUpgrade then', "Params := Action + ' ' + ServiceArgs",
-                          "else", "QuotedPath(StateDir) + ' --allow-temp-sas';",
-                          "Params := Params + ' --start-type auto';", 'end else begin',
+                          "+ ' --preserve-start-type'", "else",
+                          "QuotedPath(StateDir) + ' --allow-temp-sas --start-type auto';",
+                          "if ShouldStartService then", "Params := Params + ' --start';", 'end else begin',
                           "Params := Action + ' --state-dir ' + QuotedPath(StateDir);",
                           "Params := Params + ' --sas-journal ' + QuotedPath(SASJournal);")
         self.assertEqual(manage.count('--allow-temp-sas'), 1)
         self.assertEqual(manage.count('ServiceArgs'), 1)
+        self.assertEqual(manage.count('--start-type'), 1)
+        start = CODE.split('function ShouldStartService: Boolean;', 1)[1].split('end;', 1)[0]
+        self.assert_order(' '.join(start.split()), 'if ServiceWasInstalledBeforeUpgrade then Result := WasRunning else',
+                          "Result := not IsSupervisedUpdate and WizardIsTaskSelected('installservice');")
 
     def test_run_and_autostart(self):
+        entries = [line for line in section('Registry') if line.startswith('Root: HKCU;')]
+        self.assertEqual(len(entries), 2)
+        for entry in entries:
+            self.assertIn("Check: not IsSupervisedUpdate;", entry)
         run = section('Run')
         self.assertEqual(len(run), 1)
         self.assertIn(r'Filename: "{app}\landremote-qt.exe"', run[0])

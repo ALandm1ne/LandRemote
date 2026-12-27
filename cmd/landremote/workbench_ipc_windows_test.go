@@ -294,6 +294,57 @@ func TestWorkbenchIPCMaintenanceAuthorization(t *testing.T) {
 	}
 }
 
+func TestWorkbenchIPCMaintenanceV2CompareAndBegin(t *testing.T) {
+	f := newWorkbenchFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	w := &workbenchBackend{ctx: ctx, dial: f.dial}
+	id := newMaintenanceID()
+	_, original, err := f.r.maintenanceStatusV2(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a console change between accepting the pipe and reading Begin.
+	var verified atomic.Int32
+	stop := f.listen(t, func(windows.Handle) bool { return verified.Add(1) == 1 })
+	if _, err := w.beginMaintenanceV2(ctx, id, original); err == nil || verified.Load() != 2 || f.r.host.MaintenanceStatus().Active {
+		t.Fatal("unauthenticated v2 begin", err)
+	}
+	stop()
+	f.listen(t, testPipeUser)
+	_, a, err := w.maintenanceStatusV2(ctx)
+	if err != nil || a.WorkerID != original.WorkerID || a.ActivityRevision != original.ActivityRevision {
+		t.Fatal("invalid starting snapshot", a, err)
+	}
+	other := a
+	other.WorkerID = operationID()
+	if _, err := w.beginMaintenanceV2(ctx, id, other); !errors.Is(err, errActivityChanged) {
+		t.Fatal("accepted stale worker", err)
+	}
+	f.r.host.setInboundState("reconnecting")
+	if _, err := w.beginMaintenanceV2(ctx, id, a); !errors.Is(err, errActivityChanged) || f.r.host.MaintenanceStatus().Active {
+		t.Fatal("stale revision disconnected session", err)
+	}
+	_, a, err = w.maintenanceStatusV2(ctx)
+	if err != nil || a.InboundState != "reconnecting" || a.ActivityRevision <= original.ActivityRevision {
+		t.Fatal("lost inbound revision", a, err)
+	}
+	s, err := w.beginMaintenanceV2(ctx, id, a)
+	if err != nil || !s.Active || s.ID != id || s.State != "draining" {
+		t.Fatal("failed to begin current round", s, err)
+	}
+	if repeat, err := w.beginMaintenanceV2(ctx, id, a); err != nil || repeat != s {
+		t.Fatal("begin was not idempotent", repeat, err)
+	}
+	if w.abortMaintenanceV2(ctx, newMaintenanceID()).State == "idle" || w.abortMaintenance().State == "idle" ||
+		f.r.host.MaintenanceStatus() != s {
+		t.Fatal("foreign or legacy abort ended bound maintenance")
+	}
+	if got := w.abortMaintenanceV2(ctx, id); got.Active || got.State != "idle" {
+		t.Fatal("failed to abort the matching round", got)
+	}
+}
+
 func TestWorkbenchIPCMaintenance(t *testing.T) {
 	f := newWorkbenchFixture(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)

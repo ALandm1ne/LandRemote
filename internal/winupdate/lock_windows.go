@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -113,13 +114,62 @@ func (l *maintenanceLock) close() error {
 
 type maintenanceLocks []*maintenanceLock
 
+// Resolve long names before sorting. In particular a short 8.3 alias must
+// never cause the same byte to be acquired twice with two file handles.
+func physicalDir(dir string) (string, error) {
+	pins, err := stagePinDirectory(statePath(dir))
+	if err != nil {
+		return "", err
+	}
+	defer pins.close()
+	var buf [32768]uint16
+	n, err := windows.GetFinalPathNameByHandle(pins.last(), &buf[0], uint32(len(buf)), 0)
+	if err != nil || n == 0 || n >= uint32(len(buf)) {
+		return "", errors.New("cannot confirm maintenance directory")
+	}
+	return statePath(windows.UTF16ToString(buf[:n])), nil
+}
+
+// MaintenanceDirs projects only the physical lock domains, never the SCM
+// command line. The elevated process repeats the check under the lock.
+func MaintenanceDirs(desktop string) ([]string, error) {
+	service, err := snapshotService()
+	if err != nil {
+		return nil, err
+	}
+	return maintenanceDirs(desktop, service)
+}
+
+func maintenanceDirs(desktop string, service serviceSnapshot) ([]string, error) {
+	dir, err := physicalDir(desktop)
+	if err != nil {
+		return nil, err
+	}
+	dirs := []string{dir}
+	if service.Installed {
+		other, err := physicalDir(workerStateDir(service.BinaryPath, ""))
+		if err != nil {
+			return nil, err
+		}
+		if !strings.EqualFold(dir, other) {
+			dirs = append(dirs, other)
+			slices.SortFunc(dirs, func(a, b string) int { return strings.Compare(strings.ToLower(a), strings.ToLower(b)) })
+		}
+	}
+	return dirs, nil
+}
+
 // A controller using a custom state directory can coexist with a service
 // using a different one. Protect both before telling the bridge to drain.
-func reserveMaintenance(dir string, service serviceSnapshot) (maintenanceLocks, error) {
-	dir = statePath(dir)
-	dirs := []string{dir}
-	if other := statePath(workerStateDir(service.BinaryPath, dir)); service.Installed && !strings.EqualFold(filepath.Clean(other), dir) {
-		dirs = append(dirs, filepath.Clean(other))
+func reserveMaintenance(dir string, service serviceSnapshot, expected ...string) (maintenanceLocks, error) {
+	dirs, err := maintenanceDirs(dir, service)
+	if err != nil {
+		return nil, err
+	}
+	if len(expected) > 0 && !slices.EqualFunc(dirs, expected, func(a, b string) bool {
+		return strings.EqualFold(a, statePath(b))
+	}) {
+		return nil, errors.New("maintenance domains changed")
 	}
 	var locks maintenanceLocks
 	for _, path := range dirs {
@@ -138,8 +188,8 @@ func reserveMaintenance(dir string, service serviceSnapshot) (maintenanceLocks, 
 
 func (locks maintenanceLocks) close() error {
 	var err error
-	for _, l := range locks {
-		err = errors.Join(err, l.close())
+	for i := len(locks) - 1; i >= 0; i-- {
+		err = errors.Join(err, locks[i].close())
 	}
 	return err
 }

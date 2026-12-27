@@ -19,6 +19,7 @@ import (
 	"unicode/utf8"
 
 	"landremote/internal/releasesig"
+	"landremote/internal/winupdate"
 )
 
 const (
@@ -840,6 +841,62 @@ func (c *updateCache) verifyCachedRelease(ctx context.Context, p sourcePolicy, i
 	return &cachedRelease{Release: r, Path: path, release: closeLease}, nil
 }
 
+// Never use a first desktop launch or a handoff as proof of success. Pending
+// records protect the installer even after the bridge's read lease is gone.
+func protectedInstallers(records []winupdate.ResultRecord) map[string]bool {
+	keep := make(map[string]bool)
+	for _, r := range records {
+		if r.Phase != "install_done" || r.Outcome == "unknown" || r.RebootRequired && !lastSystemBoot().After(r.CompletedAt) {
+			keep[r.ReleaseID] = true
+		}
+	}
+	return keep
+}
+
+func (c *updateCache) cleanupInstalled(ctx context.Context, records []winupdate.ResultRecord) {
+	if len(protectedInstallers(records)) != 0 {
+		return
+	}
+	unlock, err := c.tryLock(0, true)
+	if err != nil {
+		return
+	}
+	defer unlock()
+	root := filepath.Join(c.root, "releases")
+	names, err := cacheNames(root, cacheScanLimit)
+	if err != nil {
+		return
+	}
+	removed := 0
+	for _, name := range names {
+		if ctx.Err() != nil || removed >= cacheCleanupLimit {
+			return
+		}
+		if !cacheHex(name, 64) {
+			continue
+		}
+		dir := filepath.Join(root, name)
+		release, err := c.tryLock(cacheLeaseOffset(dir), true)
+		if err != nil {
+			continue
+		}
+		e, err := inspectCacheEntry(dir)
+		if err == nil {
+			for file := range e.files {
+				if !validCacheInstaller(file) {
+					continue
+				}
+				version := strings.TrimSuffix(strings.TrimPrefix(file, "LandRemote-Setup-"), "-x64.exe")
+				if order, err := compareSemver(version, currentAppVersion()); err == nil && order <= 0 && e.remove() == nil {
+					removed++
+				}
+				break
+			}
+		}
+		release()
+	}
+}
+
 // reserve is called only with cache.lock byte zero held. When publishing,
 // "moving" already occupies its bytes on disk and must be counted just once.
 func (c *updateCache) reserve(ctx context.Context, moving string, additional int64) error {
@@ -913,9 +970,20 @@ func (c *updateCache) reserve(ctx context.Context, moving string, additional int
 		return count <= 2 && releaseBytes <= cacheReleaseBudget && releaseBytes+stagingBytes <= cacheTotalBudget
 	}
 	slices.SortFunc(releases, func(a, b cacheEntry) int { return a.modified.Compare(b.modified) })
+	var keep map[string]bool
+	if !fits() {
+		records, err := readInstallResults()
+		if err != nil {
+			return errCacheBudget
+		}
+		keep = protectedInstallers(records)
+	}
 	for _, e := range releases {
 		if fits() || !canClean() {
 			break
+		}
+		if keep[filepath.Base(e.dir)] {
+			continue
 		}
 		unlock, err := c.tryLock(cacheLeaseOffset(e.dir), true)
 		if err != nil {

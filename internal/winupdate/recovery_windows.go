@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -19,12 +20,54 @@ import (
 
 const serviceName = "LandRemoteService"
 
+var errWorkerNotReady = errors.New(serviceName + " running, worker readiness unconfirmed")
+
 // The snapshot includes the pre-Setup SCM state. Never send BinaryPath over
 // IPC: it may contain signaling options or the enrollment token file path.
 type serviceSnapshot = winservice.ServiceStatusInfo
 
 func snapshotService() (serviceSnapshot, error) {
 	return winservice.QueryServiceStatus(serviceName)
+}
+
+// InstalledServiceDomain exposes just enough to find the authenticated
+// workbench. Reject an ambiguous command line before asking for consent.
+func InstalledServiceDomain() (dir string, running bool, err error) {
+	before, err := snapshotService()
+	if err != nil || !before.Installed {
+		return "", false, err
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return "", false, err
+	}
+	if err := validateService(before, filepath.Dir(self)); err != nil {
+		return "", false, err
+	}
+	dir, err = physicalDir(workerStateDir(before.BinaryPath, ""))
+	return dir, before.State == "running", err
+}
+
+func validateService(s serviceSnapshot, installDir string) error {
+	if !s.Installed {
+		return nil
+	}
+	args, err := windows.DecomposeCommandLine(s.BinaryPath)
+	if err != nil || len(args) < 3 || args[1] != "service-run" ||
+		!strings.EqualFold(statePath(args[0]), filepath.Join(installDir, "landremote.exe")) ||
+		workerStateDir(s.BinaryPath, "") == "" {
+		return errors.New("service does not match update installation")
+	}
+	if s.State != "stopped" && s.State != "running" || s.State == "running" && s.StartType == "disabled" {
+		return errors.New("unstable or inconsistent service state")
+	}
+	switch s.StartType {
+	case "auto", "delayed-auto", "manual", "disabled":
+		if s.DelayedAutoStart == (s.StartType == "delayed-auto") {
+			return nil
+		}
+	}
+	return errors.New("unknown or inconsistent service startup policy")
 }
 
 func startService(ctx context.Context) error {
@@ -64,6 +107,7 @@ func workerStateDir(command, fallback string) string {
 	if err != nil || len(args) < 3 || args[1] != "service-run" {
 		return fallback
 	}
+	var result string
 	for i := 2; i < len(args); i++ {
 		key, dir, inline := strings.Cut(args[i], "=")
 		if key != "--state-dir" && key != "-state-dir" {
@@ -73,25 +117,29 @@ func workerStateDir(command, fallback string) string {
 			i++
 			dir = args[i]
 		}
-		if filepath.IsAbs(dir) {
-			return dir
+		if result != "" || !filepath.IsAbs(dir) {
+			return fallback
 		}
+		result = dir
+	}
+	if result != "" {
+		return result
 	}
 	return fallback
 }
 
 type serviceRecovery struct {
-	query func() (serviceSnapshot, error)
-	start func(context.Context) error
-	probe func(context.Context, string) error
+	installDir string
+	query      func() (serviceSnapshot, error)
+	start      func(context.Context) error
+	probe      func(context.Context, string) error
 }
 
 func recoverService(ctx context.Context, before serviceSnapshot, req TransactionRequest, probe func(context.Context, string) error) error {
-	return (serviceRecovery{query: snapshotService, start: startService, probe: probe}).run(ctx, before, req.StateDir)
+	return (serviceRecovery{installDir: req.InstallDir, query: snapshotService, start: startService, probe: probe}).run(ctx, before, req.StateDir)
 }
 
 func (r serviceRecovery) run(ctx context.Context, before serviceSnapshot, stateDir string) error {
-	required := before.Installed
 	started := false
 	var last serviceSnapshot
 	for ctx.Err() == nil {
@@ -100,12 +148,31 @@ func (r serviceRecovery) run(ctx context.Context, before serviceSnapshot, stateD
 			return fmt.Errorf("query %s after Setup: %w", serviceName, err)
 		}
 		if !current.Installed {
-			if required {
+			if before.Installed {
 				return fmt.Errorf("%s missing after Setup: %w", serviceName, windows.ERROR_SERVICE_DOES_NOT_EXIST)
 			}
 			return nil
 		}
-		required, last = true, current
+		if !before.Installed || before.StartType != current.StartType || before.DelayedAutoStart != current.DelayedAutoStart {
+			return errors.New("service startup policy changed during update")
+		}
+		if current.State == "stopped" || current.State == "running" {
+			if r.installDir != "" {
+				if err := validateService(current, r.installDir); err != nil {
+					return err
+				}
+				if !strings.EqualFold(workerStateDir(before.BinaryPath, ""), workerStateDir(current.BinaryPath, "")) {
+					return errors.New("service state directory changed during update")
+				}
+			}
+			if before.State != "running" {
+				if current.State != "stopped" {
+					return errors.New("previously stopped service started during update")
+				}
+				return nil
+			}
+		}
+		last = current
 		switch current.State {
 		case "stopped":
 			if !started {
@@ -127,7 +194,7 @@ func (r serviceRecovery) run(ctx context.Context, before serviceSnapshot, stateD
 		}
 	}
 	if last.State == "running" {
-		return fmt.Errorf("%s running, worker readiness unconfirmed: %w", serviceName, ctx.Err())
+		return errors.Join(errWorkerNotReady, ctx.Err())
 	}
 	return fmt.Errorf("%s did not reach running state: %w", serviceName, ctx.Err())
 }

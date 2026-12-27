@@ -30,16 +30,19 @@ type updateAutomationChange struct {
 }
 
 type updateReceipt struct {
-	DownloadID string `json:"downloadId,omitempty"`
-	RequestID  string `json:"requestId"`
-	Operation  string `json:"operation"`
-	Status     string `json:"status"`
-	Applied    bool   `json:"applied"`
-	Persisted  bool   `json:"persisted"`
-	Reason     string `json:"reason"`
+	ReleaseID   string `json:"releaseId,omitempty"`
+	PreflightID string `json:"preflightId,omitempty"`
+	DownloadID  string `json:"downloadId,omitempty"`
+	RequestID   string `json:"requestId"`
+	Operation   string `json:"operation"`
+	Status      string `json:"status"`
+	Applied     bool   `json:"applied"`
+	Persisted   bool   `json:"persisted"`
+	Reason      string `json:"reason"`
 }
 
 type desktopRequest struct {
+	PreflightID     string                 `json:"-"`
 	UpdateRequestID string                 `json:"-"`
 	ReleaseID       string                 `json:"-"`
 	DownloadID      string                 `json:"-"`
@@ -234,24 +237,32 @@ func parseDesktopRequest(line []byte) (desktopRequest, bool) {
 			return q, false
 		}
 		return desktopRequest{Version: 1, Op: msg.Op, UpdateConfig: msg.updateConfigChange}, true
-	case "apply-update":
+	case "prepare-update", "apply-update":
 		var msg struct {
-			Version         int             `json:"v"`
-			Op              string          `json:"op"`
-			AllowDisconnect json.RawMessage `json:"allowDisconnect"`
-			ClientPID       json.RawMessage `json:"clientPid"`
+			Version         int    `json:"v"`
+			Op              string `json:"op"`
+			RequestID       string `json:"requestId"`
+			ReleaseID       string `json:"releaseId"`
+			PreflightID     string `json:"preflightId"`
+			AllowDisconnect bool   `json:"allowDisconnect"`
+			ClientPID       uint32 `json:"clientPid"`
 		}
-		if decodeQtJSON(line, &msg) != nil || msg.Version != 1 {
+		keys := []string{"v", "op", "requestId", "releaseId"}
+		if header.Op == "apply-update" {
+			keys = append(keys, "preflightId", "allowDisconnect", "clientPid")
+		}
+		fields, err := qtFields(line, keys...)
+		if err != nil || decodeQtJSON(line, &msg) != nil || msg.Version != 1 {
 			return q, false
 		}
-		if msg.AllowDisconnect != nil && (string(msg.AllowDisconnect) == "null" || json.Unmarshal(msg.AllowDisconnect, &q.AllowDisconnect) != nil) {
-			return q, false
+		if fields["requestId"] != nil || fields["releaseId"] != nil || fields["preflightId"] != nil {
+			if len(fields) != len(keys) || !validUpdateID(msg.RequestID) || !cacheHex(msg.ReleaseID, 64) ||
+				header.Op == "apply-update" && (!cacheHex(msg.PreflightID, 32) || msg.ClientPID == 0) {
+				return q, false
+			}
 		}
-		if msg.ClientPID != nil && (string(msg.ClientPID) == "null" || json.Unmarshal(msg.ClientPID, &q.ClientPID) != nil) {
-			return q, false
-		}
-		q.Version, q.Op = msg.Version, msg.Op
-		return q, true
+		return desktopRequest{Version: 1, Op: msg.Op, UpdateRequestID: msg.RequestID, ReleaseID: msg.ReleaseID,
+			PreflightID: msg.PreflightID, AllowDisconnect: msg.AllowDisconnect, ClientPID: msg.ClientPID}, true
 	case "probe-update-sources", "download-update", "cancel-update":
 		var msg struct {
 			Version    int    `json:"v"`
@@ -271,7 +282,7 @@ func parseDesktopRequest(line []byte) (desktopRequest, bool) {
 			return q, false
 		}
 		return desktopRequest{Version: 1, Op: msg.Op, UpdateRequestID: msg.RequestID, ReleaseID: msg.ReleaseID, DownloadID: msg.DownloadID, Manual: msg.Manual != nil && *msg.Manual}, true
-	case "check-update", "prepare-update":
+	case "check-update":
 		var msg struct {
 			Version int    `json:"v"`
 			Op      string `json:"op"`
@@ -586,6 +597,7 @@ func (b *desktopBridge) checkWorkerSnapshot(code string) string {
 }
 
 type desktopBridge struct {
+	install          installControl
 	updateNegotiated bool
 	diagJob          *diagJob
 	lastDiag         diagExport
@@ -652,14 +664,24 @@ func (b *desktopBridge) updateGuard() (func(), sessionActivity) {
 // Bare development builds have no detached helper. Hold byte 0 from
 // the inactivity check through ShellExecute and until the bridge exits.
 func (b *desktopBridge) applyUpdate() error {
+	return b.applyDevelopmentUpdate(nil)
+}
+
+func (b *desktopBridge) applyDevelopmentUpdate(permit *installPermit) error {
 	release, activity := b.updateGuard()
 	if activity == sessionIdle {
 		if isMaintenanceAdmissionActive(b.dir) {
 			release()
 			return b.updater.rejectApply(updateMaintenanceBusy)
 		}
-		if b.model != nil && b.modelUpdateActivity().NeedsConfirmation {
-			activity = sessionActive
+		if b.model != nil {
+			ms, a, err := b.model.maintenanceSnapshotV2(b.updater.ctx)
+			in, out := activeDirections(a)
+			if err != nil || ms.Active || !displayJournalsClear(b.dir) {
+				activity = sessionUnknown
+			} else if in || out || a.ActiveSessions != 0 || a.SuperScreenActive {
+				activity = sessionActive
+			}
 		}
 		if (b.model == nil || b.worker != nil) && b.residentActive == nil {
 			activity = sessionUnknown
@@ -673,7 +695,7 @@ func (b *desktopBridge) applyUpdate() error {
 		}
 	}
 	if activity == sessionIdle {
-		if err := b.updater.Apply(); err != nil {
+		if err := b.updater.applyInstaller(permit); err != nil {
 			release()
 			return err
 		}
@@ -797,6 +819,7 @@ func (b *desktopBridge) handle(ctx context.Context, q desktopRequest) desktopRep
 	if b.updater == nil {
 		b.updater = newAppUpdater(ctx, b.dir)
 	}
+	b.reconcileInstall(ctx, q.Op == "check-update" || q.Op == "prepare-update")
 	if time.Since(b.serviceChecked) >= 2*time.Second {
 		status := b.serviceStatus
 		if status == nil {
@@ -824,9 +847,13 @@ func (b *desktopBridge) handle(ctx context.Context, q desktopRequest) desktopRep
 				b.updateNegotiated = true
 			}
 			if b.updateNegotiated {
-				b.updater.refreshConfig(ctx)
+				if !b.updater.installInProgress() {
+					b.updater.refreshConfig(ctx)
+				}
+				b.startUpdateScheduler()
 				if q.UpdateResume {
 					b.updater.invalidateProbes()
+					b.updater.resumeUpdates()
 				}
 			}
 		}
@@ -835,8 +862,11 @@ func (b *desktopBridge) handle(ctx context.Context, q desktopRequest) desktopRep
 		requestID = a.RequestID
 		if !b.updateNegotiated {
 			err = negotiationErr
+		} else if b.updater.installInProgress() {
+			err = errors.New("更新操作进行中")
 		} else {
 			result, err = b.updater.setAutomation(ctx, a.ConfigRevision, a.AutoCheck, a.AutoDownload)
+			b.updater.wakeUpdates()
 		}
 	case "set-update-config":
 		c := q.UpdateConfig
@@ -845,6 +875,7 @@ func (b *desktopBridge) handle(ctx context.Context, q desktopRequest) desktopRep
 			err = negotiationErr
 		} else {
 			err = b.updater.setConfig(c)
+			b.updater.wakeUpdates()
 			result.Applied, result.Persisted = err == nil, err == nil
 		}
 	case "check-update":
@@ -864,15 +895,16 @@ func (b *desktopBridge) handle(ctx context.Context, q desktopRequest) desktopRep
 			initial, err = b.updater.cancelDownload(q.DownloadID)
 			result.Applied = err == nil
 		}
-	case "prepare-update":
-		if s := b.updater.Snapshot(); s.State != "ready" || s.Revalidating {
-			err = errors.New("请先下载并校验安装包")
+	case "prepare-update", "apply-update":
+		requestID = q.UpdateRequestID
+		if !b.updateNegotiated && (requestID != "" || q.ReleaseID != "" || q.PreflightID != "") {
+			err = negotiationErr
+		} else if q.Op == "prepare-update" {
+			preflight, err = b.prepareUpdate(ctx, q)
+			result.Applied = err == nil && !preflight.Blocked
 		} else {
-			p := b.updatePreflight()
-			preflight = &p
+			initial, err = b.startUpdate(q)
 		}
-	case "apply-update":
-		initial, err = b.startUpdate(q)
 	default:
 		updateOp = false
 	}
@@ -983,11 +1015,22 @@ func (b *desktopBridge) handle(ctx context.Context, q desktopRequest) desktopRep
 		}
 		b.updater.mu.Unlock()
 	}
-	if requestID != "" || b.updateNegotiated && (operation == "download-update" || operation == "cancel-update") {
+	if requestID != "" || b.updateNegotiated && (operation == "download-update" || operation == "cancel-update" || operation == "prepare-update" || operation == "apply-update") {
 		receipt := &updateReceipt{RequestID: requestID, Operation: operation, Status: "applied", Applied: result.Applied, Persisted: result.Persisted}
+		if operation == "download-update" || operation == "prepare-update" || operation == "apply-update" {
+			receipt.ReleaseID, receipt.PreflightID = q.ReleaseID, q.PreflightID
+			if receipt.ReleaseID == "" {
+				receipt.ReleaseID = reply.Update.ReleaseID
+			}
+			if preflight != nil {
+				receipt.PreflightID = preflight.PreflightID
+			}
+		}
 		if err != nil {
 			receipt.Status, receipt.Reason = "rejected", err.Error()
-		} else if operation == "download-update" || operation == "probe-update-sources" {
+		} else if preflight != nil && preflight.Blocked {
+			receipt.Status, receipt.Reason = "rejected", preflight.BlockReason
+		} else if operation == "download-update" || operation == "probe-update-sources" || operation == "apply-update" {
 			receipt.Status = "accepted"
 			if operation == "download-update" {
 				receipt.DownloadID = initial.DownloadID

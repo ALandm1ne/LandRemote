@@ -28,6 +28,11 @@ import (
 
 // Never query SCM or a live resident from a unit test, including legacy bridge fixtures.
 func init() {
+	activityServiceDomain = func() (string, bool, error) { return "", false, nil }
+	readInstallResults = func() ([]winupdate.ResultRecord, error) { return nil, nil }
+	queryInstallEnvironment = func(dir string) (installEnvironment, error) {
+		return installEnvironment{SessionID: 1, StateDirs: []string{dir}}, nil
+	}
 	desktopWorker = func(string) workbenchDialer { return nil }
 	desktopServiceStatus = func() (bool, bool) { return false, false }
 	queryResidentActive = func(context.Context, string) sessionActivity { return sessionUnknown }
@@ -303,10 +308,40 @@ func TestDesktopBridgeCancelUpdate(t *testing.T) {
 // accounting, with a backend that controls the host's cleanup observations.
 type bridgeUpdateBackend struct {
 	controllerBackend
+	round                 string
 	activity              SessionActivitySnapshot
 	activityErr, beginErr error
 	begins, aborts, polls int
 	drain                 func(int) (MaintenanceStatus, SessionActivitySnapshot, error)
+}
+
+func (m *bridgeUpdateBackend) maintenanceStatusV2(context.Context) (MaintenanceStatus, SessionActivitySnapshot, error) {
+	s, a, err := m.maintenanceStatus()
+	if s.Active {
+		s.ID = m.round
+	}
+	if a.WorkerID == "" {
+		a.WorkerID = strings.Repeat("d", 32)
+	}
+	return s, a, err
+}
+
+func (m *bridgeUpdateBackend) beginMaintenanceV2(ctx context.Context, id string, expected SessionActivitySnapshot) (MaintenanceStatus, error) {
+	_, a, _ := m.maintenanceStatusV2(ctx)
+	if expected.WorkerID != a.WorkerID || expected.ActivityRevision != a.ActivityRevision {
+		return MaintenanceStatus{}, errActivityChanged
+	}
+	m.round = id
+	s, err := m.beginMaintenance()
+	s.ID = id
+	return s, err
+}
+
+func (m *bridgeUpdateBackend) abortMaintenanceV2(_ context.Context, id string) MaintenanceStatus {
+	if id != m.round {
+		return MaintenanceStatus{State: "failed"}
+	}
+	return m.abortMaintenance()
 }
 
 func (m *bridgeUpdateBackend) observation() *workbenchSnapshot { return nil }
@@ -477,13 +512,23 @@ func TestDesktopBridgePrepareUpdate(t *testing.T) {
 	for _, activity := range []sessionActivity{sessionActive, sessionUnknown, sessionIdle} {
 		b.residentActive = func() sessionActivity { return activity }
 		p := prepare()
-		if p.Blocked != (activity != sessionIdle) || p.Blocked && p.BlockReason != updateForeignSession {
+		if !p.Blocked || p.BlockReason != updateForeignSession && p.BlockReason != updateReadOnly {
 			t.Fatal(activity, p)
 		}
 	}
 }
 
+func mockRunningUpdateService(t *testing.T) {
+	t.Helper()
+	previous := queryInstallEnvironment
+	t.Cleanup(func() { queryInstallEnvironment = previous })
+	queryInstallEnvironment = func(dir string) (installEnvironment, error) {
+		return installEnvironment{SessionID: 1, StateDirs: []string{dir}, ServiceDir: dir, ServiceRunning: true}, nil
+	}
+}
+
 func TestDesktopBridgePrepareUnavailableService(t *testing.T) {
+	mockRunningUpdateService(t)
 	b := newServiceBridge(t.Context(), residentOptions{dir: t.TempDir()}, func(context.Context) (workbenchConn, error) {
 		return nil, errWorkbench
 	})
@@ -659,12 +704,8 @@ func TestDesktopBridgeUpdateOwnership(t *testing.T) {
 			t.Fatal(r)
 		}
 		activity = sessionIdle
-		startBridgeAuthorization(t, b, h, confirmedApply)
-		activity = sessionActive
-		h.decision <- nil
-		s := waitUpdate(t, b.updater, func(s DesktopUpdateStatus) bool { return s.State == "ready" })
-		if s.Message != updateForeignSession || h.aborts != 1 || h.commits != 0 {
-			t.Fatal(s, h)
+		if r := desktopUpdateRPC(t, b, confirmedApply); r.OK || r.Message != updateReadOnly || h.req.InstallerPath != "" {
+			t.Fatal("read-only instance submitted an installation", r)
 		}
 	})
 	t.Run("new session without consent", func(t *testing.T) {
@@ -760,6 +801,7 @@ func TestDesktopBridgeUpdateTimeouts(t *testing.T) {
 }
 
 func TestDesktopBridgeServiceAbortOnShutdown(t *testing.T) {
+	mockRunningUpdateService(t)
 	b, _, h := newBridgeUpdateFixture(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -777,15 +819,15 @@ func TestDesktopBridgeServiceAbortOnShutdown(t *testing.T) {
 			}
 			ms := MaintenanceStatus{State: "idle"}
 			switch q.Op {
-			case "maintenance-status":
-			case "begin-maintenance":
-				ms = MaintenanceStatus{State: "draining", Active: true}
-			case "abort-maintenance":
+			case "maintenance-status-v2":
+			case "begin-maintenance-v2":
+				ms = MaintenanceStatus{ID: q.MaintenanceID, State: "draining", Active: true}
+			case "abort-maintenance-v2":
 				aborts.Add(1)
 			default:
 				return
 			}
-			_ = writeWorkbench(server, workbenchReply{Version: 1, Code: "ok", Maintenance: &ms})
+			_ = writeWorkbench(server, maintenanceReplyV2{Version: 1, Code: "ok", WorkerID: strings.Repeat("d", 32), MaintenanceID: ms.ID, Maintenance: ms})
 		}()
 		return client, nil
 	}}
