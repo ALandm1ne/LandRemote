@@ -30,21 +30,26 @@ type updateAutomationChange struct {
 }
 
 type updateReceipt struct {
-	RequestID string `json:"requestId"`
-	Operation string `json:"operation"`
-	Status    string `json:"status"`
-	Applied   bool   `json:"applied"`
-	Persisted bool   `json:"persisted"`
-	Reason    string `json:"reason"`
+	DownloadID string `json:"downloadId,omitempty"`
+	RequestID  string `json:"requestId"`
+	Operation  string `json:"operation"`
+	Status     string `json:"status"`
+	Applied    bool   `json:"applied"`
+	Persisted  bool   `json:"persisted"`
+	Reason     string `json:"reason"`
 }
 
 type desktopRequest struct {
-	UpdateSchema int                    `json:"-"`
-	UpdateResume bool                   `json:"-"`
-	Automation   updateAutomationChange `json:"-"`
-	Pair         *desktopPairRequest    `json:"-"`
-	Diag         *diagRequest           `json:"-"`
-	FileManager  *fileManagerRequest    `json:"-"`
+	UpdateRequestID string                 `json:"-"`
+	ReleaseID       string                 `json:"-"`
+	DownloadID      string                 `json:"-"`
+	Manual          bool                   `json:"-"`
+	UpdateSchema    int                    `json:"-"`
+	UpdateResume    bool                   `json:"-"`
+	Automation      updateAutomationChange `json:"-"`
+	Pair            *desktopPairRequest    `json:"-"`
+	Diag            *diagRequest           `json:"-"`
+	FileManager     *fileManagerRequest    `json:"-"`
 
 	Signal              *signalRequest     `json:"-"`
 	OutputPresent       bool               `json:"-"`
@@ -247,7 +252,26 @@ func parseDesktopRequest(line []byte) (desktopRequest, bool) {
 		}
 		q.Version, q.Op = msg.Version, msg.Op
 		return q, true
-	case "check-update", "download-update", "cancel-update", "prepare-update":
+	case "probe-update-sources", "download-update", "cancel-update":
+		var msg struct {
+			Version    int    `json:"v"`
+			Op         string `json:"op"`
+			RequestID  string `json:"requestId"`
+			Manual     *bool  `json:"manual"`
+			ReleaseID  string `json:"releaseId"`
+			DownloadID string `json:"downloadId"`
+		}
+		field := map[string]string{"probe-update-sources": "manual", "download-update": "releaseId", "cancel-update": "downloadId"}[header.Op]
+		fields, err := qtFields(line, "v", "op", "requestId", field)
+		if err != nil || decodeQtJSON(line, &msg) != nil || msg.Version != 1 ||
+			fields["requestId"] != nil && !validUpdateID(msg.RequestID) ||
+			fields["downloadId"] != nil && !validUpdateID(msg.DownloadID) ||
+			fields["releaseId"] != nil && !cacheHex(msg.ReleaseID, 64) ||
+			msg.Op == "probe-update-sources" && (msg.Manual == nil || msg.RequestID == "") {
+			return q, false
+		}
+		return desktopRequest{Version: 1, Op: msg.Op, UpdateRequestID: msg.RequestID, ReleaseID: msg.ReleaseID, DownloadID: msg.DownloadID, Manual: msg.Manual != nil && *msg.Manual}, true
+	case "check-update", "prepare-update":
 		var msg struct {
 			Version int    `json:"v"`
 			Op      string `json:"op"`
@@ -801,6 +825,9 @@ func (b *desktopBridge) handle(ctx context.Context, q desktopRequest) desktopRep
 			}
 			if b.updateNegotiated {
 				b.updater.refreshConfig(ctx)
+				if q.UpdateResume {
+					b.updater.invalidateProbes()
+				}
 			}
 		}
 	case "set-update-automation":
@@ -822,12 +849,23 @@ func (b *desktopBridge) handle(ctx context.Context, q desktopRequest) desktopRep
 		}
 	case "check-update":
 		initial, err = b.updater.startCheck()
-	case "download-update":
-		err = b.updater.StartDownload()
-	case "cancel-update":
-		initial = b.updater.CancelDownload()
+	case "probe-update-sources", "download-update", "cancel-update":
+		requestID = q.UpdateRequestID
+		if !b.updateNegotiated && (q.Op == "probe-update-sources" || requestID != "" || q.ReleaseID != "" || q.DownloadID != "") {
+			err = negotiationErr
+			break
+		}
+		switch q.Op {
+		case "probe-update-sources":
+			initial, err = b.updater.startProbe(q.Manual)
+		case "download-update":
+			initial, err = b.updater.startDownload(q.ReleaseID)
+		case "cancel-update":
+			initial, err = b.updater.cancelDownload(q.DownloadID)
+			result.Applied = err == nil
+		}
 	case "prepare-update":
-		if b.updater.Snapshot().State != "ready" {
+		if s := b.updater.Snapshot(); s.State != "ready" || s.Revalidating {
 			err = errors.New("请先下载并校验安装包")
 		} else {
 			p := b.updatePreflight()
@@ -945,10 +983,17 @@ func (b *desktopBridge) handle(ctx context.Context, q desktopRequest) desktopRep
 		}
 		b.updater.mu.Unlock()
 	}
-	if requestID != "" {
+	if requestID != "" || b.updateNegotiated && (operation == "download-update" || operation == "cancel-update") {
 		receipt := &updateReceipt{RequestID: requestID, Operation: operation, Status: "applied", Applied: result.Applied, Persisted: result.Persisted}
 		if err != nil {
 			receipt.Status, receipt.Reason = "rejected", err.Error()
+		} else if operation == "download-update" || operation == "probe-update-sources" {
+			receipt.Status = "accepted"
+			if operation == "download-update" {
+				receipt.DownloadID = initial.DownloadID
+			}
+		} else if operation == "cancel-update" {
+			receipt.DownloadID = q.DownloadID
 		} else if result.Pending {
 			receipt.Status, receipt.Reason = "pending", "正在等待后台操作停止"
 		}

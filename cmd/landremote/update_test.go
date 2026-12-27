@@ -47,10 +47,28 @@ func TestCompareSemver(t *testing.T) {
 	}
 }
 
+func init() {
+	openUpdaterCache = func(dir string) (*updateCache, error) {
+		// Other desktop tests may use dir as a mock home or a file listing.
+		// Only dedicated updater fixtures opt in to an isolated cache.
+		root := filepath.Join(dir, "updates")
+		if _, err := os.Lstat(root); err != nil {
+			return nil, err
+		}
+		return newUpdateCache(root)
+	}
+}
+
 func testUpdater(t *testing.T) *appUpdater {
 	t.Helper()
-	u := newAppUpdater(context.Background(), t.TempDir())
-	u.tempDir = t.TempDir()
+	dir := t.TempDir()
+	if err := createPrivateUpdateDir(filepath.Join(dir, "updates")); err != nil {
+		t.Fatal(err)
+	}
+	u := newAppUpdater(context.Background(), dir)
+	if u.cache == nil {
+		t.Fatal("unable to initialize isolated update cache")
+	}
 	u.launch = func(string) error { t.Error("unexpected launch"); return errors.New("blocked") }
 	t.Cleanup(u.Close)
 	return u
@@ -61,7 +79,7 @@ func checkUpdate(t *testing.T, u *appUpdater) error {
 	if err := u.StartCheck(); err != nil {
 		return err
 	}
-	s := waitUpdate(t, u, func(s desktopUpdateStatus) bool { return s.State != "checking" })
+	s := waitUpdate(t, u, func(s desktopUpdateStatus) bool { return s.State != "checking" && !s.CheckingInBackground })
 	if s.State == "error" {
 		return errors.New(s.Message)
 	}
@@ -73,7 +91,7 @@ func TestUpdateConfig(t *testing.T) {
 	defer func() { defaultUpdateRepo = orig }()
 	defaultUpdateRepo = ""
 	u := testUpdater(t)
-	if checkUpdate(t, u) == nil || u.Snapshot().Message != "请先在设置中配置 GitHub 仓库（owner/repo）" {
+	if checkUpdate(t, u) == nil || u.Snapshot().Message != "请先在设置中配置镜像地址" {
 		t.Fatal(u.Snapshot())
 	}
 	for _, repo := range []string{"a", "a/b/c", "https://github.com/a/b", "a/..", "a/.", "a/b..x", "a/b?x", "a/b\n", "a/b\x00", strings.Repeat("a", 101) + "/b", "a/" + strings.Repeat("b", 101)} {
@@ -458,6 +476,25 @@ func TestUpdateDownloadApply(t *testing.T) {
 			if s.State != "ready" || s.Progress != 100 || s.DownloadedBytes != int64(len(setupBody)) {
 				t.Fatal(s)
 			}
+			if err := checkUpdate(t, u); err != nil {
+				t.Fatal(err)
+			}
+			if after := u.Snapshot(); after.State != "ready" || after.DownloadID != s.DownloadID ||
+				after.DownloadSource != s.DownloadSource || u.verifiedPath != path || u.stable.transient == nil {
+				t.Fatal("lost the verified manual installer on recheck", after)
+			}
+			if mode == "public" {
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+				if err := checkUpdate(t, u); err != nil || u.Snapshot().State != "available" {
+					t.Fatal("missing manual installer still ready", err)
+				}
+				if after := runRangeDownload(t, u); after.State != "ready" || after.DownloadID == s.DownloadID {
+					t.Fatal("failed to recover manual installer", after)
+				}
+				path = u.verifiedPath
+			}
 			if mode == "tamper" || mode == "missing" {
 				var err error
 				if mode == "tamper" {
@@ -578,7 +615,7 @@ func TestUpdateRedirectLimit(t *testing.T) {
 	if _, err := u.get(t.Context(), "https://user:secret@api.github.com", "", ""); err == nil || calls != 0 {
 		t.Fatal("accepted embedded credentials")
 	}
-	if _, err := u.get(t.Context(), u.apiBase, "", ""); !errors.Is(err, errUpdateRedirect) || calls != 10 {
+	if _, err := u.get(t.Context(), u.apiBase, "", ""); !errors.Is(err, errUpdateRedirect) || calls != 2 {
 		t.Fatal("redirect loop", calls, err)
 	}
 }
@@ -603,7 +640,7 @@ func TestUpdateReleaseBinding(t *testing.T) {
 		{"v2.0.0+build.2", "LandRemote-Setup-2.0.0+build.2-x64.exe", "", "available"},
 	} {
 		s := desktopUpdateStatus{CurrentVersion: "1.2.3+build", Repo: "org/project"}
-		r := githubRelease{Tag: tc.tag, Name: strings.Repeat("名", 200), URL: "https://github.com/org/project/../other", Assets: []releaseAsset{{Name: tc.name}, {Name: "SHA256SUMS.txt"}}}
+		r := githubRelease{Tag: tc.tag, Name: strings.Repeat("名", 200), URL: "https://github.com/org/project/../other", Assets: []releaseAsset{{Name: tc.name, Size: 1}, {Name: "SHA256SUMS.txt"}}}
 		if tc.extra != "" {
 			r.Assets = append(r.Assets, releaseAsset{Name: tc.extra})
 		}
@@ -624,9 +661,10 @@ func TestUpdateReleaseSignaturePolicy(t *testing.T) {
 		cfg                     updateConfig
 		want                    bool
 	}{
-		{"unkeyed", "  ", "org/project", officialMirror, updateConfig{}, false},
+		{"unkeyed official fails closed", "  ", "org/project", officialMirror, updateConfig{}, true},
 		{"default source", "key", "org/project", officialMirror, updateConfig{}, true},
-		{"default mirror", "key", "", " " + officialMirror, updateConfig{Source: "mirror", MirrorURL: strings.ToUpper(officialMirror)}, true},
+		{"default mirror", "key", "", " " + officialMirror, updateConfig{Source: "mirror", MirrorURL: "https://UPDATES.EXAMPLE.COM/latest.json"}, true},
+		{"different path", "key", "", officialMirror, updateConfig{Source: "mirror", MirrorURL: "https://updates.example.com/Latest.json"}, false},
 		{"third-party mirror", "key", "", officialMirror, updateConfig{Source: "mirror", MirrorURL: "https://other.example/latest.json"}, false},
 		{"no baked mirror", "key", "", " ", updateConfig{Source: "mirror", MirrorURL: officialMirror}, true},
 		{"default GitHub", "key", " org/project ", officialMirror, updateConfig{Source: "github", Repo: "Org/Project"}, true},
@@ -665,7 +703,7 @@ func TestUpdateReleaseSignatureMetadata(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			defaultUpdatePublicKey = tc.key
 			status := desktopUpdateStatus{CurrentVersion: "1.0.0"}
-			assets := append([]releaseAsset{{Name: setupName}, {Name: "SHA256SUMS.txt"}}, tc.sigs...)
+			assets := append([]releaseAsset{{Name: setupName, Size: 1}, {Name: "SHA256SUMS.txt"}}, tc.sigs...)
 			_, _, sig, err := describeRelease(&status, githubRelease{Tag: "v1.2.3", Assets: assets}, true)
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
@@ -746,11 +784,13 @@ func TestUpdateSignedReleaseDownload(t *testing.T) {
 				}
 				return nil, fmt.Errorf("unexpected request to %s", p)
 			})
-			if err := checkUpdate(t, u); err != nil {
-				t.Fatal(err)
-			}
-			if err := u.StartDownload(); err != nil {
-				t.Fatal(err)
+			checkErr := checkUpdate(t, u)
+			if tc.wantInstaller {
+				if checkErr != nil || !u.Snapshot().SignatureVerified || u.StartDownload() != nil {
+					t.Fatal("expected verified release at check", checkErr, u.Snapshot())
+				}
+			} else if checkErr == nil || u.StartDownload() == nil {
+				t.Fatal("invalid manifest passed check")
 			}
 			status := waitUpdate(t, u, func(s desktopUpdateStatus) bool { return s.State != "downloading" })
 			if tc.wantErr == "" {
@@ -831,6 +871,7 @@ func TestUpdateCheckDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		u := testUpdater(t)
 		u.config.Repo = "org/project"
+		u.config.Source = "github"
 		attempts := 0
 		u.client.Transport = updateRoundTrip(func(r *http.Request) (*http.Response, error) {
 			attempts++
@@ -1004,7 +1045,7 @@ func TestUpdateMirrorLatestContractFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	pub, _, err := ed25519.GenerateKey(nil)
+	pub, priv, err := ed25519.GenerateKey(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1013,8 +1054,21 @@ func TestUpdateMirrorLatestContractFixture(t *testing.T) {
 	defaultUpdateMirror = "https://mirror.example.invalid/latest.json"
 	defaultUpdatePublicKey = releasesig.FormatPublicKey(pub)
 	appVersion = "0.1.15"
+	manifest := fmt.Sprintf("%s  %s\n", metadata.SHA256, metadata.InstallerName)
+	signature, _, err := releasesig.SignSums(priv, release.Tag, []byte(manifest), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
 	u := testUpdater(t)
 	u.mirrorClient.Transport = updateRoundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodGet {
+			switch r.URL.String() {
+			case release.Assets[1].URL:
+				return rangeResponse(200, manifest), nil
+			case release.Assets[2].URL:
+				return rangeResponse(200, string(signature)), nil
+			}
+		}
 		if r.Method != http.MethodGet || r.URL.String() != defaultUpdateMirror {
 			return nil, fmt.Errorf("unexpected mirror request: %s %s", r.Method, r.URL)
 		}
@@ -1042,5 +1096,283 @@ func TestUpdateMirrorLatestContractFixture(t *testing.T) {
 	release.Assets = slices.DeleteFunc(release.Assets, func(a releaseAsset) bool { return a.Name == sig.Name })
 	if _, _, _, err := describeRelease(&status, release, u.config.requiresReleaseSignature()); !errors.Is(err, errUpdateMissingSignature) {
 		t.Fatalf("unsigned mirror release: got %v, want %v", err, errUpdateMissingSignature)
+	}
+}
+
+// Supply only signed mirror fixtures. The controller must retain its own
+// evidence when transport state changes between checks.
+func serveVerifiedMirror(u *appUpdater, r *verifiedRelease, installer func(*http.Request) *http.Response) {
+	u.mirrorClient.Transport = updateRoundTrip(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.String() {
+		case defaultUpdateMirror:
+			metadata := githubRelease{Tag: r.Tag, Assets: []releaseAsset{
+				r.Installer, {Name: "SHA256SUMS.txt"}, {Name: "SHA256SUMS.txt.sig"},
+			}}
+			for i, a := range metadata.Assets {
+				metadata.Assets[i].BrowserURL = "https://" + req.Host + "/releases/" + r.Tag + "/" + a.Name
+			}
+			data, err := json.Marshal(metadata)
+			return rangeResponse(200, string(data)), err
+		default:
+			switch filepath.Base(req.URL.Path) {
+			case r.Installer.Name:
+				return installer(req), nil
+			case "SHA256SUMS.txt":
+				return rangeResponse(200, string(r.Sums)), nil
+			case "SHA256SUMS.txt.sig":
+				return rangeResponse(200, string(r.Signature)), nil
+			}
+		}
+		return nil, errors.New("unexpected mirror request")
+	})
+}
+
+func TestUpdateStableRecheckAndRestore(t *testing.T) {
+	f := signedTestCache(t)
+	u := testUpdater(t)
+	r := f.release(t, f.mirror, "v1.2.3", setupBody, true)
+	serveVerifiedMirror(u, r, func(*http.Request) *http.Response { return rangeResponse(200, setupBody) })
+	if err := checkUpdate(t, u); err != nil {
+		t.Fatal(err)
+	}
+	if s := runRangeDownload(t, u); s.State != "ready" || !s.SecurityCritical || s.ReleaseID != r.ReleaseID {
+		t.Fatal(s)
+	}
+	initialPath := u.verifiedPath
+	// Stall approval to observe the revalidation guard deterministically.
+	unlock, err := u.cache.tryLock(0, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	start, err := u.startCheck()
+	if err != nil || start.State != "ready" || !start.CheckingInBackground || start.ReleaseID != r.ReleaseID {
+		t.Fatal(start, err)
+	}
+	waitUpdate(t, u, func(s DesktopUpdateStatus) bool { return s.Revalidating })
+	if _, _, _, ok := u.PreparedInstaller(); ok || u.Apply() == nil {
+		t.Fatal("install allowed during revalidation")
+	}
+	unlock()
+	u.workers.Wait()
+	if s := u.Snapshot(); s.State != "ready" || s.CheckingInBackground || s.Revalidating || u.verifiedPath != initialPath || u.stable.Cache == nil {
+		t.Fatal(s)
+	}
+	u.mirrorClient.Transport = updateRoundTrip(func(*http.Request) (*http.Response, error) { return nil, errors.New("offline") })
+	if err := checkUpdate(t, u); err != nil {
+		t.Fatal(err)
+	}
+	if path, _, _, ok := u.PreparedInstaller(); !ok || path != initialPath {
+		t.Fatal("lost valid cache on failed check")
+	}
+	lower := f.release(t, f.mirror, "v1.2.2", setupBody, true)
+	u.mu.Lock()
+	u.probes.publicDisabled = true
+	u.mu.Unlock()
+	serveVerifiedMirror(u, lower, nil)
+	if err := checkUpdate(t, u); err != nil || u.Snapshot().ReleaseID != r.ReleaseID || u.Snapshot().State != "ready" || !u.probes.publicDisabled {
+		t.Fatal("downgrade", err, u.Snapshot())
+	}
+	dir := filepath.Dir(u.path)
+	u.Close()
+	reopened := newAppUpdater(t.Context(), dir)
+	defer reopened.Close()
+	reopened.workers.Wait()
+	if s := reopened.Snapshot(); s.State != "ready" || !s.SecurityCritical || s.ReleaseID != r.ReleaseID || s.OperationOrigin != "recovery" || !s.SignatureVerified || s.DownloadSource != "" {
+		t.Fatal("offline restore", s)
+	}
+	conflict := f.release(t, f.mirror, r.Tag, "different bytes", true)
+	serveVerifiedMirror(reopened, conflict, nil)
+	if checkUpdate(t, reopened) == nil || !reopened.stable.frozen || reopened.Snapshot().ReleaseID != r.ReleaseID {
+		t.Fatal("conflict not frozen", reopened.Snapshot())
+	}
+	if _, _, _, ok := reopened.PreparedInstaller(); ok || reopened.Apply() == nil {
+		t.Fatal("submitted conflicting installer")
+	}
+}
+
+func TestUpdateStaleDownloadCannotReplaceNewReady(t *testing.T) {
+	f := signedTestCache(t)
+	u := testUpdater(t)
+	r := f.release(t, f.mirror, "v1.2.3", setupBody, true)
+	entered, leave := make(chan struct{}), make(chan struct{})
+	releaseOld := sync.OnceFunc(func() { close(leave) })
+	defer releaseOld()
+	var first sync.Once
+	serveVerifiedMirror(u, r, func(req *http.Request) *http.Response {
+		isOld := false
+		first.Do(func() { isOld = true })
+		if isOld {
+			close(entered)
+			<-req.Context().Done()
+			<-leave
+		}
+		return rangeResponse(200, setupBody)
+	})
+	if err := checkUpdate(t, u); err != nil {
+		t.Fatal(err)
+	}
+	one, err := u.startDownload(r.ReleaseID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no installer request")
+	}
+	done := make(chan struct{})
+	go func() { defer close(done); _, _ = u.cancelDownload(one.DownloadID) }()
+	waitUpdate(t, u, func(s DesktopUpdateStatus) bool { return s.State == "available" })
+	two, err := u.startDownload(r.ReleaseID)
+	if err != nil || one.DownloadID == two.DownloadID {
+		t.Fatal(two, err)
+	}
+	if _, err := u.cancelDownload(one.DownloadID); err == nil {
+		t.Fatal("accepted stale cancellation")
+	}
+	s := waitUpdate(t, u, func(s DesktopUpdateStatus) bool { return s.State != "downloading" })
+	if s.State != "ready" || s.DownloadID != two.DownloadID {
+		t.Fatal(s)
+	}
+	releaseOld()
+	<-done
+	u.workers.Wait()
+	if u.Snapshot() != s {
+		t.Fatal("old worker overwrote the new result")
+	}
+	if _, _, _, ok := u.PreparedInstaller(); !ok {
+		t.Fatal("published release was removed")
+	}
+	if contents, err := os.ReadDir(u.tempDir); err != nil || len(contents) != 0 {
+		t.Fatal("staging not cleaned", err)
+	}
+}
+
+func TestUpdateLogRedactionAndRotation(t *testing.T) {
+	u := testUpdater(t)
+	path := filepath.Join(u.cache.root, "update.log")
+	for range 2 {
+		if err := os.WriteFile(path, []byte(strings.Repeat("{}\n", maxUpdateLog/3)), 0600); err != nil {
+			t.Fatal(err)
+		}
+		op := &updateOperation{Origin: originManual, Kind: "check", started: time.Now(), ID: rangeToken}
+		u.mu.Lock()
+		u.logUpdate(op, rangeToken, "check", &updateFailure{Kind: "rate-limit", Stage: "metadata", Source: rangeToken, HTTPStatus: 429, RetryAt: time.Now().Add(time.Minute), cause: errors.New("https://example.test/" + rangeToken)})
+		u.mu.Unlock()
+		u.workers.Wait()
+		raw, err := os.ReadFile(path)
+		if err != nil || len(raw) > maxUpdateLog || strings.Contains(string(raw), rangeToken) || !strings.HasSuffix(string(raw), "\n") {
+			t.Fatal("unsafe log", err)
+		}
+		fields, err := qtFields(raw, "utc", "operation", "origin", "source", "stage", "failureKind", "httpStatus", "retryDelaySeconds", "durationMs")
+		if err != nil || len(fields) != 9 || string(fields["httpStatus"]) != "429" {
+			t.Fatal("wrong log schema", err, string(raw))
+		}
+		info, err := os.Stat(path + ".1")
+		if err != nil || info.Size() > maxUpdateLog {
+			t.Fatal("missing bounded rotation", err)
+		}
+	}
+}
+
+func TestUpdateOperationGuard(t *testing.T) {
+	signedSourceFixture(t)
+	u := testUpdater(t)
+	u.capabilities.automation, u.capabilities.download = true, true
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	op := u.beginLocked("download", originAutomatic, time.Minute)
+	defer u.finish(op)
+	defer u.detachLocked()
+	if !u.currentLocked(op) {
+		t.Fatal("missing initial admission")
+	}
+	for _, mutate := range []func(*updateOperation){
+		func(c *updateOperation) { c.SourceRev++ },
+		func(c *updateOperation) { c.Generation++ },
+		func(c *updateOperation) { c.AutoRev++ },
+	} {
+		copy := *op
+		mutate(&copy)
+		u.current = &copy
+		if u.currentLocked(&copy) {
+			t.Fatal("accepted stale worker")
+		}
+	}
+	u.current = op
+	other := *op
+	if u.currentLocked(&other) {
+		t.Fatal("accepted a different worker with the same generation")
+	}
+	u.config.AutoDownload = false
+	u.config.revision = "off"
+	u.snapshotLocked()
+	u.config.AutoDownload = true
+	u.config.revision = "on"
+	if u.currentLocked(op) {
+		t.Fatal("old admission survived disable and re-enable")
+	}
+}
+
+func TestUpdateAutoFullFallbackPreservesEvidence(t *testing.T) {
+	for _, mode := range []string{"public-hash", "mirror-hash", "oversized-probe"} {
+		t.Run(mode, func(t *testing.T) {
+			preferPublic := mode == "public-hash"
+			f := signedTestCache(t)
+			u := testUpdater(t)
+			r := f.release(t, f.mirror, "v1.2.3", setupBody, true)
+			release := *r
+			release.PublicAllowed = true
+			release.Installer.BrowserURL = "https://updates.example.invalid/releases/v1.2.3/" + setupName
+			if err := u.cache.approve(t.Context(), &release); err != nil {
+				t.Fatal(err)
+			}
+			u.stable.Release = &release
+			u.status.State, u.status.ReleaseID, u.status.LatestVersion = "available", r.ReleaseID, r.Tag
+			u.status.AssetName, u.status.AssetSize = setupName, r.Installer.Size
+			u.status.SignatureVerified, u.status.SecurityCritical = true, true
+			if preferPublic {
+				u.probes.targets = u.probeTargetsLocked()
+				u.probes.expires = time.Now().Add(probeTTL)
+				u.probes.github = sourceProbeSnapshot{State: "ok", LatencyMs: 180}
+				u.probes.mirror = sourceProbeSnapshot{State: "ok", LatencyMs: 420}
+			}
+			var calls []string
+			var firstDeadline time.Time
+			transport := updateRoundTrip(func(req *http.Request) (*http.Response, error) {
+				calls = append(calls, req.URL.Host)
+				if req.Header.Get("Range") != rangeProbe || req.Header.Get("Authorization") != "" {
+					t.Error("unexpected request")
+				}
+				deadline, ok := req.Context().Deadline()
+				if !ok {
+					t.Error("missing source deadline")
+				}
+				if len(calls) == 1 {
+					firstDeadline = deadline
+					if mode == "oversized-probe" {
+						res := rangeResponse(206, "xx")
+						res.Header.Set("Content-Range", fmt.Sprintf("bytes 0-0/%d", len(setupBody)))
+						res.ContentLength = -1
+						return res, nil
+					}
+					return rangeResponse(200, strings.Repeat("x", len(setupBody))), nil
+				}
+				if deadline.Sub(firstDeadline) < 3*time.Minute || u.Snapshot().DownloadedBytes != 0 {
+					t.Error("no fresh fallback budget")
+				}
+				return rangeResponse(200, setupBody), nil
+			})
+			u.mirrorClient.Transport, u.client.Transport = transport, transport
+			s := runRangeDownload(t, u)
+			want := []string{"updates.example.invalid", "github.com"}
+			if preferPublic {
+				slices.Reverse(want)
+			}
+			if s.State != "ready" || s.ReleaseID != r.ReleaseID || !slices.Equal(calls, want) {
+				t.Fatal(s, calls)
+			}
+		})
 	}
 }

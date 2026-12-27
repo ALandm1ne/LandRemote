@@ -66,9 +66,11 @@ func rangeUpdater(t *testing.T, serve func(*http.Request) *http.Response) *appUp
 	u := testUpdater(t)
 	u.resetLocked(updateConfig{Repo: "org/project", Token: rangeToken})
 	u.downloadOptions.minParallelBytes, u.downloadOptions.segmentSize = 1, 7
-	u.installer = releaseAsset{ID: 42, Name: setupName, Size: int64(len(setupBody))}
-	u.sums = releaseAsset{ID: 43, Name: "SHA256SUMS.txt"}
-	u.status.State, u.status.AssetName, u.status.AssetSize = "available", setupName, u.installer.Size
+	u.stable.Release = &verifiedRelease{Tag: "v1.2.3", Version: "1.2.3",
+		Installer: releaseAsset{ID: 42, Name: setupName, Size: int64(len(setupBody))},
+		SumsAsset: releaseAsset{ID: 43, Name: "SHA256SUMS.txt"}}
+	u.status.LatestVersion = u.stable.Release.Tag
+	u.status.State, u.status.AssetName, u.status.AssetSize = "available", setupName, u.stable.Release.Installer.Size
 	u.client.Transport = updateRoundTrip(func(r *http.Request) (*http.Response, error) {
 		if r.Method != http.MethodGet || r.Header.Get("Accept") != "application/octet-stream" || r.Referer() != "" {
 			t.Error("unsafe asset request")
@@ -464,7 +466,7 @@ func TestRangeStreamFallback(t *testing.T) {
 				u.downloadOptions.minParallelBytes = 8 << 20
 			}
 			if mode == "200" || mode == "416" {
-				u.installer.Size = 0 // no metadata or Content-Length
+				u.stable.Release.Installer.Size = 0 // no metadata or Content-Length
 			}
 			if mode == "mid-transfer" {
 				u.downloadOptions.workers = 1 // one complete segment on disk before the 200
@@ -517,7 +519,7 @@ func TestRangeProbeValidation(t *testing.T) {
 				return res
 			})
 			if tc.name == "too large" || tc.name == "overflow" {
-				u.installer.Size = 0
+				u.stable.Release.Installer.Size = 0
 			}
 			s := runRangeDownload(t, u)
 			if s.State != "error" || !strings.Contains(s.Message, tc.match) || calls.Load() != 1 {
@@ -890,7 +892,7 @@ func TestRangeCancelAndClose(t *testing.T) {
 				t.Fatal("stalled workers did not cancel promptly")
 			}
 			select {
-			case <-old.done:
+			case <-old.Done:
 			default:
 				t.Fatal("returned before worker cleanup")
 			}
@@ -909,7 +911,7 @@ func TestRangeCancelAndClose(t *testing.T) {
 			// A delayed publication from the cancelled generation is ignored.
 			var stale downloadProgress
 			stale.written.Store(17)
-			stop := stale.track(u, old.generation, "parallel", 25, 2)
+			stop := stale.track(u, old, "parallel", 25, 2)
 			stop()
 			if got := u.Snapshot(); got != s {
 				t.Fatal("stale progress changed status", got)

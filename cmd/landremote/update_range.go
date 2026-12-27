@@ -71,13 +71,13 @@ func (u *appUpdater) probeInstaller(ctx context.Context, source updateRequest, s
 		// A 416 may still advertise the length of the selected representation.
 		if value, ok := strings.CutPrefix(res.Header.Get("Content-Range"), "bytes */"); ok && size > 0 {
 			if total, err := strconv.ParseInt(value, 10, 64); err == nil && total != size {
-				return probe, errors.New(hashFailure)
+				return probe, errInstallerHash
 			}
 		}
 		return probe, nil
 	case http.StatusPartialContent:
 	default:
-		return probe, updateHTTPError(res.Response)
+		return probe, res.failure
 	}
 	values := res.Header.Values("Content-Range")
 	if len(values) != 1 {
@@ -89,7 +89,7 @@ func (u *appUpdater) probeInstaller(ctx context.Context, source updateRequest, s
 	}
 	total, err := strconv.ParseInt(fields[3], 10, 64)
 	if err != nil || total <= 0 || total > maxInstallerSize || (size > 0 && size != total) {
-		return probe, errors.New(hashFailure)
+		return probe, errInstallerHash
 	}
 	probe.size = total
 	if fields[1] != "0" || fields[2] != "0" {
@@ -100,7 +100,11 @@ func (u *appUpdater) probeInstaller(ctx context.Context, source updateRequest, s
 	}
 	data, err := readUpdateData(res.Body, 1)
 	if err != nil {
-		return probe, err
+		var failure *updateFailure
+		if errors.As(err, &failure) {
+			return probe, failureAt(err, source.source(), "range")
+		}
+		return probe, &updateFailure{Kind: "invalid", Source: source.source(), Stage: "range", Fallback: true, cause: err}
 	}
 	if len(data) != 1 {
 		return probe, errRangeInvalid
@@ -117,45 +121,22 @@ type rangeCoordinator struct {
 	size    int64
 	etag    string
 
-	mu          sync.Mutex
-	target      updateRequest
-	revision    int
-	refreshErr  error
-	stream      *http.Response
-	pausedUntil time.Time
+	mu         sync.Mutex
+	target     updateRequest
+	revision   int
+	refreshErr error
+	stream     *http.Response
 }
 
-func (c *rangeCoordinator) route(ctx context.Context) (updateRequest, int, error) {
-	for {
-		c.mu.Lock()
-		delay := time.Until(c.pausedUntil)
-		target, rev, err := c.target, c.revision, c.refreshErr
-		c.mu.Unlock()
-		if delay <= 0 || err != nil {
-			return target, rev, err
-		}
-		if err := waitUpdateRetry(ctx, delay); err != nil {
-			return updateRequest{}, 0, err
-		}
-	}
-}
-
-func (c *rangeCoordinator) pause(retryAfter string) {
-	delay := updateRetryAfter(retryAfter)
-	if delay == 0 {
-		delay = time.Second
-	}
-	until := time.Now().Add(delay)
+func (c *rangeCoordinator) route() (updateRequest, int, error) {
 	c.mu.Lock()
-	if until.After(c.pausedUntil) {
-		c.pausedUntil = until
-	}
-	c.mu.Unlock()
+	defer c.mu.Unlock()
+	return c.target, c.revision, c.refreshErr
 }
 
 func (c *rangeCoordinator) refresh(ctx context.Context, revision int, expired error) error {
-	if _, _, err := c.route(ctx); err != nil {
-		return err
+	if ctx.Err() != nil {
+		return updateNetworkError(ctx.Err())
 	}
 	// Serialize only route changes. No updater lock is held during the probe.
 	c.mu.Lock()
@@ -183,7 +164,7 @@ type installerSegment struct {
 	complete   bool
 }
 
-func (u *appUpdater) downloadRanges(ctx context.Context, source updateRequest, probe installerProbe, f *os.File, gen uint64) error {
+func (u *appUpdater) downloadRanges(ctx context.Context, source updateRequest, probe installerProbe, f *os.File, op *updateOperation) error {
 	if f.Truncate(probe.size) != nil {
 		return errUpdateWrite
 	}
@@ -211,7 +192,7 @@ func (u *appUpdater) downloadRanges(ctx context.Context, source updateRequest, p
 	}
 	workers := min(opts.workers, count)
 	var p downloadProgress
-	stop := p.track(u, gen, "parallel", probe.size, workers)
+	stop := p.track(u, op, "parallel", probe.size, workers)
 	var wg sync.WaitGroup
 	for range workers {
 		wg.Go(func() {
@@ -236,7 +217,7 @@ func (u *appUpdater) downloadRanges(ctx context.Context, source updateRequest, p
 			// WriteAt never moved the file offset. Discard all previous data.
 			if f.Truncate(0) == nil {
 				probe.stream = c.stream
-				return u.downloadStream(ctx, source, probe, f, gen)
+				return u.downloadStream(ctx, source, probe, f, op)
 			}
 			err = errUpdateWrite
 		}
@@ -259,11 +240,12 @@ func (u *appUpdater) downloadRanges(ctx context.Context, source updateRequest, p
 func (c *rangeCoordinator) downloadSegment(ctx context.Context, s *installerSegment, f *os.File, buf []byte, p *downloadProgress) error {
 	retries := 0
 	for {
-		request, revision, err := c.route(ctx)
+		request, revision, err := c.route()
 		if err != nil {
 			return err
 		}
 		request.byteRange = fmt.Sprintf("bytes=%d-%d", s.start, s.end)
+		request.stage = "range"
 		request.ifRange = c.etag
 		res, transient, err := c.u.requestOnce(ctx, request)
 		if err == nil {
@@ -272,12 +254,9 @@ func (c *rangeCoordinator) downloadSegment(ctx context.Context, s *installerSegm
 				transient, err = c.writeSegment(ctx, res.Response, s, f, buf, p)
 			case http.StatusOK:
 				err = errRangeFallback
-			case http.StatusTooManyRequests:
-				c.pause(res.Header.Get("Retry-After"))
-				transient, err = true, updateHTTPError(res.Response)
 			case http.StatusUnauthorized, http.StatusForbidden:
-				err = updateHTTPError(res.Response)
-				if !res.atAPI {
+				err, transient = res.failure, res.failure.Retryable
+				if !transient && !res.atAPI && !request.mirror() && res.target.redirected {
 					res.Body.Close()
 					if err := c.refresh(ctx, revision, err); err != nil {
 						return err
@@ -285,8 +264,7 @@ func (c *rangeCoordinator) downloadSegment(ctx context.Context, s *installerSegm
 					continue
 				}
 			default:
-				transient = res.StatusCode >= 500 && res.StatusCode < 600
-				err = updateHTTPError(res.Response)
+				err, transient = res.failure, res.failure.Retryable
 			}
 			res.Body.Close()
 		}

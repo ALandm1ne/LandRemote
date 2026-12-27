@@ -2,16 +2,12 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/sha256"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"sync/atomic"
 	"time"
-
-	"landremote/internal/releasesig"
 )
 
 const maxInstallerSize = 2 << 30
@@ -27,81 +23,110 @@ type downloadOptions struct {
 	readTimeout                   time.Duration
 }
 
-type downloadOperation struct {
-	generation uint64
-	cancel     context.CancelFunc
-	done       chan struct{}
-	result     DesktopUpdateStatus
+func (u *appUpdater) StartDownload() error {
+	_, err := u.startDownload("")
+	return err
 }
 
-func (u *appUpdater) StartDownload() error {
+func (u *appUpdater) startDownload(releaseID string) (DesktopUpdateStatus, error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if u.status.State != "available" || u.busyLocked() {
-		return errors.New("请先检查可用更新")
+	r := u.stable.Release
+	if !u.configValid || u.status.State != "available" || u.busyLocked() || r == nil || u.stable.frozen {
+		return DesktopUpdateStatus{}, errors.New("请先检查可用更新")
 	}
-	u.generation++
-	ctx, cancel := context.WithTimeout(u.ctx, 15*time.Minute)
-	op := &downloadOperation{generation: u.generation, cancel: cancel, done: make(chan struct{})}
-	u.activeDownload = op
-	cfg, sums, sig, installer := u.config, u.sums, u.sig, u.installer
-	targetVersion := u.status.LatestVersion
-	u.status.State, u.status.Message = "downloading", "正在下载安装包…"
+	if releaseID != "" && releaseID != r.ReleaseID {
+		return DesktopUpdateStatus{}, errors.New("更新版本已变化，请重新确认")
+	}
+	if u.cache == nil {
+		return DesktopUpdateStatus{}, errCacheUnavailable
+	}
+	cfg := u.config
+	p, err := policyFor(cfg)
+	if err != nil {
+		return DesktopUpdateStatus{}, err
+	}
+	if u.probes.publicDisabled && r.PublicAllowed {
+		copy := *r
+		copy.PublicAllowed = false
+		r = &copy
+	}
+	preferGitHub := cfg.Source == "auto" && r.PublicAllowed && u.preferGitHubLocked(r)
+	op := u.beginLocked("download", originManual, 15*time.Minute)
+	u.startTransferLocked(p.DiscoverySource)
+	if preferGitHub {
+		u.status.DownloadSource = "github"
+	}
 	u.workers.Go(func() {
-		defer cancel()
-		path, sum, err := u.download(ctx, cfg, targetVersion, sums, sig, installer, op.generation)
+		defer u.finish(op)
+		ready, err := u.download(op, cfg, p, r, preferGitHub)
 		u.mu.Lock()
-		ctxErr := ctx.Err()
-		if path != "" && (op.generation != u.generation || ctxErr != nil) {
-			// Cancellation can race the rename. Keep the operation busy until
-			// even a just-published file has been removed.
-			u.mu.Unlock()
-			os.Remove(path)
-			os.Remove(filepath.Dir(path))
-			u.mu.Lock()
+		defer u.mu.Unlock()
+		if !u.currentLocked(op) {
+			ready.clear()
+			return
 		}
+		if op.ctx.Err() != nil {
+			err = updateNetworkError(op.ctx.Err())
+		}
+		u.detachLocked()
 		u.status.ActiveWorkers, u.status.BytesPerSecond = 0, 0
-		switch {
-		case op.generation != u.generation && u.ctx.Err() != nil:
-			u.failLocked("更新操作已取消")
-		case op.generation != u.generation:
-			u.status.State, u.status.Message = "available", "已取消下载"
-			u.status.DownloadMode, u.status.DownloadedBytes, u.status.Progress = "", 0, 0
-			u.status.AssetSize = installer.Size
-		case ctxErr != nil:
-			u.failLocked(updateNetworkError(ctxErr).Error())
-		case err != nil:
+		u.logUpdate(op, u.status.DownloadSource, "download", err)
+		if err != nil {
+			ready.clear()
+			if errors.Is(err, errUpdateConflict) {
+				u.stable.frozen = true
+			}
 			u.failLocked(err.Error())
-		default:
-			u.verifiedPath, u.expected = path, sum
-			u.status.AssetSize = u.status.DownloadedBytes
-			u.status.State, u.status.Progress, u.status.Message = "ready", 100, "下载并校验完成，可立即安装并重启"
+			return
 		}
-		u.activeDownload = nil
-		op.result = u.snapshotLocked()
-		close(op.done)
-		u.mu.Unlock()
+		u.stable = ready
+		if ready.transient != nil {
+			u.verifiedPath = filepath.Join(ready.transient.Dir, ready.Release.Installer.Name)
+			u.expected = ready.Release.Expected
+			u.status.AssetSize = u.status.DownloadedBytes
+		}
+		u.readyLocked(ready.Cache)
 	})
-	return nil
+	return u.snapshotLocked(), nil
 }
 
-// CancelDownload invalidates progress before signalling the worker. Concurrent
-// callers join the same operation, even if another download starts immediately.
+func (u *appUpdater) startTransferLocked(source string) {
+	u.status.State, u.status.Message = "downloading", "正在下载安装包…"
+	u.status.DownloadSource, u.status.DownloadMode = source, ""
+	u.status.ActiveWorkers, u.status.BytesPerSecond = 0, 0
+	u.status.DownloadedBytes, u.status.Progress = 0, 0
+}
+
 func (u *appUpdater) CancelDownload() DesktopUpdateStatus {
+	s, _ := u.cancelDownload("")
+	return s
+}
+
+func (u *appUpdater) cancelDownload(id string) (DesktopUpdateStatus, error) {
 	u.mu.Lock()
 	op := u.activeDownload
+	if id != "" && (op == nil || op.DownloadID != id) {
+		u.mu.Unlock()
+		return DesktopUpdateStatus{}, errors.New("下载任务已变化")
+	}
 	if op == nil {
 		s := u.snapshotLocked()
 		u.mu.Unlock()
-		return s
+		return s, nil
 	}
-	if op.generation == u.generation {
-		u.generation++
-	}
+	// Invalidate first. No callback in the old generation owns public state
+	// from here on, even if a new transfer starts before Done is closed.
+	u.generation++
+	u.detachLocked()
+	u.startTransferLocked("")
+	u.status.DownloadID = ""
+	u.status.State, u.status.Message = "available", "已取消下载"
+	u.status.AssetSize = u.stable.Release.Installer.Size
+	s := u.snapshotLocked()
 	u.mu.Unlock()
-	op.cancel()
-	<-op.done
-	return op.result
+	<-op.Done
+	return s, nil
 }
 
 // Workers only update counters. Each transfer has one publisher, which is
@@ -111,7 +136,7 @@ type downloadProgress struct {
 	active  atomic.Int32
 }
 
-func (p *downloadProgress) track(u *appUpdater, gen uint64, mode string, size int64, workers int) func() {
+func (p *downloadProgress) track(u *appUpdater, op *updateOperation, mode string, size int64, workers int) func() {
 	p.active.Store(int32(workers))
 	last, lastBytes := time.Now(), int64(0)
 	publish := func() {
@@ -124,7 +149,7 @@ func (p *downloadProgress) track(u *appUpdater, gen uint64, mode string, size in
 		last, lastBytes = now, n
 		u.mu.Lock()
 		defer u.mu.Unlock()
-		if gen != u.generation {
+		if !u.currentLocked(op) || op.Kind != "download" {
 			return
 		}
 		u.status.DownloadMode, u.status.ActiveWorkers = mode, int(p.active.Load())
@@ -157,116 +182,162 @@ func (p *downloadProgress) track(u *appUpdater, gen uint64, mode string, size in
 	return func() { close(stop); <-done }
 }
 
-func (u *appUpdater) download(ctx context.Context, cfg updateConfig, targetVersion string, sums, sig, installer releaseAsset, gen uint64) (string, [sha256.Size]byte, error) {
-	var sum [sha256.Size]byte
-	checks, err := u.asset(ctx, cfg, sums)
-	if err != nil {
-		return "", sum, err
-	}
-	data, err := readUpdateData(checks.Body, 256<<10)
-	checks.Body.Close()
-	if err != nil {
-		return "", sum, err
-	}
-	if cfg.requiresReleaseSignature() {
-		pubs, err := releasesig.ParsePublicKeys(defaultUpdatePublicKey)
-		if err != nil {
-			return "", sum, errUpdatePublicKey
-		}
-		if sig.Name == "" {
-			return "", sum, errUpdateMissingSignature
-		}
-		res, err := u.asset(ctx, cfg, sig)
-		if err != nil {
-			return "", sum, errUpdateSignature
-		}
-		sigData, err := readUpdateData(res.Body, releasesig.MaxSignatureFileSize)
-		res.Body.Close()
-		if err == nil {
-			_, err = releasesig.VerifySums(pubs, targetVersion, data, sigData)
-		}
-		if err != nil {
-			return "", sum, errUpdateSignature
-		}
-	}
-	sum, err = parseUpdateChecksum(data, installer.Name)
-	if err != nil {
-		return "", sum, err
-	}
-
-	root := filepath.Join(u.tempDir, "landremote-update")
-	if os.MkdirAll(root, 0700) != nil {
-		return "", sum, errUpdateWrite
-	}
-	dir := filepath.Join(root, "download-"+rand.Text())
-	if createPrivateUpdateDir(dir) != nil {
-		return "", sum, errUpdateWrite
-	}
-	path := filepath.Join(dir, installer.Name)
-	f, err := os.CreateTemp(dir, installer.Name+".part-*")
-	if err != nil {
-		os.Remove(dir)
-		return "", sum, errUpdateWrite
-	}
-	part := f.Name()
-	published := false
-	defer func() {
-		if f != nil {
-			f.Close()
-		}
-		if !published {
-			os.Remove(part)
-			os.Remove(dir)
-		}
-	}()
-
-	if err := u.transferInstaller(ctx, u.assetRequest(cfg, installer), installer.Size, f, gen); err != nil {
-		return "", sum, err
-	}
-	if ctx.Err() != nil {
-		return "", sum, updateNetworkError(ctx.Err())
-	}
-	u.mu.Lock()
-	if gen == u.generation {
-		u.status.Progress, u.status.BytesPerSecond = 99, 0
-		u.status.Message = "正在校验安装包 SHA-256…"
-	}
-	u.mu.Unlock()
-	if f.Sync() != nil || f.Close() != nil {
-		return "", sum, errUpdateWrite
-	}
-	f = nil
-	staged, err := openUpdateInstaller(part)
-	if err != nil {
-		return "", sum, errUpdateWrite
-	}
-	err = verifyInstaller(ctx, staged, sum)
-	closeErr := staged.Close()
-	if ctx.Err() != nil {
-		return "", sum, updateNetworkError(ctx.Err())
-	}
-	if err != nil {
-		return "", sum, err
-	}
-	if closeErr != nil || os.Rename(part, path) != nil {
-		return "", sum, errUpdateWrite
-	}
-	published = true
-	return path, sum, nil
+type installerCandidate struct {
+	source  string
+	request updateRequest
 }
 
-func (u *appUpdater) transferInstaller(ctx context.Context, source updateRequest, size int64, f *os.File, gen uint64) error {
+func (u *appUpdater) download(op *updateOperation, cfg updateConfig, p sourcePolicy, r *verifiedRelease, preferGitHub bool) (stableUpdate, error) {
+	ctx := op.ctx
+	// A signed check binds both transfers to immutable evidence, even if the
+	// server changes latest.json before the user presses Download.
+	if p.RequireSignature {
+		verified, err := verifyReleaseEvidence(p, r.Tag, r.Installer, r.Sums, r.Signature)
+		if err != nil || verified.ReleaseID != r.ReleaseID || verified.Expected != r.Expected {
+			return stableUpdate{}, errUpdateSignature
+		}
+	} else {
+		var err error
+		r, err = u.fetchReleaseEvidence(ctx, cfg, p, r.Tag, r.Installer, r.SumsAsset, r.SigAsset)
+		if err != nil {
+			return stableUpdate{}, err
+		}
+	}
+	first := installerCandidate{p.DiscoverySource, u.assetRequest(cfg, r.Installer)}
+	var second installerCandidate
+	if p.FallbackAllowed {
+		switch p.Authority {
+		case "official-mirror":
+			if raw := publicAssetURL(r.Tag, r.Installer.Name); r.PublicAllowed && raw != "" {
+				second = installerCandidate{"github", publicAssetRequest(raw)}
+				if preferGitHub {
+					first, second = second, first
+				}
+			}
+		case "official-github":
+			// Validate the mirror lazily, only if a second transfer is needed.
+			second.source = "mirror"
+		}
+	}
+	attempt := ctx
+	if second.source != "" {
+		deadline, _ := ctx.Deadline()
+		var cancel context.CancelFunc
+		attempt, cancel = context.WithDeadline(ctx, deadline.Add(-3*time.Minute))
+		defer cancel()
+	}
+	ready, err := u.downloadCandidate(attempt, op, p, r, first, op.ID)
+	if err == nil || second.source == "" || ctx.Err() != nil || !shouldFallback(err) && attempt.Err() == nil {
+		return ready, err
+	}
+	// The previous transfer has joined all Range workers and the progress
+	// publisher and released its unpublished directory. Start from byte zero.
+	u.mu.Lock()
+	if !u.currentLocked(op) {
+		u.mu.Unlock()
+		return stableUpdate{}, context.Canceled
+	}
+	if second.source == "github" && u.probes.publicDisabled {
+		u.mu.Unlock()
+		return stableUpdate{}, err
+	}
+	u.logUpdate(op, first.source, "transfer", err)
+	u.startTransferLocked(second.source)
+	u.mu.Unlock()
+	if second.request.raw == "" {
+		mirror := updateConfig{Source: "mirror", Token: cfg.Token}
+		s := initialUpdateStatus(mirror)
+		candidate, mirrorErr := u.discover(ctx, mirror, &s)
+		if mirrorErr != nil || candidate == nil || candidate.Authority != "official-mirror" ||
+			candidate.Tag != r.Tag || candidate.ContentID != r.ContentID || candidate.SignatureSHA256 != r.SignatureSHA256 ||
+			candidate.Installer.Size != r.Installer.Size || candidate.ManifestFormat != r.ManifestFormat {
+			return stableUpdate{}, err
+		}
+		second.request = u.assetRequest(mirror, candidate.Installer)
+	}
+	return u.downloadCandidate(ctx, op, p, r, second, operationID())
+}
+
+func (u *appUpdater) downloadCandidate(ctx context.Context, op *updateOperation, p sourcePolicy, r *verifiedRelease, candidate installerCandidate, id string) (result stableUpdate, err error) {
+	size := r.Installer.Size
+	reserve := size
+	if reserve == 0 {
+		reserve = maxInstallerSize
+	}
+	stage, err := u.cache.stage(ctx, id, reserve)
+	if errors.Is(err, errCacheBudget) {
+		return result, errCacheBudget
+	}
+	if err != nil {
+		return result, errUpdateWrite
+	}
+	defer func() {
+		if result.transient == nil {
+			stage.Close()
+		}
+	}()
+	f, err := stage.createInstaller(r.Installer.Name)
+	if err != nil {
+		return result, errUpdateWrite
+	}
+	err = u.transferInstaller(ctx, candidate.request, size, f, op)
+	if err != nil {
+		err = installerFailure(err, candidate.source)
+	}
+	if err == nil && f.Sync() != nil {
+		err = errUpdateWrite
+	}
+	if closeErr := f.Close(); err == nil && closeErr != nil {
+		err = errUpdateWrite
+	}
+	if err != nil {
+		return result, err
+	}
+	if ctx.Err() != nil {
+		return result, updateNetworkError(ctx.Err())
+	}
+	u.mu.Lock()
+	if !u.currentLocked(op) {
+		u.mu.Unlock()
+		return result, context.Canceled
+	}
+	u.status.Progress, u.status.BytesPerSecond = 99, 0
+	u.status.Message = "正在校验安装包 SHA-256…"
+	u.mu.Unlock()
+	if err := stage.verifyInstaller(ctx, r); err != nil {
+		if errors.Is(err, errInstallerHash) {
+			return result, installerFailure(err, candidate.source)
+		}
+		return result, errUpdateWrite
+	}
+	if !persistentAuthority(p) {
+		return stableUpdate{Release: r, transient: stage}, nil
+	}
+	lease, err := u.cache.publish(ctx, stage, r)
+	if errors.Is(err, errCacheBudget) {
+		return result, errCacheBudget
+	}
+	if err != nil {
+		if errors.Is(err, errUpdateConflict) || errors.Is(err, errUpdateRollback) {
+			return result, err
+		}
+		return result, errUpdateWrite
+	}
+	return stableUpdate{Release: r, Cache: lease}, nil
+}
+
+func (u *appUpdater) transferInstaller(ctx context.Context, source updateRequest, size int64, f *os.File, op *updateOperation) error {
 	probe, err := u.probeInstaller(ctx, source, size)
 	if err != nil {
 		return err
 	}
 	if probe.target.raw != "" && probe.size >= u.downloadOptions.minParallelBytes {
-		return u.downloadRanges(ctx, source, probe, f, gen)
+		return u.downloadRanges(ctx, source, probe, f, op)
 	}
-	return u.downloadStream(ctx, source, probe, f, gen)
+	return u.downloadStream(ctx, source, probe, f, op)
 }
 
-func (u *appUpdater) downloadStream(ctx context.Context, source updateRequest, probe installerProbe, f *os.File, gen uint64) error {
+func (u *appUpdater) downloadStream(ctx context.Context, source updateRequest, probe installerProbe, f *os.File, op *updateOperation) error {
 	res, size := probe.stream, probe.size
 	if res == nil {
 		var err error
@@ -278,13 +349,13 @@ func (u *appUpdater) downloadStream(ctx context.Context, source updateRequest, p
 	defer res.Body.Close()
 	if !identityResponse(res) || res.ContentLength > maxInstallerSize ||
 		(size > 0 && res.ContentLength > 0 && size != res.ContentLength) {
-		return errors.New(hashFailure)
+		return errInstallerHash
 	}
 	if size == 0 && res.ContentLength > 0 {
 		size = res.ContentLength
 	}
 	var p downloadProgress
-	stop := p.track(u, gen, "single", size, 1)
+	stop := p.track(u, op, "single", size, 1)
 	defer stop()
 	buf := make([]byte, 64<<10)
 	var total int64
@@ -293,7 +364,7 @@ func (u *appUpdater) downloadStream(ctx context.Context, source updateRequest, p
 		if n > 0 {
 			total += int64(n)
 			if total > maxInstallerSize || (size > 0 && total > size) {
-				return errors.New(hashFailure)
+				return errInstallerHash
 			}
 			if _, writeErr := f.Write(buf[:n]); writeErr != nil {
 				return errUpdateWrite
@@ -302,7 +373,7 @@ func (u *appUpdater) downloadStream(ctx context.Context, source updateRequest, p
 		}
 		if err == io.EOF {
 			if total == 0 || (size > 0 && total != size) {
-				return errors.New(hashFailure)
+				return errInstallerHash
 			}
 			return nil
 		}

@@ -1528,3 +1528,72 @@ func TestExperimentalGatePreservesPeer(t *testing.T) {
 		}
 	}
 }
+
+func TestDesktopUpdateNegotiatedProbeAndBoundDownload(t *testing.T) {
+	for _, line := range []string{
+		`{"v":1,"op":"probe-update-sources","manual":true}`,
+		`{"v":1,"op":"probe-update-sources","requestId":"p"}`,
+		`{"v":1,"op":"probe-update-sources","requestId":"p","manual":null}`,
+		`{"v":1,"op":"probe-update-sources","requestId":"p","manual":true,"manual":false}`,
+		`{"v":1,"op":"download-update","requestId":"d","releaseId":"path"}`,
+		`{"v":1,"op":"download-update","releaseId":null}`,
+		`{"v":1,"op":"cancel-update","releaseId":"unexpected"}`,
+		`{"v":1,"op":"cancel-update","downloadId":""}`,
+		`{"v":1,"op":"cancel-update","DownloadId":"wrong-case"}`,
+	} {
+		if _, ok := parseDesktopRequest([]byte(line)); ok {
+			t.Fatalf("accepted invalid request %s", line)
+		}
+	}
+	f := signedTestCache(t)
+	u := testUpdater(t)
+	r := f.release(t, f.mirror, "v1.2.3", setupBody, true)
+	serveVerifiedMirror(u, r, func(req *http.Request) *http.Response {
+		<-req.Context().Done()
+		return rangeResponse(200, setupBody)
+	})
+	b := &desktopBridge{dir: filepath.Dir(u.path), updater: u}
+	call := func(line string) desktopReply { return desktopUpdateRPC(t, b, line) }
+	probe := `{"v":1,"op":"probe-update-sources","requestId":"probe","manual":true}`
+	if call(probe).OK || call(`{"v":1,"op":"download-update","requestId":"download"}`).OK {
+		t.Fatal("unnegotiated extension")
+	}
+	call(`{"v":1,"op":"snapshot","updateSchema":4}`)
+	if err := checkUpdate(t, u); err != nil {
+		t.Fatal(err)
+	}
+	reply := call(probe)
+	if !reply.OK || reply.UpdateReceipt == nil || reply.UpdateReceipt.Status != "accepted" || reply.Update.MirrorProbe.State != "probing" || reply.Update.State != "available" {
+		t.Fatal(reply.Update, reply.UpdateReceipt)
+	}
+	u.workers.Wait()
+	if s := u.Snapshot(); s.MirrorProbe.State != "ok" || s.ReleaseID != r.ReleaseID || !s.CacheSupported {
+		t.Fatal(s)
+	}
+	if s := call(`{"v":1,"op":"snapshot","updateResume":true}`).Update; s.MirrorProbe.State != "unknown" {
+		t.Fatal("probe survived resume")
+	}
+	start := func(id string) desktopReply {
+		return call(`{"v":1,"op":"download-update","requestId":"d","releaseId":"` + id + `"}`)
+	}
+	if rejected := start(strings.Repeat("0", 64)); rejected.OK || rejected.UpdateReceipt == nil || rejected.UpdateReceipt.Status != "rejected" {
+		t.Fatal("release binding ignored")
+	}
+	reply = start(r.ReleaseID)
+	if !reply.OK || reply.UpdateReceipt == nil || reply.UpdateReceipt.Status != "accepted" || reply.Update.DownloadID == "" || reply.UpdateReceipt.DownloadID != reply.Update.DownloadID {
+		t.Fatal(reply.Update, reply.UpdateReceipt)
+	}
+	cancel := func(id string) desktopReply {
+		return call(`{"v":1,"op":"cancel-update","requestId":"c","downloadId":"` + id + `"}`)
+	}
+	if stale := cancel("another"); stale.OK || stale.Update.State != "downloading" {
+		t.Fatal("stale cancellation")
+	}
+	if stopped := cancel(reply.Update.DownloadID); !stopped.OK || stopped.Update.State != "available" || stopped.UpdateReceipt == nil || !stopped.UpdateReceipt.Applied || stopped.UpdateReceipt.DownloadID != reply.Update.DownloadID {
+		t.Fatal(stopped.Update, stopped.UpdateReceipt)
+	}
+	data, _ := json.Marshal(reply.Update)
+	if strings.Contains(string(data), "signature_sha256") || strings.Contains(string(data), "releases/") || strings.Contains(string(data), "staging") || strings.Contains(string(data), "receipt.json") {
+		t.Fatal("exposed internal evidence")
+	}
+}

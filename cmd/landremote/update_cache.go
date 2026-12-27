@@ -1,0 +1,945 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"landremote/internal/releasesig"
+)
+
+const (
+	cacheReceiptLimit  = 8 << 10
+	cacheApprovalLimit = 32 << 10
+	cacheReserve       = 256 << 20
+	cacheReleaseBudget = 4 << 30
+	cacheTotalBudget   = 6 << 30
+	cacheScanLimit     = 32
+	cacheCleanupLimit  = 8
+	cacheMetadataLimit = maxSumsBytes + releasesig.MaxSignatureFileSize + cacheReceiptLimit
+)
+
+var (
+	errUnsafeCache = errors.New("更新缓存不安全或不可用")
+	errCacheBudget = errors.New("更新缓存空间不足")
+	errNoApproval  = errors.New("请先联网确认此更新")
+)
+
+type cacheIdentity struct{ volume, index uint64 }
+
+type updateCache struct {
+	root, trustedFrom string
+	identities        map[string]cacheIdentity
+	freeSpace         func(string) (uint64, error)
+}
+
+func newUpdateCache(override string) (*updateCache, error) {
+	root, trustedFrom := override, override
+	if root == "" {
+		var err error
+		root, err = defaultCacheRoot()
+		if err != nil {
+			return nil, errUnsafeCache
+		}
+		trustedFrom = filepath.Dir(root)
+	}
+	if checkCacheVolume(root) != nil {
+		return nil, errUnsafeCache
+	}
+	c := &updateCache{root: root, trustedFrom: trustedFrom, identities: make(map[string]cacheIdentity), freeSpace: cacheFreeSpace}
+	pins, err := c.pin(true)
+	if err != nil {
+		return nil, errUnsafeCache
+	}
+	pins.close()
+	return c, nil
+}
+
+type cachePins []*os.File
+
+func (pins cachePins) close() {
+	for i := len(pins) - 1; i >= 0; i-- {
+		pins[i].Close()
+	}
+}
+
+// Walk from the volume root with no-delete sharing. Keep the entire chain
+// pinned until the lock/lease closes, and remember its identity between uses.
+func (c *updateCache) pin(create bool) (cachePins, error) {
+	var pins cachePins
+	volume := filepath.VolumeName(c.root) + string(filepath.Separator)
+	private := false
+	open := func(path string, directory bool) error {
+		if path == c.trustedFrom {
+			private = true
+		}
+		var f *os.File
+		var err error
+		if directory {
+			f, err = cacheDirectory(path, private)
+			if create && private && errors.Is(err, os.ErrNotExist) {
+				if err = createPrivateUpdateDir(path); err == nil || errors.Is(err, os.ErrExist) {
+					f, err = cacheDirectory(path, true)
+				}
+			}
+		} else {
+			f, err = openCacheLock(path, create)
+		}
+		if err != nil {
+			return err
+		}
+		pins = append(pins, f)
+		id, err := cacheObjectID(f, directory)
+		if err != nil || path != volume && id.volume != c.identities[volume].volume {
+			return errUnsafeCache
+		}
+		if create {
+			c.identities[path] = id
+		} else if id != c.identities[path] {
+			return errUnsafeCache
+		}
+		return nil
+	}
+	path := volume
+	err := open(path, true)
+	for component := range strings.SplitSeq(c.root[len(volume):], string(filepath.Separator)) {
+		path = filepath.Join(path, component)
+		if err == nil {
+			err = open(path, true)
+		}
+	}
+	for _, dir := range []string{"approvals", "results", "releases", "staging"} {
+		if err == nil {
+			err = open(filepath.Join(c.root, dir), true)
+		}
+	}
+	if err == nil && private {
+		err = open(filepath.Join(c.root, "cache.lock"), false)
+	}
+	if err != nil || !private {
+		pins.close()
+		return nil, errUnsafeCache
+	}
+	return pins, nil
+}
+
+// Offset 0 serializes short mutations, 1 is reserved for the log. Other
+// offsets are shared read leases or exclusive cleanup/staging leases.
+func cacheLeaseOffset(dir string) uint64 {
+	sum := sha256.Sum256([]byte(filepath.Base(filepath.Dir(dir)) + "/" + filepath.Base(dir)))
+	return binary.BigEndian.Uint64(sum[:8])>>1 | 2
+}
+
+func (c *updateCache) tryLock(offset uint64, exclusive bool) (func(), error) {
+	pins, err := c.pin(false)
+	if err != nil {
+		return nil, err
+	}
+	unlock, err := tryCacheByte(pins[len(pins)-1], offset, exclusive)
+	if err != nil {
+		pins.close()
+		return nil, err
+	}
+	return sync.OnceFunc(func() { unlock(); pins.close() }), nil
+}
+
+func (c *updateCache) lock(ctx context.Context, offset uint64, exclusive bool) (func(), error) {
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		unlock, err := c.tryLock(offset, exclusive)
+		if !errors.Is(err, errControlBusy) || time.Now().After(deadline) {
+			return unlock, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+func cacheHex(s string, n int) bool {
+	if len(s) != n || strings.ToLower(s) != s {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
+}
+
+func cacheJSON(data []byte, out any, keys ...string) error {
+	fields, err := qtFields(data, keys...)
+	if !utf8.Valid(data) || err != nil || len(fields) != len(keys) || json.Unmarshal(data, out) != nil {
+		return errUnsafeCache
+	}
+	return nil
+}
+
+func validCacheTime(value string) bool {
+	t, err := time.Parse(time.RFC3339, value)
+	return err == nil && t.UTC().Format(time.RFC3339) == value
+}
+
+type cacheReceipt struct {
+	SchemaVersion   int    `json:"schema_version"`
+	ReleaseID       string `json:"release_id"`
+	SourceAuthority string `json:"source_authority"`
+	Tag             string `json:"tag"`
+	Version         string `json:"version"`
+	InstallerName   string `json:"installer_name"`
+	InstallerSize   int64  `json:"installer_size"`
+	CreatedAt       string `json:"created_at"`
+}
+
+type channelApproval struct {
+	SchemaVersion   int    `json:"schema_version"`
+	Authority       string `json:"authority"`
+	TrustID         string `json:"trust_id"`
+	ExactTag        string `json:"exact_tag"`
+	Version         string `json:"version"`
+	ReleaseID       string `json:"release_id"`
+	SumsSHA256      string `json:"sums_sha256"`
+	SignatureSHA256 string `json:"signature_sha256"`
+	InstallerSHA256 string `json:"installer_sha256"`
+	ManifestFormat  string `json:"manifest_format"`
+	HighestVersion  string `json:"highest_version"`
+	ApprovedAt      string `json:"approved_at"`
+	PolicyEpoch     int    `json:"policy_epoch"`
+}
+
+func approvalFor(r *verifiedRelease, at string) channelApproval {
+	return channelApproval{SchemaVersion: 1, Authority: r.Authority, TrustID: r.TrustID, ExactTag: r.Tag, Version: r.Version,
+		ReleaseID: r.ReleaseID, SumsSHA256: r.SumsSHA256, SignatureSHA256: r.SignatureSHA256,
+		InstallerSHA256: hex.EncodeToString(r.Expected[:]), ManifestFormat: r.ManifestFormat,
+		HighestVersion: r.Version, ApprovedAt: at, PolicyEpoch: 1}
+}
+
+func cachePolicy(authority, trustID string) (sourcePolicy, error) {
+	var source string
+	switch authority {
+	case "official-mirror":
+		source = "mirror"
+	case "official-github":
+		source = "github"
+	default:
+		return sourcePolicy{}, errNoApproval
+	}
+	p, err := policyFor(updateConfig{Source: source})
+	if err != nil || p.Authority != authority || !p.RequireSignature || trustID == "" || p.TrustID != trustID {
+		return sourcePolicy{}, errNoApproval
+	}
+	return p, nil
+}
+
+func (c *updateCache) approvalPath(authority string) string {
+	return filepath.Join(c.root, "approvals", authority+".bin")
+}
+
+// Only a missing or undecryptable record may be replaced after an online
+// check. An unsafe object or an I/O error must not bypass the high-water mark.
+func (c *updateCache) readApproval(authority string) (channelApproval, error) {
+	var a channelApproval
+	if authority != "official-mirror" && authority != "official-github" {
+		return a, errNoApproval
+	}
+	f, err := cacheFile(c.approvalPath(authority), os.O_RDONLY)
+	if errors.Is(err, os.ErrNotExist) {
+		return a, errNoApproval
+	}
+	if err != nil {
+		return a, errUnsafeCache
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, cacheApprovalLimit+1))
+	if err != nil {
+		return a, errUnsafeCache
+	}
+	if len(data) == 0 || len(data) > cacheApprovalLimit {
+		return a, errNoApproval
+	}
+	raw, err := protectApproval(data, true)
+	defer clear(raw)
+	if err != nil || len(raw) > cacheApprovalLimit || cacheJSON(raw, &a,
+		"schema_version", "authority", "trust_id", "exact_tag", "version", "release_id", "sums_sha256", "signature_sha256",
+		"installer_sha256", "manifest_format", "highest_version", "approved_at", "policy_epoch") != nil ||
+		a.SchemaVersion != 1 || a.PolicyEpoch != 1 || a.Authority != authority || a.TrustID == "" ||
+		!validCacheTime(a.ApprovedAt) || a.HighestVersion != a.Version || a.Version != releasesig.CanonicalVersion(a.ExactTag) ||
+		!cacheHex(a.ReleaseID, 64) || !cacheHex(a.SumsSHA256, 64) || !cacheHex(a.SignatureSHA256, 64) || !cacheHex(a.InstallerSHA256, 64) ||
+		(a.ManifestFormat != releasesig.FormatV1 && a.ManifestFormat != releasesig.FormatV2) {
+		return channelApproval{}, errNoApproval
+	}
+	return a, nil
+}
+
+func newerCacheVersion(tag string) bool {
+	order, err := compareSemver(tag, currentAppVersion())
+	return len(tag) <= 128 && err == nil && order > 0
+}
+
+func (c *updateCache) approve(ctx context.Context, r *verifiedRelease) error {
+	if r == nil || !newerCacheVersion(r.Tag) {
+		return errUpdateRollback
+	}
+	p, err := cachePolicy(r.Authority, r.TrustID)
+	if err != nil {
+		return err
+	}
+	verified, err := verifyReleaseEvidence(p, r.Tag, r.Installer, r.Sums, r.Signature)
+	if err != nil || approvalFor(verified, "") != approvalFor(r, "") {
+		return errUpdateSignature
+	}
+	a := approvalFor(r, time.Now().UTC().Format(time.RFC3339))
+	raw, err := json.Marshal(a)
+	if err != nil {
+		return errUnsafeCache
+	}
+	data, err := protectApproval(raw, false)
+	if err != nil || len(data) > cacheApprovalLimit {
+		return errUnsafeCache
+	}
+	unlock, err := c.lock(ctx, 0, true)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	old, err := c.readApproval(r.Authority)
+	if err == nil {
+		order, err := compareSemver(r.Version, old.HighestVersion)
+		if err != nil || order < 0 {
+			return errUpdateRollback
+		}
+		if order == 0 {
+			if old != approvalFor(r, old.ApprovedAt) {
+				return errUpdateConflict
+			}
+			return nil
+		}
+	} else if !errors.Is(err, errNoApproval) {
+		return err
+	}
+	dest := c.approvalPath(r.Authority)
+	temp := dest + "." + rand.Text()
+	id, err := writeCacheObject(temp, data)
+	if err != nil {
+		return errUnsafeCache
+	}
+	if ctx.Err() != nil || os.Rename(temp, dest) != nil {
+		removeCacheObject(temp, id, false)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return errUnsafeCache
+	}
+	return nil
+}
+
+func (c *updateCache) approval(ctx context.Context, p sourcePolicy) (channelApproval, error) {
+	canonical, err := cachePolicy(p.Authority, p.TrustID)
+	if err != nil || !p.RequireSignature || p.DiscoverySource != canonical.DiscoverySource {
+		return channelApproval{}, errNoApproval
+	}
+	unlock, err := c.lock(ctx, 0, false)
+	if err != nil {
+		return channelApproval{}, err
+	}
+	defer unlock()
+	a, err := c.readApproval(p.Authority)
+	if err != nil {
+		return channelApproval{}, err
+	}
+	if a.TrustID != p.TrustID || !newerCacheVersion(a.ExactTag) {
+		return channelApproval{}, errNoApproval
+	}
+	return a, ctx.Err()
+}
+
+func (c *updateCache) approvedID(ctx context.Context, p sourcePolicy) (string, error) {
+	a, err := c.approval(ctx, p)
+	return a.ReleaseID, err
+}
+
+func writeCacheObject(path string, data []byte) (cacheIdentity, error) {
+	f, err := cacheFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+	if err != nil {
+		return cacheIdentity{}, err
+	}
+	id, err := cacheObjectID(f, false)
+	if err == nil {
+		if _, err = f.Write(data); err == nil {
+			err = f.Sync()
+		}
+	}
+	if closeErr := f.Close(); err != nil || closeErr != nil {
+		removeCacheObject(path, id, false)
+		return cacheIdentity{}, errUnsafeCache
+	}
+	return id, nil
+}
+
+type cachedRelease struct {
+	Release *verifiedRelease
+	Path    string
+	release func()
+}
+
+func (cached *cachedRelease) Close() { cached.release() }
+
+type cacheEntry struct {
+	dir      string
+	id       cacheIdentity
+	files    map[string]cacheIdentity
+	size     int64
+	modified time.Time
+}
+
+func cacheNames(path string, maxNames int) ([]string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, errUnsafeCache
+	}
+	defer f.Close()
+	names, err := f.Readdirnames(maxNames + 1)
+	if err != nil && err != io.EOF || len(names) > maxNames {
+		return nil, errCacheBudget
+	}
+	return names, nil
+}
+
+// An entry is flat. Reject unrecognized names, subdirectories, junctions and
+// links before performing *any* removal; never follow a path from a receipt.
+func validCacheInstaller(name string) bool {
+	version := strings.TrimSuffix(strings.TrimPrefix(name, "LandRemote-Setup-"), "-x64.exe")
+	return validUpdateTag(version) && updateInstallerName(version) == name
+}
+
+func inspectCacheEntry(dir string) (cacheEntry, error) {
+	e := cacheEntry{dir: dir, files: make(map[string]cacheIdentity)}
+	d, err := cacheDirectory(dir, true)
+	if err != nil {
+		return e, errUnsafeCache
+	}
+	defer d.Close()
+	e.id, err = cacheObjectID(d, true)
+	if err != nil {
+		return e, errUnsafeCache
+	}
+	info, err := d.Stat()
+	if err != nil {
+		return e, errUnsafeCache
+	}
+	e.modified = info.ModTime()
+	names, err := cacheNames(dir, 4)
+	if err != nil {
+		return e, errUnsafeCache
+	}
+	installer := false
+	for _, name := range names {
+		switch name {
+		case "receipt.json", "SHA256SUMS.txt", "SHA256SUMS.txt.sig":
+		default:
+			if installer || !validCacheInstaller(name) {
+				return e, errUnsafeCache
+			}
+			installer = true
+		}
+		f, err := cacheFile(filepath.Join(dir, name), os.O_RDONLY)
+		if err != nil {
+			return e, errUnsafeCache
+		}
+		defer f.Close()
+		id, err := cacheObjectID(f, false)
+		if err != nil || id.volume != e.id.volume {
+			return e, errUnsafeCache
+		}
+		fi, err := f.Stat()
+		if err != nil || fi.Size() < 0 || fi.Size() > maxInstallerSize {
+			return e, errUnsafeCache
+		}
+		e.files[name] = id
+		e.size += fi.Size()
+		if fi.ModTime().After(e.modified) {
+			e.modified = fi.ModTime()
+		}
+	}
+	return e, nil
+}
+
+func (e cacheEntry) remove() error {
+	d, err := cacheDirectory(e.dir, true)
+	if err != nil {
+		return errUnsafeCache
+	}
+	got, err := cacheObjectID(d, true)
+	if err != nil || got != e.id {
+		d.Close()
+		return errUnsafeCache
+	}
+	for name, id := range e.files {
+		if err := removeCacheObject(filepath.Join(e.dir, name), id, false); err != nil && !errors.Is(err, os.ErrNotExist) {
+			d.Close()
+			return errUnsafeCache
+		}
+	}
+	d.Close()
+	return removeCacheObject(e.dir, e.id, true)
+}
+
+type cacheStage struct {
+	Dir        string
+	cache      *updateCache
+	pin        *os.File
+	entry      cacheEntry
+	verifiedID string
+	unlock     func()
+	once       sync.Once
+}
+
+func (s *cacheStage) Close() {
+	s.once.Do(func() {
+		defer s.unlock()
+		if s.pin != nil {
+			s.pin.Close()
+		}
+		// Clear entry.dir immediately after rename: a stale worker has no
+		// path by which it can delete a published release.
+		if s.entry.dir != "" {
+			s.entry.remove()
+		}
+	})
+}
+
+func (s *cacheStage) createInstaller(name string) (*os.File, error) {
+	if !validCacheInstaller(name) || len(s.entry.files) != 0 || s.pin == nil {
+		return nil, errUnsafeCache
+	}
+	f, err := cacheFile(filepath.Join(s.Dir, name), os.O_CREATE|os.O_EXCL|os.O_RDWR)
+	if err != nil {
+		return nil, errUnsafeCache
+	}
+	id, err := cacheObjectID(f, false)
+	if err != nil || id.volume != s.entry.id.volume {
+		f.Close()
+		return nil, errUnsafeCache
+	}
+	s.entry.files[name] = id
+	return f, nil
+}
+
+func checkCacheInstaller(ctx context.Context, f *os.File, id cacheIdentity, r *verifiedRelease) error {
+	got, err := cacheObjectID(f, false)
+	if err != nil || got != id {
+		return errUnsafeCache
+	}
+	info, err := f.Stat()
+	if err != nil || info.Size() <= 0 || info.Size() > maxInstallerSize || r.Installer.Size != 0 && info.Size() != r.Installer.Size {
+		return errInstallerHash
+	}
+	if err := verifyInstaller(ctx, f, r.Expected); err != nil {
+		return err
+	}
+	if after, err := cacheObjectID(f, false); err != nil || after != id {
+		return errUnsafeCache
+	}
+	return ctx.Err()
+}
+
+func (s *cacheStage) openVerified(ctx context.Context, r *verifiedRelease) (*os.File, error) {
+	if r == nil || !validCacheInstaller(r.Installer.Name) {
+		return nil, errUnsafeCache
+	}
+	name := r.Installer.Name
+	id, ok := s.entry.files[name]
+	if !ok {
+		return nil, errUnsafeCache
+	}
+	f, err := cacheFile(filepath.Join(s.Dir, name), os.O_RDONLY)
+	if err != nil {
+		return nil, errUnsafeCache
+	}
+	if err := checkCacheInstaller(ctx, f, id, r); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+func (s *cacheStage) verifyInstaller(ctx context.Context, r *verifiedRelease) error {
+	if s.pin == nil {
+		return errUnsafeCache
+	}
+	f, err := s.openVerified(ctx, r)
+	if err != nil {
+		return err
+	}
+	f.Close()
+	s.verifiedID = r.ReleaseID
+	return nil
+}
+
+func (c *updateCache) stage(ctx context.Context, id string, size int64) (*cacheStage, error) {
+	if !cacheHex(id, 32) || size <= 0 || size > maxInstallerSize {
+		return nil, errUnsafeCache
+	}
+	unlock, err := c.lock(ctx, 0, true)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	if err := c.reserve(ctx, "", size+cacheMetadataLimit); err != nil {
+		return nil, err
+	}
+	dir := filepath.Join(c.root, "staging", id)
+	lease, err := c.tryLock(cacheLeaseOffset(dir), true)
+	if err != nil {
+		return nil, err
+	}
+	if ctx.Err() != nil || createPrivateUpdateDir(dir) != nil {
+		lease()
+		return nil, errUnsafeCache
+	}
+	d, err := cacheDirectory(dir, true)
+	if err != nil {
+		lease()
+		return nil, errUnsafeCache
+	}
+	identity, err := cacheObjectID(d, true)
+	if err != nil || identity.volume != c.identities[c.root].volume {
+		d.Close()
+		lease()
+		return nil, errUnsafeCache
+	}
+	return &cacheStage{Dir: dir, cache: c, pin: d, unlock: lease,
+		entry: cacheEntry{dir: dir, id: identity, files: make(map[string]cacheIdentity)}}, nil
+}
+
+func (s *cacheStage) seal(ctx context.Context, r *verifiedRelease) (int64, error) {
+	if s.verifiedID != r.ReleaseID {
+		if err := s.verifyInstaller(ctx, r); err != nil {
+			return 0, err
+		}
+	}
+	receipt := cacheReceipt{SchemaVersion: 1, ReleaseID: r.ReleaseID, SourceAuthority: r.Authority, Tag: r.Tag,
+		Version: r.Version, InstallerName: r.Installer.Name, InstallerSize: r.Installer.Size, CreatedAt: time.Now().UTC().Format(time.RFC3339)}
+	raw, err := json.Marshal(receipt)
+	if err != nil || len(raw) > cacheReceiptLimit || len(r.Sums) > maxSumsBytes || len(r.Signature) > releasesig.MaxSignatureFileSize {
+		return 0, errUnsafeCache
+	}
+	for _, obj := range []struct {
+		name string
+		data []byte
+	}{
+		{"SHA256SUMS.txt", r.Sums}, {"SHA256SUMS.txt.sig", r.Signature}, {"receipt.json", raw},
+	} {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		id, err := writeCacheObject(filepath.Join(s.Dir, obj.name), obj.data)
+		if err != nil {
+			return 0, errUnsafeCache
+		}
+		s.entry.files[obj.name] = id
+	}
+	e, err := inspectCacheEntry(s.Dir)
+	if err != nil || e.id != s.entry.id || !maps.Equal(e.files, s.entry.files) {
+		return 0, errUnsafeCache
+	}
+	return e.size, nil
+}
+
+func (c *updateCache) publish(ctx context.Context, s *cacheStage, r *verifiedRelease) (*cachedRelease, error) {
+	if s == nil || s.cache != c || r == nil || !cacheHex(r.ReleaseID, 64) || s.pin == nil {
+		return nil, errUnsafeCache
+	}
+	p, err := cachePolicy(r.Authority, r.TrustID)
+	if err != nil {
+		return nil, err
+	}
+	size, err := s.seal(ctx, r)
+	if err != nil {
+		return nil, err
+	}
+	target := filepath.Join(c.root, "releases", r.ReleaseID)
+	unlock, err := c.lock(ctx, 0, true)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	a, err := c.readApproval(p.Authority)
+	if err != nil {
+		return nil, err
+	}
+	if a != approvalFor(r, a.ApprovedAt) {
+		if order, err := compareSemver(r.Version, a.HighestVersion); err == nil && order < 0 {
+			return nil, errUpdateRollback
+		}
+		return nil, errUpdateConflict
+	}
+	lease, err := c.tryLock(cacheLeaseOffset(target), false)
+	if err != nil {
+		return nil, err
+	}
+	defer lease()
+	if _, err := os.Lstat(target); errors.Is(err, os.ErrNotExist) {
+		if err := c.reserve(ctx, s.Dir, size); err != nil {
+			return nil, err
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		s.pin.Close()
+		s.pin = nil
+		if err := cacheRenameExclusive(s.Dir, target, s.entry.id, true); err == nil {
+			s.entry.dir = ""
+			e, err := inspectCacheEntry(target)
+			if err != nil || e.id != s.entry.id || !maps.Equal(e.files, s.entry.files) {
+				return nil, errUnsafeCache
+			}
+		} else if _, statErr := os.Lstat(target); statErr != nil {
+			return nil, errUnsafeCache
+		}
+	} else if err != nil {
+		return nil, errUnsafeCache
+	}
+	// The publisher holds a shared lease across the handoff, never the
+	// global lock during a full hash. A racing winner goes through the same
+	// verifier. In particular its receipt alone cannot authorize reuse.
+	unlock()
+	cached, err := c.verifyCachedRelease(ctx, p, r.ReleaseID)
+	if err == nil {
+		s.Close()
+	}
+	return cached, err
+}
+
+func (pins *cachePins) readObject(dir, name string, id cacheIdentity, limit int64) ([]byte, error) {
+	f, err := cacheFile(filepath.Join(dir, name), os.O_RDONLY)
+	if err != nil {
+		return nil, errUnsafeCache
+	}
+	*pins = append(*pins, f)
+	got, err := cacheObjectID(f, false)
+	if err != nil || got != id {
+		return nil, errUnsafeCache
+	}
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil || int64(len(data)) > limit {
+		return nil, errUnsafeCache
+	}
+	return data, nil
+}
+
+// Publication, offline recovery, re-check and install all use this verifier.
+// Only the DPAPI record binds the channel. Receipt fields are untrusted hints.
+func (c *updateCache) verifyCachedRelease(ctx context.Context, p sourcePolicy, id string) (*cachedRelease, error) {
+	if !cacheHex(id, 64) {
+		return nil, errUnsafeCache
+	}
+	a, err := c.approval(ctx, p)
+	if err != nil {
+		return nil, err
+	}
+	if id != a.ReleaseID {
+		// A concurrent discovery superseded this target before we acquired
+		// the lease. Do not present it as just a missing local installer.
+		return nil, errUpdateRollback
+	}
+	dir := filepath.Join(c.root, "releases", id)
+	lease, err := c.lock(ctx, cacheLeaseOffset(dir), false)
+	if err != nil {
+		return nil, err
+	}
+	d, err := cacheDirectory(dir, true)
+	if err != nil {
+		lease()
+		return nil, errUnsafeCache
+	}
+	var pinnedInstaller *os.File
+	closeLease := sync.OnceFunc(func() {
+		if pinnedInstaller != nil {
+			pinnedInstaller.Close()
+		}
+		d.Close()
+		lease()
+	})
+	success := false
+	defer func() {
+		if !success {
+			closeLease()
+		}
+	}()
+	e, err := inspectCacheEntry(dir)
+	if err != nil || len(e.files) != 4 || e.id.volume != c.identities[c.root].volume {
+		return nil, errUnsafeCache
+	}
+	// Keep all evidence open with read-only sharing until hashing finishes.
+	var evidence cachePins
+	defer func() { evidence.close() }()
+	read := func(name string, limit int64) ([]byte, error) {
+		return evidence.readObject(dir, name, e.files[name], limit)
+	}
+	raw, err := read("receipt.json", cacheReceiptLimit)
+	var receipt cacheReceipt
+	if err != nil || cacheJSON(raw, &receipt, "schema_version", "release_id", "source_authority", "tag", "version", "installer_name", "installer_size", "created_at") != nil ||
+		receipt.SchemaVersion != 1 || receipt.ReleaseID != id || receipt.SourceAuthority != p.Authority || receipt.Tag != a.ExactTag ||
+		receipt.Version != a.Version || !validCacheTime(receipt.CreatedAt) || receipt.InstallerName != updateInstallerName(a.ExactTag) ||
+		receipt.InstallerSize <= 0 || receipt.InstallerSize > maxInstallerSize {
+		return nil, errUnsafeCache
+	}
+	sums, err := read("SHA256SUMS.txt", maxSumsBytes)
+	if err != nil {
+		return nil, err
+	}
+	sig, err := read("SHA256SUMS.txt.sig", releasesig.MaxSignatureFileSize)
+	if err != nil {
+		return nil, err
+	}
+	installer := releaseAsset{Name: receipt.InstallerName, Size: receipt.InstallerSize}
+	r, err := verifyReleaseEvidence(p, a.ExactTag, installer, sums, sig)
+	if err != nil {
+		return nil, err
+	}
+	if a != approvalFor(r, a.ApprovedAt) {
+		return nil, errUpdateConflict
+	}
+	path := filepath.Join(dir, installer.Name)
+	pinnedInstaller, err = cacheFile(path, os.O_RDONLY)
+	if err != nil {
+		return nil, errUnsafeCache
+	}
+	if err := checkCacheInstaller(ctx, pinnedInstaller, e.files[installer.Name], r); err != nil {
+		return nil, err
+	}
+	// A concurrent online check may have approved a newer release while
+	// the hash was streaming. Never commit the superseded target as ready.
+	latest, err := c.approval(ctx, p)
+	if err != nil {
+		return nil, err
+	}
+	if latest != a {
+		return nil, errUpdateRollback
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	success = true
+	return &cachedRelease{Release: r, Path: path, release: closeLease}, nil
+}
+
+// reserve is called only with cache.lock byte zero held. When publishing,
+// "moving" already occupies its bytes on disk and must be counted just once.
+func (c *updateCache) reserve(ctx context.Context, moving string, additional int64) error {
+	deadline := time.Now().Add(250 * time.Millisecond)
+	remaining, cleaned := cacheScanLimit, 0
+	canClean := func() bool { return cleaned < cacheCleanupLimit && time.Now().Before(deadline) && ctx.Err() == nil }
+	var releaseBytes, stagingBytes int64
+	var releases []cacheEntry
+	for _, kind := range []string{"staging", "releases"} {
+		root := filepath.Join(c.root, kind)
+		names, err := cacheNames(root, remaining)
+		if err != nil {
+			return err
+		}
+		remaining -= len(names)
+		for _, name := range names {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			dir := filepath.Join(root, name)
+			if kind == "releases" {
+				if !cacheHex(name, 64) {
+					return errUnsafeCache
+				}
+				e, err := inspectCacheEntry(dir)
+				if err != nil {
+					return err
+				}
+				releases = append(releases, e)
+				releaseBytes += e.size
+				continue
+			}
+			if dir == moving {
+				continue
+			}
+			if !cacheHex(name, 32) {
+				return errUnsafeCache
+			}
+			unlock, err := c.tryLock(cacheLeaseOffset(dir), true)
+			if errors.Is(err, errControlBusy) {
+				// A live transfer may still grow. Reserve its full upper bound
+				// even if another instance has only just created the directory.
+				stagingBytes += maxInstallerSize + cacheMetadataLimit
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			e, err := inspectCacheEntry(dir)
+			if err == nil && time.Since(e.modified) >= 24*time.Hour && canClean() {
+				cleaned++
+				if e.remove() == nil {
+					e.size = 0
+				}
+			}
+			unlock()
+			if err != nil {
+				return err
+			}
+			stagingBytes += e.size
+		}
+	}
+	count := len(releases)
+	if moving != "" {
+		count++
+		releaseBytes += additional
+	} else {
+		stagingBytes += additional
+	}
+	fits := func() bool {
+		return count <= 2 && releaseBytes <= cacheReleaseBudget && releaseBytes+stagingBytes <= cacheTotalBudget
+	}
+	slices.SortFunc(releases, func(a, b cacheEntry) int { return a.modified.Compare(b.modified) })
+	for _, e := range releases {
+		if fits() || !canClean() {
+			break
+		}
+		unlock, err := c.tryLock(cacheLeaseOffset(e.dir), true)
+		if err != nil {
+			continue
+		}
+		if canClean() {
+			cleaned++
+			if e.remove() == nil {
+				count--
+				releaseBytes -= e.size
+			}
+		}
+		unlock()
+	}
+	if !fits() {
+		return errCacheBudget
+	}
+	free, err := c.freeSpace(c.root)
+	need := uint64(cacheReserve)
+	if moving == "" {
+		need += uint64(additional)
+	}
+	if err != nil || free < need {
+		return errCacheBudget
+	}
+	return ctx.Err()
+}

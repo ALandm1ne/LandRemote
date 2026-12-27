@@ -1,26 +1,23 @@
 package main
 
 import (
-	"bufio"
-	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
-	"landremote/internal/releasesig"
 	"landremote/internal/rendezvous"
 )
 
@@ -50,51 +47,6 @@ func validUpdateToken(token string) bool {
 		}
 	}
 	return true
-}
-
-func (cfg updateConfig) effectiveRepo() string {
-	if cfg.Repo != "" {
-		return cfg.Repo
-	}
-	return strings.TrimSpace(defaultUpdateRepo)
-}
-
-func (cfg updateConfig) effectiveMirrorURL() string {
-	if custom := strings.TrimSpace(cfg.MirrorURL); cfg.Source != "auto" && custom != "" {
-		return custom
-	}
-	return strings.TrimSpace(defaultUpdateMirror)
-}
-
-func (cfg updateConfig) effectiveSource() string {
-	if cfg.Source == "auto" {
-		if strings.TrimSpace(defaultUpdateMirror) != "" {
-			return "mirror"
-		}
-		return "github"
-	}
-	if cfg.Source != "" {
-		return cfg.Source
-	}
-	if cfg.effectiveMirrorURL() != "" && (cfg.Repo == "" || strings.EqualFold(cfg.Repo, strings.TrimSpace(defaultUpdateRepo))) {
-		return "mirror"
-	}
-	return "github"
-}
-
-func (cfg updateConfig) requiresReleaseSignature() bool {
-	if strings.TrimSpace(defaultUpdatePublicKey) == "" {
-		return false
-	}
-	switch cfg.effectiveSource() {
-	case "mirror":
-		mirror := strings.TrimSpace(defaultUpdateMirror)
-		return mirror == "" || strings.EqualFold(cfg.effectiveMirrorURL(), mirror)
-	case "github":
-		repo := strings.TrimSpace(defaultUpdateRepo)
-		return repo == "" || strings.EqualFold(cfg.effectiveRepo(), repo)
-	}
-	return false
 }
 
 func validMirrorURL(raw string) bool {
@@ -129,32 +81,37 @@ func (cfg updateConfig) valid() bool {
 
 // DesktopUpdateStatus is the updater snapshot sent to the desktop client.
 type DesktopUpdateStatus struct {
-	UpdateSchema          int    `json:"updateSchema"`
-	UpdateNegotiated      bool   `json:"updateNegotiated"`
-	AutomationSupported   bool   `json:"automationSupported"`
-	BoundInstallSupported bool   `json:"boundInstallSupported"`
-	SourceProbeSupported  bool   `json:"sourceProbeSupported"`
-	CacheSupported        bool   `json:"cacheSupported"`
-	ConfigValid           bool   `json:"configValid"`
-	ConfigRevision        string `json:"configRevision"`
-	AutoCheck             bool   `json:"autoCheck"`
-	AutoDownload          bool   `json:"autoDownload"`
-	AutoCheckEffective    bool   `json:"autoCheckEffective"`
-	AutoDownloadEffective bool   `json:"autoDownloadEffective"`
-	AutomationPending     bool   `json:"automationPending"`
-	AutomationPersisted   bool   `json:"automationPersisted"`
-	ResolvedSource        string `json:"resolvedSource"`
-	DownloadSource        string `json:"downloadSource"`
-	OperationOrigin       string `json:"operationOrigin"`
-	ReleaseID             string `json:"releaseId"`
-	DownloadID            string `json:"downloadId"`
-	SignatureVerified     bool   `json:"signatureVerified"`
-	SecurityCritical      bool   `json:"securityCritical"`
-	DownloadDeferred      bool   `json:"downloadDeferred"`
-	CheckingInBackground  bool   `json:"checkingInBackground"`
-	Revalidating          bool   `json:"revalidating"`
-	InstallOutcome        string `json:"installOutcome"`
-	InstallNotice         string `json:"installNotice"`
+	publicDisabled        bool
+	MirrorProbe           sourceProbeSnapshot `json:"mirrorProbe"`
+	GitHubProbe           sourceProbeSnapshot `json:"githubProbe"`
+	Summary               string              `json:"summary"`
+	Notes                 string              `json:"notes"`
+	UpdateSchema          int                 `json:"updateSchema"`
+	UpdateNegotiated      bool                `json:"updateNegotiated"`
+	AutomationSupported   bool                `json:"automationSupported"`
+	BoundInstallSupported bool                `json:"boundInstallSupported"`
+	SourceProbeSupported  bool                `json:"sourceProbeSupported"`
+	CacheSupported        bool                `json:"cacheSupported"`
+	ConfigValid           bool                `json:"configValid"`
+	ConfigRevision        string              `json:"configRevision"`
+	AutoCheck             bool                `json:"autoCheck"`
+	AutoDownload          bool                `json:"autoDownload"`
+	AutoCheckEffective    bool                `json:"autoCheckEffective"`
+	AutoDownloadEffective bool                `json:"autoDownloadEffective"`
+	AutomationPending     bool                `json:"automationPending"`
+	AutomationPersisted   bool                `json:"automationPersisted"`
+	ResolvedSource        string              `json:"resolvedSource"`
+	DownloadSource        string              `json:"downloadSource"`
+	OperationOrigin       string              `json:"operationOrigin"`
+	ReleaseID             string              `json:"releaseId"`
+	DownloadID            string              `json:"downloadId"`
+	SignatureVerified     bool                `json:"signatureVerified"`
+	SecurityCritical      bool                `json:"securityCritical"`
+	DownloadDeferred      bool                `json:"downloadDeferred"`
+	CheckingInBackground  bool                `json:"checkingInBackground"`
+	Revalidating          bool                `json:"revalidating"`
+	InstallOutcome        string              `json:"installOutcome"`
+	InstallNotice         string              `json:"installNotice"`
 
 	Source           string `json:"source"`
 	MirrorURL        string `json:"mirrorUrl"`
@@ -189,11 +146,12 @@ type releaseAsset struct {
 	Size       int64  `json:"size"`
 }
 type githubRelease struct {
-	Tag    string         `json:"tag_name"`
-	Name   string         `json:"name"`
-	Body   string         `json:"body"`
-	URL    string         `json:"html_url"`
-	Assets []releaseAsset `json:"assets"`
+	RepoPublic *bool          `json:"repo_public,omitempty"`
+	Tag        string         `json:"tag_name"`
+	Name       string         `json:"name"`
+	Body       string         `json:"body"`
+	URL        string         `json:"html_url"`
+	Assets     []releaseAsset `json:"assets"`
 }
 
 var repoPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}/[A-Za-z0-9._-]{1,100}$`)
@@ -208,10 +166,149 @@ func validUpdateRepo(repo string) bool {
 
 func compareSemver(a, b string) (int, error) { return rendezvous.CompareAppVersion(a, b) }
 
+type updateOrigin string
+
+const (
+	originManual    updateOrigin = "manual"
+	originAutomatic updateOrigin = "automatic"
+	originRecovery  updateOrigin = "recovery"
+)
+
+var (
+	errUpdateConflict   = errors.New("同一版本的发布凭据不一致，已暂停安装")
+	errUpdateRollback   = errors.New("忽略低于已确认版本的更新")
+	errCacheUnavailable = errors.New("安全更新缓存不可用，请检查本地磁盘和权限")
+)
+
+type updateOperation struct {
+	ID, Kind, ReleaseID, DownloadID string
+	Generation, SourceRev, AutoRev  uint64
+	Origin                          updateOrigin
+	Cancel                          context.CancelFunc
+	Done                            chan struct{}
+	ctx                             context.Context
+	started                         time.Time
+}
+
+// The V4 config controller may cancel the active download before resetLocked.
+func (op *updateOperation) cancel() { op.Cancel() }
+
+type stableUpdate struct {
+	Release *verifiedRelease
+	Cache   *cachedRelease
+	// Manual, unapproved releases live only in a leased staging directory.
+	transient *cacheStage
+	frozen    bool
+}
+
+func (s *stableUpdate) clear() {
+	if s.Cache != nil {
+		s.Cache.Close()
+	}
+	if s.transient != nil {
+		s.transient.Close()
+	}
+	*s = stableUpdate{}
+}
+
+func operationID() string {
+	var id [16]byte
+	rand.Read(id[:])
+	return hex.EncodeToString(id[:])
+}
+
+func (u *appUpdater) beginLocked(kind string, origin updateOrigin, timeout time.Duration) *updateOperation {
+	u.observeAutomationLocked()
+	u.generation++
+	var ctx context.Context
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		ctx, cancel = context.WithTimeout(u.ctx, timeout)
+	} else {
+		ctx, cancel = context.WithCancel(u.ctx)
+	}
+	op := &updateOperation{
+		ID: operationID(), Kind: kind, Origin: origin, ReleaseID: u.status.ReleaseID,
+		Generation: u.generation, SourceRev: u.sourceRev, AutoRev: u.autoRev,
+		Cancel: cancel, Done: make(chan struct{}), ctx: ctx, started: time.Now(),
+	}
+	u.current = op
+	u.status.OperationOrigin = string(origin)
+	if kind == "download" {
+		op.DownloadID = op.ID
+		u.activeDownload = op
+		u.status.DownloadID = op.ID
+	}
+	return op
+}
+
+func (u *appUpdater) automationStillAllowed(kind string) bool {
+	if !u.configValid || !u.capabilities.automation || u.pending {
+		return false
+	}
+	p, err := policyFor(u.config)
+	if err != nil {
+		return false
+	}
+	switch kind {
+	case "check":
+		return p.BackgroundCheckAllowed && u.config.AutoCheck && u.stopping[0] == 0
+	case "download":
+		return p.AutomaticAllowed && u.capabilities.download && u.config.AutoDownload && u.stopping[1] == 0
+	}
+	return false
+}
+
+// Automation-only V4 saves replace the in-memory config without resetting
+// manual work. An older automation admission must still become obsolete.
+func (u *appUpdater) observeAutomationLocked() {
+	if u.automationRevision != u.config.revision {
+		u.automationRevision = u.config.revision
+		u.autoRev++
+	}
+}
+
+func (u *appUpdater) currentLocked(op *updateOperation) bool {
+	if op == nil || u.current != op || op.Generation != u.generation || op.SourceRev != u.sourceRev ||
+		u.closed || u.ctx.Err() != nil || !u.configValid {
+		return false
+	}
+	if op.Origin != originAutomatic {
+		return true
+	}
+	u.observeAutomationLocked()
+	return op.AutoRev == u.autoRev && u.automationStillAllowed(op.Kind)
+}
+
+// Only the controller or the guarded worker can detach the primary operation.
+// Done is closed by the worker, after all of its resources have been released.
+func (u *appUpdater) detachLocked() {
+	if u.current != nil {
+		u.current.Cancel()
+		u.current, u.activeDownload = nil, nil
+	}
+	u.status.CheckingInBackground, u.status.Revalidating = false, false
+}
+
+func (u *appUpdater) finish(op *updateOperation) {
+	op.Cancel()
+	close(op.Done)
+}
+
 type appUpdater struct {
-	capabilities         updateCapabilities
-	configValid, pending bool
-	stopping             [2]int
+	current, activeDownload, installing *updateOperation
+	sourceRev, autoRev                  uint64
+	automationRevision                  string
+	stopNetworkWatch                    func()
+	closed                              bool
+	stable                              stableUpdate
+	cache                               *updateCache
+	probes                              updateProbes
+	cooldowns                           updateCooldowns
+	logQueue                            []updateLogEntry
+	capabilities                        updateCapabilities
+	configValid, pending                bool
+	stopping                            [2]int
 
 	mu                     sync.Mutex
 	ctx                    context.Context
@@ -222,26 +319,34 @@ type appUpdater struct {
 	client, mirrorClient   *http.Client
 	launch                 func(string) error
 
-	downloadOptions      downloadOptions
-	activeDownload       *downloadOperation
-	generation           uint64
-	saving               bool
-	config               updateConfig
-	status               desktopUpdateStatus
-	installer, sums, sig releaseAsset
-	verifiedPath         string
-	expected             [sha256.Size]byte
+	downloadOptions downloadOptions
+	generation      uint64
+	saving          bool
+	config          updateConfig
+	status          desktopUpdateStatus
+	verifiedPath    string
+	expected        [sha256.Size]byte
 }
+
+// Tests inject an isolated root so no test reads a user's approval records.
+var openUpdaterCache = func(_ string) (*updateCache, error) { return newUpdateCache("") }
 
 func newAppUpdater(parent context.Context, dir string) *appUpdater {
 	ctx, cancel := context.WithCancel(parent)
 	file, err := updateConfigPath(dir)
 	u := &appUpdater{
 		capabilities: buildUpdateCapabilities, ctx: ctx, cancel: cancel, path: file, apiBase: "https://api.github.com",
-		tempDir: os.TempDir(), client: newUpdateHTTPClient(), mirrorClient: newMirrorUpdateHTTPClient(), launch: launchInstaller,
+		client: newUpdateHTTPClient(), mirrorClient: newMirrorUpdateHTTPClient(), launch: launchInstaller,
 		downloadOptions: downloadOptions{
 			minParallelBytes: 8 << 20, segmentSize: 4 << 20, workers: 4, readTimeout: 30 * time.Second,
 		},
+	}
+	// A later V4 config refresh can repair an invalid configuration without
+	// restarting the process. Only restoration depends on a valid config.
+	u.cache, _ = openUpdaterCache(dir)
+	u.capabilities.cache = u.cache != nil
+	if u.cache != nil {
+		u.tempDir = filepath.Join(u.cache.root, "staging")
 	}
 	var cfg updateConfig
 	if err == nil {
@@ -254,20 +359,35 @@ func newAppUpdater(parent context.Context, dir string) *appUpdater {
 	} else {
 		u.configValid = true
 		u.resetLocked(cfg)
+		u.restoreLocked()
 	}
 	return u
 }
 
 func (u *appUpdater) Close() {
 	u.mu.Lock()
-	u.cancel()
-	u.generation++
-	if u.status.State == "checking" || u.status.State == "downloading" {
-		u.status.ActiveWorkers, u.status.BytesPerSecond = 0, 0
-		u.failLocked("更新操作已取消")
+	if !u.closed {
+		u.closed = true
+		u.cancel()
+		u.generation++
+		u.detachLocked()
+		u.invalidateProbesLocked()
+		if u.status.State == "checking" || u.status.State == "downloading" {
+			u.status.ActiveWorkers, u.status.BytesPerSecond = 0, 0
+			u.failLocked("更新操作已取消")
+		}
 	}
+	stopWatch := u.stopNetworkWatch
 	u.mu.Unlock()
+	// Wait outside u.mu. An in-flight IP notification invalidates its round
+	// using the same mutex.
+	if stopWatch != nil {
+		stopWatch()
+	}
 	u.workers.Wait()
+	u.mu.Lock()
+	u.stable.clear()
+	u.mu.Unlock()
 	u.client.CloseIdleConnections()
 	u.mirrorClient.CloseIdleConnections()
 }
@@ -279,7 +399,9 @@ func (u *appUpdater) Snapshot() desktopUpdateStatus {
 }
 
 func (u *appUpdater) snapshotLocked() desktopUpdateStatus {
+	u.observeAutomationLocked()
 	s := u.status
+	s.publicDisabled = false
 	s.UpdateSchema = 4
 	s.BoundInstallSupported, s.SourceProbeSupported = true, true
 	s.AutomationSupported, s.CacheSupported = u.capabilities.automation, u.capabilities.cache
@@ -287,22 +409,14 @@ func (u *appUpdater) snapshotLocked() desktopUpdateStatus {
 	s.AutoCheck, s.AutoDownload = u.config.AutoCheck, u.config.AutoDownload
 	s.AutomationPending = u.pending || u.stopping[0] > 0 || u.stopping[1] > 0
 	s.AutomationPersisted = u.configValid && u.config.revision != revisionOf(nil)
-	enabled := s.AutomationSupported && s.ConfigValid && u.ctx.Err() == nil
-	s.AutoCheckEffective = enabled && s.AutoCheck && u.stopping[0] == 0
-	s.AutoDownloadEffective = enabled && u.capabilities.download && s.AutoDownload && u.stopping[1] == 0
+	s.AutoCheckEffective = u.automationStillAllowed("check") && u.ctx.Err() == nil
+	s.AutoDownloadEffective = u.automationStillAllowed("download") && u.ctx.Err() == nil
 	s.ResolvedSource = u.config.effectiveSource()
-	// A signed download only publishes verifiedPath after the trusted
-	// signature and the installer checksum have both been verified.
-	if u.verifiedPath != "" && u.config.requiresReleaseSignature() {
-		s.SignatureVerified = true
-	}
-	if s.DownloadMode != "" || s.State == "downloading" || s.State == "ready" {
-		s.DownloadSource = s.ResolvedSource
-	}
+	u.probeSnapshotLocked(&s)
 	// Release text is supplied by the remote endpoint. Do not echo credentials
 	// even if an authenticated endpoint reflects request data.
 	if u.config.Token != "" {
-		for _, field := range []*string{&s.ReleaseName, &s.ReleaseNotes, &s.ReleaseURL, &s.LatestVersion, &s.AssetName, &s.Message} {
+		for _, field := range []*string{&s.ReleaseName, &s.ReleaseNotes, &s.Summary, &s.Notes, &s.ReleaseURL, &s.LatestVersion, &s.AssetName, &s.Message} {
 			if mirrorValueContainsToken(*field, u.config.Token) {
 				*field = ""
 			}
@@ -315,18 +429,24 @@ func (u *appUpdater) snapshotLocked() desktopUpdateStatus {
 }
 
 func (u *appUpdater) resetLocked(cfg updateConfig) {
+	u.detachLocked()
+	u.sourceRev++
+	u.autoRev++
+	u.automationRevision = cfg.revision
+	u.invalidateProbesLocked()
+	u.probes.publicDisabled = false
+	u.stable.clear()
 	u.config = cfg
-	u.status = desktopUpdateStatus{
-		State: "idle", Repo: cfg.effectiveRepo(), Source: cfg.effectiveSource(),
-		MirrorURL: cfg.effectiveMirrorURL(), DefaultMirrorURL: strings.TrimSpace(defaultUpdateMirror),
-		HasToken: cfg.Token != "", CurrentVersion: currentAppVersion(),
-	}
-	u.installer, u.sums, u.sig = releaseAsset{}, releaseAsset{}, releaseAsset{}
+	u.status = initialUpdateStatus(cfg)
 	u.verifiedPath = ""
 	u.expected = [sha256.Size]byte{}
 }
 
 func (u *appUpdater) failLocked(msg string) error {
+	if !u.configValid {
+		u.detachLocked()
+		u.invalidateProbesLocked()
+	}
 	u.status.State, u.status.Message = "error", msg
 	return errors.New(msg)
 }
@@ -336,7 +456,7 @@ func (u *appUpdater) busyLocked() bool {
 	case "checking", "downloading", "applying", "authorizing", "draining", "launching":
 		return true
 	}
-	return u.saving || u.activeDownload != nil || u.ctx.Err() != nil
+	return u.saving || u.current != nil || u.installing != nil || u.closed || u.ctx.Err() != nil
 }
 
 type updateConfigChange struct {
@@ -371,6 +491,7 @@ func (u *appUpdater) setConfig(change updateConfigChange) error {
 	if err != nil {
 		return u.failLocked(err.Error())
 	}
+	u.restoreLocked()
 	return u.ctx.Err()
 }
 
@@ -460,206 +581,208 @@ func (u *appUpdater) startCheck() (desktopUpdateStatus, error) {
 	if u.busyLocked() {
 		return desktopUpdateStatus{}, errors.New("更新操作进行中")
 	}
-	cfg := u.config
-	u.resetLocked(cfg)
-	u.status.OperationOrigin = "manual"
-	u.status.State, u.status.Message = "checking", "正在检查更新…"
-	u.generation++
-	gen := u.generation
-	status := u.status
-	u.workers.Add(1)
-	go func() {
-		defer u.workers.Done()
-		ctx, cancel := context.WithTimeout(u.ctx, 30*time.Second)
-		defer cancel()
-		release, err := u.latest(ctx, cfg)
-		var installer, sums, sig releaseAsset
-		result := status
-		result.CheckedAt = time.Now().UTC().Format(time.RFC3339)
-		if err == nil {
-			installer, sums, sig, err = describeRelease(&result, release, cfg.requiresReleaseSignature())
-		}
-		u.mu.Lock()
-		defer u.mu.Unlock()
-		if gen != u.generation {
-			return
-		}
-		u.status = result
-		if err != nil {
-			u.failLocked(err.Error())
-			return
-		}
-		u.installer, u.sums, u.sig = installer, sums, sig
-	}()
+	op := u.beginLocked("check", originManual, 15*time.Minute)
+	cfg, prior := u.config, u.stable
+	if u.stable.Release != nil && (u.status.State == "available" || u.status.State == "ready") {
+		u.status.CheckingInBackground = true
+	} else {
+		u.status.State, u.status.Message = "checking", "正在检查更新…"
+	}
+	u.workers.Go(func() {
+		defer u.finish(op)
+		u.check(op, cfg, prior)
+	})
 	return u.snapshotLocked(), nil
 }
 
-func boundedUpdateText(s string, limit int) string {
-	if len(s) <= limit {
-		return s
+func initialUpdateStatus(cfg updateConfig) DesktopUpdateStatus {
+	return DesktopUpdateStatus{
+		State: "idle", Repo: cfg.effectiveRepo(), Source: cfg.effectiveSource(),
+		MirrorURL: cfg.effectiveMirrorURL(), DefaultMirrorURL: strings.TrimSpace(defaultUpdateMirror),
+		HasToken: cfg.Token != "", CurrentVersion: currentAppVersion(),
 	}
-	for !utf8.RuneStart(s[limit]) {
-		limit--
-	}
-	return s[:limit]
 }
 
-func describeRelease(s *desktopUpdateStatus, r githubRelease, requireSig bool) (installer, sums, sig releaseAsset, err error) {
-	if len(r.Tag) > 128 {
-		return installer, sums, sig, errors.New("无法识别发布版本号")
+func persistentAuthority(p sourcePolicy) bool {
+	return p.RequireSignature && (p.Authority == "official-mirror" || p.Authority == "official-github")
+}
+
+func (u *appUpdater) check(op *updateOperation, cfg updateConfig, prior stableUpdate) {
+	result := initialUpdateStatus(cfg)
+	result.OperationOrigin = string(op.Origin)
+	p, _ := policyFor(cfg)
+	// Keep the network deadline independent of hashing a large local release.
+	netCtx, cancel := context.WithTimeout(op.ctx, 30*time.Second)
+	r, err := u.discover(netCtx, cfg, &result)
+	// A legacy source only supplied checksums at download time. Before
+	// carrying a ready installer forward, compare its evidence again.
+	if err == nil && r != nil && prior.transient != nil && !p.RequireSignature && r.Version == prior.Release.Version {
+		r, err = u.fetchReleaseEvidence(netCtx, cfg, p, r.Tag, r.Installer, r.SumsAsset, r.SigAsset)
 	}
-	order, err := compareSemver(r.Tag, s.CurrentVersion)
-	if err != nil {
-		return installer, sums, sig, errors.New("无法识别发布版本号")
+	if netCtx.Err() != nil {
+		err = updateNetworkError(netCtx.Err())
 	}
-	s.LatestVersion = r.Tag
-	if order <= 0 {
-		s.State, s.Message = "up_to_date", "当前已是最新版本"
-		return installer, sums, sig, nil
+	cancel()
+	result.CheckedAt = time.Now().UTC().Format(time.RFC3339)
+	u.mu.Lock()
+	if !u.currentLocked(op) {
+		u.mu.Unlock()
+		return
 	}
-	if requireSig {
-		if _, err := releasesig.ParsePublicKeys(defaultUpdatePublicKey); err != nil {
-			return installer, sums, sig, errUpdatePublicKey
-		}
+	old := u.stable.Release
+	same := false
+	if result.publicDisabled {
+		u.probes.publicDisabled = true
 	}
-	want := "LandRemote-Setup-" + strings.TrimPrefix(r.Tag, "v") + "-x64.exe"
-	for _, a := range r.Assets {
+	if err == nil && old != nil {
+		order, cmpErr := compareSemver(result.LatestVersion, old.Tag)
 		switch {
-		case strings.EqualFold(a.Name, "SHA256SUMS.txt"):
-			if sums.Name != "" || a.Name != "SHA256SUMS.txt" {
-				return installer, sums, sig, errors.New("SHA256SUMS.txt 重复或名称无效")
-			}
-			sums = a
-		case strings.EqualFold(a.Name, "SHA256SUMS.txt.sig"):
-			if sig.Name != "" || a.Name != "SHA256SUMS.txt.sig" || a.Size < 0 || a.Size > releasesig.MaxSignatureFileSize {
-				return installer, sums, sig, errors.New("SHA256SUMS.txt.sig 重复、名称或大小无效")
-			}
-			sig = a
-		case strings.HasPrefix(strings.ToLower(a.Name), "landremote-setup-") && strings.HasSuffix(strings.ToLower(a.Name), ".exe"):
-			if installer.Name != "" || a.Name != want || a.Size < 0 || a.Size > maxInstallerSize {
-				return installer, sums, sig, errors.New("Windows x64 安装包重复或与发布版本不匹配")
-			}
-			installer = a
+		case cmpErr != nil || order < 0 || r == nil:
+			err = errUpdateRollback
+		case order == 0 && (u.stable.frozen || old.ReleaseID != "" && old.ReleaseID != r.ReleaseID):
+			err = errUpdateConflict
+		case order == 0:
+			same = true
+			u.status.Revalidating = u.stable.Cache != nil || u.stable.transient != nil
 		}
 	}
-	if installer.Name == "" {
-		return installer, sums, sig, errors.New("新版本缺少 Windows x64 安装包")
-	}
-	if sums.Name == "" {
-		return installer, sums, sig, errors.New("新版本缺少 SHA256SUMS.txt 校验文件")
-	}
-	if requireSig && sig.Name == "" {
-		return installer, sums, sig, errUpdateMissingSignature
-	}
-	s.ReleaseName = boundedUpdateText(r.Name, 256)
-	s.ReleaseNotes = boundedUpdateText(r.Body, 16<<10)
-	if s.Source == "mirror" {
-		if validMirrorReleaseURL(r.URL) {
-			s.ReleaseURL = r.URL
-		}
-	} else if len(r.URL) <= 2048 && strings.HasPrefix(r.URL, "https://github.com/"+s.Repo+"/") {
-		if link, e := url.Parse(r.URL); e == nil && path.Clean(link.Path) == link.Path && !strings.Contains(link.Path, "\\") && link.RawQuery == "" && link.Fragment == "" {
-			s.ReleaseURL = r.URL
-		}
-	}
-	s.AssetName, s.AssetSize = installer.Name, installer.Size
-	s.State, s.Message = "available", "发现新版本 "+r.Tag
-	return installer, sums, sig, nil
-}
+	u.mu.Unlock()
 
-func validMirrorReleaseURL(raw string) bool {
-	if len(raw) > 2048 || !strings.HasPrefix(raw, "https://github.com/") || strings.ContainsAny(raw, "?#") {
-		return false
+	var lease *cachedRelease
+	reuseTransient := false
+	if same && prior.transient != nil {
+		hold, verifyErr := prior.transient.openVerified(op.ctx, r)
+		if verifyErr == nil {
+			defer hold.Close()
+			reuseTransient = true
+		}
 	}
-	u, err := url.Parse(raw)
-	if err != nil || !cleanUpdatePath(u.Path) {
-		return false
+	if err == nil && r != nil && persistentAuthority(p) && u.cache != nil {
+		// Only discovery raises a channel's high-water mark. A fallback
+		// transfer never submits evidence for either discovery authority.
+		err = u.cache.approve(op.ctx, r)
+		if err == nil {
+			var verifyErr error
+			lease, verifyErr = u.cache.verifyCachedRelease(op.ctx, p, r.ReleaseID)
+			// A missing or damaged local copy leaves the freshly authenticated
+			// target available. Never ignore a conflicting or newer approval.
+			if errors.Is(verifyErr, errUpdateConflict) || errors.Is(verifyErr, errUpdateRollback) {
+				err = verifyErr
+			}
+		} else if !errors.Is(err, errUpdateRollback) && !errors.Is(err, errUpdateConflict) {
+			err = errCacheUnavailable
+		}
 	}
-	repo, tag, ok := strings.Cut(strings.TrimPrefix(u.Path, "/"), "/releases/tag/")
-	return ok && repo != "" && validUpdateRepo(repo) && tag != ""
-}
-
-func (u *appUpdater) latest(ctx context.Context, cfg updateConfig) (githubRelease, error) {
-	var r githubRelease
-	var res *http.Response
-	var err error
-	if cfg.effectiveSource() == "mirror" {
-		mirror := cfg.effectiveMirrorURL()
-		if mirror == "" {
-			return r, errors.New("请先在设置中配置镜像地址")
-		}
-		if !validMirrorURL(mirror) {
-			return r, errors.New("镜像地址无效")
-		}
-		res, err = u.fetch(ctx, mirrorRequest(cfg, mirror, "application/json", false))
-	} else {
-		repo := cfg.effectiveRepo()
-		if repo == "" {
-			return r, errors.New("请先在设置中配置 GitHub 仓库（owner/repo）")
-		}
-		if !validUpdateRepo(repo) {
-			return r, errors.New("GitHub 仓库格式应为 owner/repo")
-		}
-		res, err = u.get(ctx, u.apiBase+"/repos/"+repo+"/releases/latest", "application/vnd.github+json", cfg.Token)
+	if op.ctx.Err() != nil {
+		err = updateNetworkError(op.ctx.Err())
 	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if !u.currentLocked(op) {
+		if lease != nil {
+			lease.Close()
+		}
+		return
+	}
+	u.detachLocked()
+	u.logUpdate(op, p.DiscoverySource, "check", err)
 	if err != nil {
-		return r, err
-	}
-	defer res.Body.Close()
-	data, err := readUpdateData(res.Body, 4<<20)
-	if err != nil {
-		return r, err
-	}
-	if json.Unmarshal(data, &r) != nil {
-		return r, errors.New("无法解析发布信息")
-	}
-	if cfg.Token != "" {
-		for _, field := range []string{r.Tag, r.Name, r.Body, r.URL} {
-			if strings.Contains(field, cfg.Token) {
-				return r, errors.New("发布信息包含敏感内容")
-			}
+		if lease != nil {
+			lease.Close()
 		}
-		for _, a := range r.Assets {
-			if strings.Contains(a.Name, cfg.Token) {
-				return r, errors.New("资源名称包含敏感内容")
-			}
+		u.status.CheckedAt = result.CheckedAt
+		if errors.Is(err, errUpdateConflict) {
+			u.stable.frozen = true
+			u.failLocked(err.Error())
+		} else if u.status.State == "ready" || u.status.State == "available" {
+			u.status.Message = err.Error()
+		} else {
+			u.failLocked(err.Error())
 		}
+		return
 	}
-	return r, nil
+	u.probes.publicDisabled = result.publicDisabled
+	if same && (lease != nil || reuseTransient) {
+		result.DownloadSource = u.status.DownloadSource
+		result.DownloadID = u.status.DownloadID
+	}
+	if reuseTransient {
+		u.status, u.stable.Release = result, r
+		u.readyLocked(nil)
+		return
+	}
+	u.stable.clear()
+	u.verifiedPath, u.expected = "", [sha256.Size]byte{}
+	u.status = result
+	u.stable.Release = r
+	if r != nil {
+		u.status.ReleaseID = r.ReleaseID
+		u.status.SecurityCritical, u.status.SignatureVerified = r.SecurityCritical, r.ManifestFormat != ""
+	}
+	if lease != nil {
+		u.readyLocked(lease)
+	}
 }
 
-func parseUpdateChecksum(data []byte, name string) ([sha256.Size]byte, error) {
-	var sum [sha256.Size]byte
-	invalid := errors.New("SHA256SUMS.txt 缺少有效的安装包校验值")
-	found := false
-	scanner := bufio.NewScanner(bytes.NewReader(data))
-	for scanner.Scan() {
-		line := scanner.Text()
-		if line == "" {
-			continue
+func (u *appUpdater) readyLocked(lease *cachedRelease) {
+	if lease != nil {
+		u.stable.Cache = lease
+		u.verifiedPath, u.expected = lease.Path, lease.Release.Expected
+		u.status.AssetSize = lease.Release.Installer.Size
+	}
+	u.status.DownloadedBytes = u.status.AssetSize
+	u.status.State, u.status.Progress, u.status.Message = "ready", 100, "下载并校验完成，可立即安装并重启"
+}
+
+// Local recovery performs no network I/O. Start a hashing worker only for a
+// matching approval. An absent or damaged approval requires online discovery.
+func (u *appUpdater) restoreLocked() {
+	p, err := policyFor(u.config)
+	if err != nil || !u.configValid || u.busyLocked() || u.cache == nil ||
+		!persistentAuthority(p) || u.stable.Release != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(u.ctx, 250*time.Millisecond)
+	id, err := u.cache.approvedID(ctx, p)
+	cancel()
+	if err != nil || id == "" {
+		return
+	}
+	op := u.beginLocked("restore", originRecovery, 15*time.Minute)
+	op.ReleaseID = id
+	u.status.Revalidating = true
+	u.workers.Go(func() {
+		defer u.finish(op)
+		lease, err := u.cache.verifyCachedRelease(op.ctx, p, id)
+		u.mu.Lock()
+		defer u.mu.Unlock()
+		if !u.currentLocked(op) || op.ctx.Err() != nil {
+			if lease != nil {
+				lease.Close()
+			}
+			if u.currentLocked(op) {
+				u.detachLocked()
+			}
+			return
 		}
-		if len(line) <= 66 || (line[64:66] != "  " && line[64:66] != " *") {
-			return sum, invalid
-		}
-		digest, err := hex.DecodeString(line[:64])
+		u.detachLocked()
+		u.logUpdate(op, p.DiscoverySource, "restore", err)
 		if err != nil {
-			return sum, invalid
+			return
 		}
-		if line[66:] == name {
-			if found {
-				return sum, invalid
-			}
-			copy(sum[:], digest)
-			found = true
-		}
-	}
-	if !found || scanner.Err() != nil {
-		return sum, invalid
-	}
-	return sum, nil
+		r := lease.Release
+		u.stable.Release = r
+		u.status.ReleaseID, u.status.LatestVersion, u.status.AssetName = r.ReleaseID, r.Tag, r.Installer.Name
+		u.status.SignatureVerified, u.status.SecurityCritical = true, r.SecurityCritical
+		u.status.Summary, u.status.Notes = missingUpdateNotes, missingUpdateNotes
+		u.status.ReleaseNotes = u.status.Notes
+		u.readyLocked(lease)
+	})
 }
 
 const hashFailure = "安装包 SHA-256 校验失败，已中止更新"
+
+var errInstallerHash = errors.New(hashFailure)
 
 var errInstallCancelled = errors.New("已取消系统授权，可重试安装")
 
@@ -686,54 +809,128 @@ func openVerifiedInstaller(ctx context.Context, path string, expected [sha256.Si
 	return f, nil
 }
 
+func (u *appUpdater) installAllowedLocked() bool {
+	return u.configValid && !u.stable.frozen && !u.status.Revalidating && u.status.State == "ready" && !u.busyLocked()
+}
+
+// The installed helper still owns the final protected copy. Keep the local
+// lease through handoff and repeat the complete offline verification here.
+func (u *appUpdater) verifyForInstall(op *updateOperation) (func(), error) {
+	u.mu.Lock()
+	if !u.currentLocked(op) || u.stable.frozen {
+		u.mu.Unlock()
+		return nil, context.Canceled
+	}
+	cached := u.stable.Cache != nil
+	transient, r := u.stable.transient, u.stable.Release
+	path, expected, cfg := u.verifiedPath, u.expected, u.config
+	u.mu.Unlock()
+	if cached {
+		p, err := policyFor(cfg)
+		if err != nil {
+			return nil, errUpdateConfig
+		}
+		lease, err := u.cache.verifyCachedRelease(op.ctx, p, op.ReleaseID)
+		if err != nil {
+			return nil, errors.New("无法复验更新缓存，请重新检查更新")
+		}
+		if lease.Path != path || lease.Release.Expected != expected {
+			lease.Close()
+			return nil, errUpdateConflict
+		}
+		return func() { lease.Close() }, nil
+	}
+	if transient != nil {
+		if r == nil || path != filepath.Join(transient.Dir, r.Installer.Name) || expected != r.Expected {
+			return nil, errUpdateConflict
+		}
+		f, err := transient.openVerified(op.ctx, r)
+		if err != nil {
+			return nil, err
+		}
+		return func() { f.Close() }, nil
+	}
+	f, err := openVerifiedInstaller(op.ctx, path, expected)
+	if err != nil {
+		return nil, err
+	}
+	return func() { f.Close() }, nil
+}
+
 func (u *appUpdater) PreparedInstaller() (installerPath, expectedSHA256, targetVersion string, ok bool) {
 	u.mu.Lock()
-	if (u.status.State != "ready" && u.status.State != "authorizing") || u.saving || u.ctx.Err() != nil {
+	op := u.installing
+	if u.installAllowedLocked() {
+		op = u.beginLocked("verify-install", originManual, 15*time.Minute)
+		u.workers.Add(1)
+		defer u.workers.Done()
+		defer u.finish(op)
+	} else if !u.currentLocked(op) || u.status.State != "authorizing" || u.status.Revalidating {
 		u.mu.Unlock()
 		return "", "", "", false
 	}
-	path, expected, version := u.verifiedPath, u.expected, u.status.LatestVersion
-	gen, state := u.generation, u.status.State
+	u.status.Revalidating = true
 	u.mu.Unlock()
-
-	f, err := openVerifiedInstaller(u.ctx, path, expected)
-	if err == nil {
-		f.Close()
+	release, err := u.verifyForInstall(op)
+	if release != nil {
+		defer release()
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if gen != u.generation || u.ctx.Err() != nil || u.verifiedPath != path || u.status.State != state {
+	if !u.currentLocked(op) {
 		return "", "", "", false
 	}
+	if op.ctx.Err() != nil {
+		err = updateNetworkError(op.ctx.Err())
+	}
+	u.status.Revalidating = false
+	if op.Kind == "verify-install" {
+		u.detachLocked()
+	}
+	u.logUpdate(op, u.status.DownloadSource, "verify-install", err)
 	if err != nil {
 		u.failLocked(err.Error())
 		return "", "", "", false
 	}
-	return path, hex.EncodeToString(expected[:]), version, true
+	return u.verifiedPath, hex.EncodeToString(u.expected[:]), u.status.LatestVersion, true
 }
 
-// Reserve the release before starting any slow I/O. Close cancels and joins
-// this worker just like a check or download, including any rollback it owns.
+// The existing helper protocol reports phases without an operation ID. Hold
+// its slot through rollback so a delayed phase cannot target another install.
 func (u *appUpdater) startInstall(run func(context.Context)) (DesktopUpdateStatus, error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if u.status.State != "ready" || u.busyLocked() {
+	if !u.installAllowedLocked() {
 		return DesktopUpdateStatus{}, errors.New("请先下载并校验安装包")
 	}
-	u.generation++
+	op := u.beginLocked("install", originManual, 0)
+	u.installing = op
 	initial := u.setInstallPhaseLocked("authorizing", "正在请求 Windows 管理员授权…", false)
-	u.workers.Go(func() { run(u.ctx) })
+	u.workers.Go(func() {
+		defer u.finish(op)
+		run(op.ctx)
+		u.mu.Lock()
+		defer u.mu.Unlock()
+		if u.currentLocked(op) {
+			u.detachLocked()
+		}
+		if u.installing == op {
+			u.installing = nil
+		}
+	})
 	return initial, nil
 }
 
 func (u *appUpdater) SetInstallPhase(state, message string, handoffCommitted bool) DesktopUpdateStatus {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	if !u.currentLocked(u.installing) {
+		return u.snapshotLocked()
+	}
 	return u.setInstallPhaseLocked(state, message, handoffCommitted)
 }
 
 func (u *appUpdater) setInstallPhaseLocked(state, message string, handoffCommitted bool) DesktopUpdateStatus {
-	// A stale phase notification cannot replace a download or reopen a handoff.
 	switch u.status.State {
 	case "ready", "authorizing", "draining":
 	default:
@@ -745,24 +942,31 @@ func (u *appUpdater) setInstallPhaseLocked(state, message string, handoffCommitt
 
 func (u *appUpdater) Apply() error {
 	u.mu.Lock()
-	if u.status.State != "ready" || u.busyLocked() {
+	if !u.installAllowedLocked() {
 		u.mu.Unlock()
 		return errors.New("请先下载并校验安装包")
 	}
-	file, expected, launch := u.verifiedPath, u.expected, u.launch
-	u.status.State, u.status.Message = "applying", "正在复验安装包…"
-	u.generation++
-	gen := u.generation
+	file, launch := u.verifiedPath, u.launch
+	op := u.beginLocked("install", originManual, 0)
+	u.status.State, u.status.Message, u.status.Revalidating = "applying", "正在复验安装包…", true
 	u.workers.Add(1)
 	u.mu.Unlock()
 	defer u.workers.Done()
+	defer u.finish(op)
 
-	f, err := openVerifiedInstaller(u.ctx, file, expected)
-	if err == nil {
-		defer f.Close()
+	release, err := u.verifyForInstall(op)
+	if release != nil {
+		defer release()
 	}
+	u.mu.Lock()
+	if !u.currentLocked(op) {
+		u.mu.Unlock()
+		return errors.New("更新操作已取消")
+	}
+	u.status.Revalidating = false
+	u.mu.Unlock()
 	retry := false
-	if err == nil && u.ctx.Err() == nil {
+	if err == nil && op.ctx.Err() == nil {
 		if launchErr := launch(file); launchErr != nil {
 			retry = true
 			err = errors.New("无法启动安装程序，请确认系统授权")
@@ -773,9 +977,11 @@ func (u *appUpdater) Apply() error {
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if gen != u.generation || u.ctx.Err() != nil {
-		return u.failLocked("更新操作已取消")
+	if !u.currentLocked(op) {
+		return errors.New("更新操作已取消")
 	}
+	u.detachLocked()
+	u.logUpdate(op, u.status.DownloadSource, "install", err)
 	if retry {
 		u.status.State, u.status.Message = "ready", err.Error()
 		return err
@@ -798,7 +1004,7 @@ func verifyInstaller(ctx context.Context, f io.Reader, expected [sha256.Size]byt
 			return nil
 		}
 		if err != nil {
-			return errors.New(hashFailure)
+			return errInstallerHash
 		}
 	}
 	return ctx.Err()
