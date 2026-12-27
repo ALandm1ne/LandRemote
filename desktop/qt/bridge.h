@@ -96,6 +96,9 @@ public:
     Q_INVOKABLE void setUpdateConfig(const QString &repo, const QString &token, bool clearToken);
     Q_INVOKABLE void setUpdateConfig(const QVariant &source, const QVariant &mirrorUrl,
                                      const QString &repo, const QString &token, bool clearToken);
+    Q_INVOKABLE void setUpdateConfig(const QVariant &source, const QVariant &mirrorUrl,
+                                     const QVariant &repo, const QString &token, bool clearToken,
+                                     const QString &configRevision);
     Q_INVOKABLE QString updateMirrorHost(const QString &url) const;
     Q_INVOKABLE QString setUpdateAutomation(const QVariantMap &change);
     Q_INVOKABLE QString probeUpdateSources(bool manual);

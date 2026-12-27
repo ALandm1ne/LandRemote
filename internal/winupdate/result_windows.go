@@ -110,7 +110,7 @@ func validResult(r ResultRecord) bool {
 		return false
 	}
 	switch r.Phase {
-	case "preparing", "commit_pending", "committed":
+	case "preparing", "commit_pending", "committed", "retired":
 		return r.Outcome == "unknown" && r.SetupExitCode == nil && !r.RebootRequired && !r.WorkerReady && !r.ServiceRestored
 	case "install_done":
 		if r.RebootRequired != (r.SetupExitCode != nil && *r.SetupExitCode == 3010) {
@@ -131,8 +131,70 @@ func validResult(r ResultRecord) bool {
 	return false
 }
 
-// Only user-watch has the initiating user's DPAPI identity. The elevated
-// process may run as a completely different account and never writes here.
+// The elevated process releases its gates before service recovery. Keep a
+// separate lifetime marker until user-watch has published its final result.
+// The kernel releases it even if the watcher exits unexpectedly.
+func lockResultOwner(id string) (func(), error) {
+	if !validHex(id, 16) {
+		return nil, errInvalidResult
+	}
+	name, err := windows.UTF16PtrFromString(`Global\LandRemote-UpdateResult-` + id)
+	if err != nil {
+		return nil, err
+	}
+	h, err := windows.CreateMutex(nil, false, name)
+	if err != nil {
+		if h != 0 {
+			windows.CloseHandle(h)
+		}
+		return nil, err
+	}
+	return func() { windows.CloseHandle(h) }, nil
+}
+
+// ResolveResult may only downgrade an abandoned transaction to unknown, or
+// retire its cache pin. Callers hold LockResultRecovery. Re-read under the
+// writer lock so a concurrent final result can never be replaced. Preserve
+// the original timestamp so old transactions cannot hide more recent ones.
+func ResolveResult(r ResultRecord, retire bool) (ResultRecord, error) {
+	if !validResult(r) || r.Outcome != "unknown" || r.Phase == "retired" {
+		return r, errInvalidResult
+	}
+	path, err := ResultPath(r.TransactionID)
+	if err != nil {
+		return r, err
+	}
+	release, err := lockResultOwner(r.TransactionID)
+	if err != nil {
+		return r, err
+	}
+	defer release()
+	pins, err := pinResults(filepath.Dir(path), false)
+	if err != nil {
+		return r, err
+	}
+	defer pins.close()
+	current, err := readResult(path)
+	if err != nil {
+		return r, err
+	}
+	if current != r {
+		return r, errInvalidResult
+	}
+	next := r
+	next.Phase = "install_done"
+	if retire {
+		next.Phase = "retired"
+		next.ServiceRestored, next.WorkerReady = false, false
+	}
+	if err := writeResult(path, next); err != nil {
+		return r, err
+	}
+	return next, nil
+}
+
+// Only user-watch publishes Setup results. The elevated process may run as
+// a completely different account and never writes here.
 func persistResult(req TransactionRequest, phase string, result InstallResult) error {
 	if req.ProtocolVersion != ProtocolVersionV2 {
 		return nil
@@ -148,6 +210,16 @@ func persistResult(req TransactionRequest, phase string, result InstallResult) e
 		ServiceRequired: result.ServiceRequired, ServiceRestored: result.ServiceRestored,
 		WorkerReady: result.WorkerReady, CompletedAt: time.Now().UTC(),
 	}
+	pins, err := pinResults(filepath.Dir(path), true)
+	if err != nil {
+		return err
+	}
+	defer pins.close()
+	return writeResult(path, r)
+}
+
+// The caller pins the complete results directory chain through publication.
+func writeResult(path string, r ResultRecord) error {
 	if !validResult(r) {
 		return errInvalidResult
 	}
@@ -159,13 +231,7 @@ func persistResult(req TransactionRequest, phase string, result InstallResult) e
 	if err != nil {
 		return err
 	}
-	dir := filepath.Dir(path)
-	pins, err := pinResults(dir, true)
-	if err != nil {
-		return err
-	}
-	defer pins.close()
-	tmp, err := os.CreateTemp(dir, ".result-*")
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".result-*")
 	if err != nil {
 		return err
 	}
@@ -183,7 +249,7 @@ func persistResult(req TransactionRequest, phase string, result InstallResult) e
 		return err
 	}
 	flags := uint32(windows.MOVEFILE_WRITE_THROUGH)
-	if phase != "preparing" {
+	if r.Phase != "preparing" {
 		flags |= windows.MOVEFILE_REPLACE_EXISTING
 	}
 	return windows.MoveFileEx(src, dst, flags)

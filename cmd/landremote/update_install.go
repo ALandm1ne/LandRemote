@@ -62,11 +62,12 @@ type installPermit struct {
 }
 
 type installControl struct {
-	mu      sync.Mutex
-	epoch   string
-	permit  *installPermit
-	pending *installRound
-	checked time.Time
+	mu           sync.Mutex
+	epoch        string
+	permit       *installPermit
+	pending      *installRound
+	checked      time.Time
+	retryResults bool
 }
 
 type installEnvironment struct {
@@ -505,6 +506,23 @@ func (b *desktopBridge) superviseUpdate(ctx context.Context, supervisor updateSu
 		return winupdate.ErrCommitUnknown
 	}
 	return errors.New("更新助手未能接管安装，请确认远程会话已断开后重试")
+}
+
+// A failed precommit abort has no result journal. Keep checking only that
+// reservation on ordinary desktop polls, even with automation disabled.
+func (b *desktopBridge) reconcileAbortedMaintenance(ctx context.Context) {
+	m := b.model
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	pending := m.abortPendingID != ""
+	m.mu.Unlock()
+	if pending {
+		ctx, cancel := context.WithTimeout(ctx, workbenchTimeout)
+		defer cancel()
+		_, _, _ = m.maintenanceSnapshotV2(ctx)
+	}
 }
 
 func (r *installRound) abort() bool {

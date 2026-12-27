@@ -117,35 +117,35 @@ ApplicationWindow {
     function intentMatches() {
         const info = bridge.update
         return !!installOrigin && !!intentBridgeEpoch && bridge.bridgeEpoch === intentBridgeEpoch
-            && bridge.updateEnabled && !settingsBlocked && !conflictingModal
+            && bridge.updateEnabled && !info.checkingInBackground && !settingsBlocked && !conflictingModal
             && (installOrigin !== "pane" || settings.onUpdatePage)
             && info.source === intentSource
             && (intentReleaseId ? info.updateNegotiated && info.releaseId === intentReleaseId : !info.updateNegotiated)
             && (!intentDownloadId || (info.downloadId === intentDownloadId && info.operationOrigin === "manual"))
     }
-    function redirectUpdateAction() {
+    function redirectUpdateAction(manualDownload = false) {
         if (updateConfirmVisible) return true
         if (conflictingModal) {
             showUpdatesAfterModal = true
             return true
         }
-        if (settingsBlocked || updateInfo.revalidating || !bridge.preferencesAvailable
-                || (updateInfo.updateNegotiated && (!updateInfo.boundInstallSupported || !updateInfo.releaseId))) {
+        if (settingsBlocked || updateInfo.revalidating || updateInfo.checkingInBackground || !bridge.preferencesAvailable
+                || (!manualDownload && updateInfo.updateNegotiated && (!updateInfo.boundInstallSupported || !updateInfo.releaseId))) {
             settings.showPage(1)
             return true
         }
         return false
     }
     function startBoundDownloadAndInstall(origin) {
-        if (updateInfo.state !== "available" || installOrigin) return
+        if (updateInfo.state !== "available" || updateInfo.checkingInBackground || installOrigin) return
         // With unsaved general preferences the pane only offers a download.
         const downloadOnly = origin === "pane" && settings.dirty && !settings.saving && !otherModal
-        if (!downloadOnly && redirectUpdateAction()) return
+        if (!downloadOnly && redirectUpdateAction(updateInfo.manualDownloadOnly)) return
         updateBlockReason = ""
         const id = bridge.requestUpdateDownload(updateInfo.releaseId || "")
         if (!id) {
             blockInstall(qsTr("无法开始下载，请重试。"))
-        } else if (!downloadOnly && updateInfo.updateNegotiated) {
+        } else if (!downloadOnly && !updateInfo.manualDownloadOnly && updateInfo.updateNegotiated) {
             beginIntent(origin)
             intentRequestId = id
         }
@@ -377,13 +377,14 @@ ApplicationWindow {
                 readonly property bool compact: root.width < 700
                 readonly property bool critical: root.updateInfo.signatureVerified === true
                     && root.updateInfo.securityCritical === true
-                readonly property string description: root.installing ? qsTr("正在安装更新…")
+                readonly property string description: root.updateInfo.checkingInBackground ? qsTr("正在后台复查更新…")
+                    : root.installing ? qsTr("正在安装更新…")
                     : downloading ? qsTr("查看下载进度 · %1").arg(text)
                     : ready ? qsTr("重启以安装更新")
-                    : root.updateInfo.updateNegotiated ? qsTr("下载并安装更新") : qsTr("下载更新")
+                    : root.updateInfo.updateNegotiated && !root.updateInfo.manualDownloadOnly ? qsTr("下载并安装更新") : qsTr("下载更新")
                 visible: root.hasUpdate
                 enabled: visible && root.bridge.updateEnabled && !root.installing && !root.preflightRequestId
-                    && (downloading || !root.intentRequestId)
+                    && !root.updateInfo.checkingInBackground && (downloading || !root.intentRequestId)
                 implicitHeight: 30
                 horizontalPadding: compact ? 7 : 9
                 variant: "quiet"
@@ -427,9 +428,11 @@ ApplicationWindow {
                 }
                 ToolTip {
                     id: topUpdateTip
-                    visible: topUpdateButton.hovered
+                    objectName: "topUpdateTip"
+                    visible: topUpdateButton.hovered || backgroundCheckHover.hovered
                     delay: 450
-                    text: topUpdateButton.critical ? qsTr("重要安全更新可用") : topUpdateButton.description
+                    text: topUpdateButton.critical && !root.updateInfo.checkingInBackground
+                        ? qsTr("重要安全更新可用") : topUpdateButton.description
                     contentItem: Views.PlainLabel { text: topUpdateTip.text; font.pixelSize: Views.Theme.caption }
                     background: Rectangle {
                         color: Views.Theme.surface; border.color: Views.Theme.lineStrong; radius: Views.Theme.radius
@@ -471,6 +474,13 @@ ApplicationWindow {
                 }
                 onClicked: settings.showPage(0)
             }
+        }
+        // A disabled button does not receive hover events for its tooltip.
+        Item {
+            visible: topUpdateButton.visible && !!root.updateInfo.checkingInBackground
+            x: actions.x + topUpdateButton.x; y: actions.y + topUpdateButton.y
+            width: topUpdateButton.width; height: topUpdateButton.height
+            HoverHandler { id: backgroundCheckHover }
         }
         Row {
             id: windowButtons

@@ -259,6 +259,14 @@ func RunHelper(args []string) error {
 			return applyUpdate(c, req, t.OpID, productionOps())
 		}
 		// Only this process owns the original user's logon token.
+		if req.ProtocolVersion == ProtocolVersionV2 {
+			release, e := lockResultOwner(req.TransactionID)
+			if e != nil {
+				send(c, failure(e))
+				return e
+			}
+			defer release()
+		}
 		if err = persistResult(req, "preparing", InstallResult{Outcome: "unknown"}); err != nil {
 			send(c, failure(err))
 			return err
@@ -411,20 +419,24 @@ func finishUnacknowledged(admin net.Conn, req TransactionRequest, result Install
 	case <-time.After(time.Until(deadline)):
 		return nil // no terminal result while the administrator may still be applying
 	}
-	var release []func()
-	defer func() {
-		for i := len(release) - 1; i >= 0; i-- {
-			release[i]()
-		}
-	}()
-	for _, dir := range req.StateDirs {
-		unlock, err := LockMaintenanceRecovery(dir)
-		if err != nil {
-			return err // keep commit_pending while the helper could still be running
-		}
-		release = append(release, unlock)
+	// Setup may still be releasing its lock after the administrator exits.
+	// Retry transient contention only, within the original watch budget.
+	until := time.Now().Add(2 * time.Second)
+	if deadline.Before(until) {
+		until = deadline
 	}
-	return persistResult(req, "install_done", result)
+	for delay := 25 * time.Millisecond; ; delay = min(2*delay, 250*time.Millisecond) {
+		unlock, err := LockResultRecovery(req.StateDirs)
+		if err == nil {
+			defer unlock()
+			return persistResult(req, "install_done", result)
+		}
+		remaining := time.Until(until)
+		if remaining <= 0 || !errors.Is(err, windows.ERROR_LOCK_VIOLATION) && !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+			return err
+		}
+		time.Sleep(min(delay, remaining))
+	}
 }
 
 func awaitInstall(parent context.Context, admin net.Conn, req TransactionRequest) (InstallResult, error) {

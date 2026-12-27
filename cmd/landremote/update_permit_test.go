@@ -237,6 +237,191 @@ func TestUpdatePermitCommitAckLoss(t *testing.T) {
 	}
 }
 
+// Mirror the watcher's durable replacement without using the real user's
+// result directory. The tests still acquire the real maintenance gates.
+func mockInstallJournal(t *testing.T, records ...winupdate.ResultRecord) {
+	t.Helper()
+	read, resolve := readInstallResults, resolveInstallResult
+	t.Cleanup(func() { readInstallResults, resolveInstallResult = read, resolve })
+	readInstallResults = func() ([]winupdate.ResultRecord, error) {
+		return append([]winupdate.ResultRecord(nil), records...), nil
+	}
+	resolveInstallResult = func(r winupdate.ResultRecord, retire bool) (winupdate.ResultRecord, error) {
+		for i := range records {
+			if records[i] == r && r.Outcome == "unknown" {
+				r.Phase = "install_done"
+				if retire {
+					r.Phase = "retired"
+				}
+				records[i] = r
+				return r, nil
+			}
+		}
+		t.Fatalf("unexpected journal replacement %+v", r)
+		return r, nil
+	}
+}
+
+func TestUpdatePermitAbandonedCommit(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("requires cross-process recovery locks")
+	}
+	for _, phase := range []string{"commit_pending", "committed"} {
+		t.Run(phase, func(t *testing.T) {
+			b, host, h := boundFixture(t)
+			h.commitErr = io.EOF
+			startBridgeAuthorization(t, b, h, prepareBound(t, b))
+			h.decision <- nil
+			b.updater.workers.Wait()
+			mockInstallJournal(t, winupdate.ResultRecord{TransactionID: h.req.TransactionID, ReleaseID: h.req.ReleaseID,
+				TargetVersion: h.req.TargetVersion, Phase: phase, Outcome: "unknown", CompletedAt: time.Now().UTC()})
+			if phase == "committed" {
+				read := readInstallResults
+				readInstallResults = func() ([]winupdate.ResultRecord, error) {
+					records, _ := read()
+					return records, errors.New("another damaged transaction")
+				}
+			}
+			b.reconcileInstall(t.Context(), true)
+			if records, _ := readInstallResults(); records[0].Phase != phase || host.aborts != 0 || b.install.pending == nil {
+				t.Fatal("recovered under an active admission lock", records)
+			}
+			h.release()
+			b.reconcileInstall(t.Context(), true)
+			b.reconcileInstall(t.Context(), true)
+			s := b.updater.Snapshot()
+			if records, _ := readInstallResults(); records[0].Phase != "install_done" || records[0].Outcome != "unknown" ||
+				b.install.pending != nil || b.updater.installInProgress() || b.model.maintenance || host.aborts != 1 ||
+				s.InstallOutcome != "unknown" || s.InstallNotice == "" || s.State != "error" || h.commits != 1 || h.aborts != 0 {
+				t.Fatal("abandoned transaction stuck or retried", records, s)
+			}
+		})
+	}
+}
+
+func TestUpdateResultRestartAndSupersededPins(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("requires cross-process recovery locks")
+	}
+	b, host, h := newBridgeUpdateFixture(t)
+	now := time.Now().UTC()
+	old := winupdate.ResultRecord{TransactionID: operationID(), ReleaseID: strings.Repeat("a", 64),
+		Phase: "commit_pending", Outcome: "unknown", TargetVersion: "v8.0.0", CompletedAt: now.Add(-time.Hour)}
+	latest := winupdate.ResultRecord{TransactionID: operationID(), ReleaseID: strings.Repeat("b", 64),
+		Phase: "committed", Outcome: "unknown", TargetVersion: "v9.0.0", CompletedAt: now}
+	mockInstallJournal(t, latest, old)
+	release, err := acquireMaintenanceAdmissionLock(b.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	b.reconcileInstall(t.Context(), false)
+	if records, _ := readInstallResults(); records[0] != latest || records[1] != old {
+		t.Fatal("retired live transaction", records)
+	}
+	release()
+	b.reconcileInstall(t.Context(), true)
+	records, _ := readInstallResults()
+	keep := protectedInstallers(records)
+	if records[0].Phase != "install_done" || records[1].Phase != "retired" || len(keep) != 1 || !keep[latest.ReleaseID] {
+		t.Fatal("restart did not preserve only the current unresolved installer", records, keep)
+	}
+	code := uint32(0)
+	success := winupdate.ResultRecord{TransactionID: operationID(), ReleaseID: strings.Repeat("c", 64),
+		Phase: "install_done", Outcome: "installed", TargetVersion: currentAppVersion(), CompletedAt: now.Add(time.Hour),
+		ServiceRestored: true, SetupExitCode: &code}
+	mockInstallJournal(t, success, records[0], records[1])
+	// A successful result normally stops polling. A contended retirement
+	// still needs a chance to finish once Setup releases the active gate.
+	releaseActive, err := acquireExclusiveSessionGuard(b.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.reconcileInstall(t.Context(), true)
+	releaseActive()
+	if records, _ := readInstallResults(); len(protectedInstallers(records)) != 1 || b.updater.Snapshot().InstallOutcome != "installed" {
+		t.Fatal("retired under an active Setup lock", records)
+	}
+	b.install.checked = time.Now().Add(-time.Minute)
+	b.reconcileInstall(t.Context(), false)
+	if records, _ := readInstallResults(); len(protectedInstallers(records)) != 0 || b.updater.Snapshot().InstallOutcome != "installed" {
+		t.Fatal("later success did not free obsolete pins", records)
+	}
+	old.TargetVersion = currentAppVersion()
+	mockInstallJournal(t, old)
+	b.reconcileInstall(t.Context(), true)
+	if records, _ := readInstallResults(); len(protectedInstallers(records)) != 0 || b.updater.Snapshot().InstallOutcome != "unknown" ||
+		h.req.InstallerPath != "" || host.aborts != 0 || host.begins != 0 {
+		t.Fatal("retirement of current target inferred success or retried installation", records)
+	}
+}
+
+func TestUpdateLivePreparationDoesNotSupersedeResult(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("requires cross-process recovery locks")
+	}
+	b, _, _ := newBridgeUpdateFixture(t)
+	now := time.Now().UTC()
+	active := winupdate.ResultRecord{TransactionID: operationID(), ReleaseID: strings.Repeat("a", 64),
+		Phase: "preparing", Outcome: "unknown", TargetVersion: "v9.0.0", CompletedAt: now}
+	old := winupdate.ResultRecord{TransactionID: operationID(), ReleaseID: strings.Repeat("b", 64),
+		Phase: "install_done", Outcome: "unknown", TargetVersion: "v8.0.0", CompletedAt: now.Add(-time.Hour)}
+	mockInstallJournal(t, active, old)
+	resolveInstallResult = func(r winupdate.ResultRecord, retire bool) (winupdate.ResultRecord, error) {
+		if r != active || retire {
+			t.Fatal("used provisional preparation as proof of supersession", r)
+		}
+		return r, errors.New("watcher active")
+	}
+	b.reconcileInstall(t.Context(), true)
+	if !b.install.retryResults {
+		t.Fatal("live preparation did not schedule another check")
+	}
+}
+
+func TestUpdateResultDamageOverridesSuccess(t *testing.T) {
+	b, _, _ := newBridgeUpdateFixture(t)
+	read := readInstallResults
+	t.Cleanup(func() { readInstallResults = read })
+	code := uint32(0)
+	success := winupdate.ResultRecord{TransactionID: operationID(), Phase: "install_done", Outcome: "installed",
+		SetupExitCode: &code, ServiceRestored: true, TargetVersion: currentAppVersion()}
+	readInstallResults = func() ([]winupdate.ResultRecord, error) {
+		return []winupdate.ResultRecord{success}, errors.New("unreadable result")
+	}
+	b.reconcileInstall(t.Context(), true)
+	if s := b.updater.Snapshot(); s.InstallOutcome != "unknown" || !strings.Contains(s.InstallNotice, "无法读取") {
+		t.Fatal("older success masked damaged result", s)
+	}
+}
+
+func TestUpdateResultRecoveryFailureAlsoRequiresReboot(t *testing.T) {
+	b, _, _ := newBridgeUpdateFixture(t)
+	code := uint32(3010)
+	r := winupdate.ResultRecord{TransactionID: operationID(), Phase: "install_done", Outcome: "recovery_failed",
+		SetupExitCode: &code, RebootRequired: true, TargetVersion: currentAppVersion(), CompletedAt: time.Now().UTC()}
+	mockInstallJournal(t, r)
+	for range 2 {
+		b.reconcileInstall(t.Context(), true)
+		if s := b.updater.Snapshot(); s.InstallOutcome != "recovery_failed" || !strings.Contains(s.InstallNotice, "恢复主机服务") ||
+			!strings.Contains(s.InstallNotice, "重启 Windows") {
+			t.Fatal("lost recovery failure or reboot notice", s)
+		}
+	}
+	if notice := resultNotice(r, "recovery_failed", r.CompletedAt.Add(time.Hour)); notice != installNotice("recovery_failed") {
+		t.Fatal("reboot notice persisted past a confirmed boot", notice)
+	}
+	if boot := lastSystemBoot(); !boot.IsZero() {
+		r.CompletedAt = boot.Add(-time.Hour)
+		mockInstallJournal(t, r)
+		b.install.checked = time.Now().Add(-time.Minute)
+		b.reconcileInstall(t.Context(), false)
+		if s := b.updater.Snapshot(); s.InstallOutcome != "recovery_failed" || s.InstallNotice != installNotice("recovery_failed") {
+			t.Fatal("post-boot refresh dropped the recovery warning or kept the reboot notice", s)
+		}
+	}
+}
+
 func TestUpdateResultPrecedenceAnd3010(t *testing.T) {
 	now := time.Now()
 	code := uint32(3010)

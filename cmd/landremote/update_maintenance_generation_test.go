@@ -135,6 +135,62 @@ func TestUpdateMaintenanceGenerationOrphanAndActivity(t *testing.T) {
 	}
 }
 
+type lostAbortBackend struct{ *residentRun }
+
+func (w *lostAbortBackend) abortMaintenanceV2(context.Context, string) MaintenanceStatus {
+	return maintenanceUnavailable(errMaintenanceOwner)
+}
+
+func TestUpdateMaintenanceFailedPrecommitAbortReconcilesIdleRound(t *testing.T) {
+	ctx := t.Context()
+	d := newHostDaemon(nil, nil, nil)
+	r := &residentRun{host: d, router: newSignalRouter(ctx, nil)}
+	m := initTrayModel(ctx, residentOptions{}, nil, &lostAbortBackend{r})
+	defer m.cancel()
+	b := &desktopBridge{model: m}
+	_, a, err := m.maintenanceSnapshotV2(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := newMaintenanceID()
+	if _, err := m.beginMaintenanceV2(ctx, id, a); err != nil {
+		t.Fatal(err)
+	}
+	round := &installRound{maintenanceID: id, domains: []installDomain{{model: m}}}
+	if round.abort() {
+		t.Fatal("lost abort treated as confirmed")
+	}
+	b.reconcileAbortedMaintenance(ctx)
+	if !m.maintenance || m.abortPendingID != id || m.maintenanceID != id {
+		t.Fatal("prematurely released a live reservation")
+	}
+	watch := make(chan struct{})
+	r.maintenanceWatch = watch
+	if r.clearOrphanedMaintenance(watch, id) == "" {
+		t.Fatal("resident failed to recover abandoned round")
+	}
+	next := newMaintenanceID()
+	if _, err := d.BeginMaintenance("update_maintenance", next); err != nil {
+		t.Fatal(err)
+	}
+	b.reconcileAbortedMaintenance(ctx)
+	if !m.maintenance || m.maintenanceID != id || d.MaintenanceStatus().ID != next {
+		t.Fatal("different active round was disturbed")
+	}
+	d.AbortMaintenance(next)
+	b.reconcileAbortedMaintenance(ctx)
+	if m.maintenance || m.maintenanceID != "" || m.abortPendingID != "" {
+		t.Fatal("confirmed idle worker left local admission blocked")
+	}
+	_, a, err = m.maintenanceSnapshotV2(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.beginMaintenanceV2(ctx, newMaintenanceID(), a); err != nil {
+		t.Fatal("subsequent update remained blocked", err)
+	}
+}
+
 func TestUpdateMaintenanceUnconfiguredModelRound(t *testing.T) {
 	ctx := t.Context()
 	m := initTrayModel(ctx, residentOptions{}, nil, nil)

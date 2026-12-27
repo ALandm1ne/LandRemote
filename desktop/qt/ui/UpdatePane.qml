@@ -17,12 +17,13 @@ ScrollView {
     readonly property bool canProbe: negotiated && info.sourceProbeSupported
     readonly property bool canAutomate: negotiated && info.automationSupported && bridge.preferencesAvailable && !installing && !awaitingOutcome
     readonly property bool boundInstall: negotiated && info.boundInstallSupported && !!info.releaseId
-    readonly property bool missingIdentity: negotiated && !boundInstall && (phase === "available" || phase === "ready")
+    readonly property bool missingIdentity: negotiated && !boundInstall && !info.manualDownloadOnly
+                                            && (phase === "available" || phase === "ready")
     readonly property string phase: info.state
     readonly property bool downloading: phase === "downloading"
     readonly property bool awaitingOutcome: phase === "outcome_unknown"
     readonly property bool installing: ["authorizing", "draining", "launching", "applying"].includes(phase)
-    readonly property bool active: downloading || phase === "checking" || installing || !!info.revalidating
+    readonly property bool active: downloading || phase === "checking" || installing || !!info.revalidating || !!info.checkingInBackground
     readonly property bool hasRelease: phase === "available" || downloading || phase === "ready" || installing || !!info.releaseUrl
     readonly property bool saveFirst: phase === "ready" && generalDirty && !dirty
     readonly property bool editable: bridge.preferencesAvailable && !bridge.busy && !saving && !active && !awaitingOutcome
@@ -34,6 +35,7 @@ ScrollView {
     property var automationTarget: ({})
     property string automationError: ""
     property bool linkFailed: false
+    property string savedRevision: ""
     property string savedSource: "github"
     property string source: "github"
     property string savedMirror
@@ -101,7 +103,12 @@ ScrollView {
     Connections {
         target: pane.bridge
         function onUpdateOperationReceipt(receipt) {
-            if (receipt.operation !== "set-update-automation" || receipt.requestId !== pane.automationRequestId) return
+            if (receipt.operation !== "set-update-automation") return
+            // Follow only our acknowledged writes, including a toggle superseded in the UI.
+            // A poll or a disable applied on top of another instance's edit must not rebase a draft.
+            if (receipt.previousConfigRevision === pane.savedRevision && receipt.configRevision)
+                pane.savedRevision = receipt.configRevision
+            if (receipt.requestId !== pane.automationRequestId) return
             pane.automationRequestId = ""
             pane.automationTarget = {}
             if (!receipt.persisted && receipt.status !== "pending")
@@ -126,6 +133,7 @@ ScrollView {
     // Refresh only on open, discard or acknowledgement, never on a poll.
     function reset(keepExpanded) {
         linkFailed = false
+        savedRevision = info.configRevision || ""
         savedSource = info.source
         savedMirror = info.mirrorUrl
         savedRepo = info.repo
@@ -140,9 +148,11 @@ ScrollView {
     function clearSecret() { token.text = "" }
     function save() {
         const mirrorUrl = mirror.text.trim()
-        bridge.setUpdateConfig(source === savedSource && source !== "auto" ? null : source,
+        const repository = repo.text.trim()
+        bridge.setUpdateConfig(source === savedSource ? null : source,
                                mirrorUrl === savedMirror ? null : mirrorUrl,
-                               repo.text.trim(), token.text, clearTokenPending)
+                               negotiated && repository === savedRepo ? null : repository,
+                               token.text, clearTokenPending, savedRevision)
         clearSecret()
     }
 
@@ -309,6 +319,7 @@ ScrollView {
                 Layout.fillWidth: true; Layout.minimumWidth: 0; wrapMode: Text.Wrap
                 visible: !!text; font.pixelSize: Views.Theme.compact; elide: Text.ElideNone
                 text: !pane.bridge.updateEnabled ? pane.bridge.message
+                    : pane.info.checkingInBackground ? qsTr("正在后台复查更新…")
                     : pane.blockReason ? pane.blockReason
                     : pane.awaitingOutcome ? ""
                     : pane.downloading && pane.info.progress >= 99 ? qsTr("正在校验安装包…")

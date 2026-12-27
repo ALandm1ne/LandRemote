@@ -920,6 +920,10 @@ func (p *qtViewerPipe) displayErrorLocked(err error, switchReply bool) {
 // encoding/json normally accepts duplicate keys, case aliases and null
 // scalars. None are valid in the v2 command objects, including nested caps.
 func qtFields(data []byte, allowed ...string) (map[string]json.RawMessage, error) {
+	return qtFieldsWithNullable(data, nil, allowed...)
+}
+
+func qtFieldsWithNullable(data []byte, nullable []string, allowed ...string) (map[string]json.RawMessage, error) {
 	d := json.NewDecoder(bytes.NewReader(data))
 	bad := errors.New("invalid Qt object")
 	if token, err := d.Token(); err != nil || token != json.Delim('{') {
@@ -933,7 +937,7 @@ func qtFields(data []byte, allowed ...string) (map[string]json.RawMessage, error
 			return nil, bad
 		}
 		var raw json.RawMessage
-		if d.Decode(&raw) != nil || string(raw) == "null" {
+		if d.Decode(&raw) != nil || string(raw) == "null" && !slices.Contains(nullable, key) {
 			return nil, bad
 		}
 		fields[key] = raw

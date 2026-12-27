@@ -68,28 +68,29 @@ func initTrayModel(ctx context.Context, o residentOptions, id *rendezvous.Identi
 type trayModel struct {
 	ModelID string
 	sessionActivityClock
-	startFailed   bool
-	outputs       outputCache
-	audioMuted    atomic.Bool
-	ctx           context.Context
-	cancel        context.CancelFunc
-	o             residentOptions
-	id            *rendezvous.Identity
-	mu            sync.Mutex
-	maintenanceMu sync.Mutex // serialize begin/abort without holding mu over IPC
-	maintenance   bool
-	maintenanceID string
-	r             *residentRun
-	external      controllerBackend
-	runController func(context.Context, PairedVideoControllerConfig) error // optional alternate media backend; fixed at construction
-	qtViewers     bool                                                     // desktop-bridge owns Qt; tray and standalone retain their native viewer
-	viewer        *localViewer
-	pairing       bool
-	msg           string
-	pairState     desktopPairState
-	pairCancel    context.CancelFunc
-	expires       time.Time
-	workers       sync.WaitGroup
+	startFailed    bool
+	outputs        outputCache
+	audioMuted     atomic.Bool
+	ctx            context.Context
+	cancel         context.CancelFunc
+	o              residentOptions
+	id             *rendezvous.Identity
+	mu             sync.Mutex
+	maintenanceMu  sync.Mutex // serialize begin/abort without holding mu over IPC
+	maintenance    bool
+	maintenanceID  string
+	abortPendingID string // only an unacknowledged abort can be cleared by a later idle observation
+	r              *residentRun
+	external       controllerBackend
+	runController  func(context.Context, PairedVideoControllerConfig) error // optional alternate media backend; fixed at construction
+	qtViewers      bool                                                     // desktop-bridge owns Qt; tray and standalone retain their native viewer
+	viewer         *localViewer
+	pairing        bool
+	msg            string
+	pairState      desktopPairState
+	pairCancel     context.CancelFunc
+	expires        time.Time
+	workers        sync.WaitGroup
 }
 
 // Wake functions may only signal a buffered channel. Register the signal on a
@@ -201,7 +202,7 @@ func (m *trayModel) maintenanceSnapshotV2(ctx context.Context) (MaintenanceStatu
 			s = MaintenanceStatus{ID: m.maintenanceID, Active: true, State: "drained", DisplayRestored: true, LeaseReleased: true}
 		}
 	} else {
-		revision := m.activityRevision
+		revision, pending := m.activityRevision, m.abortPendingID
 		m.mu.Unlock()
 		backend, ok := b.(maintenanceBackendV2)
 		if !ok {
@@ -217,6 +218,12 @@ func (m *trayModel) maintenanceSnapshotV2(ctx context.Context) (MaintenanceStatu
 			m.mu.Unlock()
 			return maintenanceUnavailable(errActivityChanged), SessionActivitySnapshot{}, errActivityChanged
 		}
+		// An older poll, failed RPC, or another active round never releases
+		// the reservation. The resident may have recovered after a lost Abort.
+		if pending != "" && pending == m.abortPendingID && pending == m.maintenanceID &&
+			!s.Active && s.State == "idle" && s.ID == "" && validMaintenanceID(a.WorkerID) {
+			m.maintenance, m.maintenanceID, m.abortPendingID = false, "", ""
+		}
 	}
 	m.mergeViewerLocked(&s, &a)
 	m.mu.Unlock()
@@ -230,7 +237,7 @@ func (m *trayModel) beginMaintenanceV2(ctx context.Context, id string, expected 
 	m.maintenanceMu.Lock()
 	defer m.maintenanceMu.Unlock()
 	m.mu.Lock()
-	if m.maintenance && m.maintenanceID != id {
+	if m.abortPendingID != "" || m.maintenance && m.maintenanceID != id {
 		m.mu.Unlock()
 		return maintenanceUnavailable(errMaintenanceBusy), errMaintenanceBusy
 	}
@@ -307,11 +314,15 @@ func (m *trayModel) abortMaintenanceV2(ctx context.Context, id string) Maintenan
 		}
 		s = backend.abortMaintenanceV2(ctx, id)
 	}
-	if s.State == "idle" && !s.Active {
-		m.mu.Lock()
-		m.maintenance, m.maintenanceID = false, ""
-		m.mu.Unlock()
+	m.mu.Lock()
+	if m.maintenanceID == id {
+		if s.State == "idle" && !s.Active && s.ID == "" {
+			m.maintenance, m.maintenanceID, m.abortPendingID = false, "", ""
+		} else {
+			m.abortPendingID = id
+		}
 	}
+	m.mu.Unlock()
 	return s
 }
 

@@ -217,8 +217,11 @@ void Shell::syncControls() {
     const auto update = bridge.update();
     const auto phase = update.value("state").toString();
     const bool installing = phase == "authorizing" || phase == "draining" || phase == "launching" || phase == "applying";
-    updatesAction->setEnabled(!installing);
-    if (phase == "ready") {
+    const bool checking = update.value("checkingInBackground").toBool();
+    updatesAction->setEnabled(!installing && !checking);
+    if (checking) {
+        updatesAction->setText(tr("正在后台复查更新…"));
+    } else if (phase == "ready") {
         auto version = update.value("latestVersion").toString();
         if (version.startsWith('v', Qt::CaseInsensitive)) version.remove(0, 1);
         updatesAction->setText(version.isEmpty() ? tr("重启以安装更新") : tr("重启以安装更新 (v%1)").arg(version));

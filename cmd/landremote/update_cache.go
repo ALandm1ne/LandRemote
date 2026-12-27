@@ -35,6 +35,7 @@ const (
 
 var (
 	errUnsafeCache = errors.New("更新缓存不安全或不可用")
+	errCacheBusy   = errors.New("更新缓存正在使用，请稍后重试")
 	errCacheBudget = errors.New("更新缓存空间不足")
 	errNoApproval  = errors.New("请先联网确认此更新")
 )
@@ -408,6 +409,16 @@ type cacheEntry struct {
 	modified time.Time
 }
 
+// Only a failed content check of a safely inspected entry authorizes repair.
+// Approval changes, cancellation and unsafe filesystem objects never do.
+type damagedCacheEntry struct {
+	entry cacheEntry
+	cause error
+}
+
+func (d *damagedCacheEntry) Error() string { return d.cause.Error() }
+func (d *damagedCacheEntry) Unwrap() error { return d.cause }
+
 func cacheNames(path string, maxNames int) ([]string, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -478,6 +489,12 @@ func inspectCacheEntry(dir string) (cacheEntry, error) {
 		}
 	}
 	return e, nil
+}
+
+func (e cacheEntry) unchanged() bool {
+	current, err := inspectCacheEntry(e.dir)
+	return err == nil && current.id == e.id && maps.Equal(current.files, e.files) &&
+		current.size == e.size && current.modified.Equal(e.modified)
 }
 
 func (e cacheEntry) remove() error {
@@ -628,17 +645,17 @@ func (c *updateCache) stage(ctx context.Context, id string, size int64) (*cacheS
 		entry: cacheEntry{dir: dir, id: identity, files: make(map[string]cacheIdentity)}}, nil
 }
 
-func (s *cacheStage) seal(ctx context.Context, r *verifiedRelease) (int64, error) {
+func (s *cacheStage) seal(ctx context.Context, r *verifiedRelease) error {
 	if s.verifiedID != r.ReleaseID {
 		if err := s.verifyInstaller(ctx, r); err != nil {
-			return 0, err
+			return err
 		}
 	}
 	receipt := cacheReceipt{SchemaVersion: 1, ReleaseID: r.ReleaseID, SourceAuthority: r.Authority, Tag: r.Tag,
 		Version: r.Version, InstallerName: r.Installer.Name, InstallerSize: r.Installer.Size, CreatedAt: time.Now().UTC().Format(time.RFC3339)}
 	raw, err := json.Marshal(receipt)
 	if err != nil || len(raw) > cacheReceiptLimit || len(r.Sums) > maxSumsBytes || len(r.Signature) > releasesig.MaxSignatureFileSize {
-		return 0, errUnsafeCache
+		return errUnsafeCache
 	}
 	for _, obj := range []struct {
 		name string
@@ -647,19 +664,20 @@ func (s *cacheStage) seal(ctx context.Context, r *verifiedRelease) (int64, error
 		{"SHA256SUMS.txt", r.Sums}, {"SHA256SUMS.txt.sig", r.Signature}, {"receipt.json", raw},
 	} {
 		if ctx.Err() != nil {
-			return 0, ctx.Err()
+			return ctx.Err()
 		}
 		id, err := writeCacheObject(filepath.Join(s.Dir, obj.name), obj.data)
 		if err != nil {
-			return 0, errUnsafeCache
+			return errUnsafeCache
 		}
 		s.entry.files[obj.name] = id
 	}
 	e, err := inspectCacheEntry(s.Dir)
 	if err != nil || e.id != s.entry.id || !maps.Equal(e.files, s.entry.files) {
-		return 0, errUnsafeCache
+		return errUnsafeCache
 	}
-	return e.size, nil
+	s.entry = e
+	return nil
 }
 
 func (c *updateCache) publish(ctx context.Context, s *cacheStage, r *verifiedRelease) (*cachedRelease, error) {
@@ -670,10 +688,23 @@ func (c *updateCache) publish(ctx context.Context, s *cacheStage, r *verifiedRel
 	if err != nil {
 		return nil, err
 	}
-	size, err := s.seal(ctx, r)
-	if err != nil {
+	if err := s.seal(ctx, r); err != nil {
 		return nil, err
 	}
+	cached, err := c.publishStage(ctx, s, p, r, nil)
+	var damaged *damagedCacheEntry
+	if s.pin != nil && errors.As(err, &damaged) {
+		// The existing entry failed verification. Retry just once, with the
+		// sealed download still pinned and the exact failed entry identified.
+		cached, err = c.publishStage(ctx, s, p, r, &damaged.entry)
+	}
+	if err == nil {
+		s.Close()
+	}
+	return cached, err
+}
+
+func (c *updateCache) publishStage(ctx context.Context, s *cacheStage, p sourcePolicy, r *verifiedRelease, damaged *cacheEntry) (*cachedRelease, error) {
 	target := filepath.Join(c.root, "releases", r.ReleaseID)
 	unlock, err := c.lock(ctx, 0, true)
 	if err != nil {
@@ -690,13 +721,30 @@ func (c *updateCache) publish(ctx context.Context, s *cacheStage, r *verifiedRel
 		}
 		return nil, errUpdateConflict
 	}
-	lease, err := c.tryLock(cacheLeaseOffset(target), false)
+	offset := cacheLeaseOffset(target)
+	lease, err := c.tryLock(offset, damaged != nil)
+	if errors.Is(err, errControlBusy) {
+		return nil, errCacheBusy
+	}
 	if err != nil {
 		return nil, err
 	}
 	defer lease()
+	if damaged != nil {
+		// Verification ran outside the mutation lock. Do not remove another
+		// publisher's winner or a changed set of files after reacquiring it.
+		if damaged.dir != target || !damaged.unchanged() || !s.entry.unchanged() {
+			return nil, errUnsafeCache
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := damaged.remove(); err != nil {
+			return nil, err
+		}
+	}
 	if _, err := os.Lstat(target); errors.Is(err, os.ErrNotExist) {
-		if err := c.reserve(ctx, s.Dir, size); err != nil {
+		if err := c.reserve(ctx, s.Dir, s.entry.size); err != nil {
 			return nil, err
 		}
 		if ctx.Err() != nil {
@@ -719,27 +767,34 @@ func (c *updateCache) publish(ctx context.Context, s *cacheStage, r *verifiedRel
 	// The publisher holds a shared lease across the handoff, never the
 	// global lock during a full hash. A racing winner goes through the same
 	// verifier. In particular its receipt alone cannot authorize reuse.
-	unlock()
-	cached, err := c.verifyCachedRelease(ctx, p, r.ReleaseID)
-	if err == nil {
-		s.Close()
+	if damaged != nil {
+		lease()
+		shared, err := c.tryLock(offset, false)
+		if err != nil {
+			return nil, err
+		}
+		defer shared()
 	}
-	return cached, err
+	unlock()
+	return c.verifyCachedRelease(ctx, p, r.ReleaseID)
 }
 
-func (pins *cachePins) readObject(dir, name string, id cacheIdentity, limit int64) ([]byte, error) {
-	f, err := cacheFile(filepath.Join(dir, name), os.O_RDONLY)
+func (pins *cachePins) readObject(e cacheEntry, name string, limit int64) ([]byte, error) {
+	f, err := cacheFile(filepath.Join(e.dir, name), os.O_RDONLY)
 	if err != nil {
 		return nil, errUnsafeCache
 	}
 	*pins = append(*pins, f)
 	got, err := cacheObjectID(f, false)
-	if err != nil || got != id {
+	if err != nil || got != e.files[name] {
 		return nil, errUnsafeCache
 	}
 	data, err := io.ReadAll(io.LimitReader(f, limit+1))
-	if err != nil || int64(len(data)) > limit {
+	if err != nil {
 		return nil, errUnsafeCache
+	}
+	if int64(len(data)) > limit {
+		return nil, &damagedCacheEntry{e, errUnsafeCache}
 	}
 	return data, nil
 }
@@ -784,45 +839,57 @@ func (c *updateCache) verifyCachedRelease(ctx context.Context, p sourcePolicy, i
 		}
 	}()
 	e, err := inspectCacheEntry(dir)
-	if err != nil || len(e.files) != 4 || e.id.volume != c.identities[c.root].volume {
+	if err != nil || e.id.volume != c.identities[c.root].volume {
 		return nil, errUnsafeCache
+	}
+	if len(e.files) != 4 {
+		return nil, &damagedCacheEntry{e, errUnsafeCache}
 	}
 	// Keep all evidence open with read-only sharing until hashing finishes.
 	var evidence cachePins
 	defer func() { evidence.close() }()
-	read := func(name string, limit int64) ([]byte, error) {
-		return evidence.readObject(dir, name, e.files[name], limit)
-	}
-	raw, err := read("receipt.json", cacheReceiptLimit)
-	var receipt cacheReceipt
-	if err != nil || cacheJSON(raw, &receipt, "schema_version", "release_id", "source_authority", "tag", "version", "installer_name", "installer_size", "created_at") != nil ||
-		receipt.SchemaVersion != 1 || receipt.ReleaseID != id || receipt.SourceAuthority != p.Authority || receipt.Tag != a.ExactTag ||
-		receipt.Version != a.Version || !validCacheTime(receipt.CreatedAt) || receipt.InstallerName != updateInstallerName(a.ExactTag) ||
-		receipt.InstallerSize <= 0 || receipt.InstallerSize > maxInstallerSize {
-		return nil, errUnsafeCache
-	}
-	sums, err := read("SHA256SUMS.txt", maxSumsBytes)
+	raw, err := evidence.readObject(e, "receipt.json", cacheReceiptLimit)
 	if err != nil {
 		return nil, err
 	}
-	sig, err := read("SHA256SUMS.txt.sig", releasesig.MaxSignatureFileSize)
+	var receipt cacheReceipt
+	if cacheJSON(raw, &receipt, "schema_version", "release_id", "source_authority", "tag", "version", "installer_name", "installer_size", "created_at") != nil ||
+		receipt.SchemaVersion != 1 || receipt.ReleaseID != id || receipt.SourceAuthority != p.Authority || receipt.Tag != a.ExactTag ||
+		receipt.Version != a.Version || !validCacheTime(receipt.CreatedAt) || receipt.InstallerName != updateInstallerName(a.ExactTag) ||
+		receipt.InstallerSize <= 0 || receipt.InstallerSize > maxInstallerSize {
+		return nil, &damagedCacheEntry{e, errUnsafeCache}
+	}
+	sums, err := evidence.readObject(e, "SHA256SUMS.txt", maxSumsBytes)
+	if err != nil {
+		return nil, err
+	}
+	sig, err := evidence.readObject(e, "SHA256SUMS.txt.sig", releasesig.MaxSignatureFileSize)
 	if err != nil {
 		return nil, err
 	}
 	installer := releaseAsset{Name: receipt.InstallerName, Size: receipt.InstallerSize}
 	r, err := verifyReleaseEvidence(p, a.ExactTag, installer, sums, sig)
 	if err != nil {
+		if errors.Is(err, errUpdateSignature) {
+			return nil, &damagedCacheEntry{e, err}
+		}
 		return nil, err
 	}
 	if a != approvalFor(r, a.ApprovedAt) {
 		return nil, errUpdateConflict
 	}
 	path := filepath.Join(dir, installer.Name)
+	if _, ok := e.files[installer.Name]; !ok {
+		return nil, &damagedCacheEntry{e, errUnsafeCache}
+	}
 	pinnedInstaller, err = cacheFile(path, os.O_RDONLY)
 	if err != nil {
 		return nil, errUnsafeCache
 	}
 	if err := checkCacheInstaller(ctx, pinnedInstaller, e.files[installer.Name], r); err != nil {
+		if errors.Is(err, errInstallerHash) {
+			return nil, &damagedCacheEntry{e, err}
+		}
 		return nil, err
 	}
 	// A concurrent online check may have approved a newer release while
@@ -846,7 +913,8 @@ func (c *updateCache) verifyCachedRelease(ctx context.Context, p sourcePolicy, i
 func protectedInstallers(records []winupdate.ResultRecord) map[string]bool {
 	keep := make(map[string]bool)
 	for _, r := range records {
-		if r.Phase != "install_done" || r.Outcome == "unknown" || r.RebootRequired && !lastSystemBoot().After(r.CompletedAt) {
+		unresolved := r.Phase != "retired" && (r.Phase != "install_done" || r.Outcome == "unknown")
+		if unresolved || r.RebootRequired && !lastSystemBoot().After(r.CompletedAt) {
 			keep[r.ReleaseID] = true
 		}
 	}

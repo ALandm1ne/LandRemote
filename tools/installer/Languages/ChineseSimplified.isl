@@ -342,6 +342,7 @@ InvalidQuotedServicePath=服务路径的引号不匹配。
 InvalidServicePath=服务路径无效。
 ServiceStateUnknown=无法确认 LandRemoteService 的状态。请在服务启动或停止后重试。
 ServiceConfigError=无法读取现有的 LandRemoteService 配置。
+ServiceRunningDisabled=LandRemoteService 正在运行，但启动类型为“禁用”。安装程序已保留服务运行，请将启动类型改为“手动”或“自动”后重试。
 ActiveSessionBlocked=远程会话或更新正在进行中。请等待会话或更新结束后重试。
 SessionGuardError=安装程序无法检查 LandRemote 是否有正在进行的远程会话。请检查状态目录的访问权限后重试。
 WorkerNotReady=警告：未能在 15 秒内确认 LandRemote 后台进程已就绪。安装将继续。

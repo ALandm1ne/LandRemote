@@ -456,9 +456,13 @@ func downgradeUpdateConfig(ctx context.Context, dir string) error {
 }
 
 type automationResult struct {
-	Applied   bool `json:"applied"`
-	Persisted bool `json:"persisted"`
-	Pending   bool `json:"pending"`
+	// Both ends of this write are captured under configByte. A disable
+	// may intentionally apply on top of another window's revision.
+	PreviousConfigRevision string `json:"-"`
+	ConfigRevision         string `json:"-"`
+	Applied                bool   `json:"applied"`
+	Persisted              bool   `json:"persisted"`
+	Pending                bool   `json:"pending"`
 }
 
 // S4b supplies the scheduler. Tests can exercise admission and shutdown with
@@ -485,7 +489,8 @@ func (u *appUpdater) setAutomation(ctx context.Context, revision string, check, 
 	if check == nil && download == nil {
 		return result, errUpdateConfig
 	}
-	stopCheck, stopDownload := check != nil && !*check, download != nil && !*download
+	stopCheck := check != nil && !*check
+	stopDownload := stopCheck || download != nil && !*download
 	enabling := check != nil && *check || download != nil && *download
 	u.mu.Lock()
 	if u.ctx.Err() != nil {
@@ -536,7 +541,8 @@ func (u *appUpdater) setAutomation(ctx context.Context, revision string, check, 
 		unlock()
 		return result, err
 	}
-	if enabling && revision != cfg.revision {
+	previous := cfg.revision
+	if enabling && revision != previous {
 		u.acceptConfig(cfg)
 		unlock()
 		return result, errStaleRevision
@@ -554,7 +560,8 @@ func (u *appUpdater) setAutomation(ctx context.Context, revision string, check, 
 		return result, err
 	}
 	u.acceptConfig(cfg)
-	result = automationResult{Applied: true, Persisted: true, Pending: stopCheck || stopDownload}
+	result = automationResult{Applied: true, Persisted: true, Pending: stopCheck || stopDownload,
+		PreviousConfigRevision: previous, ConfigRevision: cfg.revision}
 	u.mu.Lock()
 	u.pending = result.Pending
 	u.mu.Unlock()
@@ -620,7 +627,7 @@ func (u *appUpdater) refreshConfig(ctx context.Context) {
 	if !u.pending {
 		return
 	}
-	for i, on := range []bool{cfg.AutoCheck, cfg.AutoDownload} {
+	for i, on := range []bool{cfg.AutoCheck, cfg.AutoCheck && cfg.AutoDownload} {
 		if on {
 			continue
 		}
@@ -684,7 +691,7 @@ func (u *appUpdater) admitAutomation(parent context.Context, download bool) (con
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if !u.capabilities.automation || !u.configValid || u.ctx.Err() != nil || u.stopping[offset-checkByte] != 0 || cfg.revision != u.config.revision ||
-		download && (!u.capabilities.download || !cfg.AutoDownload) || !download && !cfg.AutoCheck {
+		!cfg.AutoCheck || download && (!u.capabilities.download || !cfg.AutoDownload) {
 		return nil, nil, errUpdateConfig
 	}
 	release, err := tryUpdateLock(u.path, offset, false)

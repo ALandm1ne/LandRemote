@@ -140,6 +140,7 @@ type DesktopUpdateStatus struct {
 	ReleaseName      string `json:"releaseName"`
 	ReleaseNotes     string `json:"releaseNotes"`
 	ReleaseURL       string `json:"releaseUrl"`
+	ReleaseRepo      string `json:"releaseRepo,omitempty"`
 	AssetName        string `json:"assetName"`
 	AssetSize        int64  `json:"assetSize"`
 	DownloadedBytes  int64  `json:"downloadedBytes"`
@@ -267,16 +268,16 @@ func (u *appUpdater) beginContextLocked(parent context.Context, kind string, ori
 }
 
 func (u *appUpdater) automationStillAllowed(kind string) bool {
-	if !u.configValid || !u.capabilities.automation || u.pending {
+	if !u.configValid || !u.capabilities.automation || u.pending || !u.config.AutoCheck || u.stopping[0] != 0 {
 		return false
 	}
 	p, err := policyFor(u.config)
-	if err != nil {
+	if err != nil || !p.BackgroundCheckAllowed {
 		return false
 	}
 	switch kind {
 	case "check":
-		return p.BackgroundCheckAllowed && u.config.AutoCheck && u.stopping[0] == 0
+		return true
 	case "download":
 		return p.AutomaticAllowed && u.capabilities.download && u.cache != nil && u.config.AutoDownload && u.stopping[1] == 0
 	}
@@ -453,7 +454,7 @@ func (u *appUpdater) snapshotLocked() desktopUpdateStatus {
 	s.AutomationPending = u.pending || u.stopping[0] > 0 || u.stopping[1] > 0
 	s.AutomationPersisted = u.configValid && u.config.revision != revisionOf(nil)
 	s.AutoCheckEffective = u.negotiated && u.automationStillAllowed("check") && u.ctx.Err() == nil
-	s.AutoDownloadEffective = u.negotiated && u.automationStillAllowed("download") && u.ctx.Err() == nil
+	s.AutoDownloadEffective = s.AutoCheckEffective && u.automationStillAllowed("download")
 	if !s.AutoDownloadEffective {
 		s.DownloadDeferred = false
 	}
@@ -462,7 +463,7 @@ func (u *appUpdater) snapshotLocked() desktopUpdateStatus {
 	// Release text is supplied by the remote endpoint. Do not echo credentials
 	// even if an authenticated endpoint reflects request data.
 	if u.config.Token != "" {
-		for _, field := range []*string{&s.ReleaseName, &s.ReleaseNotes, &s.Summary, &s.Notes, &s.ReleaseURL, &s.LatestVersion, &s.AssetName, &s.Message} {
+		for _, field := range []*string{&s.ReleaseName, &s.ReleaseNotes, &s.Summary, &s.Notes, &s.ReleaseURL, &s.ReleaseRepo, &s.LatestVersion, &s.AssetName, &s.Message} {
 			if mirrorValueContainsToken(*field, u.config.Token) {
 				*field = ""
 			}
@@ -537,6 +538,11 @@ func (u *appUpdater) setConfig(change updateConfigChange) error {
 	err := u.writeConfig(ctx, change)
 	u.mu.Lock()
 	u.saving = false
+	if errors.Is(err, errStaleRevision) {
+		// The disk snapshot was refreshed under the lock. A stale editor
+		// must not replace another window's release state with an error.
+		return err
+	}
 	if err != nil {
 		return u.failLocked(err.Error())
 	}
@@ -562,7 +568,9 @@ func (u *appUpdater) writeConfig(ctx context.Context, change updateConfigChange)
 	}
 	if change.Repo != nil {
 		cfg.Repo = *change.Repo
-		if change.Source == nil && cfg.Source == "auto" && cfg.Repo != "" && !strings.EqualFold(cfg.Repo, strings.TrimSpace(defaultUpdateRepo)) {
+		// Only legacy repo-only requests implicitly select GitHub. A V4
+		// patch leaves every omitted field at its locked on-disk value.
+		if change.ConfigRevision == "" && change.Source == nil && cfg.Source == "auto" && cfg.Repo != "" && !strings.EqualFold(cfg.Repo, strings.TrimSpace(defaultUpdateRepo)) {
 			cfg.Source = "github"
 		}
 	}

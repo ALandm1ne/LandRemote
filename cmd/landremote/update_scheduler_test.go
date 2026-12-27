@@ -146,6 +146,34 @@ func TestUpdateSchedulerBackoffAndServerDeadline(t *testing.T) {
 	}
 }
 
+func TestUpdateSchedulerManualDiscoveryWithAutoCheckOff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := signedTestCache(t)
+		u := testUpdater(t)
+		defer u.Close()
+		r := f.release(t, f.mirror, "v1.2.3", setupBody, true)
+		var requests atomic.Int32
+		serveVerifiedMirror(u, r, func(*http.Request) *http.Response {
+			requests.Add(1)
+			return rangeResponse(200, setupBody)
+		})
+		if _, err := u.DisableAutomation(t.Context(), true, false); err != nil {
+			t.Fatal(err)
+		}
+		startTestScheduler(u, func(context.Context) updateActivity { return activityIdle }, time.Now)
+		if err := u.StartCheck(); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		synctest.Sleep(2 * time.Minute)
+		synctest.Wait()
+		if s := u.Snapshot(); s.State != "available" || s.ReleaseID != r.ReleaseID || !s.SignatureVerified ||
+			s.AutoDownloadEffective || s.DownloadDeferred || requests.Load() != 0 {
+			t.Fatal("manual discovery triggered background download", s, requests.Load())
+		}
+	})
+}
+
 func TestUpdateSchedulerDeferredDownloadPreemptionAndCancel(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := signedTestCache(t)

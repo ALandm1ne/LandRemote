@@ -203,6 +203,8 @@ Views.KleinDialog {
                 || (op === "set-host-clipboard-allowed" && bridge.hostClipboardAllowed !== draftHostClipboard)) {
             saveError = op === "set-diag-config" ? qsTr("诊断设置未保存，请检查地址并重新输入令牌。")
                 : op === "set-signal-config" ? qsTr("信令未保存，请核对配置并重新输入令牌。")
+                : op === "set-update-config" && updates.negotiated && updates.savedRevision !== updates.info.configRevision
+                    ? qsTr("更新设置已在其他窗口更改。请重新打开设置后再编辑。")
                 : op === "set-update-config" ? (updates.mirrorSelected ? qsTr("更新源未保存，请检查镜像地址。")
                     : qsTr("更新源未保存，请检查配置并重新输入令牌。"))
                 : op === "set-host-clipboard-allowed" ? qsTr("被控时的剪贴板权限未保存，请重试。")

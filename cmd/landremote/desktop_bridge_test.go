@@ -30,6 +30,7 @@ import (
 func init() {
 	activityServiceDomain = func() (string, bool, error) { return "", false, nil }
 	readInstallResults = func() ([]winupdate.ResultRecord, error) { return nil, nil }
+	resultMaintenanceDirs = func(dir string) ([]string, error) { return []string{dir}, nil }
 	queryInstallEnvironment = func(dir string) (installEnvironment, error) {
 		return installEnvironment{SessionID: 1, StateDirs: []string{dir}}, nil
 	}
@@ -129,6 +130,76 @@ func TestDesktopUpdateV4Negotiation(t *testing.T) {
 	r = call(`{"v":1,"op":"set-update-automation","requestId":"on","configRevision":"` + s.ConfigRevision + `","autoCheck":true}`)
 	if r.OK || r.Update.AutoCheck || r.UpdateReceipt == nil || r.UpdateReceipt.Applied || r.UpdateReceipt.Reason == "" {
 		t.Fatal("stale enable accepted")
+	}
+}
+
+func TestDesktopUpdateDraftRevisionAndIncrementalSave(t *testing.T) {
+	u := testUpdater(t)
+	dir := filepath.Dir(u.path)
+	a := &desktopBridge{dir: dir, updater: u}
+	b := &desktopBridge{dir: dir, updater: newAppUpdater(t.Context(), dir)}
+	defer b.Close()
+	const negotiate = `{"v":1,"op":"snapshot","updateSchema":4}`
+	draft := desktopUpdateRPC(t, a, negotiate).Update
+	desktopUpdateRPC(t, b, negotiate)
+	save := func(bridge *desktopBridge, revision, patch string) desktopReply {
+		t.Helper()
+		return desktopUpdateRPC(t, bridge, `{"v":1,"op":"set-update-config","requestId":"save","configRevision":"`+revision+`",`+patch+`}`)
+	}
+	repoEdit := save(b, draft.ConfigRevision, `"repo":"other/fork"`)
+	if !repoEdit.OK || repoEdit.Update.Source != "auto" {
+		t.Fatal(repoEdit.Message, repoEdit.Update)
+	}
+	poll := desktopUpdateRPC(t, a, `{"v":1,"op":"snapshot"}`).Update
+	if poll.Repo != "other/fork" || poll.ConfigRevision == draft.ConfigRevision {
+		t.Fatal("poll did not observe other instance", poll)
+	}
+	const mirror = `"mirrorUrl":"https://custom.invalid/latest.json"`
+	conflict := save(a, draft.ConfigRevision, `"repo":null,`+mirror)
+	if conflict.OK || conflict.UpdateReceipt == nil || conflict.UpdateReceipt.Status != "rejected" ||
+		conflict.UpdateReceipt.Reason != errStaleRevision.Error() || conflict.Update.ConfigRevision != poll.ConfigRevision {
+		t.Fatal("stale mirror draft accepted", conflict.UpdateReceipt)
+	}
+	if r := desktopUpdateRPC(t, a, `{"v":1,"op":"set-update-config","repo":"old/repo"}`); r.OK {
+		t.Fatal("missing negotiated revision accepted")
+	}
+	r := save(a, poll.ConfigRevision, `"source":null,"repo":null,`+mirror)
+	if !r.OK || r.Update.Repo != "other/fork" {
+		t.Fatal("null repo clobbered disk", r.Update)
+	}
+	r = save(a, r.Update.ConfigRevision, `"token":"local-token"`)
+	if !r.OK || !r.Update.HasToken {
+		t.Fatal("token-only patch failed")
+	}
+	r = save(a, r.Update.ConfigRevision, `"clearToken":true`)
+	cfg, err := loadUpdateConfig(u.path, dir)
+	if !r.OK || err != nil || cfg.Token != "" || cfg.Repo != "other/fork" || cfg.MirrorURL != "https://custom.invalid/latest.json" || cfg.Source != "auto" {
+		t.Fatal("incremental update lost a setting", err)
+	}
+	// A stale disable is allowed, but the receipt must identify the actual
+	// disk revision it patched, never the original editor revision.
+	off := desktopUpdateRPC(t, b, `{"v":1,"op":"set-update-automation","requestId":"off","configRevision":"`+poll.ConfigRevision+`","autoCheck":false}`)
+	if !off.OK || off.UpdateReceipt == nil || off.UpdateReceipt.PreviousConfigRevision != r.Update.ConfigRevision ||
+		off.UpdateReceipt.ConfigRevision != off.Update.ConfigRevision || off.UpdateReceipt.ConfigRevision == r.Update.ConfigRevision {
+		t.Fatal("ambiguous write acknowledgement", off.UpdateReceipt)
+	}
+}
+
+func TestDesktopUpdateControlSkipsWorkbenchPoll(t *testing.T) {
+	u := testUpdater(t)
+	dir := filepath.Dir(u.path)
+	var calls atomic.Int32
+	w := &workbenchBackend{ctx: t.Context(), dial: func(context.Context) (workbenchConn, error) {
+		calls.Add(1)
+		return nil, errWorkbench
+	}}
+	m := initTrayModel(t.Context(), residentOptions{dir: dir}, nil, w)
+	b := &desktopBridge{dir: dir, updater: u, model: m, worker: w, updateNegotiated: true}
+	defer b.Close()
+	off := desktopUpdateRPC(t, b, `{"v":1,"op":"set-update-automation","requestId":"off","configRevision":"`+u.Snapshot().ConfigRevision+`","autoCheck":false}`)
+	cancel := desktopUpdateRPC(t, b, `{"v":1,"op":"cancel-update","requestId":"cancel"}`)
+	if !off.OK || !cancel.OK || calls.Load() != 0 {
+		t.Fatal("control waited on a presentation poll", off.Message, cancel.Message, calls.Load())
 	}
 }
 
@@ -1571,6 +1642,38 @@ func TestExperimentalGatePreservesPeer(t *testing.T) {
 	}
 }
 
+func TestDesktopUpdateNegotiatedUnsignedManualDownload(t *testing.T) {
+	signedSourceFixture(t) // simulate an official build configured to use a private fork
+	u := testUpdater(t)
+	serveUpdateFixture(t, u, "", func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, setupBody) })
+	if err := u.SetConfig("org/project", "", false); err != nil {
+		t.Fatal(err)
+	}
+	b := &desktopBridge{dir: filepath.Dir(u.path), updater: u}
+	call := func(line string) desktopReply { return desktopUpdateRPC(t, b, line) }
+	call(`{"v":1,"op":"snapshot","updateSchema":4}`)
+	if err := checkUpdate(t, u); err != nil {
+		t.Fatal(err)
+	}
+	if s := u.Snapshot(); s.State != "available" || s.SignatureVerified || s.AutoCheckEffective || s.ReleaseID != "" {
+		t.Fatal("expected deferred checksum", s)
+	}
+	r := call(`{"v":1,"op":"download-update","requestId":"manual","releaseId":""}`)
+	if !r.OK || r.UpdateReceipt == nil || r.UpdateReceipt.Status != "accepted" || r.UpdateReceipt.ReleaseID != "" ||
+		r.UpdateReceipt.DownloadID == "" || r.UpdateReceipt.DownloadID != r.Update.DownloadID {
+		t.Fatal("missing manual download receipt", r.Message, r.UpdateReceipt)
+	}
+	s := waitUpdate(t, u, func(s DesktopUpdateStatus) bool { return s.State != "downloading" })
+	if s.State != "ready" || !cacheHex(s.ReleaseID, 64) || s.SignatureVerified || s.AutoDownloadEffective {
+		t.Fatal("checksum-only download failed or promoted source", s)
+	}
+	for _, op := range []string{"prepare-update", "apply-update"} {
+		if call(`{"v":1,"op":"` + op + `"}`).OK {
+			t.Fatal("unbound installation action accepted", op)
+		}
+	}
+}
+
 func TestDesktopUpdateNegotiatedProbeAndBoundDownload(t *testing.T) {
 	for _, line := range []string{
 		`{"v":1,"op":"probe-update-sources","manual":true}`,
@@ -1617,6 +1720,9 @@ func TestDesktopUpdateNegotiatedProbeAndBoundDownload(t *testing.T) {
 	}
 	start := func(id string) desktopReply {
 		return call(`{"v":1,"op":"download-update","requestId":"d","releaseId":"` + id + `"}`)
+	}
+	if start("").OK || call(`{"v":1,"op":"download-update","requestId":"d"}`).OK {
+		t.Fatal("unbound official download accepted")
 	}
 	if rejected := start(strings.Repeat("0", 64)); rejected.OK || rejected.UpdateReceipt == nil || rejected.UpdateReceipt.Status != "rejected" {
 		t.Fatal("release binding ignored")

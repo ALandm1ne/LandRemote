@@ -227,7 +227,7 @@ func (s *updateScheduler) wallLocked(u *appUpdater) time.Time {
 
 func (u *appUpdater) canAutoDownloadLocked() bool {
 	r := u.stable.Release
-	return u.status.State == "available" && r != nil && !u.stable.frozen &&
+	return u.negotiated && u.status.State == "available" && r != nil && !u.stable.frozen &&
 		r.ReleaseID != "" && r.ReleaseID == u.status.ReleaseID && u.status.SignatureVerified &&
 		u.scheduler.suppressedID != r.ReleaseID && u.automationStillAllowed("download")
 }

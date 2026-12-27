@@ -205,6 +205,80 @@ func TestWatcherCommitOwnership(t *testing.T) {
 	}
 }
 
+func TestFinishUnacknowledgedRetriesRecoveryLocks(t *testing.T) {
+	req := resultFixture(t)
+	req.StateDirs = []string{t.TempDir(), t.TempDir()}
+	result := InstallResult{Outcome: "unknown", ServiceRequired: true}
+	if err := persistResult(req, "commit_pending", result); err != nil {
+		t.Fatal(err)
+	}
+	locks, err := reserveMaintenance(req.StateDirs[1], serviceSnapshot{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan struct{})
+	close(exited)
+	released := make(chan error, 1)
+	time.AfterFunc(120*time.Millisecond, func() { released <- locks.close() })
+	err = finishUnacknowledged(&elevatedPeer{exited: exited}, req, result, time.Now().Add(time.Second))
+	if releaseErr := <-released; releaseErr != nil || err != nil {
+		t.Fatal("did not recover after transient contention", releaseErr, err)
+	}
+	records, err := ReadResults()
+	if err != nil || len(records) != 1 || records[0].Phase != "install_done" || records[0].Outcome != "unknown" {
+		t.Fatal("missing terminal unknown", records, err)
+	}
+}
+
+func TestResolveResultRequiresAbandonedUnchangedRecord(t *testing.T) {
+	req := resultFixture(t)
+	unknown := InstallResult{Outcome: "unknown"}
+	if err := persistResult(req, "committed", unknown); err != nil {
+		t.Fatal(err)
+	}
+	records, err := ReadResults()
+	if err != nil || len(records) != 1 {
+		t.Fatal(records, err)
+	}
+	stale := records[0]
+	release, err := lockResultOwner(req.TransactionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = ResolveResult(stale, false)
+	release()
+	if err == nil {
+		t.Fatal("overwrote a live watcher during recovery")
+	}
+	done, err := ResolveResult(stale, false)
+	if err != nil || done.Outcome != "unknown" || done.Phase != "install_done" || done.CompletedAt != stale.CompletedAt {
+		t.Fatal(done, err)
+	}
+	retired, err := ResolveResult(done, true)
+	if err != nil || retired.Phase != "retired" || retired.Outcome != "unknown" || retired.CompletedAt != stale.CompletedAt {
+		t.Fatal(retired, err)
+	}
+	if records, err := ReadResults(); err != nil || len(records) != 1 || records[0] != retired {
+		t.Fatal("retirement did not persist", records, err)
+	}
+	code := uint32(3010)
+	if err := persistResult(req, "install_done", InstallResult{Outcome: "recovery_failed", ExitCode: &code, RebootRequired: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveResult(stale, true); err == nil {
+		t.Fatal("overwrote a newer result")
+	}
+	// A partially readable directory must report both valid records and
+	// the error, since the damaged transaction could be the newest.
+	if err := os.WriteFile(filepath.Join(filepath.Dir(req.ResultPath), randomHex(16)+".bin"), []byte("damaged"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	records, err = ReadResults()
+	if !errors.Is(err, errInvalidResult) || len(records) != 1 || records[0].Outcome != "recovery_failed" || !records[0].RebootRequired {
+		t.Fatal(records, err)
+	}
+}
+
 func TestV2RejectsLegacyAndChangedDomains(t *testing.T) {
 	bridge, watch := net.Pipe()
 	h := TransactionHandle{conn: bridge, version: ProtocolVersionV2}

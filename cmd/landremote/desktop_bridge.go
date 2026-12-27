@@ -30,15 +30,17 @@ type updateAutomationChange struct {
 }
 
 type updateReceipt struct {
-	ReleaseID   string `json:"releaseId,omitempty"`
-	PreflightID string `json:"preflightId,omitempty"`
-	DownloadID  string `json:"downloadId,omitempty"`
-	RequestID   string `json:"requestId"`
-	Operation   string `json:"operation"`
-	Status      string `json:"status"`
-	Applied     bool   `json:"applied"`
-	Persisted   bool   `json:"persisted"`
-	Reason      string `json:"reason"`
+	PreviousConfigRevision string `json:"previousConfigRevision,omitempty"`
+	ConfigRevision         string `json:"configRevision,omitempty"`
+	ReleaseID              string `json:"releaseId,omitempty"`
+	PreflightID            string `json:"preflightId,omitempty"`
+	DownloadID             string `json:"downloadId,omitempty"`
+	RequestID              string `json:"requestId"`
+	Operation              string `json:"operation"`
+	Status                 string `json:"status"`
+	Applied                bool   `json:"applied"`
+	Persisted              bool   `json:"persisted"`
+	Reason                 string `json:"reason"`
 }
 
 type desktopRequest struct {
@@ -222,7 +224,8 @@ func parseDesktopRequest(line []byte) (desktopRequest, bool) {
 		}
 		return desktopRequest{Version: 1, Op: msg.Op, Automation: msg.updateAutomationChange}, true
 	case "set-update-config":
-		fields, err := qtFields(line, "v", "op", "requestId", "configRevision", "repo", "source", "mirrorUrl", "token", "clearToken")
+		fields, err := qtFieldsWithNullable(line, []string{"repo", "source", "mirrorUrl"},
+			"v", "op", "requestId", "configRevision", "repo", "source", "mirrorUrl", "token", "clearToken")
 		if err != nil {
 			return q, false
 		}
@@ -233,7 +236,7 @@ func parseDesktopRequest(line []byte) (desktopRequest, bool) {
 		}
 		if decodeQtJSON(line, &msg) != nil || msg.Version != 1 ||
 			fields["requestId"] != nil && !validUpdateID(msg.RequestID) || fields["configRevision"] != nil && !validUpdateID(msg.ConfigRevision) ||
-			(msg.Repo == nil && msg.Source == nil && msg.MirrorURL == nil) {
+			(msg.Repo == nil && msg.Source == nil && msg.MirrorURL == nil && msg.Token == "" && !msg.ClearToken) {
 			return q, false
 		}
 		return desktopRequest{Version: 1, Op: msg.Op, UpdateConfig: msg.updateConfigChange}, true
@@ -277,7 +280,7 @@ func parseDesktopRequest(line []byte) (desktopRequest, bool) {
 		if err != nil || decodeQtJSON(line, &msg) != nil || msg.Version != 1 ||
 			fields["requestId"] != nil && !validUpdateID(msg.RequestID) ||
 			fields["downloadId"] != nil && !validUpdateID(msg.DownloadID) ||
-			fields["releaseId"] != nil && !cacheHex(msg.ReleaseID, 64) ||
+			fields["releaseId"] != nil && !cacheHex(msg.ReleaseID, 64) && (msg.ReleaseID != "" || msg.RequestID == "") ||
 			msg.Op == "probe-update-sources" && (msg.Manual == nil || msg.RequestID == "") {
 			return q, false
 		}
@@ -840,6 +843,7 @@ func (b *desktopBridge) handle(ctx context.Context, q desktopRequest) desktopRep
 	switch q.Op {
 	case "snapshot":
 		updateOp = false
+		b.reconcileAbortedMaintenance(ctx)
 		if q.UpdateResume && !b.updateNegotiated {
 			err = negotiationErr
 		} else {
@@ -873,6 +877,8 @@ func (b *desktopBridge) handle(ctx context.Context, q desktopRequest) desktopRep
 		requestID = c.RequestID
 		if !b.updateNegotiated && (c.RequestID != "" || c.ConfigRevision != "" || c.Source != nil && *c.Source == "auto") {
 			err = negotiationErr
+		} else if b.updateNegotiated && c.ConfigRevision == "" {
+			err = errStaleRevision
 		} else {
 			err = b.updater.setConfig(c)
 			b.updater.wakeUpdates()
@@ -890,7 +896,7 @@ func (b *desktopBridge) handle(ctx context.Context, q desktopRequest) desktopRep
 		case "probe-update-sources":
 			initial, err = b.updater.startProbe(q.Manual)
 		case "download-update":
-			initial, err = b.updater.startDownload(q.ReleaseID)
+			initial, err = b.updater.startDownload(q.ReleaseID, b.updateNegotiated)
 		case "cancel-update":
 			initial, err = b.updater.cancelDownload(q.DownloadID)
 			result.Applied = err == nil
@@ -909,9 +915,10 @@ func (b *desktopBridge) handle(ctx context.Context, q desktopRequest) desktopRep
 		updateOp = false
 	}
 	workerCode := "ok"
-	// Preflight and apply already queried maintenance over authenticated IPC.
-	// A second, presentation-only poll can block the reply.
-	if b.worker != nil && q.FileManager == nil && q.Op != "quit" && q.Op != "prepare-update" && q.Op != "apply-update" && q.Op != "cancel-pair" && q.Op != "reset-pair" {
+	// Preflight and apply already queried maintenance. A presentation-only
+	// poll here can also starve pending automation controls during shutdown.
+	if b.worker != nil && q.FileManager == nil && q.Op != "quit" && q.Op != "prepare-update" && q.Op != "apply-update" &&
+		q.Op != "set-update-automation" && q.Op != "cancel-update" && q.Op != "cancel-pair" && q.Op != "reset-pair" {
 		workerCode = b.pollWorker(ctx, q.Op)
 	}
 	refresh := q.Op == "list-audio-outputs"
@@ -1017,6 +1024,7 @@ func (b *desktopBridge) handle(ctx context.Context, q desktopRequest) desktopRep
 	}
 	if requestID != "" || b.updateNegotiated && (operation == "download-update" || operation == "cancel-update" || operation == "prepare-update" || operation == "apply-update") {
 		receipt := &updateReceipt{RequestID: requestID, Operation: operation, Status: "applied", Applied: result.Applied, Persisted: result.Persisted}
+		receipt.PreviousConfigRevision, receipt.ConfigRevision = result.PreviousConfigRevision, result.ConfigRevision
 		if operation == "download-update" || operation == "prepare-update" || operation == "apply-update" {
 			receipt.ReleaseID, receipt.PreflightID = q.ReleaseID, q.PreflightID
 			if receipt.ReleaseID == "" {

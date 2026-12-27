@@ -264,6 +264,9 @@ QVariantMap updateSnapshot(const QJsonObject &info, const QString &version, cons
     for (const auto *key : {"repo", "mirrorUrl", "defaultMirrorUrl", "latestVersion", "releaseName", "releaseNotes", "releaseUrl",
                             "assetName", "message", "checkedAt"})
         result.insert(key, info[key].toString());
+    // Only a legacy peer may identify the release using the configured repository.
+    result["releaseRepo"] = !info.contains("releaseRepo") && !info["updateNegotiated"].toBool()
+        ? info["repo"].toString() : info["releaseRepo"].toString();
     const bool v4 = info["updateSchema"] == 4;
     result["updateSchema"] = v4 ? 4 : 0;
     for (const auto *key : {"updateNegotiated", "automationSupported", "boundInstallSupported", "sourceProbeSupported",
@@ -297,6 +300,11 @@ QVariantMap updateSnapshot(const QJsonObject &info, const QString &version, cons
             || (info["downloadId"] != "" && !hexId(info["downloadId"].toString()))) return {};
         result["source"] = info["source"].toString();
     }
+    // Custom sources can defer fetching checksums until an explicit download.
+    // This exception never authorizes a preflight or an automatic install.
+    result["manualDownloadOnly"] = v4 && info["updateNegotiated"].toBool() && info["state"] == "available"
+        && info["source"] != "auto" && !info["autoCheckEffective"].toBool()
+        && !info["signatureVerified"].toBool() && info["releaseId"] == "";
     // An incompatible backend could echo the submitted value in an error
     // message even when the token field itself is excluded by the allowlist.
     for (const auto &value : {secret, info["token"].toString(), info["pat"].toString()}) {
@@ -336,13 +344,20 @@ QVariantMap updateReceipt(const QJsonObject &reply, const QJsonObject &req, bool
         if (r.contains(key) && (!hexId(r[key].toString(), qstrcmp(key, "releaseId") == 0 ? 64 : 32)
             || (req.contains(key) && r[key] != req[key]))) return {};
     }
-    if (!rejected && ((installRequest(op) && r["releaseId"] != req["releaseId"])
+    if (!rejected && ((installRequest(op) && r["releaseId"].toString() != req["releaseId"].toString())
         || (op == "download-update" && (r["status"] != "accepted" || !r.contains("downloadId")
             || r["downloadId"] != reply["update"].toObject()["downloadId"]))
         || (op == "cancel-update" && r["downloadId"] != req["downloadId"])
         || (op == "apply-update" && r["preflightId"] != req["preflightId"]))) return {};
-    return scalars(r, {"requestId", "operation", "status", "releaseId", "downloadId", "preflightId",
-                       "applied", "persisted", "reason"}).toVariantMap();
+    auto result = scalars(r, {"requestId", "operation", "status", "releaseId", "downloadId", "preflightId",
+                              "applied", "persisted", "reason"}).toVariantMap();
+    if (op == "set-update-automation" && oneOf(r["status"], {"applied", "pending"})
+        && r["persisted"].toBool() && r["applied"].toBool()
+        && validRevision(r["previousConfigRevision"].toString()) && validRevision(r["configRevision"].toString())) {
+        result["previousConfigRevision"] = r["previousConfigRevision"].toString();
+        result["configRevision"] = r["configRevision"].toString();
+    }
+    return result;
 }
 
 QVariantMap updatePreflight(const QJsonObject &reply, const QVariantMap &receipt, bool v4) {
@@ -465,11 +480,18 @@ void Bridge::setUpdateConfig(const QString &repo, const QString &token, bool cle
 }
 void Bridge::setUpdateConfig(const QVariant &source, const QVariant &mirrorUrl,
                              const QString &repo, const QString &token, bool clearToken) {
+    // Legacy imperative callers have no draft. Capture their revision at submission.
+    setUpdateConfig(source, mirrorUrl, repo, token, clearToken, updateInfo.value("configRevision").toString());
+}
+void Bridge::setUpdateConfig(const QVariant &source, const QVariant &mirrorUrl,
+                             const QVariant &repo, const QString &token, bool clearToken,
+                             const QString &configRevision) {
     auto req = request("set-update-config");
     // An unchanged draft field keeps its stored value, including an automatic default.
     if (!source.isNull()) req["source"] = source.toString();
     if (!mirrorUrl.isNull()) req["mirrorUrl"] = mirrorUrl.toString();
-    req["repo"] = repo;
+    if (!repo.isNull()) req["repo"] = repo.toString();
+    if (negotiated()) req["configRevision"] = configRevision;
     req["token"] = token;
     req["clearToken"] = clearToken;
     if (submitUpdate(req).isEmpty()) emit preferenceFinished("set-update-config", false);
@@ -650,7 +672,7 @@ bool Bridge::openUpdateRelease() {
     static const QRegularExpression repoPattern(R"(^[A-Za-z0-9._-]{1,100}/[A-Za-z0-9._-]{1,100}\z)");
     static const QRegularExpression tagPattern(
         R"(^v?(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?(?:\+[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?\z)");
-    const auto repo = updateInfo.value("repo").toString();
+    const auto repo = updateInfo.value("releaseRepo").toString();
     const auto tag = updateInfo.value("latestVersion").toString();
     const auto url = updateInfo.value("releaseUrl").toString();
     // Compare the original bytes before QUrl can normalize aliases or encoded separators.
@@ -667,7 +689,8 @@ void Bridge::notifySystemResume() {
 }
 
 void Bridge::checkUpdate() {
-    if (!updateEnabled() || flushing || pending == "check-update" || checkPending) return;
+    if (!updateEnabled() || flushing || pending == "check-update" || checkPending
+        || updateInfo.value("checkingInBackground").toBool()) return;
     checkPending = true;
     dispatchNext();
     if (checkPending) emit changed();
@@ -725,10 +748,13 @@ bool Bridge::validUpdateRequest(const QJsonObject &req) const {
         && validRevision(updateInfo.value("configRevision").toString());
     if (op == "probe-update-sources") return negotiated() && updateInfo.value("sourceProbeSupported").toBool();
     if (op == "set-update-config")
-        return !req.contains("source") || oneOf(req["source"], {"mirror", "github"}) || (negotiated() && req["source"] == "auto");
+        return (!negotiated() || validRevision(req["configRevision"].toString()))
+            && (!req.contains("source") || oneOf(req["source"], {"mirror", "github"}) || (negotiated() && req["source"] == "auto"));
     if (!negotiated()) return !schemaOffered;
     if (op == "cancel-update") return hexId(req["downloadId"].toString())
         && req["downloadId"].toString() == updateInfo.value("downloadId").toString();
+    if (updateInfo.value("checkingInBackground").toBool()) return false;
+    if (op == "download-update" && req["releaseId"] == "") return updateInfo.value("manualDownloadOnly").toBool();
     return updateInfo.value("boundInstallSupported").toBool()
         && hexId(req["releaseId"].toString(), 64) && req["releaseId"].toString() == updateInfo.value("releaseId").toString()
         && (op != "apply-update" || (!permitId.isEmpty() && req["preflightId"] == permitId
@@ -766,8 +792,10 @@ QString Bridge::submitUpdate(QJsonObject req) {
         return {};
     }
     rejectUpdate(superseded, "cancelled");
-    if (op == "probe-update-sources" && !req["manual"].toBool()) {
+    if (op == "set-update-automation" || (op == "probe-update-sources" && !req["manual"].toBool())) {
+        // Coalesce all changes in this event turn. Shutdown drains the slot synchronously.
         QTimer::singleShot(0, this, &Bridge::dispatchNext);
+        if (op == "set-update-automation") emit changed();
     } else {
         dispatchNext();
         if (!pending.isEmpty() && activeUpdate.value("requestId") != id) emit changed();
@@ -1113,7 +1141,10 @@ void Bridge::dispatchNext()
             next = std::exchange(queued, {});
             requireInbound = queuedRequiresInbound;
         } else if (!deferredClose.isEmpty()) next = std::exchange(deferredClose, {});
-        else if (std::exchange(checkPending, false)) next = request("check-update");
+        else if (std::exchange(checkPending, false)) {
+            if (updateInfo.value("checkingInBackground").toBool()) { emit changed(); continue; }
+            next = request("check-update");
+        }
         else if (!probeSlot.isEmpty()) next = std::exchange(probeSlot, {});
         else if (negotiated() && resumePending) {
             writeRequest(request("snapshot"));
@@ -1143,8 +1174,8 @@ void Bridge::writeRequest(QJsonObject req)
         if (!negotiated()) {
             // Correlate legacy replies locally. Never extend their JSONL request.
             req.remove("requestId");
-        } else if (pending == "set-update-automation" || pending == "set-update-config") {
-            // A preceding save or toggle can have advanced the revision while queued.
+        } else if (pending == "set-update-automation") {
+            // Immediate controls can follow another toggle. A draft keeps its own revision.
             const auto revision = updateInfo.value("configRevision").toString();
             if (!revision.isEmpty()) req["configRevision"] = revision;
         }
@@ -1528,7 +1559,8 @@ void Bridge::flushUpdateControls()
 {
     // Consume replies in order so a queued toggle uses the revision acknowledged
     // by the preceding operation. No nested GUI event loop or ordinary saves.
-    QDeadlineTimer budget(std::min(5500, reap.interval()));
+    // One in-flight drain and one coalesced successor can each take five seconds.
+    QDeadlineTimer budget(std::min(11000, reap.interval()));
     while (updateEnabled() && (!automationSlot.isEmpty() || !cancelSlot.isEmpty()
             || pending == "set-update-automation" || pending == "cancel-update")) {
         dispatchNext();
@@ -1541,6 +1573,7 @@ void Bridge::shutdown()
 {
     if (stopping || flushing) return;
     flushing = true;
+    QDeadlineTimer grace(reap.interval());
     probePoll.stop(); poll.stop();
     if (installRequest(pending)) rejectUpdate(std::exchange(activeUpdate, {}), "cancelled");
     flushUpdateControls();
@@ -1564,7 +1597,7 @@ void Bridge::shutdown()
         else if (wasIdle) child.write(QJsonDocument(request("quit")).toJson(QJsonDocument::Compact) + '\n');
     }
     child.closeWriteChannel();
-    if (!reap.isActive() && !forced) reap.start();
+    if (!reap.isActive() && !forced) reap.start(int(grace.remainingTime()));
 }
 
 void Bridge::forceStop()

@@ -123,16 +123,25 @@ func TestUpdateControlBarrier(t *testing.T) {
 			stop()
 			t.Fatal("disabled work admitted")
 		}
-		if _, stop, err := u.admitAutomation(t.Context(), !download); err != nil {
-			t.Fatal("unrelated lease blocked", err)
-		} else {
+		// Download-only disable leaves checks enabled. A check disable
+		// also closes the download gate, even with auto_download still set.
+		_, stop, err := u.admitAutomation(t.Context(), !download)
+		if err == nil {
 			stop()
+		}
+		if (err == nil) != download {
+			t.Fatalf("wrong admission after disabling download=%t: %v", download, err)
 		}
 	}
 }
 
 func TestUpdateControlPending(t *testing.T) {
 	u := testUpdater(t)
+	downloadLease, err := tryUpdateLock(u.path, downloadByte, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer downloadLease()
 	lease, err := tryUpdateLock(u.path, checkByte, false)
 	if err != nil {
 		t.Fatal(err)
@@ -146,8 +155,36 @@ func TestUpdateControlPending(t *testing.T) {
 	}
 	lease()
 	u.refreshConfig(t.Context())
+	if !u.Snapshot().AutomationPending {
+		t.Fatal("pending cleared with live download lease")
+	}
+	downloadLease()
+	u.refreshConfig(t.Context())
 	if u.Snapshot().AutomationPending {
 		t.Fatal("pending after drain")
+	}
+}
+
+func TestDisableCheckDrainsRemoteDownload(t *testing.T) {
+	u := testUpdater(t)
+	u.capabilities = updateCapabilities{automation: true, download: true}
+	work, finish, err := u.admitAutomation(t.Context(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer finish()
+	other := newAppUpdater(t.Context(), filepath.Dir(u.path))
+	defer other.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	result, err := other.DisableAutomation(ctx, true, false)
+	if err != nil || !result.Pending || !result.Persisted || work.Err() == nil || !other.Snapshot().AutoDownload {
+		t.Fatal("check disable did not cancel and wait for the download", result, err)
+	}
+	finish()
+	other.refreshConfig(t.Context())
+	if other.Snapshot().AutomationPending {
+		t.Fatal("download drain not observed")
 	}
 }
 

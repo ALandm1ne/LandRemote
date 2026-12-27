@@ -49,7 +49,8 @@ foreach(group IN ITEMS protocol lifecycle viewer updater update_controls signal 
     elseif(group STREQUAL updater)
         set(cases updateDefaults updateWorkflow settingsDraft hostClipboardFailure updateDraft qmlViews)
     elseif(group STREQUAL update_controls)
-        set(cases updateToolbar updateIntent updateAutomation updateResume updateLegacy)
+        set(cases updateToolbar updateIntent updateAutomation updateResume updateLegacy
+            updateDraftConflict updateAutomationShutdown updateBackground updateReleaseRepo)
     elseif(group STREQUAL viewer)
         set(cases wireFormat pointerMovePacing pointerMoveCoalescing viewerLifecycle viewerMenu viewerAudioOutput viewerClipboard viewerCursorMode viewerV2 viewerMediaAndHud viewerViewport viewerGeometry)
     else()

@@ -24,20 +24,18 @@ type downloadOptions struct {
 }
 
 func (u *appUpdater) StartDownload() error {
-	_, err := u.startDownload("")
+	_, err := u.startDownload("", false)
 	return err
 }
 
-func (u *appUpdater) startDownload(releaseID string) (DesktopUpdateStatus, error) {
+func (u *appUpdater) startDownload(releaseID string, bound bool) (DesktopUpdateStatus, error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	r := u.stable.Release
 	if !u.configValid || u.status.State != "available" || u.busyLocked() || r == nil || u.stable.frozen {
 		return DesktopUpdateStatus{}, errors.New("请先检查可用更新")
 	}
-	if releaseID != "" && releaseID != r.ReleaseID {
-		return DesktopUpdateStatus{}, errors.New("更新版本已变化，请重新确认")
-	}
+
 	if u.cache == nil {
 		return DesktopUpdateStatus{}, errCacheUnavailable
 	}
@@ -45,6 +43,13 @@ func (u *appUpdater) startDownload(releaseID string) (DesktopUpdateStatus, error
 	p, err := policyFor(cfg)
 	if err != nil {
 		return DesktopUpdateStatus{}, err
+	}
+	// Unsigned custom feeds defer checksum retrieval (and thus the ID)
+	// until this explicit manual action. Never weaken signed bindings.
+	deferredID := !p.RequireSignature && !p.AutomaticAllowed && r.Authority == p.Authority &&
+		!u.status.SignatureVerified && r.ReleaseID == "" && u.status.ReleaseID == ""
+	if (bound || releaseID != "") && (releaseID != r.ReleaseID || releaseID == "" && !deferredID) {
+		return DesktopUpdateStatus{}, errors.New("更新版本已变化，请重新确认")
 	}
 	if u.probes.publicDisabled && r.PublicAllowed {
 		copy := *r
@@ -314,8 +319,8 @@ func (u *appUpdater) downloadCandidate(ctx context.Context, op *updateOperation,
 		return stableUpdate{Release: r, transient: stage}, nil
 	}
 	lease, err := u.cache.publish(ctx, stage, r)
-	if errors.Is(err, errCacheBudget) {
-		return result, errCacheBudget
+	if errors.Is(err, errCacheBudget) || errors.Is(err, errCacheBusy) {
+		return result, err
 	}
 	if err != nil {
 		if errors.Is(err, errUpdateConflict) || errors.Is(err, errUpdateRollback) {

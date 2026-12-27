@@ -40,6 +40,7 @@ english.InvalidQuotedServicePath=Invalid quoted service path.
 english.InvalidServicePath=Invalid service path.
 english.ServiceStateUnknown=Cannot determine a stable LandRemoteService state. Retry when the service is running or stopped.
 english.ServiceConfigError=Cannot read the existing LandRemoteService configuration.
+english.ServiceRunningDisabled=LandRemoteService is running but its startup type is Disabled. Setup left it running. Change the startup type to Manual or Automatic before retrying.
 english.ActiveSessionBlocked=A remote session or update is in progress. Wait for it to finish, then try again.
 english.SessionGuardError=Setup cannot check for active LandRemote sessions. Check the state directory permissions and try again.
 english.WorkerNotReady=Warning: LandRemote could not confirm worker readiness within 15 seconds. Setup will continue.
@@ -77,6 +78,7 @@ const
   ServiceMissing = 1060;
   ServiceStopped = 1;
   ServiceRunning = 4;
+  ServiceDisabled = 4;
   GENERIC_READ = $80000000;
   GENERIC_WRITE = $40000000;
   FILE_SHARE_READ = 1;
@@ -356,6 +358,7 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   State, Code: Integer;
+  ServiceStartType: DWORD;
   Started: Int64;
   Output: TExecOutput;
 begin
@@ -378,6 +381,19 @@ begin
   Result := AcquireSessionGuard;
   if Result <> '' then exit;
   if State <> ServiceRunning then exit;
+  { Check the SCM configuration immediately before stopping. A disabled
+    service could not be restarted on either completion or rollback. }
+  if not RegQueryDWordValue(HKLM, 'SYSTEM\CurrentControlSet\Services\' + ServiceName,
+      'Start', ServiceStartType) then begin
+    ReleaseSessionGuard;
+    Result := CustomMessage('ServiceConfigError');
+    exit;
+  end;
+  if ServiceStartType = ServiceDisabled then begin
+    ReleaseSessionGuard;
+    Result := CustomMessage('ServiceRunningDisabled');
+    exit;
+  end;
   WasRunning := True;
   Started := GetTickCount64;
   Code := RunSC('stop', Output);

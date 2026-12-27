@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"landremote/internal/releasesig"
+	"landremote/internal/winupdate"
 )
 
 func isolatedUpdateCache(t *testing.T) *updateCache {
@@ -186,18 +187,6 @@ func TestUpdateCacheTamperingAndCancelledPublish(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := os.WriteFile(cached.Path, []byte("corrupted"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	s := f.stage(t, r, "installer")
-	if got, err := f.cache.publish(t.Context(), s, r); err == nil {
-		got.Close()
-		t.Fatal("replaced invalid existing cache")
-	}
-	s.Close()
-	if data, err := os.ReadFile(cached.Path); err != nil || string(data) != "corrupted" {
-		t.Fatal("overwrote directory")
-	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	if _, err := f.cache.verifyCachedRelease(ctx, f.mirror, r.ReleaseID); !errors.Is(err, context.Canceled) {
@@ -205,6 +194,134 @@ func TestUpdateCacheTamperingAndCancelledPublish(t *testing.T) {
 	}
 	if _, err := f.cache.stage(ctx, operationID(), 20); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
+	}
+}
+
+func TestUpdateCacheRepairsDamagedReleaseAfterReadersLeave(t *testing.T) {
+	f := signedTestCache(t)
+	r := f.release(t, f.mirror, "v2.0.0", "installer", true)
+	cached := f.publish(t, r, "installer")
+	cached.Close()
+	dir := filepath.Dir(cached.Path)
+	other, err := newUpdateCache(f.cache.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := other.verifyCachedRelease(t.Context(), f.mirror, r.ReleaseID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	receipt := filepath.Join(dir, "receipt.json")
+	if err := os.WriteFile(receipt, []byte("corrupted"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	stage := f.stage(t, r, "installer")
+	if got, err := f.cache.publish(t.Context(), stage, r); !errors.Is(err, errCacheBusy) {
+		if got != nil {
+			got.Close()
+		}
+		t.Fatalf("repair under a read lease: %v", err)
+	}
+	stage.Close()
+	if data, err := os.ReadFile(receipt); err != nil || string(data) != "corrupted" {
+		t.Fatal("changed a leased release", err)
+	}
+	reader.Close()
+	f.publish(t, r, "installer").Close()
+	for _, name := range []string{r.Installer.Name, "receipt.json", "SHA256SUMS.txt", "SHA256SUMS.txt.sig"} {
+		path := filepath.Join(dir, name)
+		if name == "receipt.json" {
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := os.WriteFile(path, []byte("corrupted"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		f.publish(t, r, "installer").Close()
+		restored, err := other.verifyCachedRelease(t.Context(), f.mirror, r.ReleaseID)
+		if err != nil {
+			t.Fatalf("offline verification after repairing %s: %v", name, err)
+		}
+		restored.Close()
+	}
+	if entries, err := os.ReadDir(filepath.Join(f.cache.root, "staging")); err != nil || len(entries) != 0 {
+		t.Fatal("unpublished staging remains", err)
+	}
+}
+
+func TestUpdateCacheRepairRejectsReplacedDirectory(t *testing.T) {
+	f := signedTestCache(t)
+	r := f.release(t, f.mirror, "v2.0.0", "installer", false)
+	first := f.publish(t, r, "installer")
+	first.Close()
+	if err := os.WriteFile(first.Path, []byte("corrupted"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := f.cache.verifyCachedRelease(t.Context(), f.mirror, r.ReleaseID)
+	var damaged *damagedCacheEntry
+	if !errors.As(err, &damaged) {
+		t.Fatal("missing failed entry identity", err)
+	}
+	// Another publisher wins between verification and exclusive acquisition.
+	if err := os.Rename(damaged.entry.dir, filepath.Join(f.cache.root, "old")); err != nil {
+		t.Fatal(err)
+	}
+	winner := f.publish(t, r, "installer")
+	winner.Close()
+	before, err := os.Stat(winner.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage := f.stage(t, r, "installer")
+	if err := stage.seal(t.Context(), r); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := f.cache.publishStage(t.Context(), stage, f.mirror, r, &damaged.entry); !errors.Is(err, errUnsafeCache) {
+		if got != nil {
+			got.Close()
+		}
+		t.Fatal("stale repair accepted", err)
+	}
+	if after, err := os.Stat(winner.Path); err != nil || !os.SameFile(before, after) {
+		t.Fatal("replaced another publisher's winner", err)
+	}
+}
+
+func TestUpdateCacheRetiredResultsFreeReleaseBudget(t *testing.T) {
+	f := signedTestCache(t)
+	first := f.publish(t, f.release(t, f.mirror, "v1.0.0", "first", false), "first")
+	first.Close()
+	second := f.publish(t, f.release(t, f.mirror, "v2.0.0", "second", true), "second")
+	second.Close()
+	records := []winupdate.ResultRecord{
+		{ReleaseID: first.Release.ReleaseID, Phase: "commit_pending", Outcome: "unknown"},
+		{ReleaseID: second.Release.ReleaseID, Phase: "install_done", Outcome: "unknown"},
+	}
+	old := readInstallResults
+	t.Cleanup(func() { readInstallResults = old })
+	readInstallResults = func() ([]winupdate.ResultRecord, error) { return records, nil }
+	r := f.release(t, f.mirror, "v3.0.0", "third", true)
+	if err := f.cache.approve(t.Context(), r); err != nil {
+		t.Fatal(err)
+	}
+	stage := f.stage(t, r, "third")
+	if got, err := f.cache.publish(t.Context(), stage, r); !errors.Is(err, errCacheBudget) {
+		if got != nil {
+			got.Close()
+		}
+		t.Fatal("evicted unresolved installer", err)
+	}
+	stage.Close()
+	records[0].Phase = "retired"
+	third := f.publish(t, r, "third")
+	if _, err := os.Stat(first.Path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("retired installer pinned")
+	}
+	for _, path := range []string{second.Path, third.Path} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatal("lost unresolved or fresh installer", err)
+		}
 	}
 }
 

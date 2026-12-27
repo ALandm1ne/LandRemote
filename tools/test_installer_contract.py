@@ -37,6 +37,18 @@ class InstallerContract(unittest.TestCase):
         self.assertEqual(setup['RestartApplications'], 'no')
         self.assertIn("WizardSilent and not IsSupervisedUpdate and HasSetupSwitch('/RELAUNCH')", CODE)
 
+    def test_running_disabled_service_is_never_stopped(self):
+        prepare = CODE.split('function PrepareToInstall', 1)[1].split('function QuotedPath', 1)[0]
+        self.assertIn('ServiceDisabled = 4;', CODE)
+        self.assertEqual(prepare.count("RunSC('stop'"), 1)
+        self.assert_order(prepare, 'if State <> ServiceRunning then exit;',
+                          "if not RegQueryDWordValue(HKLM, 'SYSTEM\\CurrentControlSet\\Services\\' + ServiceName",
+                          "'Start', ServiceStartType)", 'ReleaseSessionGuard;',
+                          "Result := CustomMessage('ServiceConfigError');", 'exit;',
+                          'if ServiceStartType = ServiceDisabled then begin', 'ReleaseSessionGuard;',
+                          "Result := CustomMessage('ServiceRunningDisabled');", 'exit;',
+                          'WasRunning := True;', "RunSC('stop'")
+
     def test_upgrade_preserves_service_arguments(self):
         paths = CODE.split('function ReadServicePaths', 1)[1].split('function GetTickCount64', 1)[0]
         # Keep the original Unicode argument string. Redact and allow-temp-sas can be
@@ -149,7 +161,11 @@ class InstallerContract(unittest.TestCase):
                           'if State <> ServiceRunning then exit;', "RunSC('stop'", 'RestoreOnAbort := True;',
                           'while GetTickCount64 - Started < 15000', 'if ServiceState = ServiceStopped then exit;',
                           "CustomMessage('ServiceStopTimeout')")
-        self.assertNotIn('ReleaseSessionGuard', prepare.split('Result := AcquireSessionGuard;')[1].split("RunSC('stop'")[0])
+        before_stop = prepare.split('Result := AcquireSessionGuard;')[1].split("RunSC('stop'")[0]
+        # Only failed startup checks may drop the guard before the stop call.
+        continuing = re.sub(r"ReleaseSessionGuard;\s+Result := CustomMessage\('Service(?:ConfigError|RunningDisabled)'\);\s+exit;",
+                            "", before_stop)
+        self.assertNotIn('ReleaseSessionGuard', continuing)
         abort = CODE.split('procedure DeinitializeSetup', 1)[1].split('procedure CurUninstallStepChanged', 1)[0]
         self.assert_order(abort, 'ReleaseSessionGuard;', 'if RestoreOnAbort then',
                           "if ServiceState = ServiceStopped then RunSC('start'")
@@ -426,7 +442,7 @@ class InstallerContract(unittest.TestCase):
         self.assertTrue(raw.startswith(b'\xef\xbb\xbf'))
         chinese = raw.decode('utf-8-sig').split('[CustomMessages]', 1)[1]
         english = dict(line.split('=', 1) for line in section('CustomMessages'))
-        for key in ('ActiveSessionBlocked', 'SessionGuardError', 'WorkerNotReady'):
+        for key in ('ActiveSessionBlocked', 'SessionGuardError', 'WorkerNotReady', 'ServiceRunningDisabled'):
             self.assertTrue(english['english.' + key].strip())
             self.assertRegex(chinese, rf'(?m)^{key}=.*[\u4e00-\u9fff]')
             self.assertIn(f"CustomMessage('{key}')", CODE)

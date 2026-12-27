@@ -363,6 +363,8 @@ struct Workbench {
 
 class ShellTest : public QObject {
     Q_OBJECT
+    QUrl openedRelease;
+    Q_INVOKABLE void captureReleaseUrl(const QUrl &url) { openedRelease = url; }
     static bool click(QQuickWindow *window, const char *name) {
         auto *item = window->findChild<QQuickItem *>(name);
         return item && item->isVisible() && item->isEnabled() && QMetaObject::invokeMethod(item, "click");
@@ -4662,6 +4664,61 @@ private slots:
         QTRY_VERIFY(!ui.visible("settingsDialog"));
         ui.shell.exitApp(); QTRY_COMPARE(ui.stopped.count(), 1);
     }
+    void updateDraftConflict() {
+        Workbench ui("v4-stale-draft");
+        auto *w = ui.window;
+        auto &b = ui.bridge;
+        QVERIFY(w);
+        QTRY_VERIFY(b.update()["updateNegotiated"].toBool());
+        const auto original = b.update()["configRevision"].toString();
+        QVERIFY(click(w, "openSettings") && click(w, "updateTab"));
+        auto *pane = w->findChild<QObject *>("updatePane");
+        auto *mirror = w->findChild<QObject *>("updateMirrorInput");
+        auto *error = w->findChild<QObject *>("settingsSaveError");
+        QVERIFY(pane && mirror && error);
+        QTRY_VERIFY(!b.busy());
+        const QString address = "https://custom.example/latest.json";
+        QVERIFY(mirror->setProperty("text", address));
+        // A poll observes another window's save while the mirror draft is open.
+        b.notifySystemResume();
+        QTRY_COMPARE(b.update()["repo"].toString(), "other/desktop");
+        QVERIFY(b.update()["configRevision"] != original);
+        QCOMPARE(pane->property("savedRevision").toString(), original);
+        QVERIFY(click(w, "autoCheckSwitch"));
+        QTRY_VERIFY(!b.update()["autoCheck"].toBool() && !b.busy());
+        QCOMPARE(pane->property("savedRevision").toString(), original);
+        QVERIFY(click(w, "settingsSaveButton"));
+        QTRY_VERIFY(error->property("text").toString().contains("其他窗口"));
+        const auto saves = ui.fixture.requests("set-update-config");
+        QCOMPARE(saves.size(), 1);
+        QCOMPARE(saves.first()["configRevision"].toString(), original);
+        QCOMPARE(saves.first()["mirrorUrl"].toString(), address);
+        QVERIFY(!saves.first().contains("source") && !saves.first().contains("repo"));
+        QCOMPARE(mirror->property("text").toString(), address);
+        QVERIFY(pane->property("dirty").toBool());
+        QCOMPARE(b.update()["repo"].toString(), "other/desktop");
+        QVERIFY(b.update()["mirrorUrl"].toString().isEmpty());
+
+        // A local toggle on the current draft advances only its revision.
+        QVERIFY(click(w, "settingsDoneButton"));
+        QTRY_VERIFY(!ui.visible("settingsDialog"));
+        QVERIFY(click(w, "openSettings") && click(w, "updateTab"));
+        QTRY_VERIFY(!b.busy());
+        QVERIFY(mirror->setProperty("text", address));
+        QVERIFY(click(w, "autoCheckSwitch"));
+        QTRY_VERIFY(b.update()["autoCheck"].toBool() && !b.busy());
+        const auto current = b.update()["configRevision"];
+        QCOMPARE(pane->property("savedRevision"), current);
+        QVERIFY(click(w, "settingsSaveButton"));
+        QTRY_VERIFY(!pane->property("dirty").toBool());
+        const auto finalSave = ui.fixture.requests("set-update-config").last();
+        QCOMPARE(finalSave["configRevision"].toString(), current.toString());
+        QVERIFY(!finalSave.contains("repo") && !finalSave.contains("source"));
+        QCOMPARE(b.update()["repo"].toString(), "other/desktop");
+        QCOMPARE(b.update()["mirrorUrl"].toString(), address);
+        ui.shell.exitApp();
+        QTRY_COMPARE(ui.stopped.size(), 1);
+    }
     void updateDefaults() {
         Bridge b;
         QCOMPARE(b.themeMode(), "light");
@@ -4715,6 +4772,7 @@ private slots:
         QVERIFY(!top->isVisible());
         QTRY_COMPARE(b.update()["state"].toString(), "available");
         QVERIFY(b.update()["downloadDeferred"].toBool() && top->isVisible() && top->isEnabled());
+        QVERIFY(b.requestUpdateDownload("").isEmpty());
         QVERIFY(ui.visible("topUpdateSecurityIndicator") && ui.visible("updateSecurityBanner"));
         QCOMPARE(w->findChild<QObject *>("updateSecurityBanner")->property("text").toString(),
                  "此版本包含重要安全修复，建议尽快更新。");
@@ -4794,7 +4852,7 @@ private slots:
     void updateIntent_data() {
         QTest::addColumn<QByteArray>("scenario");
         for (const auto *name : {"rejected", "preempt", "lost-child", "automatic", "update-recovery",
-                                 "changed-download", "update-late", "update-unbound", "unsigned", "unknown", "hidden"})
+                                 "changed-download", "update-late", "update-unbound", "unsigned", "recovery-reboot", "unknown", "hidden"})
             QTest::newRow(name) << QByteArray(name);
     }
     void updateIntent() {
@@ -4838,6 +4896,29 @@ private slots:
             QVERIFY(click(w, "openSettings") && click(w, "updateTab"));
             QVERIFY(b.update()["securityCritical"].toBool() && !b.update()["signatureVerified"].toBool());
             QVERIFY(!ui.visible("topUpdateSecurityIndicator") && !ui.visible("updateSecurityBanner"));
+            QTRY_VERIFY(!b.busy());
+            QVERIFY(b.update()["releaseId"].toString().isEmpty());
+            QVERIFY(b.requestUpdatePreflight("").isEmpty() && b.requestUpdateApply("", "", false).isEmpty());
+            receipts.clear();
+            QCOMPARE(w->findChild<QObject *>("downloadUpdateBtn")->property("text").toString(), "下载更新");
+            QVERIFY(click(w, "downloadUpdateBtn"));
+            QTRY_COMPARE(receipts.size(), 1);
+            const auto receipt = receipts.first().first().toMap();
+            QCOMPARE(receipt["operation"].toString(), "download-update");
+            QCOMPARE(receipt["status"].toString(), "accepted");
+            QCOMPARE(receipt["downloadId"].toString().size(), 32);
+            QCOMPARE(receipt["downloadId"], b.update()["downloadId"]);
+            QCOMPARE(ui.fixture.requests("download-update").first()["releaseId"], QJsonValue(""));
+            QVERIFY(w->property("installOrigin").toString().isEmpty());
+            QTRY_COMPARE(b.update()["state"].toString(), "ready");
+            QCOMPARE(b.update()["releaseId"].toString().size(), 64);
+            QVERIFY(b.requestUpdatePreflight("").isEmpty());
+        } else if (scenario == "recovery-reboot") {
+            QVERIFY(click(w, "openSettings") && click(w, "updateTab"));
+            QCOMPARE(b.update()["installOutcome"].toString(), "recovery_failed");
+            QVERIFY(ui.visible("updateInstallNotice"));
+            const auto notice = w->findChild<QObject *>("updateInstallNotice")->property("text").toString();
+            QVERIFY(notice.contains("服务恢复失败") && notice.contains("重启 Windows"));
         } else if (scenario == "unknown") {
             QCOMPARE(b.update()["state"].toString(), "outcome_unknown");
             QVERIFY(click(w, "openSettings") && click(w, "updateTab"));
@@ -4875,6 +4956,89 @@ private slots:
         QVERIFY(!ui.fixture.operations().contains("apply-update"));
         ui.shell.exitApp();
         QTRY_COMPARE(ui.stopped.size(), 1);
+    }
+    void updateBackground_data() {
+        QTest::addColumn<QByteArray>("scenario");
+        QTest::newRow("available") << QByteArray("v4-background");
+        QTest::newRow("ready") << QByteArray("v4-update-background");
+    }
+    void updateBackground() {
+        QFETCH(QByteArray, scenario);
+        Workbench ui(scenario);
+        auto *w = ui.window;
+        auto &b = ui.bridge;
+        QVERIFY(w);
+        QTRY_VERIFY(b.update()["updateNegotiated"].toBool());
+        QVERIFY(b.update()["checkingInBackground"].toBool());
+        const auto hint = QStringLiteral("正在后台复查更新…");
+        auto *top = w->findChild<QQuickItem *>("topUpdateButton");
+        auto *tip = w->findChild<QObject *>("topUpdateTip");
+        auto *tray = ui.shell.findChild<QAction *>("trayUpdates");
+        QVERIFY(top && top->isVisible() && !top->isEnabled() && tip && tray && !tray->isEnabled());
+        QCOMPARE(tip->property("text").toString(), hint);
+        QVERIFY(click(w, "openSettings") && click(w, "updateTab"));
+        QTRY_VERIFY(!b.busy());
+        QCOMPARE(w->findChild<QObject *>("updateMessage")->property("text").toString(), hint);
+        QVERIFY(!click(w, "checkUpdateBtn") && !click(w, "downloadUpdateBtn") && !click(w, "applyUpdateBtn"));
+        b.checkUpdate();
+        b.downloadUpdate();
+        b.prepareUpdate();
+        ui.shell.exitApp();
+        QTRY_COMPARE(ui.stopped.size(), 1);
+        for (const auto *op : {"check-update", "download-update", "prepare-update", "apply-update"})
+            QVERIFY(!ui.fixture.operations().contains(op));
+    }
+    void updateReleaseRepo_data() {
+        QTest::addColumn<QByteArray>("scenario");
+        for (const auto *name : {"v4-release-auto", "v4-release-missing", "release-missing"})
+            QTest::newRow(name) << QByteArray(name);
+    }
+    void updateReleaseRepo() {
+        QFETCH(QByteArray, scenario);
+        Workbench ui(scenario);
+        auto &b = ui.bridge;
+        QVERIFY(ui.window);
+        QTRY_VERIFY(b.preferencesAvailable());
+        if (scenario == "v4-release-auto") {
+            b.setUpdateConfig("auto", {}, {}, "", false, b.update()["configRevision"].toString());
+            QTRY_COMPARE(b.update()["source"].toString(), "auto");
+            b.checkUpdate();
+            QTRY_COMPARE(b.update()["state"].toString(), "available");
+            QCOMPARE(b.update()["releaseRepo"].toString(), "official/desktop");
+        }
+        QCOMPARE(b.update()["repo"].toString(), "test/desktop");
+        openedRelease.clear();
+        QDesktopServices::setUrlHandler("https", this, "captureReleaseUrl");
+        const auto restore = qScopeGuard([] { QDesktopServices::unsetUrlHandler("https"); });
+        const bool expected = scenario != "v4-release-missing";
+        QCOMPARE(b.openUpdateRelease(), expected);
+        QCOMPARE(openedRelease.toString(), expected ? b.update()["releaseUrl"].toString() : QString{});
+        ui.shell.exitApp();
+        QTRY_COMPARE(ui.stopped.size(), 1);
+    }
+    void updateAutomationShutdown() {
+        Workbench ui("v4-automation-shutdown");
+        auto &b = ui.bridge;
+        QTRY_VERIFY(b.update()["updateNegotiated"].toBool());
+        QSignalSpy receipts(&b, &Bridge::updateOperationReceipt);
+        QVERIFY(!b.setUpdateAutomation({{"autoDownload",false}}).isEmpty());
+        QTRY_COMPARE(ui.fixture.requests("set-update-automation").size(), 1);
+        // Both replies take three seconds. Quit immediately with two more toggles queued.
+        QVERIFY(!b.setUpdateAutomation({{"autoDownload",true}}).isEmpty());
+        const auto last = b.setUpdateAutomation({{"autoCheck",false}});
+        QVERIFY(!last.isEmpty());
+        ui.shell.exitApp();
+        QTRY_COMPARE(ui.stopped.size(), 1);
+        const auto writes = ui.fixture.requests("set-update-automation");
+        QCOMPARE(writes.size(), 2);
+        QCOMPARE(writes.last()["autoDownload"], QJsonValue(true));
+        QCOMPARE(writes.last()["autoCheck"], QJsonValue(false));
+        QVERIFY(writes.first()["configRevision"] != writes.last()["configRevision"]);
+        QVERIFY(!receipts.isEmpty());
+        const auto receipt = receipts.last().first().toMap();
+        QCOMPARE(receipt["requestId"].toString(), last);
+        QVERIFY(receipt["persisted"].toBool());
+        QCOMPARE(ui.fixture.operations().last(), "quit");
     }
     void updateAutomation() {
         Workbench ui("v4-automation");

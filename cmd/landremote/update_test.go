@@ -1217,7 +1217,7 @@ func TestUpdateStaleDownloadCannotReplaceNewReady(t *testing.T) {
 	if err := checkUpdate(t, u); err != nil {
 		t.Fatal(err)
 	}
-	one, err := u.startDownload(r.ReleaseID)
+	one, err := u.startDownload(r.ReleaseID, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1229,7 +1229,7 @@ func TestUpdateStaleDownloadCannotReplaceNewReady(t *testing.T) {
 	done := make(chan struct{})
 	go func() { defer close(done); _, _ = u.cancelDownload(one.DownloadID) }()
 	waitUpdate(t, u, func(s DesktopUpdateStatus) bool { return s.State == "available" })
-	two, err := u.startDownload(r.ReleaseID)
+	two, err := u.startDownload(r.ReleaseID, true)
 	if err != nil || one.DownloadID == two.DownloadID {
 		t.Fatal(two, err)
 	}

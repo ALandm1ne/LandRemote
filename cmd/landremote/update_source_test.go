@@ -130,6 +130,9 @@ func TestUpdateSourceAutoMirrorAudit(t *testing.T) {
 		requests = nil
 		s := initialUpdateStatus(cfg)
 		release, err := u.discover(t.Context(), cfg, &s)
+		if s.Repo != "private/fork" || s.ReleaseRepo != "official/project" {
+			t.Fatal("saved custom repo replaced the official release authority", s)
+		}
 		if err != nil || release.PublicAllowed != tc.want || !s.SignatureVerified || !s.SecurityCritical ||
 			s.ReleaseID != release.ReleaseID || s.ReleaseURL != r.URL || s.ResolvedSource != "mirror" || len(release.ReleaseID) != 64 {
 			t.Fatal("invalid discovery", s, err)
@@ -162,6 +165,24 @@ func TestUpdateSourceAutoMirrorAudit(t *testing.T) {
 	requests = nil
 	if _, err := u.discover(t.Context(), cfg, &s); !errors.Is(err, errUpdatePublicKey) || len(requests) != 0 {
 		t.Fatal("unkeyed official discovery", err)
+	}
+}
+
+func TestUpdateSourceCustomReleaseRepo(t *testing.T) {
+	r, _, _ := signedSourceFixture(t)
+	cfg := updateConfig{Source: "github", Repo: "private/fork"}
+	u := testUpdater(t)
+	u.client.Transport = updateRoundTrip(func(req *http.Request) (*http.Response, error) {
+		data, err := json.Marshal(r)
+		return rangeResponse(200, string(data)), err
+	})
+	for _, link := range []string{r.URL, "https://github.com/private/fork/releases/tag/v1.2.3"} {
+		r.URL = link
+		s := initialUpdateStatus(cfg)
+		_, err := u.discover(t.Context(), cfg, &s)
+		if err != nil || s.ReleaseRepo != cfg.Repo || s.ReleaseURL != releaseLink(link, cfg.Repo, r.Tag) {
+			t.Fatal(s, err)
+		}
 	}
 }
 

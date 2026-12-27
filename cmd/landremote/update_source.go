@@ -331,7 +331,6 @@ func describeRelease(s *desktopUpdateStatus, r githubRelease, requireSig bool) (
 	s.ReleaseName = boundedUpdateText(cleanNoteLine(boundedUpdateText(r.Name, 256)), 256)
 	s.Summary, s.ReleaseNotes = releaseNotes(r.Body, r.Tag)
 	s.Notes = limitedNote(s.ReleaseNotes, 600)
-	s.ReleaseURL = releaseLink(r.URL, s.Repo, r.Tag)
 	s.AssetName, s.AssetSize = installer.Name, installer.Size
 	s.State, s.Message = "available", "发现新版本 "+r.Tag
 	return installer, sums, sig, nil
@@ -363,8 +362,15 @@ func (u *appUpdater) discover(ctx context.Context, cfg updateConfig, s *DesktopU
 		s.ReleaseName, s.ReleaseNotes, s.Summary, s.Notes = "", "", "", ""
 		return nil, errors.New("发布信息包含敏感内容")
 	}
-	if p.Authority == "official-mirror" {
-		s.ReleaseURL = releaseLink(r.URL, strings.TrimSpace(defaultUpdateRepo), r.Tag)
+	// The saved GitHub repo may be a dormant custom preference under auto.
+	// Select the release authority locally, never from the returned URL.
+	repo := cfg.effectiveRepo()
+	if p.Authority == "official-mirror" || p.Authority == "official-github" {
+		repo = strings.TrimSpace(defaultUpdateRepo)
+	}
+	if validUpdateRepo(repo) {
+		s.ReleaseRepo = repo
+		s.ReleaseURL = releaseLink(r.URL, repo, r.Tag)
 	}
 	if !p.RequireSignature {
 		// Legacy manual sources have no trust root. They cannot grant a

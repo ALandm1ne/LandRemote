@@ -80,6 +80,26 @@ func TestUpdateConfigV4Strict(t *testing.T) {
 	}
 }
 
+func TestAutoDownloadRequiresAutoCheck(t *testing.T) {
+	signedSourceFixture(t)
+	u := testUpdater(t)
+	u.negotiated = true
+	if !u.Snapshot().AutoDownloadEffective {
+		t.Fatal("fixture must allow automatic downloads")
+	}
+	if _, err := u.DisableAutomation(t.Context(), true, false); err != nil {
+		t.Fatal(err)
+	}
+	s := u.Snapshot()
+	if s.AutoCheck || s.AutoCheckEffective || s.AutoDownloadEffective || !s.AutoDownload || u.automationStillAllowed("download") {
+		t.Fatal("auto-check must gate downloads while preserving the user's preference", s)
+	}
+	on := true
+	if _, err := u.setAutomation(t.Context(), s.ConfigRevision, &on, nil); err != nil || !u.Snapshot().AutoDownloadEffective {
+		t.Fatal("download preference did not survive re-enabling checks", err)
+	}
+}
+
 func TestUpdateAutomationRevision(t *testing.T) {
 	u := testUpdater(t)
 	s := u.Snapshot()
