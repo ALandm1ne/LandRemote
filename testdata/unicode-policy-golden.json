@@ -1,0 +1,116 @@
+{
+  "unicodeVersion": "17.0.0",
+  "rangesSHA256": "2dc2c6dffb6d11a16878da99582da814fe1a9b80b5225711b7fef063c2921525",
+  "valid": [
+    {
+      "name": "CJK",
+      "hex": "e4bda0e5a5bdf0a0aeb7"
+    },
+    {
+      "name": "combining",
+      "hex": "65cc81"
+    },
+    {
+      "name": "literal replacement",
+      "hex": "efbfbd"
+    },
+    {
+      "name": "visible RTL",
+      "hex": "d790d791d8a8"
+    },
+    {
+      "name": "family",
+      "hex": "f09f91a8e2808df09f91a9e2808df09f91a7e2808df09f91a6"
+    },
+    {
+      "name": "modifier",
+      "hex": "f09f91a9f09f8fbde2808df09f92bb"
+    },
+    {
+      "name": "letter joiner",
+      "hex": "d985db8ce2808cd8aed988d8a7d987d985"
+    },
+    {
+      "name": "eight marks",
+      "hex": "61cc81cc81cc81cc81cc81cc81cc81cc81"
+    },
+    {
+      "name": "16-unit cluster",
+      "hex": "e18480e18480e18480e18480e18480e18480e18480e18480e18480e18480e18480e18480e18480e18480e18480e18480"
+    },
+    {
+      "name": "64 units",
+      "hex": "f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982"
+    },
+    {
+      "name": "distinct pairs",
+      "hex": "f09f87abf09f87b7f09f87baf09f87b8f09f87aff09f87b5f09f87a9f09f87aaf09f87b8f09f87ac"
+    }
+  ],
+  "invalid": [
+    {
+      "name": "blank",
+      "hex": "20"
+    },
+    {
+      "name": "line feed",
+      "hex": "0a"
+    },
+    {
+      "name": "C1",
+      "hex": "61c29f62"
+    },
+    {
+      "name": "RTL override",
+      "hex": "e280ae"
+    },
+    {
+      "name": "BOM",
+      "hex": "efbbbf"
+    },
+    {
+      "name": "zero width space",
+      "hex": "61e2808b"
+    },
+    {
+      "name": "private use",
+      "hex": "ee8080"
+    },
+    {
+      "name": "noncharacter",
+      "hex": "efb7af"
+    },
+    {
+      "name": "initial mark",
+      "hex": "cc8161"
+    },
+    {
+      "name": "nine marks",
+      "hex": "61cc81cc81cc81cc81cc81cc81cc81cc81cc81"
+    },
+    {
+      "name": "dangling ZWJ",
+      "hex": "61e2808d"
+    },
+    {
+      "name": "17-unit cluster",
+      "hex": "e18480e18480e18480e18480e18480e18480e18480e18480e18480e18480e18480e18480e18480e18480e18480e18480e18480"
+    },
+    {
+      "name": "six pictographs",
+      "hex": "f09f91a8e2808df09f91a9e2808df09f91a7e2808df09f91a6e2808df09f91a9e2808df09f91a6"
+    },
+    {
+      "name": "65 units",
+      "hex": "f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f9982f09f998261"
+    },
+    {
+      "name": "surrogate",
+      "hex": "eda080"
+    },
+    {
+      "name": "overlong UTF-8",
+      "hex": "c080"
+    }
+  ]
+}

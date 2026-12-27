@@ -1,0 +1,62 @@
+[
+  {
+    "name": "fit-in-safe-area",
+    "visible": [0, 0, 1920, 1080],
+    "source": [0, 0, 1920, 1080],
+    "dest": [20, 80, 960, 540],
+    "revision": "9",
+    "samples": [
+      {"point": [20, 80], "revision": "9", "expected": [0, 0]},
+      {"point": [499.5, 349.5], "revision": "9", "expected": [960, 540]},
+      {"point": [979, 619], "revision": "9", "expected": [1919, 1079]},
+      {"point": [979.99, 619.99], "revision": "9", "expected": [1919, 1079]},
+      {"point": [19.99, 80], "revision": "9", "expected": null},
+      {"point": [20, 79.99], "revision": "9", "expected": null},
+      {"point": [980, 619], "revision": "9", "expected": null},
+      {"point": [979, 620], "revision": "9", "expected": null},
+      {"point": [20, 80], "revision": "7", "expected": null},
+      {"point": [20, 80], "revision": "0", "expected": null}
+    ]
+  },
+  {
+    "name": "crop-and-zoom",
+    "visible": [12, 4, 1920, 1080],
+    "source": [640, 360, 384, 216],
+    "dest": [0, 0, 960, 540],
+    "revision": "9007199254740993",
+    "samples": [
+      {"point": [0, 0], "revision": "9007199254740993", "expected": [640, 360]},
+      {"point": [479.5, 269.5], "revision": "9007199254740993", "expected": [832, 468]},
+      {"point": [959, 539], "revision": "9007199254740993", "expected": [1023, 575]},
+      {"point": [-0.01, 0], "revision": "9007199254740993", "expected": null},
+      {"point": [0, 0], "revision": "9007199254740992", "expected": null}
+    ]
+  },
+  {
+    "name": "obscured-destination",
+    "visible": [0, 0, 400, 300],
+    "source": [0, 0, 400, 300],
+    "dest": [0, 0, 400, 300],
+    "holes": [[150, 0, 100, 36], [10, 250, 380, 50]],
+    "revision": "5",
+    "samples": [
+      {"point": [150, 0], "revision": "5", "expected": null},
+      {"point": [249.99, 35.99], "revision": "5", "expected": null},
+      {"point": [250, 35], "revision": "5", "expected": [250, 35]},
+      {"point": [249, 36], "revision": "5", "expected": [249, 36]},
+      {"point": [10, 250], "revision": "5", "expected": null},
+      {"point": [390, 299], "revision": "5", "expected": [390, 299]}
+    ]
+  },
+  {
+    "name": "single-axis",
+    "visible": [0, 0, 20, 20],
+    "source": [2, 10, 10, 1],
+    "dest": [4, 8, 1, 5],
+    "revision": "1",
+    "samples": [
+      {"point": [4.99, 12.99], "revision": "1", "expected": [2, 10]},
+      {"point": [5, 8], "revision": "1", "expected": null}
+    ]
+  }
+]

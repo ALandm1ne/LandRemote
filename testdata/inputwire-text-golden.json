@@ -1,0 +1,54 @@
+{
+  "kind": 11,
+  "valid": [
+    {
+      "name": "CJK",
+      "text": "你好",
+      "hex": "0b000000000000000100000000000000010006e4bda0e5a5bd"
+    },
+    {
+      "name": "supplementary",
+      "text": "🙂",
+      "hex": "0b000000000000000100000000000000020004f09f9982"
+    },
+    {
+      "name": "literal U+FFFD",
+      "text": "�",
+      "hex": "0b0102030405060708a1a2a3a4a5a6a7a80003efbfbd"
+    }
+  ],
+  "invalid": [
+    {
+      "name": "text channel kind",
+      "hex": "0c000000000000000100000000000000010006e4bda0e5a5bd"
+    },
+    {
+      "name": "zero epoch",
+      "hex": "0b0000000000000000a1a2a3a4a5a6a7a8000141"
+    },
+    {
+      "name": "zero serial",
+      "hex": "0b01020304050607080000000000000000000141"
+    },
+    {
+      "name": "zero length",
+      "hex": "0b0102030405060708a1a2a3a4a5a6a7a80000"
+    },
+    {
+      "name": "truncated",
+      "hex": "0b0102030405060708a1a2a3a4a5a6a7a8000241"
+    },
+    {
+      "name": "trailing byte",
+      "hex": "0b0102030405060708a1a2a3a4a5a6a7a800014142"
+    },
+    {
+      "name": "overlong UTF-8",
+      "hex": "0b0102030405060708a1a2a3a4a5a6a7a80002c080"
+    },
+    {
+      "name": "raw surrogate",
+      "hex": "0b0102030405060708a1a2a3a4a5a6a7a80003eda080"
+    }
+  ]
+}
