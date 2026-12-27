@@ -442,10 +442,61 @@ class InstallerContract(unittest.TestCase):
         self.assertTrue(raw.startswith(b'\xef\xbb\xbf'))
         chinese = raw.decode('utf-8-sig').split('[CustomMessages]', 1)[1]
         english = dict(line.split('=', 1) for line in section('CustomMessages'))
-        for key in ('ActiveSessionBlocked', 'SessionGuardError', 'WorkerNotReady', 'ServiceRunningDisabled'):
+        for key in ('ActiveSessionBlocked', 'SessionGuardError', 'WorkerNotReady', 'ServiceRunningDisabled',
+                    'UninstallAppRunning', 'UninstallCheckFailed', 'UninstallPurgeInstruction', 'UninstallPurgeText',
+                    'UninstallKeepDataTitle', 'UninstallKeepDataNote', 'UninstallPurgeDataTitle',
+                    'UninstallPurgeDataNote', 'UninstallPurgeIncomplete'):
             self.assertTrue(english['english.' + key].strip())
             self.assertRegex(chinese, rf'(?m)^{key}=.*[\u4e00-\u9fff]')
             self.assertIn(f"CustomMessage('{key}')", CODE)
+
+    def test_clean_uninstall_checks_running_app_and_purges_safely(self):
+        self.assertNotIn('DelTree(', CODE)
+        self.assertNotIn('uninsdeletevalue', '\n'.join(section('Registry')))
+        self.assert_order(CODE, 'procedure AbortUninstall', 'if UninstallSilent then', 'Abort',
+                          'else', 'RaiseException(Message);',
+                          'function RunUninstallCleanup', r"Exe := ExpandConstant('{app}\landremote.exe');",
+                          "Exec(Exe, 'uninstall-cleanup ' + Params",
+                          'function CheckAppRunningState', "'--action check-running --app-dir '",
+                          "' --ignore-service-pid'", 'if not RunUninstallCleanup(Params, Code) then begin',
+                          'Result := UninstallCheckFailed;', 'if Code = 0 then', 'Result := UninstallCheckClear',
+                          'else if Code = UninstallExitBusy then', 'Result := UninstallCheckBusy',
+                          'Result := UninstallCheckFailed;',
+                          'function WaitForAppProcessesExit', 'Result := CheckAppRunningState(False);',
+                          'while (Result = UninstallCheckBusy)',
+                          'function EnsureAppClosedForUninstall',
+                          'CheckState := CheckAppRunningState(IgnoreServicePID);',
+                          'if CheckState = UninstallCheckClear then exit;',
+                          'if CheckState = UninstallCheckFailed then begin',
+                          'if not UninstallSilent then', "CustomMessage('UninstallCheckFailed')",
+                          'if UninstallSilent then begin', 'Result := False;',
+                          "CustomMessage('UninstallAppRunning')", 'MB_RETRYCANCEL, IDCANCEL',
+                          'function InitializeUninstall: Boolean;', 'Result := EnsureAppClosedForUninstall(True);',
+                          'function HasLocalDataToPurge', "'--action has-data --app-dir '",
+                          'function ShouldPurgeUserData', "if HasSetupSwitch('/PURGEDATA') then begin",
+                          'Result := True;', 'Result := False;', 'if UninstallSilent then exit;',
+                          'if not HasLocalDataToPurge(TargetStateDir) then exit;',
+                          "FmtMessage(CustomMessage('UninstallPurgeText'), [GetUserNameString])",
+                          'SuppressibleTaskDialogMsgBox(', 'MB_YESNO, [KeepButton, PurgeButton], 0, IDYES) = IDNO;')
+        uninstall = CODE.split('procedure CurUninstallStepChanged', 1)[1]
+        self.assert_order(uninstall, 'if CurUninstallStep = usUninstall then begin',
+                          'State := ServiceState;',
+                          "AbortUninstall(CustomMessage('ServiceUninstallConfigError'));",
+                          "'--action record-recovery --app-dir '",
+                          "ManageService('service-uninstall');",
+                          'CheckState := WaitForAppProcessesExit(5000);',
+                          'if CheckState = UninstallCheckFailed then',
+                          "AbortUninstall(CustomMessage('UninstallCheckFailed'))",
+                          'else if CheckState <> UninstallCheckClear then begin',
+                          'if not EnsureAppClosedForUninstall(False) then',
+                          "AbortUninstall(CustomMessage('UninstallAppRunning'));",
+                          "'--action cleanup-autostart --app-dir '",
+                          "'--action cleanup-data --app-dir '",
+                          "if ShouldPurgeUserData(StateDir) then",
+                          "Params := Params + ' --purge';",
+                          'if (not RunUninstallCleanup(Params, Code)) or (Code <> 0) then begin',
+                          'if not UninstallSilent then',
+                          "CustomMessage('UninstallPurgeIncomplete')")
 
     def test_release_version(self):
         build = (TOOLS / 'build-installer.ps1').read_text(encoding='utf-8-sig')

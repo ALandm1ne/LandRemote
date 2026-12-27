@@ -48,6 +48,15 @@ english.ServiceStopError=Cannot stop LandRemoteService.
 english.ServiceStopTimeout=LandRemoteService did not stop within 15 seconds.
 english.ServiceActionError=LandRemote %1 failed. Check the service configuration before continuing.
 english.ServiceUninstallConfigError=Cannot read LandRemoteService configuration for uninstall.
+english.UninstallAppRunning=LandRemote is currently running. Quit LandRemote from the system tray, then click Retry to continue uninstalling, or click Cancel to exit.
+english.UninstallCheckFailed=LandRemote could not verify whether application or service processes have exited. Close LandRemote and retry uninstalling.
+english.UninstallPurgeInstruction=Remove configuration and paired device data?
+english.UninstallPurgeText=LandRemote is ready to finish uninstalling. You can keep your local configuration and paired devices for future reinstalls, or delete shared machine data (ProgramData\LandRemote), portable app data, and per-user data for account "%1".
+english.UninstallKeepDataTitle=Keep configuration and paired device data (Recommended)
+english.UninstallKeepDataNote=Preserve device keys, paired devices, signaling configuration, and preferences for future reinstalls.
+english.UninstallPurgeDataTitle=Also delete configuration and paired device data
+english.UninstallPurgeDataNote=Delete LandRemote folders under ProgramData, AppData, LocalAppData, and app-local state. You will need to pair again if you reinstall.
+english.UninstallPurgeIncomplete=Some configuration, cache, or pending system recovery files could not be removed automatically (they may be in use, access-restricted, or still awaiting system restoration). You can inspect and remove any remaining LandRemote folders manually.
 
 [Dirs]
 Name: "{commonappdata}\LandRemote"; Permissions: users-modify; Flags: uninsneveruninstall
@@ -65,7 +74,7 @@ Name: "{group}\LandRemote"; Filename: "{app}\landremote-qt.exe"
 Name: "{autodesktop}\LandRemote"; Filename: "{app}\landremote-qt.exe"; Tasks: desktopicon; Check: ShouldCreateDesktopIcon
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "LandRemote"; ValueType: string; ValueData: """{app}\landremote-qt.exe"" --autostart"; Tasks: autostart; Check: not IsSupervisedUpdate; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "LandRemote"; ValueType: string; ValueData: """{app}\landremote-qt.exe"" --autostart"; Tasks: autostart; Check: not IsSupervisedUpdate;
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "LandRemote"; Tasks: not autostart; Check: not IsSupervisedUpdate; Flags: deletevalue
 
 [Run]
@@ -91,6 +100,12 @@ const
   LOCKFILE_EXCLUSIVE_LOCK = 2;
   ERROR_SHARING_VIOLATION = 32;
   ERROR_LOCK_VIOLATION = 33;
+  UninstallExitPartial = 2;
+  UninstallExitNoData = 3;
+  UninstallExitBusy = 10;
+  UninstallCheckClear = 0;
+  UninstallCheckBusy = 1;
+  UninstallCheckFailed = 2;
 
 type
   { Inno Setup 6 runs as Win32 even in x64 install mode. OVERLAPPED has
@@ -444,8 +459,13 @@ begin
       Params := Params + ' --sas-journal ' + QuotedPath(SASJournal);
   end;
   if not Exec(ExpandConstant('{app}\landremote.exe'), Params, ExpandConstant('{app}'),
-      SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
+      SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then begin
+    if (Action = 'service-uninstall') and UninstallSilent then begin
+      Log(FmtMessage(CustomMessage('ServiceActionError'), [Action]));
+      Abort;
+    end;
     RaiseException(FmtMessage(CustomMessage('ServiceActionError'), [Action]));
+  end;
 end;
 
 function WaitForWorker: Boolean;
@@ -509,15 +529,181 @@ begin
     if ServiceState = ServiceStopped then RunSC('start', Output);
 end;
 
+procedure AbortUninstall(const Message: String);
+begin
+  Log('Uninstall aborted: ' + Message);
+  if UninstallSilent then
+    Abort
+  else
+    RaiseException(Message);
+end;
+
+function RunUninstallCleanup(const Params: String; var Code: Integer): Boolean;
+var
+  Exe: String;
+begin
+  Code := -1;
+  Exe := ExpandConstant('{app}\landremote.exe');
+  if not FileExists(Exe) then begin
+    Result := False;
+    exit;
+  end;
+  Result := Exec(Exe, 'uninstall-cleanup ' + Params, ExpandConstant('{app}'),
+    SW_HIDE, ewWaitUntilTerminated, Code);
+end;
+
+function CheckAppRunningState(IgnoreServicePID: Boolean): Integer;
+var
+  Code: Integer;
+  Params: String;
+begin
+  if not FileExists(ExpandConstant('{app}\landremote.exe')) then begin
+    if FileExists(ExpandConstant('{app}\landremote-qt.exe')) then
+      Result := UninstallCheckFailed
+    else
+      Result := UninstallCheckClear;
+    exit;
+  end;
+  Params := '--action check-running --app-dir ' + QuotedPath(ExpandConstant('{app}'));
+  if IgnoreServicePID then
+    Params := Params + ' --ignore-service-pid';
+  if not RunUninstallCleanup(Params, Code) then begin
+    Log('LandRemote process check failed to execute.');
+    Result := UninstallCheckFailed;
+    exit;
+  end;
+  if Code = 0 then
+    Result := UninstallCheckClear
+  else if Code = UninstallExitBusy then
+    Result := UninstallCheckBusy
+  else begin
+    Log(Format('LandRemote process check returned unexpected code %d', [Code]));
+    Result := UninstallCheckFailed;
+  end;
+end;
+
+function WaitForAppProcessesExit(TimeoutMs: Integer): Integer;
+var
+  Started: Int64;
+begin
+  Started := GetTickCount64;
+  Result := CheckAppRunningState(False);
+  while (Result = UninstallCheckBusy) and (GetTickCount64 - Started < TimeoutMs) do begin
+    Sleep(150);
+    Result := CheckAppRunningState(False);
+  end;
+end;
+
+function EnsureAppClosedForUninstall(IgnoreServicePID: Boolean): Boolean;
+var
+  CheckState, Choice: Integer;
+begin
+  Result := True;
+  while True do begin
+    CheckState := CheckAppRunningState(IgnoreServicePID);
+    if CheckState = UninstallCheckClear then exit;
+    if CheckState = UninstallCheckFailed then begin
+      Log('Uninstall aborted because running-process verification failed.');
+      if not UninstallSilent then
+        SuppressibleMsgBox(CustomMessage('UninstallCheckFailed'), mbError, MB_OK, IDOK);
+      Result := False;
+      exit;
+    end;
+    if UninstallSilent then begin
+      Log('Silent uninstall aborted because LandRemote processes are still running.');
+      Result := False;
+      exit;
+    end;
+    Choice := SuppressibleMsgBox(CustomMessage('UninstallAppRunning'), mbConfirmation,
+      MB_RETRYCANCEL, IDCANCEL);
+    if Choice <> IDRETRY then begin
+      Result := False;
+      exit;
+    end;
+    Sleep(250);
+  end;
+end;
+
+function InitializeUninstall: Boolean;
+begin
+  Result := EnsureAppClosedForUninstall(True);
+end;
+
+function HasLocalDataToPurge(const TargetStateDir: String): Boolean;
+var
+  Code: Integer;
+  Params: String;
+begin
+  Params := '--action has-data --app-dir ' + QuotedPath(ExpandConstant('{app}')) +
+    ' --state-dir ' + QuotedPath(TargetStateDir);
+  Result := RunUninstallCleanup(Params, Code) and (Code = 0);
+end;
+
+function ShouldPurgeUserData(const TargetStateDir: String): Boolean;
+var
+  KeepButton, PurgeButton, PromptText: String;
+begin
+  if HasSetupSwitch('/PURGEDATA') then begin
+    Result := True;
+    exit;
+  end;
+  Result := False;
+  if UninstallSilent then exit;
+  if not HasLocalDataToPurge(TargetStateDir) then exit;
+  KeepButton := CustomMessage('UninstallKeepDataTitle') + #13#10 + CustomMessage('UninstallKeepDataNote');
+  PurgeButton := CustomMessage('UninstallPurgeDataTitle') + #13#10 + CustomMessage('UninstallPurgeDataNote');
+  PromptText := FmtMessage(CustomMessage('UninstallPurgeText'), [GetUserNameString]);
+  Result := SuppressibleTaskDialogMsgBox(CustomMessage('UninstallPurgeInstruction'),
+    PromptText, mbConfirmation,
+    MB_YESNO, [KeepButton, PurgeButton], 0, IDYES) = IDNO;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  State: Integer;
+  State, CheckState, Code: Integer;
+  Params: String;
 begin
   if CurUninstallStep = usUninstall then begin
     State := ServiceState;
-    if State = 0 then exit;
-    if (State < 0) or not ReadServicePaths then
-      RaiseException(CustomMessage('ServiceUninstallConfigError'));
-    ManageService('service-uninstall');
+    if State = 0 then begin
+      StateDir := ExpandConstant('{commonappdata}\LandRemote');
+      SASJournal := '';
+    end else begin
+      if (State < 0) or not ReadServicePaths then
+        AbortUninstall(CustomMessage('ServiceUninstallConfigError'));
+      if (SASJournal <> '') or
+          (CompareText(StateDir, ExpandConstant('{commonappdata}\LandRemote')) <> 0) then begin
+        Params := '--action record-recovery --app-dir ' + QuotedPath(ExpandConstant('{app}')) +
+          ' --state-dir ' + QuotedPath(StateDir);
+        if SASJournal <> '' then
+          Params := Params + ' --sas-journal ' + QuotedPath(SASJournal);
+        if (not RunUninstallCleanup(Params, Code)) or (Code <> 0) then
+          AbortUninstall(CustomMessage('ServiceUninstallConfigError'));
+      end;
+      ManageService('service-uninstall');
+    end;
+    CheckState := WaitForAppProcessesExit(5000);
+    if CheckState = UninstallCheckFailed then
+      AbortUninstall(CustomMessage('UninstallCheckFailed'))
+    else if CheckState <> UninstallCheckClear then begin
+      if not EnsureAppClosedForUninstall(False) then
+        AbortUninstall(CustomMessage('UninstallAppRunning'));
+    end;
+    if FileExists(ExpandConstant('{app}\landremote.exe')) then begin
+      if not RunUninstallCleanup('--action cleanup-autostart --app-dir ' +
+          QuotedPath(ExpandConstant('{app}')), Code) or (Code <> 0) then
+        Log(Format('LandRemote autostart cleanup returned %d', [Code]));
+      Params := '--action cleanup-data --app-dir ' + QuotedPath(ExpandConstant('{app}')) +
+        ' --state-dir ' + QuotedPath(StateDir);
+      if SASJournal <> '' then
+        Params := Params + ' --sas-journal ' + QuotedPath(SASJournal);
+      if ShouldPurgeUserData(StateDir) then
+        Params := Params + ' --purge';
+      if (not RunUninstallCleanup(Params, Code)) or (Code <> 0) then begin
+        Log(Format('LandRemote uninstall data cleanup returned %d', [Code]));
+        if not UninstallSilent then
+          SuppressibleMsgBox(CustomMessage('UninstallPurgeIncomplete'), mbInformation, MB_OK, IDOK);
+      end;
+    end;
   end;
 end;

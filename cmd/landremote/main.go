@@ -100,6 +100,8 @@ func cliWithPolicy(ctx context.Context, args []string, policy pairPolicy) error 
 		return serviceWaitReadyCommand(ctx, args[1:])
 	case "service-status":
 		return serviceStatusCommand(args[1:], os.Stdout)
+	case "uninstall-cleanup":
+		return uninstallCleanupCommand(ctx, args[1:], os.Stderr)
 	case "display-observe":
 		return displayObserveCommand(ctx, args[1:], os.Stdout)
 	case "resident":
@@ -298,6 +300,10 @@ func main() {
 	ctx, stop := ossignal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	if e := cli(ctx, os.Args[1:]); e != nil {
+		var coded interface{ ExitCode() int }
+		if errors.As(e, &coded) && coded.ExitCode() != 0 {
+			os.Exit(coded.ExitCode())
+		}
 		fmt.Fprintln(os.Stderr, "FAIL:", e)
 		os.Exit(1)
 	}
