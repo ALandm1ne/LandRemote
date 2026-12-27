@@ -15,6 +15,18 @@ func validOutputID(id string) bool {
 	return len(id) <= 512 && utf8.ValidString(id) && !strings.ContainsRune(id, 0)
 }
 
+func outputDisplayName(name string) string {
+	name = strings.ToValidUTF8(name, "�")
+	if len(name) <= 128 {
+		return name
+	}
+	end := 128
+	for !utf8.RuneStart(name[end]) {
+		end--
+	}
+	return name[:end]
+}
+
 func resolveAudioOutput(ui controllerUIConfig, peer peerMediaConfig) string {
 	if peer.AudioOutputDeviceID != nil {
 		return *peer.AudioOutputDeviceID
@@ -30,12 +42,13 @@ type audioOutput struct {
 }
 
 type audioOutputState struct {
-	RequestedID string `json:"requestedId"`
-	ActiveID    string `json:"activeId"`
-	ActiveName  string `json:"activeName"`
-	Status      string `json:"status"`
-	Fallbacks   uint64 `json:"fallbacks"`
-	Error       string `json:"error"`
+	RequestedID   string `json:"requestedId"`
+	ActiveID      string `json:"activeId"`
+	ActiveName    string `json:"activeName"`
+	Status        string `json:"status"`
+	Fallbacks     uint64 `json:"fallbacks"`
+	Error         string `json:"error"`
+	waitingPinned bool
 }
 
 type outputList struct {
@@ -47,39 +60,67 @@ type outputList struct {
 func (list outputList) describe(s audioOutputState) audioOutputState {
 	if !list.Supported {
 		s.Status = "unsupported"
-	} else if s.Status == "" {
-		s.Status = "idle"
+		return s
+	}
+	// Keep render-owner phases private. Both desktop and viewer project
+	// the same requested endpoint independently of the active endpoint.
+	switch s.Status {
+	case "active":
+		s.Status = "playing"
+	case "switching":
+		s.Status = "recovering"
+	case "failed":
+		s.Status = "unavailable"
+	case "no-output":
+		s.Status = "unavailable"
+		if s.waitingPinned {
+			s.Status = "waiting_pinned"
+		}
+	case "", "idle":
+		s.Status = "follow_default"
+		if s.RequestedID != "" {
+			s.Status = "unavailable"
+		}
 	}
 	for _, d := range list.Devices {
 		if d.ID == s.ActiveID {
-			s.ActiveName = d.Name
+			s.ActiveName = outputDisplayName(d.Name)
 			break
 		}
 	}
 	return s
 }
 
-// Readers only access immutable generations, never the enumeration lock.
+// Readers only access immutable generations. A stuck enumerator occupies
+// one worker and cannot accumulate queued refreshes or block a reader.
 type outputCache struct {
-	refreshMu sync.Mutex
-	current   atomic.Pointer[outputList]
-	enumerate func() ([]winaudio.OutputDevice, error)
+	refreshing atomic.Bool
+	current    atomic.Pointer[outputList]
+	enumerate  func() ([]winaudio.OutputDevice, error)
 }
 
 func (c *outputCache) snapshot() outputList {
 	if l := c.current.Load(); l != nil {
 		return *l
 	}
-	return outputList{Devices: []audioOutput{}}
+	// An unknown catalog must not disable a saved or manual route.
+	return outputList{Supported: true, Devices: []audioOutput{}}
+}
+
+func (c *outputCache) schedule(force bool, notify func()) {
+	if !force && c.current.Load() != nil || !c.refreshing.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer c.refreshing.Store(false)
+		c.refresh(force)
+		if notify != nil {
+			notify()
+		}
+	}()
 }
 
 func (c *outputCache) refresh(force bool) outputList {
-	// A desktop poll may race with a slow explicit refresh.
-	if !force && c.current.Load() != nil {
-		return c.snapshot()
-	}
-	c.refreshMu.Lock()
-	defer c.refreshMu.Unlock()
 	if !force && c.current.Load() != nil {
 		return c.snapshot()
 	}
@@ -95,7 +136,7 @@ func (c *outputCache) refresh(force bool) outputList {
 	} else if err == nil {
 		for _, d := range devices {
 			if d.ID != "" && validOutputID(d.ID) {
-				l.Devices = append(l.Devices, audioOutput{d.ID, d.Name, d.IsDefault, d.Active})
+				l.Devices = append(l.Devices, audioOutput{d.ID, outputDisplayName(d.Name), d.IsDefault, d.Active})
 			}
 		}
 	}
@@ -157,6 +198,14 @@ func describeRoute(r outputRequest, snapshot winaudio.RouteSnapshot) audioOutput
 		}
 	case winaudio.RouteFailed:
 		s.Status, s.Error = "failed", "播放设备暂不可用，请重试"
+	case winaudio.RouteWaiting:
+		switch snapshot.Reason {
+		case winaudio.ReasonTargetMissing, winaudio.ReasonTargetInactive, winaudio.ReasonDeviceInvalidated:
+			// A pinned endpoint stays silent until the same ID returns.
+			s.waitingPinned = r.id != ""
+		default:
+			s.Status = "recovering"
+		}
 	case winaudio.RouteResolving, winaudio.RouteOpening, winaudio.RoutePriming:
 		s.Status = "switching"
 	}

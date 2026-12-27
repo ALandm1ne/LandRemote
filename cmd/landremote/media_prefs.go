@@ -126,21 +126,27 @@ func loadPeerMediaConfig(dir, id string) (peerMediaConfig, error) {
 }
 
 func updateMediaPrefs(dir, id string, edit func(peerMediaConfig) (peerMediaConfig, error)) (peerMediaConfig, error) {
-	return changeMediaPrefs(dir, id, "media", edit)
+	return updateMediaPrefsIf(dir, id, nil, edit)
+}
+
+// allowed runs under the writer lease before editing and again before
+// publication. It must not acquire the tray or viewer locks.
+func updateMediaPrefsIf(dir, id string, allowed func() bool, edit func(peerMediaConfig) (peerMediaConfig, error)) (peerMediaConfig, error) {
+	return changeMediaPrefs(dir, id, "media", allowed, edit)
 }
 
 func savePeerMediaConfig(dir, id string, c peerMediaConfig) error {
-	_, err := changeMediaPrefs(dir, id, "", func(peerMediaConfig) (peerMediaConfig, error) { return c, nil })
+	_, err := changeMediaPrefs(dir, id, "", nil, func(peerMediaConfig) (peerMediaConfig, error) { return c, nil })
 	return err
 }
 
-func changeMediaPrefs(dir, id, required string, edit func(peerMediaConfig) (peerMediaConfig, error)) (peerMediaConfig, error) {
+func changeMediaPrefs(dir, id, required string, allowed func() bool, edit func(peerMediaConfig) (peerMediaConfig, error)) (peerMediaConfig, error) {
 	k, err := peerPrefsFor(dir, id)
 	if err != nil {
 		return defaultPeerMediaConfig(), err
 	}
 	result := defaultPeerMediaConfig()
-	err = k.updatePrefs(required, nil, func(o *prefs.PeerOverride, p prefs.Prefs) error {
+	err = k.updatePrefs(required, allowed, func(o *prefs.PeerOverride, p prefs.Prefs) error {
 		old := mediaConfig(p, *o)
 		// An in-place edit can clear 4:4:4. A v1 caller replacing the
 		// whole value supplies neither video field. Merge under the store lock.

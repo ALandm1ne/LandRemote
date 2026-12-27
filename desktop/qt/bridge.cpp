@@ -227,7 +227,7 @@ bool isPreference(const QString &op) {
 bool validPreferences(const QJsonObject &reply) {
     if (reply.contains("audioOutputState")) {
         const auto state = reply["audioOutputState"].toObject();
-        if (state.size() != 6 || !media::validOutputId(state["requestedId"]) || !media::validRoute(state))
+        if (state.size() != 6 || !media::validOutputId(state["requestedId"]) || !media::validAudioRoute(state))
             return false;
     }
     if ((reply.contains("audioOutputDeviceId") && !media::validOutputId(reply["audioOutputDeviceId"]))
@@ -1438,6 +1438,26 @@ void Bridge::readReply()
     if (!failed && !stopping && finished != "signal-probe-status") poll.start();
 }
 
+bool Bridge::applyAudioOutput(const QJsonObject &reply)
+{
+    // Enumeration completes asynchronously. A route change can arrive before
+    // the next device list, and a partial reply must not clear a saved pin.
+    const auto id = reply["audioOutputDeviceId"].toString(outputId_);
+    const auto supported = reply["audioOutputsSupported"].toBool(outputsSupported_);
+    const auto devices = reply.contains("audioOutputs") ? reply["audioOutputs"].toArray().toVariantList() : outputs_;
+    const auto state = reply.contains("audioOutputState") ? reply["audioOutputState"].toObject().toVariantMap() : outputState_;
+    const auto error = reply.contains("audioOutputs") || reply.contains("audioOutputError")
+        ? reply["audioOutputError"].toString() : outputError_;
+    if (id == outputId_ && supported == outputsSupported_ && devices == outputs_
+        && state == outputState_ && error == outputError_) return false;
+    outputId_ = id;
+    outputsSupported_ = supported;
+    outputs_ = devices;
+    outputState_ = state;
+    outputError_ = error;
+    return true;
+}
+
 bool Bridge::applyAppInfo(const QJsonObject &reply, const QVariantMap &nextUpdate)
 {
     // A service may be from another build. Its version belongs to the updater
@@ -1453,21 +1473,7 @@ bool Bridge::applyAppInfo(const QJsonObject &reply, const QVariantMap &nextUpdat
     const bool nextHud = reply["hudVisible"].toBool(hudVisible_);
     const bool nextHostClipboard = reply["hostClipboardAllowed"].toBool(hostClipboardAllowed_);
     const bool ready = prefsReady || !backendMode.isEmpty();
-    bool outputChanged = false;
-    if (reply.contains("audioOutputsSupported")) {
-        const auto id = reply["audioOutputDeviceId"].toString();
-        const auto supported = reply["audioOutputsSupported"].toBool();
-        const auto devices = reply["audioOutputs"].toArray().toVariantList();
-        const auto state = reply["audioOutputState"].toObject().toVariantMap();
-        const auto error = reply["audioOutputError"].toString();
-        outputChanged = id != outputId_ || supported != outputsSupported_ || devices != outputs_
-            || state != outputState_ || error != outputError_;
-        outputId_ = id;
-        outputsSupported_ = supported;
-        outputs_ = devices;
-        outputState_ = state;
-        outputError_ = error;
-    }
+    const bool outputChanged = applyAudioOutput(reply);
     const bool notify = outputChanged || commit != nextCommit || installed != nextInstalled
         || running != nextRunning || updateInfo != nextUpdate || mode != nextMode || configured != nextConfigured
         || theme != nextTheme || volume_ != nextVolume || hudVisible_ != nextHud || prefsReady != ready

@@ -134,3 +134,57 @@ func TestBundleFailureIsAtomic(t *testing.T) {
 		t.Fatal("missing ZIP size limit")
 	}
 }
+
+func TestBundleAudioOutputPrivacy(t *testing.T) {
+	const (
+		globalID = "{0.0.0.00000000}.{c7802082-8425-4ff5-a71c-b9d1fc4f7216}"
+		peerID   = "{0.0.0.00000000}.{eed832dc-1a05-49f7-9ed3-92d298919093}"
+		name     = "嘉宁的 Bluetooth Headphones"
+	)
+	dir := t.TempDir()
+	raw := fmt.Sprintf(`{"version":1,"global":{"audio":{"volume":23,"outputDeviceId":%q,"outputDeviceName":%q}},
+		"peers":{"peer":{"audio":{"outputDeviceId":%q,"activeName":%q}}}}`, globalID, name, peerID, name)
+	if err := os.WriteFile(filepath.Join(dir, "prefs.json"), []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(dir, "viewer.log")
+	line := fmt.Sprintf("audio stage=4 audioOutputDeviceId=%q device=%q\n", peerID, name)
+	if err := os.WriteFile(logPath, []byte(line), 0600); err != nil {
+		t.Fatal(err)
+	}
+	res, err := ExportBundle(Options{
+		StateDir: dir, DefaultDir: dir, ExtraLogs: []string{logPath},
+		SummaryExtra: map[string]any{"audio": map[string]any{
+			"deviceSlot": 2, "audioOutputDeviceId": globalID, "device": map[string]string{"id": peerID, "name": name},
+		}},
+	}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	z, err := zip.OpenReader(res.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer z.Close()
+	want := map[string]string{"prefs.json": `"volume":23`, "summary.json": `"deviceSlot":2`, "viewer.log": "stage=4"}
+	for _, entry := range z.File {
+		r, err := entry.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := io.ReadAll(r)
+		r.Close()
+		if err != nil || want[entry.Name] == "" || !bytes.Contains(b, []byte(want[entry.Name])) {
+			t.Errorf("missing safe audio fields in %s: %v", entry.Name, err)
+		}
+		for _, private := range []string{"c7802082", "eed832dc", "嘉宁", "Headphones"} {
+			if bytes.Contains(b, []byte(private)) {
+				t.Errorf("audio endpoint leaked in %s", entry.Name)
+			}
+		}
+		delete(want, entry.Name)
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing artifacts: %v", want)
+	}
+}

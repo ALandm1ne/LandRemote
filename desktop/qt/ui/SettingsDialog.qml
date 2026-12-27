@@ -28,7 +28,7 @@ Views.KleinDialog {
         "set-hud-visible": draftHud,
         "set-experimental-features": draftExperimental,
         "set-audio-output": draftOutput,
-        "set-audio-volume": Math.round(settingsVolume.value),
+        "set-audio-volume": Math.round(mediaPane.volume),
         "set-audio-mute": draftMuted,
         "set-control": draftPolicy
     })
@@ -43,14 +43,13 @@ Views.KleinDialog {
     property string serviceMessage: ""
     property string peerMessage: ""
     property bool peerError: false
-    readonly property bool conflictingModal: unsaved.visible || signalPane.confirming || settingsOutput.popupOpen || serviceModal || peerModal
+    readonly property bool conflictingModal: unsaved.visible || signalPane.confirming || mediaPane.popupOpen || serviceModal || peerModal
     readonly property bool confirmingUpdate: updateController.updateConfirmVisible
     readonly property bool probeOnEntry: onUpdatePage && updates.canProbe
     onProbeOnEntryChanged: if (probeOnEntry) Qt.callLater(settings.probeSources)
     function probeSources() {
         if (probeOnEntry && updates.info.autoCheckEffective) bridge.probeUpdateSources(false)
     }
-    // Refresh once per dialog session, when General is first visited.
     property bool cacheClearing: false
     property string cacheResult: ""
     function cacheSize(bytes) {
@@ -61,8 +60,8 @@ Views.KleinDialog {
         return bytes.toFixed(i ? 1 : 0) + " " + units[i]
     }
     function loadPage(index) {
+        loadOutputs()
         if (index === 0) {
-            loadOutputs()
             cacheResult = ""
             bridge.getCacheInfo()
         } else if (index === 2) {
@@ -70,9 +69,10 @@ Views.KleinDialog {
             bridge.getFirewallStatus()
         } else if (index === 3 && !diagPane.dirty) bridge.getDiagConfig()
     }
+    // General and Media share the same controls and asynchronous catalog.
     property bool outputsRequested: false
     function loadOutputs() {
-        if (outputsRequested || tabs.currentIndex !== 0) return
+        if (outputsRequested || (tabs.currentIndex !== 0 && tabs.currentIndex !== 4)) return
         outputsRequested = true
         bridge.listAudioOutputs()
     }
@@ -131,7 +131,7 @@ Views.KleinDialog {
         draftDark = bridge.themeMode === "dark"
         draftHostClipboard = bridge.hostClipboardAllowed
         draftOutput = bridge.audioOutputDeviceId
-        settingsVolume.value = bridge.audioVolume
+        mediaPane.volume = bridge.audioVolume
         initial = draft
         updates.reset()
     }
@@ -142,6 +142,7 @@ Views.KleinDialog {
         diagPane.reset()
         loadPage(tabs.currentIndex)
         generalScroll.contentItem.contentY = 0
+        mediaPane.contentItem.contentY = 0
         updates.contentItem.contentY = 0
     }
     onClosed: {
@@ -306,6 +307,7 @@ Views.KleinDialog {
             spacing: 8
             Item { visible: settings.compact; Layout.fillWidth: true }
             UtilityIcon {
+                visible: !settings.compact
                 implicitWidth: 18; implicitHeight: 18
                 glyph: tab.glyph; ink: tab.foreground
             }
@@ -356,9 +358,10 @@ Views.KleinDialog {
                 property int currentIndex: 0
                 x: 10; y: settings.compact ? 10 : 56
                 width: parent.width - 20
-                columns: settings.compact ? 4 : 1
+                columns: settings.compact ? 5 : 1
                 rowSpacing: 4; columnSpacing: 4
                 SettingsTab { pageIndex: 0; glyph: "sliders"; objectName: "generalTab"; text: qsTr("常规与权限") }
+                SettingsTab { pageIndex: 4; glyph: "volume"; objectName: "mediaTab"; text: qsTr("媒体与交互") }
                 SettingsTab { pageIndex: 1; glyph: "download"; objectName: "updateTab"; text: qsTr("检查更新") }
                 SettingsTab { pageIndex: 2; glyph: "globe"; objectName: "signalTab"; text: qsTr("网络与信令") }
                 SettingsTab { pageIndex: 3; glyph: "activity"; objectName: "diagTab"; text: qsTr("诊断日志") }
@@ -492,62 +495,7 @@ Views.KleinDialog {
                             onClicked: settings.draftHostClipboard = !settings.draftHostClipboard
                         }
                     }
-                    Views.KleinGroup {
-                        spacing: 4
-                        title: qsTr("远控窗口")
-                        Views.KleinSwitch {
-                            objectName: "settingsHudVisible"; text: qsTr("默认显示状态浮窗")
-                            Layout.fillWidth: true; Layout.preferredHeight: 36
-                            trailingIndicator: true
-                            enabled: settings.editable
-                            checked: settings.draftHud
-                            onClicked: settings.draftHud = !settings.draftHud
-                        }
-                        Rule {}
-                        SettingRow {
-                            Layout.preferredHeight: Math.max(40, settingsOutput.implicitHeight + 6)
-                            Views.PlainLabel { text: qsTr("默认播放设备"); Layout.fillWidth: true }
-                            Views.AudioOutputSelector {
-                                id: settingsOutput; objectName: "settingsAudioOutput"
-                                Layout.preferredWidth: 300; Layout.minimumWidth: 0
-                                selectedMode: settings.draftOutput ? "pinned" : "default"
-                                selectedDeviceId: settings.draftOutput
-                                outputs: settings.bridge.audioOutputs
-                                supported: settings.bridge.audioOutputsSupported
-                                busy: !settings.editable || settings.bridge.busy
-                                status: settings.bridge.audioOutputState.status || "idle"
-                                activeName: settings.bridge.audioOutputState.activeName || ""
-                                errorText: settings.bridge.audioOutputState.error || settings.bridge.audioOutputError || ""
-                                onChosen: id => settings.draftOutput = id
-                                onRefreshRequested: settings.bridge.listAudioOutputs()
-                            }
-                        }
-                        Rule {}
-                        SettingRow {
-                            spacing: 8
-                            Views.PlainLabel { text: qsTr("默认播放音量"); Layout.fillWidth: true }
-                            Views.KleinSlider {
-                                id: settingsVolume; objectName: "settingsAudioVolume"
-                                Layout.preferredWidth: 146; Layout.minimumWidth: 110
-                                Accessible.name: qsTr("本机播放音量")
-                                from: 0; to: 100; stepSize: 1
-                                enabled: settings.editable
-                            }
-                            Views.PlainLabel {
-                                Layout.preferredWidth: 40; horizontalAlignment: Text.AlignRight
-                                text: settingsVolume.valueAt(settingsVolume.position) + "%"
-                                font.pixelSize: Views.Theme.compact
-                            }
-                            Views.KleinSwitch {
-                                objectName: "toggleAudioMute"; text: qsTr("静音")
-                                Layout.leftMargin: 4
-                                trailingIndicator: true
-                                readonly property bool selected: settings.draftMuted
-                                checked: selected; enabled: settings.editable && settings.bridge.controllerAvailable
-                                onClicked: settings.draftMuted = !settings.draftMuted
-                            }
-                        }
-                    }
+                    LayoutItemProxy { target: mediaPane.playbackGroup }
                     Views.KleinGroup {
                         spacing: 4
                         title: qsTr("高级")
@@ -661,6 +609,11 @@ Views.KleinDialog {
                 enabled: !unsaved.visible
                 bridge: settings.bridge
                 saving: settings.saving || updates.installing
+            }
+            MediaInteractPane {
+                id: mediaPane
+                enabled: !unsaved.visible
+                form: settings
             }
         }
         Rule {}

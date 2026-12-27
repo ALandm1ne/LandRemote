@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"unicode/utf8"
 )
 
 // FromLegacyPeerPrefsJSON combines the flat peer-transfer, peer-media and
@@ -16,15 +15,18 @@ func FromLegacyPeerPrefsJSON(files ...[]byte) (PeerOverride, error) {
 	var old struct {
 		DisplayOverride
 		legacyMedia
-		MediaPrefs    *legacyMedia `json:"mediaPrefs"`
-		ClipboardSync sharingFlag  `json:"clipboardSync"`
-		FileTransfer  sharingFlag  `json:"fileTransfer"`
-		AudioVolume   *int         `json:"audioVolume"`
-		AudioMuted    *bool        `json:"audioMuted"`
+		MediaPrefs *struct {
+			legacyMedia
+			Output json.RawMessage `json:"audioOutputDeviceId"`
+		} `json:"mediaPrefs"`
+		ClipboardSync sharingFlag `json:"clipboardSync"`
+		FileTransfer  sharingFlag `json:"fileTransfer"`
+		AudioVolume   *int        `json:"audioVolume"`
+		AudioMuted    *bool       `json:"audioMuted"`
 	}
 	for _, data := range files {
 		data = bytes.TrimSpace(data)
-		if len(data) == 0 || data[0] != '{' || !utf8.Valid(data) {
+		if len(data) == 0 || data[0] != '{' || !ValidJSONUnicode(data) {
 			return closed, ErrCorrupt
 		}
 		if err := json.Unmarshal(data, &old); err != nil {
@@ -33,9 +35,14 @@ func FromLegacyPeerPrefsJSON(files ...[]byte) (PeerOverride, error) {
 	}
 	media := old.legacyMedia
 	if old.MediaPrefs != nil {
-		media = *old.MediaPrefs
-		if media.AudioOutputDeviceID == nil {
-			media.AudioOutputDeviceID = old.AudioOutputDeviceID
+		// A v1 snapshot keeps the endpoint beside mediaPrefs. Only an
+		// omitted nested field inherits it. An explicit null clears it.
+		media = old.MediaPrefs.legacyMedia
+		media.AudioOutputDeviceID = old.AudioOutputDeviceID
+		if raw := old.MediaPrefs.Output; raw != nil {
+			if err := json.Unmarshal(raw, &media.AudioOutputDeviceID); err != nil {
+				return closed, err
+			}
 		}
 	}
 	if m := media.EncoderMode; m != nil && *m != "auto" && *m != "software" {
@@ -75,7 +82,7 @@ func FromLegacyControllerAudioJSON(data []byte) (AudioOverride, error) {
 		OutputDeviceID *string `json:"audioOutputDeviceId"`
 	}
 	data = bytes.TrimSpace(data)
-	if len(data) == 0 || data[0] != '{' || !utf8.Valid(data) {
+	if len(data) == 0 || data[0] != '{' || !ValidJSONUnicode(data) {
 		return AudioOverride{}, ErrCorrupt
 	}
 	if err := json.Unmarshal(data, &old); err != nil {

@@ -130,8 +130,9 @@ func (k peerPrefsKey) updatePrefs(required string, allowed func() bool, edit fun
 		} else {
 			c.Peers[k.id] = o
 		}
-		// Sharing authorization can expire even while the staged file syncs.
-		if required != "transfer" {
+		// Sharing authorization or an output request can expire even
+		// while the staged file syncs. Recheck before each rename.
+		if required != "transfer" && allowed == nil {
 			return s.store.Save(*c)
 		}
 		if err := c.Validate(); err != nil {

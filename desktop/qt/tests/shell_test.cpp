@@ -1981,6 +1981,76 @@ private slots:
         QVERIFY(QMetaObject::invokeMethod(picker, "activated", Q_ARG(int, 0)));
         QTRY_COMPARE(wire.count(SetAudioOutput), 3);
         QVERIFY(QJsonDocument::fromJson(wire.payloads.value(SetAudioOutput)).object()["audioOutputDeviceId"].isNull());
+        auto *badge = output->findChild<QQuickItem *>("audioOutputRouteBadge");
+        auto *caption = output->findChild<QQuickItem *>("audioOutputCaption");
+        QVERIFY(badge && caption);
+        const auto stale = state;
+        state["requestId"] = 3;
+        state["override"] = false;
+        state["overrideDeviceId"] = "";
+        state["activeId"] = "";
+        state["activeName"] = "";
+        state["error"] = "";
+        state["fallbacks"] = 0;
+        state["status"] = "waiting_pinned";
+        state["outputs"] = QJsonArray{devices.first()}; // Only the speakers remain.
+        wire.send(AudioOutputState, state);
+        QTRY_COMPARE(badge->property("text").toString(), "等待重连");
+        QVERIFY(badge->isVisible());
+        QCOMPARE(badge->property("tone").toString(), "warning");
+        QCOMPARE(output->property("selectedMode").toString(), "inherit");
+        QVERIFY(caption->property("text").toString().contains("耳机"));
+        saveFixtureImage(w, "viewer-output-waiting.png");
+        wire.send(AudioOutputState, stale);
+        session["audioMuted"] = true;
+        wire.send(SessionState, session); // Fence the stale reply.
+        QTRY_VERIFY(client->session()["audioMuted"].toBool());
+        QCOMPARE(output->property("status").toString(), "waiting_pinned");
+        QCOMPARE(output->property("selectedMode").toString(), "inherit");
+        for (const auto &status : {"recovering", "unavailable"}) {
+            state["status"] = status;
+            wire.send(AudioOutputState, state);
+            QTRY_COMPARE(output->property("status").toString(), status);
+            QCOMPARE(badge->property("tone").toString(), state["status"] == "recovering" ? "warning" : "danger");
+        }
+        QVERIFY(QMetaObject::invokeMethod(picker, "activated", Q_ARG(int, 1)));
+        QTRY_COMPARE(wire.count(SetAudioOutput), 4);
+        sent = QJsonDocument::fromJson(wire.payloads.value(SetAudioOutput)).object();
+        QCOMPARE(sent["audioOutputDeviceId"], QJsonValue(""));
+        QCOMPARE(sent["requestId"].toInt(), 4);
+        state["requestId"] = 4;
+        state["override"] = true;
+        state["effectiveRequestedId"] = "";
+        state["activeId"] = "one";
+        state["activeName"] = "<b>扬声器</b>";
+        state["status"] = "follow_default";
+        wire.send(AudioOutputState, state);
+        QTRY_COMPARE(badge->property("text").toString(), "跟随默认");
+        QCOMPARE(output->property("selectedMode").toString(), "default");
+        QCOMPARE(caption->property("textFormat").toInt(), int(Qt::PlainText));
+        QCOMPARE(caption->property("text").toString(), "当前输出 · <b>扬声器</b>");
+
+        // Drag through a nonzero value, then hold at zero past the old deadline.
+        auto *volume = w->findChild<QQuickItem *>("audioVolumeSlider");
+        auto *timer = w->findChild<QObject *>("audioVolumeTimer");
+        QVERIFY(volume && timer && volume->isVisible());
+        const auto position = [volume](qreal fraction) {
+            return volume->mapToScene({volume->width()*fraction, volume->height()/2}).toPoint();
+        };
+        QTest::mousePress(w, Qt::LeftButton, {}, position(.75));
+        QTest::mouseMove(w, position(.55));
+        QVERIFY(timer->property("running").toBool() && volume->property("pendingVolume").toInt() > 0);
+        const auto beforeZero = wire.count(SetAudioVolume);
+        QTest::mouseMove(w, position(0));
+        QVERIFY(volume->property("pressed").toBool());
+        QCOMPARE(client->media()["audioVolume"].toInt(), 0);
+        QVERIFY(!timer->property("running").toBool());
+        QCOMPARE(volume->property("pendingVolume").toInt(), -1);
+        QTRY_COMPARE(wire.count(SetAudioVolume), beforeZero + 1);
+        QTest::qWait(120);
+        QTest::mouseRelease(w, Qt::LeftButton, {}, position(0));
+        QCOMPARE(wire.count(SetAudioVolume), beforeZero + 1);
+        QCOMPARE(wire.payloads.value(SetAudioVolume), QByteArray(R"({"volume":0})"));
         QVERIFY(click(w, "audioMenuBack"));
         QTRY_VERIFY(!output->isVisible() && client->localUiActive());
         client->closeSession();
@@ -2704,6 +2774,9 @@ private slots:
         };
         QVERIFY(choose(output, "headset"));
         QVERIFY(click(w, "settingsDarkMode"));
+        QVERIFY(click(w, "mediaTab"));
+        QTRY_VERIFY(ui.visible("mediaInteractPane") && ui.visible("settingsAudioOutput"));
+        QCOMPARE(output->property("selectedDeviceId").toString(), "headset");
         QVERIFY(QMetaObject::invokeMethod(output, "refreshRequested"));
         QTRY_COMPARE(ui.fixture.operations().count("list-audio-outputs"), 2);
         QTRY_VERIFY(!b.busy());
@@ -2714,11 +2787,22 @@ private slots:
         QCOMPARE(b.themeMode(), "light");
         QVERIFY(click(w, "openSettings"));
         QCOMPARE(output->property("selectedMode").toString(), "default");
+        QVERIFY(click(w, "mediaTab"));
         QVERIFY(choose(output, "headset"));
         QTRY_VERIFY(apply->isEnabled());
         QVERIFY(click(w, "settingsSaveButton"));
         QTRY_COMPARE(b.audioOutputDeviceId(), "headset");
         QTRY_VERIFY(!apply->isEnabled() && ui.visible("settingsDialog"));
+        auto *requested = w->findChild<QQuickItem *>("mediaRequestedOutput");
+        auto *active = w->findChild<QQuickItem *>("mediaActiveOutput");
+        auto *badge = output->findChild<QQuickItem *>("audioOutputRouteBadge");
+        QVERIFY(requested && active && badge && badge->isVisible());
+        QCOMPARE(requested->property("text").toString(), "耳机");
+        QCOMPARE(active->property("text").toString(), "未播放");
+        QCOMPARE(badge->property("text").toString(), "等待重连");
+        saveFixtureImage(w, "settings-media-waiting.png");
+        QVERIFY(click(w, "generalTab"));
+        QTRY_VERIFY(ui.visible("settingsAudioOutput") && ui.visible("settingsAudioVolume"));
         QVERIFY(choose(output, QStringLiteral("")));
         QVERIFY(click(w, "settingsSaveCloseButton"));
         QTRY_VERIFY(!ui.visible("settingsDialog") && b.audioOutputDeviceId().isEmpty());
@@ -2920,12 +3004,17 @@ private slots:
                 // Start the first frame before waiting for switch and thumb animations.
                 QVERIFY(!w->grabWindow().isNull());
                 capture(w, "settings-light-narrow");
+                QVERIFY(click(w, "mediaTab"));
+                capture(w, "settings-light-media-narrow");
+                QVERIFY(click(w, "generalTab"));
                 w->resize(960, 640);
                 capture(w, "settings-light-general");
                 QVERIFY(click(w, "settingsDoneButton"));
                 theme(app, true);
                 QVERIFY(click(w, "openSettings"));
                 capture(w, "settings-dark-general");
+                QVERIFY(click(w, "mediaTab"));
+                capture(w, "settings-dark-media");
                 QVERIFY(click(w, "updateTab"));
                 QVERIFY(click(w, "updateSourceToggle"));
                 capture(w, "settings-dark-update");

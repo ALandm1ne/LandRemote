@@ -23,6 +23,7 @@ import (
 	"landremote/internal/clipboardwire"
 	"landremote/internal/rendezvous"
 	"landremote/internal/winaudio"
+	"landremote/internal/winmedia"
 	"landremote/internal/winupdate"
 )
 
@@ -1472,13 +1473,9 @@ func TestDesktopAudioOutputs(t *testing.T) {
 	id := strings.Repeat("ab", 32)
 	tracker := &PeerStatusTracker{rows: map[string]PeerStatus{id: {ID: id}}, initialized: true}
 	m := &trayModel{ctx: t.Context(), o: residentOptions{dir: t.TempDir()}, id: &rendezvous.Identity{}, r: &residentRun{client: &rendezvous.Client{}, host: newHostDaemon(nil, nil, nil), tracker: tracker}}
-	calls := 0
+	var calls atomic.Int32
 	m.outputs.enumerate = func() ([]winaudio.OutputDevice, error) {
-		calls++
-		if !m.mu.TryLock() {
-			t.Fatal("enumerated under lock")
-		}
-		m.mu.Unlock()
+		calls.Add(1)
 		return []winaudio.OutputDevice{{ID: "global", Name: "Speaker", Active: true}}, nil
 	}
 	var requests []outputRequest
@@ -1495,16 +1492,20 @@ func TestDesktopAudioOutputs(t *testing.T) {
 			t.Fatal("parse", line)
 		}
 		r := b.handle(t.Context(), q)
-		if !r.OK || !r.AudioOutputsSupported || len(r.AudioOutputs) != 1 {
+		if !r.OK || !r.AudioOutputsSupported {
 			t.Fatal(r.Code)
 		}
 		return r
 	}
 	run(`{"v":1,"op":"snapshot"}`)
-	run(`{"v":1,"op":"snapshot"}`)
+	sharingWait(t, "initial asynchronous audio catalog", func() bool { return !m.outputs.refreshing.Load() })
+	if r := run(`{"v":1,"op":"snapshot"}`); len(r.AudioOutputs) != 1 || r.AudioOutputs[0].ID != "global" {
+		t.Fatal("snapshot did not use the cached output")
+	}
 	run(`{"v":1,"op":"list-audio-outputs"}`)
-	if calls != 2 {
-		t.Fatal(calls)
+	sharingWait(t, "explicit audio refresh", func() bool { return !m.outputs.refreshing.Load() })
+	if calls.Load() != 2 {
+		t.Fatal(calls.Load())
 	}
 	global := `{"v":1,"op":"set-audio-output","audioOutputDeviceId":"global"}`
 	if r := run(global); r.AudioOutputDeviceID != "global" || len(requests) != 1 || requests[0].id != "global" {
@@ -1531,10 +1532,173 @@ func TestDesktopAudioOutputs(t *testing.T) {
 	if v.output.Status != "switching" {
 		t.Fatal("stale completion")
 	}
-	for _, bad := range []string{`{"v":1,"op":"set-audio-output","audioOutputDeviceId":null}`, `{"v":1,"op":"set-audio-output"}`, base + `,"audioOutputDeviceId":"bad\u0000id"}`} {
+	for _, bad := range []string{
+		`{"v":1,"op":"set-audio-output","audioOutputDeviceId":null}`, `{"v":1,"op":"set-audio-output"}`,
+		base + `,"audioOutputDeviceId":"bad\u0000id"}`, base + `,"audioOutputDeviceId":"\ud800"}`,
+		base + `,"audioOutputDeviceId":"","audioOutputDeviceId":null}`,
+	} {
 		if _, ok := parseDesktopRequest([]byte(bad)); ok {
 			t.Fatal("accepted invalid request")
 		}
+	}
+}
+
+func TestDesktopAudioOutputsDuringEnumeration(t *testing.T) {
+	for _, modeled := range []bool{true, false} {
+		t.Run(map[bool]string{true: "viewer", false: "standalone"}[modeled], func(t *testing.T) {
+			b := &desktopBridge{dir: t.TempDir()}
+			defer b.Close()
+			cache := &b.outputs
+			if modeled {
+				m := &trayModel{ctx: t.Context(), o: residentOptions{dir: b.dir}, id: &rendezvous.Identity{}}
+				b.model, cache = m, &m.outputs
+			}
+			started, release := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			var calls atomic.Int32
+			cache.enumerate = func() ([]winaudio.OutputDevice, error) {
+				if calls.Add(1) == 1 {
+					close(started)
+				}
+				<-release
+				return []winaudio.OutputDevice{{ID: "speakers", Name: "Speakers", Active: true, IsDefault: true}}, nil
+			}
+			done := make(chan desktopReply, 1)
+			go func() { done <- b.handle(t.Context(), desktopRequest{Op: "list-audio-outputs"}) }()
+			select {
+			case <-started:
+			case <-time.After(3 * time.Second):
+				t.Fatal("bridge did not schedule a refresh")
+			}
+			select {
+			case r := <-done:
+				if !r.AudioOutputsSupported || len(r.AudioOutputs) != 0 {
+					t.Fatal("pending enumeration disabled the selector")
+				}
+			case <-time.After(time.Second):
+				unblock()
+				<-done
+				t.Fatal("bridge waited for enumeration")
+			}
+			if !modeled {
+				unblock()
+				sharingWait(t, "standalone catalog", func() bool { return !cache.refreshing.Load() })
+				return
+			}
+			m := b.model
+			p := newQtViewerPipe(nil, qtViewerSession{})
+			p.audioOutputControls, p.state.Phase, p.controls = true, "connected", nil
+			p.version, p.acked, p.epoch, p.configID, p.format = 2, true, 1, 1, rendezvous.BaselineH264VideoFormat()
+			p.listOutputs = func() { m.scheduleOutputRefresh(true) }
+			v := &localViewer{peer: strings.Repeat("ab", 32), media: defaultPeerMediaConfig(), ui: defaultControllerUIConfig(), qt: p}
+			m.mu.Lock()
+			m.viewer = v
+			m.mu.Unlock()
+			var sent []outputRequest
+			live := &viewerMediaControls{
+				setMedia: func(peerMediaConfig) {}, setVolume: func(int) {},
+				setOutputDevice: func(r outputRequest) {
+					if !m.mu.TryLock() {
+						t.Fatal("route callback under model lock")
+					}
+					m.mu.Unlock()
+					sent = append(sent, r)
+				},
+			}
+			if !p.handleOutput(qtJSON(qtListAudioOutputs, struct{}{})) {
+				t.Fatal("list command rejected")
+			}
+			if err := m.setViewerOutput(v, new("headphones"), 11); err != nil {
+				t.Fatal(err)
+			}
+			m.bindMedia(v, live)
+			m.bindMedia(v, nil)
+			m.bindMedia(v, live)
+			if len(sent) != 2 || sent[0].id != "headphones" || sent[1].id != "headphones" || sent[1].seq <= sent[0].seq || v.outputRequestID != 11 {
+				t.Fatalf("wrong reconnect replay %+v", sent)
+			}
+			p.queueAU([]byte{0, 0, 1, 0x65, 1}, 1, winmedia.FrameTag{}, false, true, 1)
+			if frame, _ := p.next(); frame.kind != qtVideoAU2 {
+				t.Fatal("video stalled during enumeration")
+			}
+			m.observeOutput(v, sent[1].seq, describeRoute(sent[1], winaudio.RouteSnapshot{Phase: winaudio.RouteWaiting, Reason: winaudio.ReasonTargetInactive}))
+			unblock()
+			sharingWait(t, "viewer catalog", func() bool { return !cache.refreshing.Load() })
+			if calls.Load() != 1 || len(p.output.Outputs) != 1 || p.output.Status != "waiting_pinned" || p.output.ActiveID != "" ||
+				p.output.RequestID != 11 || p.output.Effective != "headphones" || len(sent) != 2 {
+				t.Fatalf("late enumeration changed the selected route %+v", p.output)
+			}
+		})
+	}
+}
+
+func TestDesktopAudioOutputsSupersededWrite(t *testing.T) {
+	dir := t.TempDir()
+	v := &localViewer{peer: strings.Repeat("ab", 32), media: defaultPeerMediaConfig(), ui: defaultControllerUIConfig(), playback: newAudioControl(nil)}
+	m := &trayModel{o: residentOptions{dir: dir}, viewer: v}
+	if !v.playback.route(outputRequest{1, "original"}) {
+		t.Fatal("initial route")
+	}
+	v.outputSeq = 1
+	path, err := prefsStorePath(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := lockStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := sync.OnceFunc(unlock)
+	defer release()
+	first, second := make(chan error, 1), make(chan error, 1)
+	go func() { first <- m.setViewerOutput(v, new("old"), 8) }()
+	sharingWait(t, "revoke before persistence", func() bool { return !v.playback.current.Load().PreferenceVerified })
+	if !m.mu.TryLock() {
+		t.Fatal("model locked while waiting for prefs lease")
+	}
+	m.mu.Unlock()
+	go func() { second <- m.setViewerOutput(v, new("headphones"), 9) }()
+	sharingWait(t, "superseding intent", func() bool { return v.latestRequest.Load() == 9 })
+	release()
+	if err := <-first; !errors.Is(err, context.Canceled) {
+		t.Fatal("stale preference published", err)
+	}
+	if err := <-second; err != nil {
+		t.Fatal(err)
+	}
+	if err := m.setViewerOutput(v, nil, 8); !errors.Is(err, context.Canceled) {
+		t.Fatal("replayed old selection")
+	}
+	m.observeOutput(v, 1, audioOutputState{RequestedID: "original", ActiveID: "original", Status: "active"})
+	got, err := loadPeerMediaConfig(dir, v.peer)
+	if err != nil || got.AudioOutputDeviceID == nil || *got.AudioOutputDeviceID != "headphones" || v.outputRequestID != 9 ||
+		v.outputSeq != 2 || v.output.RequestedID != "headphones" || v.output.ActiveID != "" {
+		t.Fatal("late completion rolled back selection", err)
+	}
+}
+
+func TestDesktopAudioOutputsFailedSave(t *testing.T) {
+	dir := t.TempDir()
+	putPrefsFixture(t, filepath.Join(dir, "prefs.json"), `{"version":2}`)
+	p := newQtViewerPipe(nil, qtViewerSession{})
+	p.audioOutputControls, p.authed, p.controls = true, true, nil
+	v := &localViewer{peer: strings.Repeat("ab", 32), playback: newAudioControl(nil), qt: p, outputSeq: 1}
+	m := &trayModel{viewer: v, o: residentOptions{dir: dir}}
+	v.ui.AudioOutputDeviceID = "original"
+	v.output = audioOutputState{Status: "active", RequestedID: "original", ActiveID: "original"}
+	v.playback.route(outputRequest{1, "original"})
+	if err := m.setGlobalOutput("headphones"); err == nil {
+		t.Fatal("expected future prefs version to block write")
+	}
+	m.observeOutput(v, 1, audioOutputState{Status: "active", RequestedID: "original", ActiveID: "original"})
+	if v.playback.current.Load().PreferenceVerified || p.output.Status != "unavailable" || p.output.ActiveID != "" || p.output.Effective != "original" {
+		t.Fatalf("failed save left the old route active: %+v", p.output)
+	}
+	p.setOutput = func(id *string, n uint64) error { return m.setViewerOutput(v, id, n) }
+	if !p.handleOutput(qtFrame{kind: qtSetAudioOutput, data: []byte(`{"audioOutputDeviceId":"","requestId":7}`)}) ||
+		p.output.RequestID != 7 || p.output.Override || p.output.Error == "" || len(p.controls) != 2 {
+		t.Fatalf("wrong failure acknowledgement: %+v", p.output)
 	}
 }
 

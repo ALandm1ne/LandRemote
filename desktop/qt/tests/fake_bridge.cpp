@@ -706,11 +706,12 @@ int main(int argc, char **argv)
             reply["closeModeConfigured"] = configured;
             reply["audioOutputDeviceId"] = outputId;
             reply["audioOutputsSupported"] = true;
+            const bool waiting = scenario == "media" && outputId == "headset";
             reply["audioOutputs"] = QJsonArray{
                 QJsonObject{{"id","speakers"},{"name","扬声器"},{"active",true},{"isDefault",true}},
-                QJsonObject{{"id","headset"},{"name","耳机"},{"active",true},{"isDefault",false}}};
+                QJsonObject{{"id","headset"},{"name","耳机"},{"active",!waiting},{"isDefault",false}}};
             reply["audioOutputState"] = QJsonObject{{"requestedId",outputId},{"activeId",""},{"activeName",""},
-                {"status","idle"},{"fallbacks",0},{"error",""}};
+                {"status",waiting ? "waiting_pinned" : "idle"},{"fallbacks",0},{"error",""}};
             reply["audioVolume"] = volume;
             reply["experimentalFeatures"] = experimental;
             reply["hudVisible"] = hud;

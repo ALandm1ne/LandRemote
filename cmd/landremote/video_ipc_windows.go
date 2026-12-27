@@ -36,6 +36,22 @@ func listenViewer(path, sid string) (net.Listener, error) {
 	return winio.ListenPipe(path, &winio.PipeConfig{SecurityDescriptor: "D:P(A;;GA;;;" + sid + ")", InputBufferSize: 64 << 10, OutputBufferSize: 64 << 10})
 }
 
+// The Qt child shares this logon, unlike the interactive SSH bridge. Do not
+// grant access to another session of the same Windows account.
+func qtViewerLogonSID() (string, error) {
+	groups, err := windows.GetCurrentProcessToken().GetTokenGroups()
+	if err != nil {
+		return "", err
+	}
+	for _, group := range groups.AllGroups() {
+		if group.Attributes&windows.SE_GROUP_LOGON_ID == windows.SE_GROUP_LOGON_ID &&
+			group.Attributes&windows.SE_GROUP_ENABLED != 0 && group.Sid != nil && group.Sid.IsValid() {
+			return group.Sid.String(), nil
+		}
+	}
+	return "", errors.New("Qt viewer: no enabled logon SID")
+}
+
 // Even a pre-created, same-name pipe must not receive the SSH negotiation.
 func checkPipeServer(c net.Conn, wantSID string) error {
 	return checkPipePeer(c, wantSID, windows.GetNamedPipeServerProcessId)

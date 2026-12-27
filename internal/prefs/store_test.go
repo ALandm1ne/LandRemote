@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -72,6 +73,56 @@ func TestStoreRoundTrip(t *testing.T) {
 	}
 }
 
+func TestStoreV1AudioOutputRestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "prefs.json")
+	const old = `{"version":1,"global":{"audio":{"outputDeviceId":"old-global"}},"peers":{
+		"omitted":{"audio":{"volume":0}},
+		"cleared":{"audio":{"outputDeviceId":null}},
+		"default":{"audio":{"outputDeviceId":""}},
+		"pinned":{"audio":{"outputDeviceId":"\ud83c\udfa7"}}
+	}}`
+	if err := os.WriteFile(path, []byte(old), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check := func(global string) {
+		t.Helper()
+		cfg, err := NewStore(path).LoadExisting()
+		if err != nil || cfg.Version != 1 || cfg.ForPeer("omitted").Audio.Volume != 0 {
+			t.Fatalf("invalid V1 snapshot: %+v %v", cfg, err)
+		}
+		for peer, want := range map[string]*string{"omitted": nil, "cleared": nil, "default": new(""), "pinned": new("🎧")} {
+			if got := cfg.Peers[peer].Audio.OutputDeviceID; !reflect.DeepEqual(got, want) {
+				t.Fatalf("%s lost override: %s", peer, readFile(t, path))
+			}
+			effective := global
+			if want != nil {
+				effective = *want
+			}
+			if got := cfg.ForPeer(peer).Audio.OutputDeviceID; got != effective {
+				t.Fatalf("%s resolved %q, want %q", peer, got, effective)
+			}
+		}
+	}
+	check("old-global")
+	boundary := strings.Repeat("音", 170) + "ab"
+	if err := NewStore(path).Update(func(c *Config) error {
+		c.Global.Audio.OutputDeviceID = boundary
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check(boundary)
+	for _, bad := range []string{boundary + "x", "bad\x00id", "\xff"} {
+		if err := NewStore(path).Update(func(c *Config) error {
+			c.Peers["pinned"] = PeerOverride{Audio: AudioOverride{OutputDeviceID: &bad}}
+			return nil
+		}); err == nil {
+			t.Fatal("saved malformed output ID")
+		}
+	}
+	check(boundary)
+}
+
 func TestPartialAndFutureSchema(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "prefs.json")
 	s := NewStore(path)
@@ -111,6 +162,8 @@ func TestStoreCorruptRecovery(t *testing.T) {
 		`{"version":1,"peers":{"a":{"transfer":{"fileDropEnabled":null}}}}`,
 		`{"version":1,"peers":{"":{"media":{"hdr":true}}}}`,
 		`{"version":1,"peers":{"a":{"viewport":{"defaultWindowed":3}}}}`,
+		`{"version":1,"peers":{"a":{"audio":{"outputDeviceId":"\ud83c"}}}}`,
+		`{"version":1,"global":{"audio":{"outputDeviceId":"\udfa7"}}}`,
 		"{\"version\":1,\"name\":\"\xff\"}",
 	} {
 		if err := os.WriteFile(path, []byte(bad), 0600); err != nil {

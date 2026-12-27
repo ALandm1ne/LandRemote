@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -72,7 +73,7 @@ type trayModel struct {
 	outputs        outputCache
 	audioMuted     atomic.Bool // read-only applied mute mirror
 	playback       *audioControl
-	outputRefresh  atomic.Bool
+	mediaTail      chan struct{} // ordered writers, never held up by enumeration
 	ctx            context.Context
 	cancel         context.CancelFunc
 	o              residentOptions
@@ -612,6 +613,8 @@ type localViewer struct {
 	playback          *audioControl
 	audioDone         <-chan struct{}
 	outputRequestID   uint64
+	latestRequest     atomic.Uint64
+	outputRevision    uint64
 	media             peerMediaConfig
 	ui                controllerUIConfig
 	liveMedia         *viewerMediaControls
@@ -635,6 +638,12 @@ func (m *trayModel) view(peer, rate string) string {
 
 func (m *trayModel) viewSession(peer, rate string, readOnly, qt bool) (string, *qtViewerSession) {
 	m.scheduleOutputRefresh(false)
+	defer m.mediaTurn()()
+	media, prefsErr := loadPeerMediaConfig(m.o.dir, peer)
+	var ui controllerUIConfig
+	if prefsErr == nil {
+		ui, prefsErr = loadControllerUIConfig(m.o.dir)
+	}
 	var releaseOnFailure func()
 	m.mu.Lock()
 	defer func() {
@@ -662,14 +671,9 @@ func (m *trayModel) viewSession(peer, rate string, readOnly, qt bool) (string, *
 	}
 	for _, p := range state.Peers {
 		if p.ID == peer && peerPhase(p) == "ready" {
-			v := &localViewer{peer: peer, readOnly: readOnly, done: make(chan struct{})}
-			var err error
-			v.media, err = loadPeerMediaConfig(m.o.dir, peer)
-			if err == nil {
-				v.ui, err = loadControllerUIConfig(m.o.dir)
-			}
-			if err != nil {
-				m.msg = err.Error()
+			v := &localViewer{peer: peer, readOnly: readOnly, done: make(chan struct{}), media: media, ui: ui}
+			if prefsErr != nil {
+				m.msg = prefsErr.Error()
 				return "setting-failed", nil
 			}
 			if rate != "auto" {
@@ -712,11 +716,14 @@ func (m *trayModel) viewSession(peer, rate string, readOnly, qt bool) (string, *
 			ctx, cancel := context.WithCancel(r.viewerContext())
 			v.cancel = cancel
 			v.output.RequestedID = resolveAudioOutput(v.ui, v.media)
-			v.publishOutput(m.outputs.snapshot())
+			initial := v.outputNotice(m.outputs.snapshot())
 			m.viewer = v // reserve before returning to the UI, not on first RTP
 			m.activityChangedLocked(true)
 			m.msg = "正在连接所选设备…"
-			m.action(func() { m.runViewer(ctx, r, v, release) })
+			m.action(func() {
+				initial()
+				m.runViewer(ctx, r, v, release)
+			})
 			return "ok", descriptor
 		}
 	}
@@ -793,17 +800,8 @@ func (m *trayModel) runViewer(ctx context.Context, r controllerBackend, v *local
 				playback:      v.playback,
 				pendingAudio:  func(done <-chan struct{}) { v.audioDone = done },
 				OnOutputState: func(seq uint64, s audioOutputState) { m.observeOutput(v, seq, s) },
-				BindMedia: func(live *viewerMediaControls) {
-					m.mu.Lock()
-					defer m.mu.Unlock()
-					v.liveMedia = live
-					if live != nil {
-						live.setMedia(v.effectiveMedia())
-						live.setVolume(v.ui.AudioVolume)
-						v.requestOutput(m.outputs.snapshot())
-					}
-				},
-				ReadOnly: v.readOnly, DisplayConfig: displayCfg,
+				BindMedia:     func(live *viewerMediaControls) { m.bindMedia(v, live) },
+				ReadOnly:      v.readOnly, DisplayConfig: displayCfg,
 				Sharing: nativeSharing(), OnSharing: func(s *sharingEpoch) { m.mu.Lock(); v.sharing = s; m.mu.Unlock() }, AudioMuted: &m.audioMuted,
 				Identity: m.id, Store: r.peerStore(), Client: route, PeerID: v.peer, Bitrate: b,
 				Visible: true, CaptureKeyboard: true, OnConnected: onConnected, OnViewerWindow: onWindow, OnViewerInput: onInput,
@@ -869,6 +867,7 @@ func (m *trayModel) audioLocked() *audioControl {
 }
 
 func (m *trayModel) finishViewer(v *localViewer, releaseLease func(), err error) {
+	v.latestRequest.Store(math.MaxUint64)
 	if v.playback != nil {
 		v.playback.close()
 	}
@@ -938,10 +937,48 @@ func (v *localViewer) effectiveMedia() peerMediaConfig {
 	return c
 }
 
-func (m *trayModel) setMediaPrefs(id string, c peerMediaConfig, outputPresent bool) error {
+// Serialize edits from the two readers and live bindings in admission order.
+// Only linking a turn needs the model lock. The filesystem lease, callbacks
+// and any wait for the previous turn are all outside the model and pipe locks.
+func (m *trayModel) mediaTurn() func() {
+	done := make(chan struct{})
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if v := m.viewer; outputPresent && v != nil && v.peer == id && v.playback != nil {
+	prev := m.mediaTail
+	m.mediaTail = done
+	m.mu.Unlock()
+	if prev != nil {
+		<-prev
+	}
+	return func() { close(done) }
+}
+
+func (m *trayModel) bindMedia(v *localViewer, live *viewerMediaControls) {
+	defer m.mediaTurn()()
+	m.mu.Lock()
+	if m.viewer != v {
+		m.mu.Unlock()
+		return
+	}
+	v.liveMedia = live
+	if live == nil {
+		m.mu.Unlock()
+		return
+	}
+	media, volume := v.effectiveMedia(), v.ui.AudioVolume
+	send := v.prepareOutput(m.outputs.snapshot())
+	m.mu.Unlock()
+	live.setMedia(media)
+	live.setVolume(volume)
+	send()
+}
+
+func (m *trayModel) setMediaPrefs(id string, c peerMediaConfig, outputPresent bool) error {
+	defer m.mediaTurn()()
+	m.mu.Lock()
+	v := m.viewer
+	targetsOutput := outputPresent && v != nil && v.peer == id
+	m.mu.Unlock()
+	if targetsOutput && v.playback != nil {
 		v.playback.suspendOutput()
 	}
 	saved, err := updateMediaPrefs(m.o.dir, id, func(old peerMediaConfig) (peerMediaConfig, error) {
@@ -951,18 +988,30 @@ func (m *trayModel) setMediaPrefs(id string, c peerMediaConfig, outputPresent bo
 		return c, nil
 	})
 	if err != nil {
+		if targetsOutput {
+			m.outputSaveFailed(v, 0)
+		}
 		return err
 	}
-	if v := m.viewer; v != nil && v.peer == id {
-		v.media = saved
-		if outputPresent || v.output.RequestedID != resolveAudioOutput(v.ui, v.media) {
-			v.requestOutput(m.outputs.snapshot())
-		}
-		if v.liveMedia != nil {
-			v.liveMedia.setMedia(v.effectiveMedia())
-		}
-		v.publishMedia()
+	m.mu.Lock()
+	if v == nil || m.viewer != v || v.peer != id {
+		m.mu.Unlock()
+		return nil
 	}
+	v.media = saved
+	var send func()
+	if outputPresent || v.output.RequestedID != resolveAudioOutput(v.ui, v.media) {
+		send = v.prepareOutput(m.outputs.snapshot())
+	}
+	live, media := v.liveMedia, v.effectiveMedia()
+	m.mu.Unlock()
+	if send != nil {
+		send()
+	}
+	if live != nil {
+		live.setMedia(media)
+	}
+	v.publishMedia()
 	return nil
 }
 
@@ -978,173 +1027,245 @@ func (m *trayModel) setAudioVolume(volume int) error {
 	if volume < 0 || volume > 100 {
 		return errors.New("volume must be 0..100")
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if v := m.viewer; v != nil && v.playback != nil && uint32(volume) < v.playback.current.Load().Volume {
-		v.playback.setVolume(volume)
-	}
-	return m.updateUILocked(func(c *controllerUIConfig) { c.AudioVolume = volume }, editingVolume)
+	return m.editUI(func(c *controllerUIConfig) { c.AudioVolume = volume }, editingVolume)
 }
 
 func (m *trayModel) setGlobalOutput(id string) error {
 	if !validOutputID(id) {
 		return errors.New("invalid audio output")
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if v := m.viewer; v != nil && v.media.AudioOutputDeviceID == nil && v.playback != nil {
-		v.playback.suspendOutput()
-	}
-	return m.updateUILocked(func(c *controllerUIConfig) { c.AudioOutputDeviceID = id }, editingOutput)
+	return m.editUI(func(c *controllerUIConfig) { c.AudioOutputDeviceID = id }, editingOutput)
 }
 
 func (m *trayModel) updateUI(edit func(*controllerUIConfig)) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.updateUILocked(edit, unchangedAudio)
+	return m.editUI(edit, unchangedAudio)
 }
 
-func (m *trayModel) updateUILocked(edit func(*controllerUIConfig), change audioPreferenceEdit) error {
+func (m *trayModel) editUI(edit func(*controllerUIConfig), change audioPreferenceEdit) error {
+	defer m.mediaTurn()()
+	m.mu.Lock()
+	v := m.viewer
+	targetsOutput := change == editingOutput && v != nil && v.media.AudioOutputDeviceID == nil
+	m.mu.Unlock()
+	if v != nil && v.playback != nil {
+		if targetsOutput {
+			v.playback.suspendOutput()
+		}
+		if change == editingVolume {
+			next := v.ui
+			edit(&next)
+			if uint32(next.AudioVolume) < v.playback.current.Load().Volume {
+				v.playback.setVolume(next.AudioVolume)
+			}
+		}
+	}
 	ui, err := updateControllerUI(m.o.dir, edit)
 	if err != nil {
+		if targetsOutput {
+			m.outputSaveFailed(v, 0)
+		}
 		return err
 	}
-	if v := m.viewer; v != nil {
-		gateChanged := v.ui.ExperimentalFeatures != ui.ExperimentalFeatures
-		changed := change == editingOutput || ui.AudioOutputDeviceID != v.ui.AudioOutputDeviceID
-		volumeChanged := change == editingVolume || ui.AudioVolume != v.ui.AudioVolume
-		v.ui = ui
-		if changed && v.media.AudioOutputDeviceID == nil {
-			v.requestOutput(m.outputs.snapshot())
-		}
-		if v.liveMedia != nil {
-			if volumeChanged {
-				v.liveMedia.setVolume(ui.AudioVolume)
-			}
-			if gateChanged {
-				v.liveMedia.setMedia(v.effectiveMedia())
-			}
-		}
-		v.publishMedia()
+	m.mu.Lock()
+	if v == nil || m.viewer != v {
+		m.mu.Unlock()
+		return nil
 	}
+	gateChanged := v.ui.ExperimentalFeatures != ui.ExperimentalFeatures
+	changed := change == editingOutput || ui.AudioOutputDeviceID != v.ui.AudioOutputDeviceID
+	volumeChanged := change == editingVolume || ui.AudioVolume != v.ui.AudioVolume
+	v.ui = ui
+	var send func()
+	if changed && v.media.AudioOutputDeviceID == nil {
+		send = v.prepareOutput(m.outputs.snapshot())
+	}
+	live, media := v.liveMedia, v.effectiveMedia()
+	m.mu.Unlock()
+	if send != nil {
+		send()
+	}
+	if live != nil {
+		if volumeChanged {
+			live.setVolume(ui.AudioVolume)
+		}
+		if gateChanged {
+			live.setMedia(media)
+		}
+	}
+	v.publishMedia()
 	return nil
 }
 
-// The model lock orders persistence, live updates and notifications for both UIs.
+// Only a media writer changes v.media or v.ui. The pipe lock protects its
+// own snapshot and queue, never an external callback.
 func (v *localViewer) publishMedia() {
-	if v.qt != nil {
-		v.qt.mu.Lock()
-		defer v.qt.mu.Unlock()
-		v.qt.media = makeQtMediaState(v.media, v.ui, "")
-		if v.qt.authed && v.qt.mediaControls {
-			v.qt.enqueueControl(qtJSON(qtMsgMediaState, v.qt.media))
+	if p := v.qt; p != nil {
+		state := makeQtMediaState(v.media, v.ui, "")
+		frame := qtJSON(qtMsgMediaState, state)
+		p.mu.Lock()
+		p.media = state
+		if p.authed && p.mediaControls {
+			p.enqueueControl(frame)
 		}
+		p.mu.Unlock()
 	}
 }
 
-// Enumeration can hang independently of the render owner. Neither video
-// startup nor the output worker's join may wait for a device catalog.
 func (m *trayModel) scheduleOutputRefresh(force bool) {
-	if !force && m.outputs.current.Load() != nil || !m.outputRefresh.CompareAndSwap(false, true) {
-		return
-	}
-	go func() {
-		defer m.outputRefresh.Store(false)
-		m.refreshOutputs(true)
-	}()
-}
-
-// Called without model or pipe locks. The cache lock is never needed when
-// publishing a state change, including one triggered by a preference write.
-func (m *trayModel) refreshOutputs(force bool) {
-	m.outputs.refresh(force)
-	if !force {
-		return
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.viewer != nil {
-		m.viewer.publishOutput(m.outputs.snapshot())
-	}
+	m.outputs.schedule(force, func() {
+		// The catalog is global. Project the current viewer and its current
+		// intent at completion, never a selection captured before enumeration.
+		m.mu.Lock()
+		v := m.viewer
+		if v == nil {
+			m.mu.Unlock()
+			return
+		}
+		notify := v.outputNotice(m.outputs.snapshot())
+		m.mu.Unlock()
+		notify()
+	})
 }
 
 func (m *trayModel) observeOutput(v *localViewer, seq uint64, s audioOutputState) {
 	m.mu.Lock()
-	if m.viewer != v || v.outputSeq != seq {
+	if m.viewer != v || v.outputSeq != seq || v.output.RequestedID != s.RequestedID {
 		m.mu.Unlock()
 		return
 	}
 	changed := s.ActiveID != v.output.ActiveID || s.Fallbacks != v.output.Fallbacks
 	v.output = s
-	v.publishOutput(m.outputs.snapshot())
+	notify := v.outputNotice(m.outputs.snapshot())
 	m.mu.Unlock()
+	notify()
 	if changed {
 		m.scheduleOutputRefresh(true)
 	}
 }
 
 func (m *trayModel) setViewerOutput(v *localViewer, id *string, requestID uint64) error {
+	if requestID == 0 || requestID > math.MaxInt64 || id != nil && !validOutputID(*id) {
+		return errors.New("invalid audio output request")
+	}
+	// Revoke an older staged write before waiting for its turn. This check
+	// is also safe inside the prefs writer lease, including at rename time.
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.viewer != v {
+	last := v.latestRequest.Load()
+	if m.viewer != v || requestID <= last || !v.latestRequest.CompareAndSwap(last, requestID) {
+		m.mu.Unlock()
 		return context.Canceled
 	}
-	if id != nil && !validOutputID(*id) {
-		return errors.New("invalid audio output")
+	m.mu.Unlock()
+	defer m.mediaTurn()()
+	current := func() bool { return v.latestRequest.Load() == requestID }
+	if !current() {
+		return context.Canceled
 	}
 	if v.playback != nil {
 		v.playback.suspendOutput()
 	}
-	saved, err := updateMediaPrefs(m.o.dir, v.peer, func(c peerMediaConfig) (peerMediaConfig, error) {
+	saved, err := updateMediaPrefsIf(m.o.dir, v.peer, current, func(c peerMediaConfig) (peerMediaConfig, error) {
 		c.AudioOutputDeviceID = id
 		return c, nil
 	})
-	v.outputRequestID = requestID
 	if err != nil {
+		if !m.outputSaveFailed(v, requestID) {
+			return context.Canceled
+		}
 		return err
 	}
+	m.mu.Lock()
+	if m.viewer != v || !current() {
+		m.mu.Unlock()
+		return context.Canceled
+	}
+	v.outputRequestID = requestID
 	v.media.AudioOutputDeviceID = saved.AudioOutputDeviceID
-	v.requestOutput(m.outputs.snapshot())
+	send := v.prepareOutput(m.outputs.snapshot())
+	m.mu.Unlock()
+	send()
 	return nil
 }
 
-// Caller holds the model lock. Sequence numbers cover desktop changes as
-// well as viewer requests, whose requestId is echoed only on the local pipe.
-func (v *localViewer) requestOutput(list outputList) {
+// A failed save leaves playback suspended. Invalidate the old render
+// callback so it cannot report an audible endpoint until a successful retry.
+func (m *trayModel) outputSaveFailed(v *localViewer, requestID uint64) bool {
+	m.mu.Lock()
+	if m.viewer != v || requestID != 0 && v.latestRequest.Load() != requestID {
+		m.mu.Unlock()
+		return false
+	}
+	if requestID != 0 {
+		v.outputRequestID = requestID
+	}
+	v.outputSeq++
+	v.output.ActiveID, v.output.ActiveName = "", ""
+	v.output.Status, v.output.Error = "failed", "未能保存播放设备，请重试"
+	notify := v.outputNotice(m.outputs.snapshot())
+	m.mu.Unlock()
+	notify()
+	return true
+}
+
+// The render sequence covers desktop edits and reconnects too. Only the
+// local viewer's requestId is echoed over the pipe.
+func (v *localViewer) prepareOutput(list outputList) func() {
 	v.outputSeq++
 	v.output.RequestedID = resolveAudioOutput(v.ui, v.media)
 	v.output.ActiveID, v.output.ActiveName = "", ""
 	v.output.Status, v.output.Error = "idle", ""
-	// Enumeration can lag the live renderer. BindMedia replays a preference
-	// saved before startup, and a missing catalog must never suppress a request.
-	if v.liveMedia != nil && v.liveMedia.setOutputDevice != nil {
+	live := v.liveMedia
+	if live != nil && live.setOutputDevice != nil {
 		v.output.Status = "switching"
-		v.liveMedia.setOutputDevice(outputRequest{v.outputSeq, v.output.RequestedID})
 	}
-	v.publishOutput(list)
+	r := outputRequest{v.outputSeq, v.output.RequestedID}
+	notify := v.outputNotice(list)
+	return func() {
+		if live != nil && live.setOutputDevice != nil {
+			live.setOutputDevice(r)
+		}
+		notify()
+	}
 }
 
-func (v *localViewer) publishOutput(list outputList) {
+// Standalone viewers have no model lock to release before dispatch.
+func (v *localViewer) requestOutput(list outputList) {
+	v.prepareOutput(list)()
+}
+
+// Capture immutable values under the model lock. A newer notification may
+// finish encoding first, even for the same request (e.g. opening → playing).
+func (v *localViewer) outputNotice(list outputList) func() {
 	p := v.qt
 	if p == nil {
-		return
+		return func() {}
 	}
-	s := list.describe(v.output)
-	state := qtOutputState{
-		Supported: list.Supported, Effective: s.RequestedID,
-		ActiveID: s.ActiveID, ActiveName: s.ActiveName, Status: s.Status,
-		Fallbacks: s.Fallbacks, Error: s.Error, RequestID: v.outputRequestID, Outputs: list.Devices,
-	}
-	if id := v.media.AudioOutputDeviceID; id != nil {
-		state.Override, state.OverrideID = true, *id
-	}
-	if state.Error == "" {
-		state.Error = list.Error
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.output = state
-	if p.authed && p.audioOutputControls {
-		p.enqueueControl(qtJSON(qtAudioOutputState, state))
+	v.outputRevision++
+	revision, requestID := v.outputRevision, v.outputRequestID
+	output, override := v.output, v.media.AudioOutputDeviceID
+	return func() {
+		s := list.describe(output)
+		state := qtOutputState{
+			Supported: list.Supported, Effective: s.RequestedID,
+			ActiveID: s.ActiveID, ActiveName: s.ActiveName, Status: s.Status,
+			Fallbacks: s.Fallbacks, Error: s.Error, RequestID: requestID, Outputs: list.Devices,
+		}
+		if override != nil {
+			state.Override, state.OverrideID = true, *override
+		}
+		if state.Error == "" {
+			state.Error = list.Error
+		}
+		state = state.bounded()
+		frame := qtJSON(qtAudioOutputState, state)
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if revision <= p.outputRevision || requestID < p.output.RequestID || p.closing {
+			return
+		}
+		p.outputRevision, p.output = revision, state
+		if p.authed && p.audioOutputControls {
+			p.enqueueControl(frame)
+		}
 	}
 }

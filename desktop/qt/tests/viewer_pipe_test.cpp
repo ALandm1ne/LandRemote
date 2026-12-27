@@ -1,9 +1,11 @@
 #include "viewer_pipe_client.h"
+#include "remote_viewer_controller.h"
 #include "media_prefs.h"
 #include <QLocalServer>
 #include <QLocalSocket>
 #include <QtTest>
 #include <QtEndian>
+#include <limits>
 
 using namespace viewer;
 
@@ -119,6 +121,63 @@ private slots:
         QVERIFY(!parseFrame(bytes, 2, type == Present2 ? Direction::ToGo : Direction::FromGo));
     }
 
+    void audioOutputState()
+    {
+        QCOMPARE(int(SetAudioMute), 7);
+        QCOMPARE(int(SetAudioVolume), 14);
+        QCOMPARE(int(SetAudioOutput), 27);
+        QCOMPARE(int(AudioOutputState), 28);
+        QCOMPARE(int(ListAudioOutputs), 29);
+
+        RemoteViewerController controller;
+        controller.audioOutputControls_ = true;
+        constexpr auto last = std::numeric_limits<qint64>::max();
+        controller.outputRequest_ = last;
+        QJsonObject state{{"supported",true},{"override",true},{"overrideDeviceId","headset"},
+            {"effectiveRequestedId","headset"},{"activeId",""},{"activeName",""},{"status","waiting_pinned"},
+            {"fallbacks",0},{"error",""},{"requestId",last},{"outputs",QJsonArray{}}};
+        auto decode = [&state] {
+            return parseFrame(frame(AudioOutputState, QJsonDocument(state).toJson(QJsonDocument::Compact)), 2);
+        };
+        auto reply = decode();
+        QVERIFY(reply);
+        QCOMPARE(reply->object["requestId"].toInteger(), last);
+        controller.handle(reply->type, reply->object);
+        const auto pinned = controller.audioOutputState();
+        QCOMPARE(pinned["requestId"].toString(), "9223372036854775807");
+        QCOMPARE(pinned["status"].toString(), "waiting_pinned");
+        // Adjacent request IDs above the precision of JavaScript numbers must
+        // stay distinct, including a late enumeration after the current reply.
+        state["requestId"] = last - 1;
+        state["overrideDeviceId"] = "";
+        state["effectiveRequestedId"] = "";
+        state["status"] = "follow_default";
+        reply = decode();
+        QVERIFY(reply);
+        controller.handle(reply->type, reply->object);
+        QCOMPARE(controller.audioOutputState(), pinned);
+        state["requestId"] = last;
+        state["overrideDeviceId"] = "headset";
+        state["effectiveRequestedId"] = "headset";
+        for (const auto status : {"unavailable","recovering","playing"}) {
+            state["status"] = status;
+            if (state["status"] == "playing") {
+                state["activeId"] = "headset";
+                state["activeName"] = "耳机";
+            }
+            reply = decode();
+            QVERIFY(reply);
+            controller.handle(reply->type, reply->object);
+            QCOMPARE(controller.audioOutputState()["status"].toString(), status);
+        }
+        QCOMPARE(controller.audioOutputState()["activeId"].toString(), "headset");
+        state["activeName"] = QString(43, QChar(0x8033)); // 129 UTF-8 bytes
+        QVERIFY(!decode());
+        state["activeName"] = "";
+        state["requestId"] = -1;
+        QVERIFY(!decode());
+    }
+
     void duplexPipe()
     {
         QLocalServer server;
@@ -140,7 +199,7 @@ private slots:
         // The probe is conservative on a machine without a hardware device.
         D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                           nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, nullptr);
-        client.start(server.fullServerName(), {{"version",2}}, device);
+        client.start(server.fullServerName(), {{"version",2},{"audioOutputControls",true}}, device);
         QTRY_VERIFY_WITH_TIMEOUT(server.hasPendingConnections(), 10000);
         auto *peer = server.nextPendingConnection();
         QTRY_VERIFY(peer->bytesAvailable() >= 8);
@@ -173,6 +232,26 @@ private slots:
         const auto receipt = wire(cases["present2_lossless_64bit"].toObject());
         QTRY_COMPARE(peer->bytesAvailable(), receipt.size());
         QCOMPARE(peer->readAll(), receipt);
+
+        QVERIFY(!client.send(SetAudioMute, {{"muted",1}}));
+        QVERIFY(!client.send(SetAudioVolume, {{"volume",101}}));
+        QVERIFY(!client.send(ListAudioOutputs, {{"requestId",1}}));
+        QVERIFY(!client.send(SetAudioOutput, {{"requestId",1}}));
+        QVERIFY(!client.send(SetAudioOutput, {{"audioOutputDeviceId",QString(513,'a')},{"requestId",1}}));
+        for (const QJsonValue &bad : QJsonArray{0,-1,0.5,"1",QJsonValue::Null})
+            QVERIFY(!client.send(SetAudioOutput, {{"audioOutputDeviceId",""},{"requestId",bad}}));
+        // Commands can be queued before the first enumeration completes.
+        constexpr auto last = std::numeric_limits<qint64>::max();
+        QVERIFY(client.send(ListAudioOutputs, {}));
+        QVERIFY(client.send(SetAudioOutput, {{"audioOutputDeviceId",QJsonValue::Null},{"requestId",last-2}}));
+        QVERIFY(client.send(SetAudioOutput, {{"audioOutputDeviceId",""},{"requestId",last-1}}));
+        QVERIFY(client.send(SetAudioOutput, {{"audioOutputDeviceId","headset"},{"requestId",last}}));
+        const auto commands = frame(ListAudioOutputs, "{}")
+            + frame(SetAudioOutput, R"({"audioOutputDeviceId":null,"requestId":9223372036854775805})")
+            + frame(SetAudioOutput, R"({"audioOutputDeviceId":"","requestId":9223372036854775806})")
+            + frame(SetAudioOutput, R"({"audioOutputDeviceId":"headset","requestId":9223372036854775807})");
+        QTRY_COMPARE(peer->bytesAvailable(), commands.size());
+        QCOMPARE(peer->readAll(), commands);
     }
 
     void mediaKeys()

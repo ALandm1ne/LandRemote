@@ -160,6 +160,7 @@ import (
 	"github.com/pion/webrtc/v4"
 
 	"landremote/internal/input"
+	"landremote/internal/prefs"
 	"landremote/internal/rendezvous"
 	"landremote/internal/transfer"
 	"landremote/internal/windisplay"
@@ -198,7 +199,7 @@ const (
 )
 
 // Local-only, negotiated with audioOutputControls in descriptor and Hello.
-// 27 SetAudioOutput {audioOutputDeviceId:string|null,requestId:u64}
+// 27 SetAudioOutput {audioOutputDeviceId:string|null,requestId:1..MaxInt64}
 // 28 AudioOutputState (qtOutputState), 29 ListAudioOutputs {}
 const (
 	qtSetAudioOutput   qtFrameType = 27
@@ -719,6 +720,7 @@ type qtViewerPipe struct {
 	audioOutputControls bool
 	playback            *audioControl
 	output              qtOutputState
+	outputRevision      uint64
 	setOutput           func(*string, uint64) error
 	setVolume           func(int) error
 	listOutputs         func()
@@ -762,7 +764,7 @@ func openQtViewerPipe(peer, name string, readOnly bool) (*qtViewerPipe, error) {
 	if err != nil {
 		return nil, err
 	}
-	_, sid, err := pipeIdentity()
+	sid, err := qtViewerLogonSID()
 	if err != nil {
 		return nil, err
 	}
@@ -778,7 +780,7 @@ func newQtViewerPipe(ln net.Listener, session qtViewerSession) *qtViewerPipe {
 	p := &qtViewerPipe{
 		ln: ln, session: session, ready: make(chan struct{}), done: make(chan struct{}),
 		wake: make(chan struct{}, 1), in: make(chan qtFrame, 64), waitIDR: true,
-		output:  qtOutputState{Status: "unsupported", Outputs: []audioOutput{}},
+		output:  qtOutputState{Status: "unavailable", Outputs: []audioOutput{}},
 		media:   makeQtMediaState(defaultPeerMediaConfig(), defaultControllerUIConfig(), ""),
 		state:   qtSessionMsg{Phase: "connecting", ReadOnly: session.ReadOnly, PeerID: session.DeviceID, PeerName: session.DeviceName},
 		display: qtDisplayMsg{Preference: defaultPeerDisplayConfig()},
@@ -928,6 +930,9 @@ func qtFields(data []byte, allowed ...string) (map[string]json.RawMessage, error
 func qtFieldsWithNullable(data []byte, nullable []string, allowed ...string) (map[string]json.RawMessage, error) {
 	d := json.NewDecoder(bytes.NewReader(data))
 	bad := errors.New("invalid Qt object")
+	if !prefs.ValidJSONUnicode(data) || !json.Valid(data) {
+		return nil, bad
+	}
 	if token, err := d.Token(); err != nil || token != json.Delim('{') {
 		return nil, bad
 	}
@@ -1121,7 +1126,7 @@ func (p *qtViewerPipe) read(c net.Conn, cancel context.CancelFunc, writerDone <-
 		// including during reconnects when there is no active video sink.
 		if f.kind == qtSetAudioMute {
 			var msg qtMuteMsg
-			if decodeQtJSON(f.data, &msg) != nil || msg.Muted == nil {
+			if _, err := qtFields(f.data, "muted"); err != nil || decodeQtJSON(f.data, &msg) != nil || msg.Muted == nil {
 				return
 			}
 			p.mu.Lock()
@@ -2504,6 +2509,9 @@ func (p *qtViewerPipe) handleMedia(f qtFrame) error {
 		var msg struct {
 			Volume int `json:"volume"`
 		}
+		if fields, err := qtFields(f.data, "volume"); err != nil || string(fields["volume"]) == "-0" {
+			return errors.New("invalid audio volume")
+		}
 		if err := decodeSettings(f.data, &msg, "volume"); err != nil {
 			return err
 		}
@@ -2555,34 +2563,77 @@ type qtOutputState struct {
 	Outputs    []audioOutput `json:"outputs"`
 }
 
+// Account for JSON escaping, including control characters and HTML escapes.
+// The route and the selected rows have priority over the rest of the catalog.
+// Never truncate an endpoint ID or mutate the enumeration cache.
+func (s qtOutputState) bounded() qtOutputState {
+	const target = 60 << 10
+	s.ActiveName = outputDisplayName(s.ActiveName)
+	if !s.Supported {
+		s.Status = "unavailable"
+	}
+	devices := s.Outputs
+	s.Outputs = []audioOutput{}
+	header, _ := json.Marshal(s)
+	remaining := target - len(header)
+	for _, priority := range []bool{true, false} {
+		for _, d := range devices {
+			if (d.ID == s.ActiveID || d.ID == s.Effective || d.ID == s.OverrideID) != priority ||
+				d.ID == "" || !validOutputID(d.ID) {
+				continue
+			}
+			d.Name = outputDisplayName(d.Name)
+			row, _ := json.Marshal(d)
+			if len(row)+1 > remaining {
+				if !priority {
+					return s
+				}
+				continue
+			}
+			remaining -= len(row) + 1
+			s.Outputs = append(s.Outputs, d)
+		}
+	}
+	return s
+}
+
 func (p *qtViewerPipe) handleOutput(f qtFrame) bool {
 	if !p.audioOutputControls {
 		return false
 	}
 	if f.kind == qtListAudioOutputs {
-		if decodeQtJSON(f.data, &struct{}{}) != nil || p.listOutputs == nil {
+		if _, err := qtFields(f.data); err != nil || p.listOutputs == nil {
 			return false
 		}
 		p.listOutputs()
 		return true
 	}
-	var msg struct {
-		ID        json.RawMessage `json:"audioOutputDeviceId"`
-		RequestID uint64          `json:"requestId"`
+	if f.kind != qtSetAudioOutput || p.setOutput == nil || len(f.data) == 0 || f.data[len(f.data)-1] != '}' {
+		return false
 	}
-	if f.kind != qtSetAudioOutput || decodeSettings(f.data, &msg, "requestId") != nil || msg.ID == nil || p.setOutput == nil {
+	const device = "audioOutputDeviceId"
+	fields, err := qtFieldsWithNullable(f.data, []string{device}, device, "requestId")
+	if err != nil || len(fields) != 2 {
+		return false
+	}
+	// Parse the original decimal token. JSON validation excludes leading
+	// zeroes and ParseUint rejects signs, exponents and fractional forms.
+	requestID, err := strconv.ParseUint(string(fields["requestId"]), 10, 63)
+	if err != nil || requestID == 0 {
 		return false
 	}
 	var id *string
-	if json.Unmarshal(msg.ID, &id) != nil || id != nil && !validOutputID(*id) {
+	if json.Unmarshal(fields[device], &id) != nil || id != nil && !validOutputID(*id) {
 		return false
 	}
-	if err := p.setOutput(id, msg.RequestID); err != nil {
+	if err := p.setOutput(id, requestID); err != nil && !errors.Is(err, context.Canceled) {
 		p.mu.Lock()
-		p.output.RequestID = msg.RequestID
-		state := p.output
-		state.Status, state.Error = "failed", "未能保存播放设备，请重试"
-		p.enqueueControl(qtJSON(qtAudioOutputState, state))
+		if requestID > p.output.RequestID {
+			p.output.RequestID = requestID
+			p.output.Status, p.output.Error = "unavailable", "未能保存播放设备，请重试"
+			p.output.ActiveID, p.output.ActiveName = "", ""
+			p.enqueueControl(qtJSON(qtAudioOutputState, p.output))
+		}
 		p.mu.Unlock()
 	}
 	return true

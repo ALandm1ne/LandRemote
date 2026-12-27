@@ -140,6 +140,80 @@ func TestAudioOutputPreferences(t *testing.T) {
 	}
 }
 
+func TestMediaPrefsAudioOutputRestartAndReplay(t *testing.T) {
+	dir, id := t.TempDir(), strings.Repeat("ab", 32)
+	putPrefsFixture(t, filepath.Join(dir, "prefs.json"), `{"version":1,"global":{"audio":{"outputDeviceId":"global"}},"peers":{"`+id+`":{"media":{"fpsCap":60}}}}`)
+	reopen := func(want *string, effective string) {
+		t.Helper()
+		media, err := loadPeerMediaConfig(dir, id)
+		if err != nil || media.FPSCap != 60 || !reflect.DeepEqual(media.AudioOutputDeviceID, want) {
+			t.Fatalf("lost override on restart: %+v %v", media, err)
+		}
+		ui, err := loadControllerUIConfig(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// A fresh media binding must replay the current choice even when
+		// enumeration has not completed, including a disconnected pin.
+		v := &localViewer{peer: id, media: media, ui: ui}
+		var sent []outputRequest
+		for range 2 {
+			v.liveMedia = &viewerMediaControls{setOutputDevice: func(r outputRequest) { sent = append(sent, r) }}
+			v.requestOutput(outputList{})
+			v.liveMedia = nil
+		}
+		if len(sent) != 2 || sent[0].id != effective || sent[1].id != effective || sent[1].seq <= sent[0].seq {
+			t.Fatalf("unexpected replay: %+v, want %q", sent, effective)
+		}
+	}
+	reopen(nil, "global")
+	for _, choice := range []*string{new(""), new("offline-headphones"), nil} {
+		_, err := updateMediaPrefs(dir, id, func(c peerMediaConfig) (peerMediaConfig, error) {
+			c.AudioOutputDeviceID = choice
+			return c, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ui, err := updateControllerUI(dir, func(c *controllerUIConfig) { c.AudioOutputDeviceID += "-new" })
+		if err != nil {
+			t.Fatal(err)
+		}
+		effective := ui.AudioOutputDeviceID
+		if choice != nil {
+			effective = *choice
+		}
+		reopen(choice, effective)
+	}
+}
+
+func TestMediaPrefsCanceledOutputCannotReplacePin(t *testing.T) {
+	dir, id := t.TempDir(), strings.Repeat("ab", 32)
+	pinned := defaultPeerMediaConfig()
+	pinned.AudioOutputDeviceID = new("headphones")
+	if err := savePeerMediaConfig(dir, id, pinned); err != nil {
+		t.Fatal(err)
+	}
+	allowed := func() bool {
+		// Simulate supersession after sync, immediately before publication.
+		files, err := filepath.Glob(filepath.Join(dir, ".prefs-*"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(files) == 0
+	}
+	_, err := updateMediaPrefsIf(dir, id, allowed, func(c peerMediaConfig) (peerMediaConfig, error) {
+		c.AudioOutputDeviceID = new("")
+		return c, nil
+	})
+	if !errors.Is(err, context.Canceled) || !allowed() {
+		t.Fatalf("stale edit was published or left staging files: %v", err)
+	}
+	if got, err := loadPeerMediaConfig(dir, id); err != nil || !reflect.DeepEqual(got, pinned) {
+		t.Fatalf("pin changed after cancellation: %+v %v", got, err)
+	}
+}
+
 func putPrefsFixture(t *testing.T, path, raw string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(raw), 0600); err != nil {

@@ -13,6 +13,7 @@
 #include <QSettings>
 #include <d3d10.h>
 #include <algorithm>
+#include <limits>
 #include <utility>
 
 using namespace viewer;
@@ -144,6 +145,8 @@ void RemoteViewerController::open(QQuickWindow *w, render::D3D11SurfaceItem *sur
     pipeV2_ = QJsonValue::fromVariant(descriptor.value("pipeVersions")).toArray().contains(2);
     if (pipeV2_) media::mergeVideoPrefs(media_, {});
     audioOutputControls_ = QJsonValue::fromVariant(descriptor.value("audioOutputControls")).toBool();
+    // The user can choose inherit/default before a device catalog is available.
+    output_["supported"] = audioOutputControls_;
     clipboardControls_ = QJsonValue::fromVariant(descriptor.value("clipboardControls")).toBool();
     session_ = {{"phase","connecting"},{"readOnly",requestedReadOnly_}};
     // Query DeviceResource on the scene graph thread. Keep the device alive
@@ -815,8 +818,10 @@ void RemoteViewerController::handle(Message type,QJsonObject o)
         break;
     }
     case AudioOutputState:
-        if (!audioOutputControls_ || o["requestId"].toInteger() != outputRequest_) return;
-        output_ = o;
+        if (!audioOutputControls_ || closing_ || o["requestId"].toInteger(-1) != outputRequest_) return;
+        // Compare the raw 64-bit wire number here. QML only sees an opaque decimal string.
+        o["requestId"] = QString::number(outputRequest_);
+        output_ = std::move(o);
         break;
     case MediaState: {
         if (!hudVisibleInitialized_ && o.contains("hudVisible")) {
@@ -1102,16 +1107,22 @@ void RemoteViewerController::setAudioOutput(const QVariant &deviceId)
     if (!pipe_ || !audioOutputControls_ || closing_) return;
     const auto id = QJsonValue::fromVariant(deviceId);
     if (!id.isNull() && !media::validOutputId(id)) return;
-    const auto next = outputRequest_ + 1;
-    if (!pipe_->send(SetAudioOutput, {{"audioOutputDeviceId", id}, {"requestId", next}})) {
+    if (outputRequest_ == std::numeric_limits<qint64>::max()
+        || !pipe_->send(SetAudioOutput, {{"audioOutputDeviceId", id}, {"requestId", outputRequest_ + 1}})) {
         output_["status"] = "failed";
         output_["error"] = tr("未能发送播放设备切换请求，请重试");
         emit changed();
         return;
     }
-    outputRequest_ = next;
+    ++outputRequest_;
+    output_["requestId"] = QString::number(outputRequest_);
     output_["override"] = !id.isNull();
     output_["overrideDeviceId"] = id.toString();
+    // Inheritance is resolved by Go. Do not show the previous device as playing
+    // while the new choice is still pending, even if enumeration is blocked.
+    output_["effectiveRequestedId"] = id.isNull() ? QJsonValue::Undefined : id;
+    output_["activeId"] = "";
+    output_["activeName"] = "";
     output_["status"] = "switching";
     output_["error"] = "";
     emit changed();

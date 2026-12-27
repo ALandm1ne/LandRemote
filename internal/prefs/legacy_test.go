@@ -144,3 +144,31 @@ func TestLegacyOutputDevice(t *testing.T) {
 		}
 	}
 }
+
+func TestLegacySnapshotAudioOutput(t *testing.T) {
+	for _, tc := range []struct {
+		nested string
+		want   *string
+	}{
+		{`{}`, new("flat")},
+		{`{"audioOutputDeviceId":null}`, nil},
+		{`{"audioOutputDeviceId":""}`, new("")},
+		{`{"audioOutputDeviceId":"\uD83C\uDFA7"}`, new("🎧")},
+		{`{"audioOutputDeviceId":"\\uD800"}`, new(`\uD800`)},
+	} {
+		raw := `{"audioOutputDeviceId":"flat","mediaPrefs":` + tc.nested + `}`
+		o, err := FromLegacyPeerPrefsJSON([]byte(`{"mediaPrefs":{"fpsCap":60}}`), []byte(raw))
+		if err != nil || !reflect.DeepEqual(o.Audio.OutputDeviceID, tc.want) || o.Media.FPSCap == nil || *o.Media.FPSCap != 60 {
+			t.Fatalf("snapshot %s: %+v, %v", raw, o.Audio, err)
+		}
+	}
+	for _, escaped := range []string{`\ud800`, `\ud800\ud800`, `\udfff\ud800`, `\udfff`, `\ud800x\udfff`} {
+		raw := []byte(`{"audioOutputDeviceId":"` + escaped + `"}`)
+		if _, err := FromLegacyControllerAudioJSON(raw); err == nil {
+			t.Errorf("accepted invalid global endpoint %s", escaped)
+		}
+		if _, err := FromLegacyPeerPrefsJSON(raw); err == nil {
+			t.Errorf("accepted invalid peer endpoint %s", escaped)
+		}
+	}
+}

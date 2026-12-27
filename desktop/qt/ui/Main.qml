@@ -598,6 +598,7 @@ ApplicationWindow {
             deviceMedia.outputEdited = false
             deviceMedia.draft = Object.assign({}, root.selectedPrefs)
             deviceMedia.open()
+            root.bridge.listAudioOutputs()
         }
         onFileManagerRequested: root.openFileManager(root.selectedId, workspace.device ? workspace.device.name : "")
         onUnpairRequested: (id, name) => {

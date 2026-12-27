@@ -705,12 +705,15 @@ Window {
             visible: client.audioOutputControlsSupported
             Layout.fillWidth: true; Layout.minimumWidth: 0
             compact: true; allowInherit: true
-            inheritedDeviceId: root.output.override ? root.globalOutputId : root.output.effectiveRequestedId || ""
+            inheritedDeviceId: root.output.override || root.output.status === "switching"
+                ? root.globalOutputId : root.output.effectiveRequestedId || ""
             selectedMode: !root.output.override ? "inherit" : root.output.overrideDeviceId ? "pinned" : "default"
             selectedDeviceId: root.output.overrideDeviceId || ""
             supported: !!root.output.supported
             outputs: root.output.outputs || []
             status: root.output.status || "idle"
+            requestedId: root.output.effectiveRequestedId || ""
+            activeId: root.output.activeId || ""
             activeName: root.output.activeName || ""
             errorText: root.output.error || ""
             onChosen: id => client.setAudioOutput(id)
@@ -732,20 +735,22 @@ Window {
                 from: 0; to: 100; stepSize: 1
                 property int pendingVolume: -1
                 function flushVolume() {
-                    if (pendingVolume >= 0) client.setAudioVolume(pendingVolume)
+                    volumeTimer.stop()
+                    const next = pendingVolume
                     pendingVolume = -1
+                    if (next >= 0) client.setAudioVolume(next)
                 }
                 Binding {
                     target: volume; property: "value"; value: root.media.audioVolume
                     when: !volume.pressed; restoreMode: Binding.RestoreNone
                 }
-                Timer { id: volumeTimer; interval: 80; onTriggered: volume.flushVolume() }
+                Timer { id: volumeTimer; objectName: "audioVolumeTimer"; interval: 80; onTriggered: volume.flushVolume() }
                 onMoved: {
                     pendingVolume = Math.round(value)
-                    if (!pressed) flushVolume()
+                    if (pendingVolume === 0 || !pressed) flushVolume()
                     else if (!volumeTimer.running) volumeTimer.start()
                 }
-                onPressedChanged: if (!pressed) { volumeTimer.stop(); flushVolume() }
+                onPressedChanged: if (!pressed) flushVolume()
             }
             Views.PlainLabel {
                 Layout.preferredWidth: 44; horizontalAlignment: Text.AlignRight

@@ -388,18 +388,8 @@ func parseDesktopSettings(line []byte, op string) (desktopRequest, bool) {
 	}
 	q := desktopRequest{Version: 1, Op: op}
 	switch op {
-	case "list-audio-outputs":
-		var msg envelope
-		return q, decodeQtJSON(line, &msg) == nil && msg.Version == 1
-	case "set-audio-output":
-		var msg struct {
-			envelope
-			ID string `json:"audioOutputDeviceId"`
-		}
-		if decodeSettings(line, &msg, "audioOutputDeviceId") != nil || msg.Version != 1 || !validOutputID(msg.ID) {
-			return q, false
-		}
-		q.AudioOutputDeviceID = msg.ID
+	case "list-audio-outputs", "set-audio-output", "set-media-prefs", "set-audio-volume":
+		return parseDesktopMedia(line, op)
 	case "set-host-clipboard-allowed", "set-experimental-features":
 		var msg struct {
 			envelope
@@ -434,54 +424,6 @@ func parseDesktopSettings(line []byte, op string) (desktopRequest, bool) {
 		q.DeviceID, q.Enabled = msg.Peer, msg.Enabled
 		_, err := hex.DecodeString(msg.Peer)
 		return q, err == nil && len(msg.Peer) == 64 && strings.ToLower(msg.Peer) == msg.Peer
-	case "set-media-prefs":
-		var msg struct {
-			envelope
-			peerMediaConfig
-			DeviceID string `json:"deviceId"`
-			ID       string `json:"id"`
-		}
-		if err := decodeSettings(line, &msg, mediaFields...); err != nil || msg.Version != 1 || validatePeerMediaConfig(msg.peerMediaConfig) != nil {
-			return q, false
-		}
-		id := msg.DeviceID
-		if msg.ID != "" {
-			if id != "" {
-				return q, false
-			}
-			id = msg.ID
-		}
-		_, err := hex.DecodeString(id)
-		var fields map[string]json.RawMessage
-		if json.Unmarshal(line, &fields) != nil {
-			return q, false
-		}
-		_, q.OutputPresent = fields["audioOutputDeviceId"]
-		if raw, present := fields["videoCodec"]; present {
-			if string(raw) == "null" {
-				return q, false
-			}
-			if msg.VideoCodec == "" {
-				msg.VideoCodec = rendezvous.VideoCodecAuto
-			}
-		}
-		if raw, present := fields["chroma444"]; present {
-			if string(raw) == "null" {
-				return q, false
-			}
-			msg.chroma444Present = true
-		}
-		q.MediaPrefs, q.DeviceID = msg.peerMediaConfig, id
-		return q, err == nil && len(id) == 64 && strings.ToLower(id) == id
-	case "set-audio-volume":
-		var msg struct {
-			envelope
-			Volume int `json:"volume"`
-		}
-		if decodeSettings(line, &msg, "volume") != nil || msg.Version != 1 || msg.Volume < 0 || msg.Volume > 100 {
-			return q, false
-		}
-		q.Volume = msg.Volume
 	case "set-hud-visible":
 		var msg struct {
 			envelope
@@ -914,24 +856,12 @@ func (b *desktopBridge) handleUIPreference(q desktopRequest) (bool, error) {
 		return true, b.updateUI(func(c *controllerUIConfig) { c.ThemeMode = q.Mode })
 	case "set-close-mode":
 		return true, b.setCloseMode(q.Mode)
-	case "list-audio-outputs":
-		return true, nil
-	case "set-audio-output":
-		if b.model != nil {
-			return true, b.model.setGlobalOutput(q.AudioOutputDeviceID)
-		}
-		return true, b.updateUI(func(c *controllerUIConfig) { c.AudioOutputDeviceID = q.AudioOutputDeviceID })
-	case "set-audio-volume":
-		if b.model != nil {
-			return true, b.model.setAudioVolume(q.Volume)
-		}
-		return true, b.updateUI(func(c *controllerUIConfig) { c.AudioVolume = q.Volume })
 	case "set-experimental-features":
 		return true, b.updateUI(func(c *controllerUIConfig) { c.ExperimentalFeatures = q.Enabled })
 	case "set-hud-visible":
 		return true, b.updateUI(func(c *controllerUIConfig) { c.HudVisible = q.Visible })
 	default:
-		return false, nil
+		return b.handleAudioPreference(q)
 	}
 }
 
@@ -940,20 +870,8 @@ func (b *desktopBridge) readUI(reply *desktopReply) error {
 	ui, uiErr := loadControllerUIConfig(b.dir)
 	reply.ThemeMode, reply.CloseModeConfigured = ui.ThemeMode, ui.CloseModeConfigured
 	reply.ExperimentalFeatures = ui.ExperimentalFeatures
-	reply.AudioVolume, reply.HudVisible = ui.AudioVolume, ui.HudVisible
-	reply.AudioOutputDeviceID = ui.AudioOutputDeviceID
-	s := audioOutputState{RequestedID: ui.AudioOutputDeviceID}
-	list := b.outputs.snapshot()
-	if m := b.model; m != nil {
-		m.mu.Lock()
-		if m.viewer != nil {
-			s = m.viewer.output
-		}
-		list = m.outputs.snapshot()
-		m.mu.Unlock()
-	}
-	reply.AudioOutputsSupported, reply.AudioOutputs, reply.AudioOutputError = list.Supported, list.Devices, list.Error
-	reply.AudioOutputState = list.describe(s)
+	reply.HudVisible = ui.HudVisible
+	b.readAudioOutputs(reply, ui)
 	closeMode, closeErr := managerCloseSetting(b.dir)
 	reply.CloseMode = "hide"
 	if closeMode == quitManager {
@@ -1001,8 +919,8 @@ func (b *desktopBridge) handle(ctx context.Context, q desktopRequest) desktopRep
 	if q.Op == "set-audio-mute" && b.model != nil {
 		b.model.mu.Lock()
 		localMute = b.model.audioLocked()
-		localMute.setMuted(q.Mode == "muted")
 		b.model.mu.Unlock()
+		localMute.setMuted(q.Mode == "muted")
 	}
 	var uiOp bool
 	var saveErr error
@@ -1120,15 +1038,8 @@ func (b *desktopBridge) handle(ctx context.Context, q desktopRequest) desktopRep
 			}
 		}
 	}
-	refresh := q.Op == "list-audio-outputs"
-	if b.model != nil {
-		if q.Op == "start" || q.Op == "stop-viewer" || q.Op == "quit" || b.model.outputRefresh.Load() {
-			b.model.scheduleOutputRefresh(refresh)
-		} else if localMute == nil && !uiOp {
-			b.model.refreshOutputs(refresh)
-		}
-	} else {
-		b.outputs.refresh(refresh)
+	if q.Op != "quit" && q.Op != "stop-viewer" && localMute == nil {
+		b.scheduleAudioOutputs(q.Op == "list-audio-outputs")
 	}
 	if !uiOp {
 		uiOp, saveErr = b.handleUIPreference(q)
@@ -1439,7 +1350,6 @@ func (b *desktopBridge) handleModel(ctx context.Context, q desktopRequest) deskt
 func (b *desktopBridge) modelReply(snapshot bool, started *qtViewerSession, code, msg string) desktopReply {
 	m := b.model
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	s := m.snapshotLocked()
 	// A serverless installation may not have a status tracker yet.
 	if m.r == nil && m.external == nil && m.id != nil && m.o.dir != "" {
@@ -1486,22 +1396,27 @@ func (b *desktopBridge) modelReply(snapshot bool, started *qtViewerSession, code
 	}
 	devices := make([]desktopDevice, 0, len(residents.Devices))
 	var progress *desktopTransferStatus
+	var readyPeer string
 	if v := m.viewer; v != nil && v.sharing != nil && v.verified {
 		progress = v.sharing.status()
+		if v.sharing.fileReady() {
+			readyPeer = v.peer
+		}
 	}
+	pair, dir := b.pairSnapshotLocked(), m.o.dir
+	m.mu.Unlock()
+	// A preferences writer may be syncing the file. Snapshot the live session
+	// first so waiting for that lease never stalls route or viewer callbacks.
 	for i, row := range residents.Devices {
 		p := s.peers[i]
-		prefs, _, _ := preferencesFor(m.o.dir, row.DeviceID).snapshot()
-		canSend := false
-		if v := m.viewer; v != nil && v.peer == row.DeviceID && v.sharing != nil && v.verified {
-			canSend = v.sharing.fileReady()
-		}
-		media, err := loadPeerMediaConfig(m.o.dir, row.DeviceID)
+		prefs, _, _ := preferencesFor(dir, row.DeviceID).snapshot()
+		canSend := readyPeer != "" && readyPeer == row.DeviceID
+		media, err := loadPeerMediaConfig(dir, row.DeviceID)
 		// viewSession already validated the selected peer before reserving its pipe.
 		if err != nil && code == "ok" && started == nil {
 			code, msg = "setting-failed", err.Error()
 		}
-		display, displayErr := loadPeerDisplayConfig(m.o.dir, row.DeviceID)
+		display, displayErr := loadPeerDisplayConfig(dir, row.DeviceID)
 		devices = append(devices, desktopDevice{
 			statusDevice:         row,
 			FirewallBlocked:      p.Online && p.UpdatedAt != 0 && p.InboundFirewallOK != nil && !*p.InboundFirewallOK,
@@ -1509,5 +1424,5 @@ func (b *desktopBridge) modelReply(snapshot bool, started *qtViewerSession, code
 			MediaPrefs:           media, ClipboardSync: prefs.Clipboard, FileTransfer: prefs.Files, CanSendFiles: canSend,
 		})
 	}
-	return desktopReply{PairState: b.pairSnapshotLocked(), ViewerSession: viewerSession, Transfer: progress, Version: 1, OK: code == "ok", Code: code, AudioMuted: m.audioMuted.Load(), Devices: devices, Host: s.host, Message: msg, CanDisconnect: s.busy, ControlPolicy: policy}
+	return desktopReply{PairState: pair, ViewerSession: viewerSession, Transfer: progress, Version: 1, OK: code == "ok", Code: code, AudioMuted: m.audioMuted.Load(), Devices: devices, Host: s.host, Message: msg, CanDisconnect: s.busy, ControlPolicy: policy}
 }

@@ -6,6 +6,11 @@
 #include <QTimer>
 #include <QUrl>
 
+namespace media {
+// The desktop bridge and viewer pipe publish the same render-route fields.
+bool validAudioRoute(const QJsonObject &route);
+}
+
 class RemoteViewerController : public QObject {
     Q_OBJECT
     Q_PROPERTY(QVariantMap session READ session NOTIFY changed)
@@ -123,6 +128,7 @@ private slots:
     void displayTimedOut();
 private:
     friend class ViewportSurfaceTest;
+    friend class ViewerPipeTest;
     bool eventFilter(QObject *watched, QEvent *event) override;
     void watchScreen(QScreen *screen);
     int decoderFrameRate() const;

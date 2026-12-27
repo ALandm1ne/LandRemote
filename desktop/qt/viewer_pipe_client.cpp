@@ -1,5 +1,6 @@
 #include "viewer_pipe_client.h"
 #include "media_prefs.h"
+#include "remote_viewer_controller.h"
 #include <QDeadlineTimer>
 #include <QJsonDocument>
 #include <QJsonArray>
@@ -7,6 +8,18 @@
 #include <chrono>
 #include <limits>
 #include <cstring>
+
+bool media::validAudioRoute(const QJsonObject &route)
+{
+    const auto name = route["activeName"].toString();
+    if (!name.isValidUtf16() || name.toUtf8().size() > 128) return false;
+    // Retain the v0.2.0/1 vocabulary for already-running viewers.
+    if (validRoute(route)) return true;
+    return validOutputId(route["activeId"]) && route["activeName"].isString()
+        && route["fallbacks"].toInteger(-1) >= 0 && route["error"].isString()
+        && QStringList{"playing","waiting_pinned","recovering","unavailable","follow_default"}
+            .contains(route["status"].toString());
+}
 
 namespace viewer {
 namespace {
@@ -159,10 +172,16 @@ bool validMessage(Message type, const QJsonObject &o, int version)
                          {"requestedFpsCap",J::Double,true},{"effectiveFpsCap",J::Double,true},
                          {"maxFpsForRes",J::Double,true},{"h264Level",J::Double,true},
                          {"monitorRefreshHz",J::Double,true},{"capturePath",J::String,true}});
-    case AudioOutputState:
-        return o.size() == 11 && media::validRoute(o) && o["supported"].isBool() && o["override"].isBool()
-            && media::validOutputId(o["overrideDeviceId"]) && media::validOutputId(o["effectiveRequestedId"])
-            && o["requestId"].toInteger(-1) >= 0 && media::validOutputs(o["outputs"]);
+    case AudioOutputState: {
+        if (o.size() != 11 || !media::validAudioRoute(o) || !o["supported"].isBool() || !o["override"].isBool()
+            || !media::validOutputId(o["overrideDeviceId"]) || !media::validOutputId(o["effectiveRequestedId"])
+            || o["requestId"].toInteger(-1) < 0 || !media::validOutputs(o["outputs"])) return false;
+        for (const auto &entry : o["outputs"].toArray()) {
+            const auto name = entry.toObject()["name"].toString();
+            if (!name.isValidUtf16() || name.toUtf8().size() > 128) return false;
+        }
+        return true;
+    }
     case MediaState:
         return o.size() == (version == 2 ? 16 : 11) && media::validPrefs(o)
             && (version == 1 || (media::validVideoPrefs(o) && o["experimentalFeatures"].isBool()
@@ -313,10 +332,15 @@ bool ViewerPipeClient::send(Message type, const QJsonObject &object)
           || type == SetClipboardSync || type == SetAudioOutput || type == ListAudioOutputs)) return false;
     if (type == SetMediaPrefs && (!media::validPrefs(object) || (object.size() != 5
         && !(version_ == 2 && object.size() == 7 && media::validVideoPrefs(object))))) return false;
+    if (type == SetAudioMute && !fields(object, {{"muted",J::Bool}})) return false;
+    if (type == SetAudioVolume) {
+        const int volume = object["volume"].toInt(-1);
+        if (object.size() != 1 || volume < 0 || volume > 100) return false;
+    }
     if (type == ListAudioOutputs && (!audioOutputControls_ || !object.isEmpty())) return false;
     if (type == SetAudioOutput) {
         const auto id = object.value("audioOutputDeviceId");
-        if (!audioOutputControls_ || object.size() != 2 || object["requestId"].toInteger(-1) < 0
+        if (!audioOutputControls_ || object.size() != 2 || object["requestId"].toInteger(-1) <= 0
             || !(id.isNull() || media::validOutputId(id))) return false;
     }
     if (type == SetClipboardSync && (!clipboardControls_ || !fields(object,{{"enabled",J::Bool}}))) return false;

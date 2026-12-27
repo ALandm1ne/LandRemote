@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -18,6 +19,7 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Microsoft/go-winio"
 	"github.com/pion/webrtc/v4"
@@ -952,7 +954,7 @@ func runQtViewerPairedLoopback(t *testing.T, service bool) {
 	}
 	c := start(false)
 	var output qtOutputState
-	await(c, qtAudioOutputState, &output, func() bool { return true })
+	await(c, qtAudioOutputState, &output, func() bool { return len(output.Outputs) != 0 })
 	if !output.Supported || output.Override || len(output.Outputs) != 1 {
 		t.Fatal("wrong initial output state")
 	}
@@ -1133,7 +1135,7 @@ func runQtViewerPairedLoopback(t *testing.T, service bool) {
 
 	// Keep the extra local round trips outside the timed presentation/input checks.
 	send(c, qtSetAudioOutput, map[string]any{"requestId": 1, "audioOutputDeviceId": "test-output"})
-	await(c, qtAudioOutputState, &output, func() bool { return output.RequestID == 1 && output.Status == "no-output" })
+	await(c, qtAudioOutputState, &output, func() bool { return output.RequestID == 1 && output.Status == "unavailable" })
 	if !output.Override || output.OverrideID != "test-output" || output.Effective != "test-output" {
 		t.Fatal("lost viewer override")
 	}
@@ -1563,7 +1565,7 @@ func TestQtClipboardQueuedEditRechecksSession(t *testing.T) {
 }
 
 func TestQtAudioOutputProtocol(t *testing.T) {
-	if qtSetAudioOutput != 27 || qtAudioOutputState != 28 || qtListAudioOutputs != 29 {
+	if qtSetAudioMute != 7 || qtMsgSetAudioVolume != 14 || qtSetAudioOutput != 27 || qtAudioOutputState != 28 || qtListAudioOutputs != 29 {
 		t.Fatal("wire ids")
 	}
 	p := newQtViewerPipe(nil, qtViewerSession{AudioOutputControls: true})
@@ -1603,6 +1605,117 @@ func TestQtAudioOutputProtocol(t *testing.T) {
 	}
 	if bytes.Contains(qtJSON(qtMsgMediaState, makeQtMediaState(media, defaultControllerUIConfig(), "")).data, []byte("audioOutput")) {
 		t.Fatal("legacy output leak")
+	}
+}
+
+func TestQtAudioOutputProtocolStrict(t *testing.T) {
+	p := newQtViewerPipe(nil, qtViewerSession{})
+	p.audioOutputControls = true
+	var id *string
+	var request uint64
+	p.setOutput = func(value *string, n uint64) error {
+		id, request = value, n
+		return nil
+	}
+	send := func(data string) bool { return p.handleOutput(qtFrame{kind: qtSetAudioOutput, data: []byte(data)}) }
+	const prefix = `{"audioOutputDeviceId":null,"requestId":`
+	for _, raw := range []string{"0", "-0", "-1", "+1", "01", "1e1", "1.0", "true", "null", `"1"`, "9223372036854775808", "18446744073709551616"} {
+		if send(prefix + raw + "}") {
+			t.Errorf("accepted invalid requestId %s", raw)
+		}
+	}
+	for _, bad := range []string{
+		`{}`, `{"audioOutputDeviceId":""}`, `{"requestId":1}`,
+		prefix + `1,"requestId":2}`, prefix + `1,"request\u0049d":2}`,
+		prefix + `1,"audioOutputDeviceId":""}`, prefix + `1,"extra":null}`,
+		prefix + `1}{}`, prefix + `1}x`, prefix + "1}\x00", prefix + "1}\n",
+		`{"requestID":1,"audioOutputDeviceId":null}`,
+		`{"requestId":1,"audioOutputDeviceId":"\ud800"}`,
+		`{"requestId":1,"audioOutputDeviceId":"\udfff"}`,
+		`{"requestId":1,"audioOutputDeviceId":"\ud800\u005a"}`,
+		`{"requestId":1,"audioOutputDeviceId":"\u0000"}`,
+		`{"requestId":1,"audioOutputDeviceId":"` + "\xff" + `"}`,
+		`{"requestId":1,"audioOutputDeviceId":"` + strings.Repeat("界", 171) + `"}`,
+	} {
+		if send(bad) {
+			t.Errorf("accepted malformed switch %q", bad)
+		}
+	}
+	if request != 0 {
+		t.Fatal("malformed request reached callback")
+	}
+	if !send(`{"requestId":9007199254740993,"audioOutputDeviceId":"\ud83c\udfa7\\ud800"}`) ||
+		id == nil || *id != `🎧\ud800` || request != 9007199254740993 {
+		t.Fatal("escaped or non-BMP endpoint lost")
+	}
+	if !send(`{"requestId":9223372036854775807,"audioOutputDeviceId":"`+strings.Repeat("🎧", 128)+`"}`) ||
+		request != 9223372036854775807 || id == nil || len(*id) != 512 {
+		t.Fatal("lost valid boundary values")
+	}
+	p.listOutputs = func() { t.Fatal("invalid list command reached callback") }
+	for _, line := range []string{"null", "{}{}", `{"requestId":1}`} {
+		if p.handleOutput(qtFrame{kind: qtListAudioOutputs, data: []byte(line)}) {
+			t.Fatal(line)
+		}
+	}
+	p.setVolume = func(volume int) error {
+		if volume != 0 {
+			t.Fatal(volume)
+		}
+		return nil
+	}
+	for _, bad := range []string{`{"volume":1,"volume":0}`, `{"Volume":0}`, `{"volume":null}`, `{"volume":-0}`, `{"volume":0.0}`} {
+		if p.handleMedia(qtFrame{kind: qtMsgSetAudioVolume, data: []byte(bad)}) == nil {
+			t.Fatal(bad)
+		}
+	}
+	if err := p.handleMedia(qtFrame{kind: qtMsgSetAudioVolume, data: []byte(`{"volume":0}`)}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestQtAudioOutputProtocolBoundedState(t *testing.T) {
+	p := newQtViewerPipe(nil, qtViewerSession{})
+	p.authed, p.audioOutputControls, p.controls = true, true, nil
+	v := &localViewer{qt: p, outputRequestID: 9223372036854775807}
+	list := outputList{Supported: true}
+	longName := strings.Repeat("耳", 42) + "🎧"
+	for i := range 500 {
+		list.Devices = append(list.Devices, audioOutput{ID: fmt.Sprintf("%04d", i) + strings.Repeat("<", 508), Name: longName})
+	}
+	last := list.Devices[len(list.Devices)-1].ID
+	v.media.AudioOutputDeviceID = &last
+	v.output = audioOutputState{RequestedID: last, Status: "switching"}
+	late := v.outputNotice(list)
+	v.output.ActiveID, v.output.Status = last, "active"
+	v.outputNotice(list)()
+	late()
+	frame, _ := p.next()
+	var state qtOutputState
+	if frame.kind != qtAudioOutputState || len(frame.data) > 60<<10 || !utf8.Valid(frame.data) || decodeQtJSON(frame.data, &state) != nil ||
+		qtAudioOutputState.sizeOK(65537) || !qtAudioOutputState.sizeOK(65536) {
+		t.Fatalf("invalid state frame %d (%d bytes)", frame.kind, len(frame.data))
+	}
+	if state.RequestID != v.outputRequestID || state.Status != "playing" || !state.Override || state.OverrideID != last ||
+		state.ActiveID != last || state.Effective != last || state.ActiveName != strings.Repeat("耳", 42) ||
+		len(state.Outputs) == 0 || len(state.Outputs) >= len(list.Devices) || state.Outputs[0].ID != last ||
+		state.Outputs[0].Name != state.ActiveName || list.Devices[0].Name != longName || len(p.controls) != 0 {
+		t.Fatal("lost selection, split UTF-8, mutated catalog or replayed late state")
+	}
+}
+
+func TestQtAudioOutputProtocolLogon(t *testing.T) {
+	sid, err := qtViewerLogonSID()
+	if err != nil || !strings.HasPrefix(sid, "S-1-5-5-") {
+		t.Fatal("missing per-logon identity", err)
+	}
+	p, err := openQtViewerPipe("test", "name", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.ln.Close()
+	if tok, err := hex.DecodeString(p.session.Token); err != nil || len(tok) != 32 {
+		t.Fatal("expected 32 bytes of authentication material")
 	}
 }
 

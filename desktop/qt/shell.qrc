@@ -13,6 +13,7 @@
     <file>ui/Main.qml</file>
     <file>ui/PairDeviceDialog.qml</file>
     <file>ui/SettingsDialog.qml</file>
+    <file>ui/MediaInteractPane.qml</file>
     <file>ui/UpdatePane.qml</file>
     <file>ui/SignalPane.qml</file>
     <file>ui/DiagPane.qml</file>

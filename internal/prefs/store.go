@@ -1,13 +1,16 @@
 package prefs
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf16"
 	"unicode/utf8"
 )
 
@@ -101,6 +104,47 @@ func (s *Store) load() (Config, error) {
 	return fallback, fmt.Errorf("%w: %v (backed up to %s)", ErrCorrupt, err, backup)
 }
 
+// ValidJSONUnicode complements JSON syntax checks. encoding/json replaces
+// malformed UTF-8 or UTF-16 escapes with U+FFFD, which can change opaque IDs.
+func ValidJSONUnicode(data []byte) bool {
+	if !utf8.Valid(data) {
+		return false
+	}
+	unit := func(b []byte) (rune, bool) {
+		if len(b) < 6 || b[0] != '\\' || b[1] != 'u' {
+			return 0, false
+		}
+		v, err := strconv.ParseUint(string(b[2:6]), 16, 16)
+		return rune(v), err == nil
+	}
+	for {
+		i := bytes.IndexByte(data, '\\')
+		if i < 0 {
+			return true
+		}
+		data = data[i:]
+		if len(data) < 2 {
+			return false
+		}
+		if data[1] != 'u' {
+			data = data[2:] // Includes an escaped backslash before literal "u".
+			continue
+		}
+		first, ok := unit(data)
+		if !ok {
+			return false
+		}
+		data = data[6:]
+		if utf16.IsSurrogate(first) {
+			second, ok := unit(data)
+			if !ok || utf16.DecodeRune(first, second) == utf8.RuneError {
+				return false
+			}
+			data = data[6:]
+		}
+	}
+}
+
 func decode(data []byte) (Config, error) {
 	var header struct {
 		Version int `json:"version"`
@@ -111,7 +155,7 @@ func decode(data []byte) (Config, error) {
 	if header.Version > SchemaVersion {
 		return Config{}, ErrVersion
 	}
-	if header.Version != SchemaVersion || !utf8.Valid(data) {
+	if header.Version != SchemaVersion || !ValidJSONUnicode(data) {
 		return Config{}, ErrCorrupt
 	}
 	// Missing fields inherit defaults. A null object is damage and could

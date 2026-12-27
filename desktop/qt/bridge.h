@@ -245,6 +245,7 @@ private:
     void writeRequest(QJsonObject req);
     void readReply();
     bool applyReply(const QJsonObject &reply, bool committing, const QVariantMap &nextUpdate);
+    bool applyAudioOutput(const QJsonObject &reply);
     bool applyAppInfo(const QJsonObject &reply, const QVariantMap &nextUpdate);
     void fail(const QString &message);
     void recycleBridge();
