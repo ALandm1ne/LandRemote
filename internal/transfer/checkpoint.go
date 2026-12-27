@@ -54,9 +54,18 @@ func NewDriveCheckpointStore(root, drive string) (*CheckpointStore, error) {
 // Close after disconnecting the receivers that use this store.
 func (s *CheckpointStore) Close() error { return s.jail.Close() }
 
+// CheckpointPreview is a single local selection. Its verifier retains the
+// original evidence independently of the fields shown to the user.
+type CheckpointPreview struct {
+	Record  CheckpointRecord
+	Err     error
+	discard func(*partial) error
+}
+
 // Discard cancels a paused transfer locally. The owner supplies the original
 // transfer ID, file ID and path. Active receivers must use Cancel instead.
-func (s *CheckpointStore) Discard(q ResumeQuery) error {
+// A fresh manager must supply a verified preview for explicit disposal.
+func (s *CheckpointStore) Discard(q ResumeQuery, selected ...CheckpointPreview) error {
 	if err := q.normalize(); err != nil {
 		return err
 	}
@@ -64,7 +73,7 @@ func (s *CheckpointStore) Discard(q ResumeQuery) error {
 	if err != nil {
 		return err
 	}
-	return errors.Join(p.discard(), p.close())
+	return errors.Join(p.discard(selected...), p.close())
 }
 
 type partial struct {
@@ -76,6 +85,11 @@ type partial struct {
 	file          *os.File
 	digest        hash.Hash
 	offset, saved int64
+}
+
+func checkpointName(q ResumeQuery) string {
+	key := sha256.Sum256([]byte(q.RelativePath))
+	return fmt.Sprintf(".landremote-%016x-%08x-%x.lrpart", q.TransferID, q.FileID, key[:16])
 }
 
 func (s *CheckpointStore) begin(q ResumeQuery) (*partial, error) {
@@ -96,8 +110,7 @@ func (s *CheckpointStore) begin(q ResumeQuery) (*partial, error) {
 	if err != nil {
 		return nil, err
 	}
-	key := sha256.Sum256([]byte(q.RelativePath))
-	name := fmt.Sprintf(".landremote-%016x-%08x-%x.lrpart", q.TransferID, q.FileID, key[:16])
+	name := checkpointName(q)
 	if _, busy := s.active.LoadOrStore(name, true); busy {
 		fs.Close()
 		return nil, errors.New("checkpoint in use")
@@ -144,7 +157,14 @@ func (p *partial) remove(name string) error {
 	return p.dir.fs.Remove(name)
 }
 
-func (p *partial) discard() error {
+func (p *partial) discard(selected ...CheckpointPreview) error {
+	if len(selected) != 0 {
+		if len(selected) != 1 || selected[0].discard == nil || selected[0].Err != nil {
+			return ErrInvalidRequest
+		}
+		// This branch keeps both verified handles pinned until disposition.
+		return selected[0].discard(p)
+	}
 	return errors.Join(p.closeFile(), p.remove(p.name+".json"), p.remove(p.name))
 }
 

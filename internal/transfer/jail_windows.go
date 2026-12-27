@@ -19,10 +19,18 @@ func singleLink(f *os.File, _ os.FileInfo) bool {
 	return syscall.GetFileInformationByHandle(syscall.Handle(f.Fd()), &data) == nil && data.NumberOfLinks == 1
 }
 
+type movableKind uint8
+
+const (
+	movableEntry movableKind = iota
+	movablePartial
+	movableCheckpoint
+)
+
 // Open one component relative to a pinned parent. Keep DELETE access on
 // partials from creation through publication so a second process cannot
 // replace or modify the bytes between verification and the rename.
-func (j *JailRoot) openMovable(path string, partial, create bool) (*os.File, error) {
+func (j *JailRoot) openMovable(path string, kind movableKind, create bool) (*os.File, error) {
 	parent, err := j.fs.Open(filepath.Dir(path))
 	if err != nil {
 		return nil, err
@@ -41,8 +49,11 @@ func (j *JailRoot) openMovable(path string, partial, create bool) (*os.File, err
 	options := uint32(windows.FILE_OPEN_REPARSE_POINT | windows.FILE_SYNCHRONOUS_IO_NONALERT)
 	share := uint32(windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE)
 	disposition := uint32(windows.FILE_OPEN)
-	if partial {
-		access |= windows.FILE_GENERIC_READ | windows.FILE_GENERIC_WRITE
+	if kind != movableEntry {
+		access |= windows.FILE_GENERIC_READ
+		if kind == movablePartial {
+			access |= windows.FILE_GENERIC_WRITE
+		}
 		options |= windows.FILE_NON_DIRECTORY_FILE
 		share = windows.FILE_SHARE_READ
 	}
@@ -62,6 +73,12 @@ func (j *JailRoot) openMovable(path string, partial, create bool) (*os.File, err
 		return nil, ErrPathOutsideRoot
 	}
 	return f, nil
+}
+
+func deletePinned(f *os.File) error {
+	remove := byte(1)
+	return ntError(windows.NtSetInformationFile(windows.Handle(f.Fd()), &windows.IO_STATUS_BLOCK{},
+		&remove, 1, windows.FileDispositionInformation))
 }
 
 func ntError(err error) error {
@@ -100,7 +117,7 @@ func (j *JailRoot) renameHandle(f *os.File, to string, overwrite bool) error {
 }
 
 func (j *JailRoot) moveExclusive(from, to string) error {
-	f, err := j.openMovable(from, false, false)
+	f, err := j.openMovable(from, movableEntry, false)
 	if err != nil {
 		return err
 	}
@@ -109,7 +126,7 @@ func (j *JailRoot) moveExclusive(from, to string) error {
 }
 
 func (p *partial) openFile(create bool) (*os.File, error) {
-	return p.dir.openMovable(p.name, true, create)
+	return p.dir.openMovable(p.name, movablePartial, create)
 }
 
 func (p *partial) publish(name string, overwrite bool) error {

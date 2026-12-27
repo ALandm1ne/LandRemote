@@ -98,7 +98,13 @@ func (a *outbound) exchange(ctx context.Context, s *ResumableSender, k FrameType
 // to avoid a fingerprint pass. Otherwise a full prehash detects even a
 // same-length edit after the checkpoint. Context loss preserves the partial.
 // Only an explicit Cancel requests its deletion.
-func (s *ResumableSender) Send(parent context.Context, q ResumeQuery, src io.ReadSeeker) (result ResumeResult, err error) {
+func (s *ResumableSender) Send(parent context.Context, q ResumeQuery, src io.ReadSeeker) (ResumeResult, error) {
+	return s.SendWithPreparation(parent, q, src, nil)
+}
+
+// SendWithPreparation reports cumulative source bytes read for the initial
+// fingerprint only. The callback runs on the reader and must not block.
+func (s *ResumableSender) SendWithPreparation(parent context.Context, q ResumeQuery, src io.ReadSeeker, report func(int64)) (result ResumeResult, err error) {
 	if err := q.normalize(); err != nil {
 		return result, err
 	}
@@ -146,7 +152,11 @@ func (s *ResumableSender) Send(parent context.Context, q ResumeQuery, src io.Rea
 
 	if q.FinalSHA256 == "" {
 		h := sha256.New()
-		if err := readPrefix(ctx, src, h, q.TotalSize); err != nil {
+		firstPass := src
+		if report != nil {
+			firstPass = &prehashReader{ReadSeeker: src, report: report}
+		}
+		if err := readPrefix(ctx, firstPass, h, q.TotalSize); err != nil {
 			return result, err
 		}
 		if err := checkSourceEOF(src); err != nil {
@@ -223,6 +233,21 @@ func (s *ResumableSender) Send(parent context.Context, q ResumeQuery, src io.Rea
 		return ResumeResult{}, malformed
 	}
 	return result, nil
+}
+
+type prehashReader struct {
+	io.ReadSeeker
+	report func(int64)
+	read   int64
+}
+
+func (r *prehashReader) Read(buf []byte) (int, error) {
+	n, err := r.ReadSeeker.Read(buf)
+	if n > 0 && (err == nil || err == io.EOF) {
+		r.read += int64(n)
+		r.report(r.read)
+	}
+	return n, err
 }
 
 func readPrefix(ctx context.Context, src io.ReadSeeker, h hash.Hash, n int64) error {

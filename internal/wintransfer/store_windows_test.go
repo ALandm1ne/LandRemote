@@ -3,16 +3,189 @@
 package wintransfer
 
 import (
+	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	"golang.org/x/sys/windows"
 
 	"landremote/internal/transfer"
 )
+
+type terminalStore struct {
+	Store
+	partial *temp
+}
+
+func (s *terminalStore) Create(dir string, f transfer.OfferFile) (*transfer.Incoming, error) {
+	v, err := s.createTemp(dir, f)
+	if err != nil {
+		return nil, err
+	}
+	s.partial = v
+	return transfer.NewIncoming(v, f.Size), nil
+}
+
+type terminalTransport func([]byte) error
+
+func (send terminalTransport) Send(b []byte) error           { return send(b) }
+func (terminalTransport) BufferedAmount() uint64             { return 0 }
+func (terminalTransport) OnBufferedAmountLow(uint64, func()) {}
+
+func TestTerminalAbortReleasesPins(t *testing.T) {
+	for _, tc := range []struct {
+		name                        string
+		deleteFailures              int
+		refuse, fileError, pinError bool
+		ordinaryDisconnect          bool
+	}{
+		{name: "success"},
+		{name: "first failure", deleteFailures: 1},
+		{name: "persistent failure", deleteFailures: 2},
+		{name: "refused user context", refuse: true},
+		{name: "file close", fileError: true},
+		{name: "combined", deleteFailures: 2, fileError: true, pinError: true},
+		{name: "ordinary disconnect remains retryable", deleteFailures: 1, ordinaryDisconnect: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "receive")
+			if err := os.Mkdir(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			u, err := NewUserContext()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer u.Close()
+			store := &terminalStore{Store: Store{u}}
+			// Drop the connection after a real first chunk, including the
+			// sender's attempted cancellation. No next offer can retry cleanup.
+			var receiver *transfer.Receiver
+			sender := transfer.NewSender(terminalTransport(func(b []byte) error {
+				k, _, err := transfer.Inspect(b)
+				if err != nil || k == transfer.Cancelled {
+					return err
+				}
+				if err := receiver.Handle(b); err != nil {
+					return err
+				}
+				if k == transfer.Data {
+					return io.ErrClosedPipe
+				}
+				return nil
+			}))
+			receiver = transfer.NewReceiver(terminalTransport(sender.Handle), store, func(transfer.Offer) error { return nil })
+			data := make([]byte, transfer.ChunkPayloadSize+1)
+			o := transfer.Offer{TransferID: 1, TargetKind: transfer.Explicit, DestDir: dir,
+				Files: []transfer.OfferFile{{FileID: 1, Name: "final.txt", Size: int64(len(data))}}}
+			err = sender.Send(t.Context(), o, func(context.Context, transfer.OfferFile) (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader(data)), nil
+			})
+			if !errors.Is(err, io.ErrClosedPipe) || receiver.Snapshot().BytesTransferred != transfer.ChunkPayloadSize {
+				t.Fatal("partial receive", err)
+			}
+			v := store.partial
+			defer func() {
+				if v.file != nil {
+					_ = v.close()
+				}
+			}()
+			pins := slices.Clone(v.dir)
+			slices.Reverse(pins)
+			file := v.file
+			dispositionErr := errors.New("injected disposition failure")
+			closeErr := errors.New("injected file close failure")
+			pinErr := errors.New("injected pin close failure")
+			var attempts, fileCloses int
+			var closed directory
+			v.dispose = func(h windows.Handle) error {
+				if h != windows.Handle(file.Fd()) {
+					t.Fatal("disposition did not use the original file")
+				}
+				attempts++
+				if attempts <= tc.deleteFailures {
+					return dispositionErr
+				}
+				return markForDeletion(h)
+			}
+			v.closeFile = func(f *os.File) error {
+				fileCloses++
+				if f != file || v.file != nil || v.dir != nil {
+					t.Fatal("file and pins must be detached first")
+				}
+				if err := f.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if tc.fileError {
+					return closeErr
+				}
+				return nil
+			}
+			v.closePin = func(h windows.Handle) error {
+				if fileCloses != 1 {
+					t.Fatal("file was not closed before pins")
+				}
+				closed = append(closed, h)
+				if err := windows.CloseHandle(h); err != nil {
+					t.Fatal(err)
+				}
+				if tc.pinError && len(closed) == 1 {
+					return pinErr
+				}
+				return nil
+			}
+			if tc.refuse {
+				if err := u.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.ordinaryDisconnect {
+				err = receiver.Disconnect()
+				if !errors.Is(err, dispositionErr) || fileCloses != 0 || len(closed) != 0 || v.file != file {
+					t.Fatal("ordinary disconnect lost retry ownership", err)
+				}
+				if retry := receiver.Disconnect(); retry != nil {
+					t.Fatal("ordinary disconnect retry", retry)
+				}
+			} else {
+				err = receiver.TerminalDisconnect()
+			}
+			if retry := errors.Join(receiver.TerminalDisconnect(), v.TerminalAbort()); retry != nil {
+				t.Fatal("repeated cleanup", retry)
+			}
+			if fileCloses != 1 || len(pins) == 0 || !slices.Equal(pins, closed) {
+				t.Fatalf("file closes=%d, expected pins=%v closed=%v", fileCloses, pins, closed)
+			}
+			wantAttempts := min(2, tc.deleteFailures+1)
+			if tc.refuse {
+				wantAttempts = 0
+			}
+			left := tc.refuse || tc.deleteFailures == 2
+			if errors.Is(err, transfer.ErrTempUnremoved) != left || errors.Is(err, transfer.ErrTempClose) != (tc.fileError || tc.pinError) {
+				t.Fatalf("incorrect cleanup error category: %v", err)
+			}
+			if attempts != wantAttempts || (err != nil) != (left || tc.deleteFailures > 0 || tc.fileError || tc.pinError) ||
+				errors.Is(err, dispositionErr) != (tc.deleteFailures > 0) || errors.Is(err, closeErr) != tc.fileError || errors.Is(err, pinErr) != tc.pinError {
+				t.Fatalf("attempts=%d error=%v", attempts, err)
+			}
+			entries, err := os.ReadDir(dir)
+			if err != nil || (!left && len(entries) != 0) || (left && (len(entries) != 1 || !strings.HasPrefix(entries[0].Name(), ".landremote-part-"))) {
+				t.Fatalf("unexpected publication or cleanup: %v %v", entries, err)
+			}
+			if err := os.Rename(dir, dir+"-moved"); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
 
 func TestStoreCommitAbort(t *testing.T) {
 	dir := t.TempDir()

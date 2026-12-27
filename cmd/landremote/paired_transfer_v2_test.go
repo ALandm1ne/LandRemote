@@ -5,14 +5,18 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"strconv"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/pion/webrtc/v4"
@@ -22,12 +26,247 @@ import (
 	"landremote/internal/transfer"
 )
 
+// The first input read lies strictly between preview and confirmation.
+type checkpointSelectionInput struct {
+	input  *bytes.Buffer
+	before func()
+}
+
+func (r *checkpointSelectionInput) Read(p []byte) (int, error) {
+	if r.before != nil {
+		r.before()
+		r.before = nil
+	}
+	return r.input.Read(p)
+}
+
+func TestCheckpointCleanupFreshManager(t *testing.T) {
+	for _, direction := range []string{"upload", "download"} {
+		t.Run(direction, func(t *testing.T) {
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			home, local := t.TempDir(), t.TempDir()
+			source, dest := filepath.Join(local, "sample.bin"), "work"
+			src, root := source, home
+			if direction == "download" {
+				source, dest = "sample.bin", filepath.Join(local, "work")
+				src, root = filepath.Join(home, source), local
+			}
+			dir := filepath.Join(root, "work")
+			must(os.Mkdir(dir, 0700))
+			data := bytes.Repeat([]byte("LandRemote checkpoint test\n"), 1<<17)
+			must(os.WriteFile(src, data, 0600))
+			must(os.WriteFile(filepath.Join(dir, "completed.bin"), []byte("keep"), 0600))
+
+			artifacts := func(stage string, wantCount int) int64 {
+				t.Helper()
+				names, err := filepath.Glob(filepath.Join(dir, ".landremote-*"))
+				must(err)
+				var size int64
+				for _, name := range names {
+					info, err := os.Stat(name)
+					must(err)
+					size += info.Size()
+				}
+				t.Logf("%s: %d artifacts, %d bytes", stage, len(names), size)
+				if len(names) != wantCount {
+					t.Fatalf("%s: got %d artifacts, want %d", stage, len(names), wantCount)
+				}
+				return size
+			}
+			start := func(counter uint64, pause bool) *fileManagerTestPair {
+				t.Helper()
+				p := newFileManagerPairAt(t, home)
+				v := p.controller.fileManager().(*pairedTransferV2)
+				v.mu.Lock()
+				v.nextID = counter
+				v.mu.Unlock()
+				p.stall.Store(pause)
+				must(p.controller.enqueueFileManager(direction, []string{source}, dest, transfer.ConflictRename))
+				return p
+			}
+			artifacts("initial", 0)
+			old := start(100, true)
+			select {
+			case <-old.entered:
+			case <-time.After(8 * time.Second):
+				t.Fatal("did not reach receiver barrier")
+			}
+			task := waitFileManagerTask(t, old.controller, 0, "running")
+			must(old.controller.fileManagerTaskAction(task.id, "pause"))
+			old.releaseReceiver(t)
+			waitFileManagerTask(t, old.controller, 0, "paused")
+			found, err := filepath.Glob(filepath.Join(dir, ".landremote-*.lrpart"))
+			must(err)
+			if len(found) != 1 {
+				t.Fatalf("got %d paused partials, want one", len(found))
+			}
+			part := found[0]
+			meta := part + ".json"
+			record, err := os.ReadFile(meta)
+			must(err)
+			var cp transfer.CheckpointRecord
+			must(json.Unmarshal(record, &cp))
+			if cp.TransferID != task.id || cp.ReceivedBytes <= 0 || cp.ReceivedBytes >= cp.TotalSize {
+				t.Fatalf("invalid saved prefix after receiver close: %+v", cp)
+			}
+			size := artifacts("paused", 2)
+			old.controller.close()
+			old.host.close()
+			if artifacts("disconnected", 2) != size {
+				t.Fatal("checkpoint changed after pause")
+			}
+
+			fresh := start(200, false)
+			done := waitFileManagerTask(t, fresh.controller, 0, "complete")
+			fresh.controller.close()
+			fresh.host.close()
+			if task.id == done.id || artifacts("fresh task complete", 2) != size {
+				t.Fatal("fresh task adopted old checkpoint")
+			}
+			prefix, err := os.ReadFile(part)
+			must(err)
+			verifyFile := func(name string, want []byte) {
+				t.Helper()
+				got, err := os.ReadFile(name)
+				must(err)
+				if !bytes.Equal(got, want) {
+					t.Fatalf("unexpected contents in %s", filepath.Base(name))
+				}
+			}
+			verifyFile(meta, record)
+			verifyFile(filepath.Join(dir, "sample.bin"), data)
+			service, err := transfer.NewDirService(root)
+			must(err)
+			defer service.Close()
+			rename := transfer.DirRequest{Op: transfer.DirRename, Path: "work", Destination: "moved"}
+			if service.Do(rename).Error == "" {
+				t.Fatal("reserved files did not block rename")
+			}
+
+			drive := filepath.VolumeName(dir)
+			scope := checkpointScope{home, drive, drive + "\\"}
+			allowed := scope
+			authorize := func(d string) (checkpointScope, error) {
+				if allowed.drive != d {
+					return checkpointScope{}, transfer.ErrPermissionDenied
+				}
+				return allowed, nil
+			}
+			run := func(interactive bool, input string, before func()) (bool, error) {
+				t.Helper()
+				var out bytes.Buffer
+				reader := &checkpointSelectionInput{bytes.NewBufferString(input), before}
+				err := cleanupCheckpoints(t.Context(), dir, interactive, reader, &out, authorize)
+				listed := bytes.Contains(out.Bytes(), []byte("[1]"))
+				if !listed && before != nil {
+					t.Fatalf("missing preview: %s (%v)", out.String(), err)
+				}
+				return listed, err
+			}
+			const yes = "1\nDELETE 1\n"
+			if listed, err := run(false, yes, nil); err != nil || !listed {
+				t.Fatalf("dry listing: listed=%v err=%v", listed, err)
+			}
+			for _, input := range []string{"", "\n", "0\n", "1\n", "1\nDELETE 1", "1\nno\n"} {
+				_, err := run(true, input, nil)
+				must(err)
+				verifyFile(meta, record)
+				verifyFile(part, prefix)
+			}
+			for _, changed := range []checkpointScope{{}, {t.TempDir(), drive, scope.root}} {
+				if _, err := run(true, yes, func() { allowed = changed }); !errors.Is(err, transfer.ErrPermissionDenied) {
+					t.Fatalf("changed authority: %v", err)
+				}
+				allowed = scope
+			}
+			reject := func() {
+				t.Helper()
+				if listed, err := run(true, yes, nil); err != nil || listed {
+					t.Fatalf("unverified checkpoint offered for disposal: listed=%v err=%v", listed, err)
+				}
+			}
+			for _, file := range []string{part, meta} {
+				var writer *os.File
+				_, err := run(true, yes, func() {
+					var openErr error
+					writer, openErr = os.OpenFile(file, os.O_RDWR, 0)
+					must(openErr)
+				})
+				if err == nil {
+					t.Fatal("disposed of a busy checkpoint")
+				}
+				reject()
+				must(writer.Close())
+				original, err := os.ReadFile(file)
+				must(err)
+				_, err = run(true, yes, func() {
+					must(os.Rename(file, file+".saved"))
+					must(os.WriteFile(file, original, 0600))
+				})
+				if err == nil {
+					t.Fatal("accepted replacement identity")
+				}
+				verifyFile(file, original)
+				must(os.Remove(file))
+				must(os.Rename(file+".saved", file))
+				link := filepath.Join(root, "linked")
+				must(os.Link(file, link))
+				reject()
+				must(os.Remove(link))
+				corrupt := bytes.Clone(original)
+				corrupt[0] ^= 1
+				must(os.WriteFile(file, corrupt, 0600))
+				reject()
+				verifyFile(file, corrupt)
+				must(os.WriteFile(file, original, 0600))
+			}
+			var forged transfer.CheckpointRecord
+			must(json.Unmarshal(record, &forged))
+			forged.RelativePath = "../sample.bin"
+			b, err := json.Marshal(forged)
+			must(err)
+			must(os.WriteFile(meta, b, 0600))
+			reject()
+			must(os.WriteFile(meta, record, 0600))
+			verifyFile(part, prefix)
+			if artifacts("rejected selections", 2) != size {
+				t.Fatal("preview altered checkpoint")
+			}
+			_, err = run(true, yes, nil)
+			must(err)
+			artifacts("confirmed", 0)
+			if r := service.Do(rename); r.Error != "" {
+				t.Fatal(r.Error)
+			}
+			verifyFile(filepath.Join(root, "moved", "completed.bin"), []byte("keep"))
+			verifyFile(filepath.Join(root, "moved", "sample.bin"), data)
+		})
+	}
+}
+
 type fileManagerTestPair struct {
-	host, controller    *sharingEpoch
-	hostRoot, localRoot string
-	grant               atomic.Uint64
-	entered, release    chan struct{}
-	stall               atomic.Bool
+	host, controller         *sharingEpoch
+	hostRoot, localRoot      string
+	grant                    atomic.Uint64
+	entered, release, closed chan struct{}
+	stall                    atomic.Bool
+}
+
+// The upload sender can report paused before the remote disk worker has
+// replaced its sidecar. Reading it then can deny the rename on Windows.
+func (p *fileManagerTestPair) releaseReceiver(t *testing.T) {
+	t.Helper()
+	p.release <- struct{}{}
+	select {
+	case <-p.closed:
+	case <-time.After(8 * time.Second):
+		t.Fatal("paused receiver did not release its storage context")
+	}
 }
 
 func newLoopbackTestPeerConnection() (*webrtc.PeerConnection, error) {
@@ -46,7 +285,7 @@ func newFileManagerTestPair(t *testing.T) *fileManagerTestPair {
 func newFileManagerPairAt(t *testing.T, home string) *fileManagerTestPair {
 	t.Helper()
 	p := &fileManagerTestPair{hostRoot: home, localRoot: t.TempDir(),
-		entered: make(chan struct{}, 1), release: make(chan struct{}, 1)}
+		entered: make(chan struct{}, 1), release: make(chan struct{}, 1), closed: make(chan struct{}, 1)}
 	p.grant.Store(1)
 	backend := func(root string) *sharingBackend {
 		b, _, store := loopSharing(t)
@@ -54,17 +293,24 @@ func newFileManagerPairAt(t *testing.T, home string) *fileManagerTestPair {
 		b.fileProfile = func() (string, error) { return root, nil }
 		b.storage = func() (transfer.FileStore, func(func() error) error, func() error, error) {
 			calls := 0
+			stalled := false
 			return store, func(op func() error) error {
-				calls++
-				if calls == 16 && p.stall.CompareAndSwap(true, false) {
-					p.entered <- struct{}{}
-					select {
-					case <-p.release:
-					case <-t.Context().Done():
+					calls++
+					if calls == 16 && p.stall.CompareAndSwap(true, false) {
+						stalled = true
+						p.entered <- struct{}{}
+						select {
+						case <-p.release:
+						case <-t.Context().Done():
+						}
 					}
-				}
-				return op()
-			}, func() error { return nil }, nil
+					return op()
+				}, func() error {
+					if stalled {
+						p.closed <- struct{}{}
+					}
+					return nil
+				}, nil
 		}
 		return b
 	}
@@ -214,7 +460,7 @@ func TestPairedTransferV2Loopback(t *testing.T) {
 	if err := s.fileManagerTaskAction(id, "pause"); err != nil {
 		t.Fatal(err)
 	}
-	p.release <- struct{}{}
+	p.releaseReceiver(t)
 	waitFileManagerTask(t, s, 0, "paused")
 	sharingWait(t, "checkpoint saved", func() bool {
 		entries, _ := filepath.Glob(filepath.Join(p.hostRoot, "work", ".landremote-*.lrpart.json"))
@@ -275,7 +521,7 @@ func TestPairedTransferV2Loopback(t *testing.T) {
 	if err := s.fileManagerTaskAction(abortID, "pause"); err != nil {
 		t.Fatal(err)
 	}
-	p.release <- struct{}{}
+	p.releaseReceiver(t)
 	waitFileManagerTask(t, s, 0, "paused")
 	checkpoint := filepath.Join(p.hostRoot, "aborted", ".landremote-*.lrpart")
 	sharingWait(t, "paused file to cancel", func() bool {
@@ -460,7 +706,7 @@ func TestPairedTransferV2MultiDrive(t *testing.T) {
 				if err := s.fileManagerTaskAction(task.id, "pause"); err != nil {
 					t.Fatal(err)
 				}
-				p.release <- struct{}{}
+				p.releaseReceiver(t)
 				waitFileManagerTask(t, s, 0, "paused")
 				sharingWait(t, "checkpoint in target directory", func() bool {
 					found, _ := filepath.Glob(filepath.Join(parent, ".landremote-*.lrpart.json"))
@@ -516,4 +762,361 @@ func TestPairedTransferV2MultiDrive(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFileManagerTask(t, s, 1, "skipped")
+}
+
+// In-memory ordered control and data channels let the actual task loop,
+// receiver, sender and deadlines share synctest's monotonic clock.
+type preparationChannel struct {
+	peer   *pairedTransferV2
+	text   func(fileManagerControl, string) bool
+	binary func([]byte)
+}
+
+func (*preparationChannel) BufferedAmount() uint64               { return 0 }
+func (*preparationChannel) SetBufferedAmountLowThreshold(uint64) {}
+func (*preparationChannel) OnBufferedAmountLow(func())           {}
+func (*preparationChannel) ReadyState() webrtc.DataChannelState  { return webrtc.DataChannelStateOpen }
+func (*preparationChannel) Close() error                         { return nil }
+func (d *preparationChannel) Send(b []byte) error {
+	if d.binary != nil {
+		d.binary(b)
+	}
+	d.peer.onMessage(webrtc.DataChannelMessage{Data: b})
+	return nil
+}
+func (d *preparationChannel) SendText(s string) error {
+	var c fileManagerControl
+	if err := decodeQtJSON([]byte(s), &c); err != nil {
+		return err
+	}
+	if d.text == nil || d.text(c, s) {
+		d.peer.onControl([]byte(s))
+	}
+	return nil
+}
+
+type preparationSource struct {
+	*bytes.Reader
+	reads  chan struct{}
+	closed chan struct{}
+	seeks  int
+}
+
+func (s *preparationSource) Close() error { close(s.closed); return nil }
+func (s *preparationSource) Seek(off int64, whence int) (int64, error) {
+	s.seeks++
+	return s.Reader.Seek(off, whence)
+}
+func (s *preparationSource) Read(buf []byte) (int, error) {
+	if s.seeks == 1 && s.Len() > 0 {
+		select {
+		case <-s.closed:
+			return 0, io.ErrClosedPipe
+		case <-s.reads:
+		}
+		buf = buf[:1] // individual successful reads inside a single io.ReadFull
+	}
+	return s.Reader.Read(buf)
+}
+
+func TestDownloadPreparationDeadline(t *testing.T) {
+	for _, mode := range []string{"advancing", "frozen", "total limit", "cancel and retry", "revoked", "rejected", "zero", "legacy host", "legacy controller", "late ack"} {
+		t.Run(mode, func(t *testing.T) {
+			dest := t.TempDir()
+			synctest.Test(t, func(t *testing.T) {
+				asUser := func(f func() error) error { return f() }
+				manager := func(controller bool, dc fileManagerChannel) *pairedTransferV2 {
+					prefs := new(peerPreferences)
+					prefs.current.Store(&preferenceSnapshot{features: peerFeatures{Files: true}, changed: make(chan struct{})})
+					backend := &sharingBackend{storage: func() (transfer.FileStore, func(func() error) error, func() error, error) {
+						return nil, asUser, func() error { return nil }, nil
+					}}
+					s := &sharingEpoch{ctx: t.Context(), backend: backend, prefs: prefs, files: true, controller: controller, desktop: func() uint64 { return 1 }}
+					s.active.Store(true)
+					return newPairedTransferV2(s, dc)
+				}
+				toHost, toController := new(preparationChannel), new(preparationChannel)
+				ctrl, host := manager(true, toHost), manager(false, toController)
+				defer ctrl.close()
+				defer host.close()
+				toHost.peer, toController.peer = host, ctrl
+				var pulls, stops, reports []fileManagerControl
+				var lastReport time.Time
+				var query transfer.ResumeQuery
+				legacy := mode == "legacy host" || mode == "legacy controller" || mode == "late ack"
+				toHost.text = func(c fileManagerControl, raw string) bool {
+					switch c.Op {
+					case "prepare_cap_v1":
+						if raw != `{"op":"prepare_cap_v1"}` {
+							t.Error(raw)
+						}
+						return mode != "legacy host" && mode != "legacy controller"
+					case "pull", "pull_stop":
+						if legacy {
+							// The previous schema rejects any newly added keys.
+							var old struct {
+								Op             string
+								TransferID     uint64
+								RemotePath     string
+								ConflictPolicy transfer.ConflictPolicy
+								Cancel         bool
+							}
+							if decodeQtJSON([]byte(raw), &old) != nil {
+								t.Errorf("legacy packet changed: %s", raw)
+							}
+						}
+						if c.Op == "pull" {
+							pulls = append(pulls, c)
+						} else {
+							stops = append(stops, c)
+						}
+					}
+					return true
+				}
+				toController.text = func(c fileManagerControl, raw string) bool {
+					switch c.Op {
+					case "prepare_ack_v1":
+						if c.TransferID != 0 {
+							return true
+						}
+						if raw != `{"op":"prepare_ack_v1"}` {
+							t.Error(raw)
+						}
+						return mode != "late ack"
+					case "prepare_progress_v1":
+						if legacy || time.Since(lastReport) < time.Second || len(reports) > 0 && reports[len(reports)-1].Hashed >= c.Hashed {
+							t.Errorf("unexpected progress: %+v", c)
+						}
+						lastReport = time.Now()
+						reports = append(reports, c)
+					}
+					return true
+				}
+				firstChunk := make(chan struct{})
+				toController.binary = func(b []byte) {
+					switch k, _, _ := transfer.InspectV2(b); k {
+					case transfer.ResumeChunkFrame:
+						if mode == "advancing" {
+							select {
+							case <-firstChunk:
+							case <-ctrl.ctx.Done():
+							}
+						}
+					case transfer.ResumeQueryFrame:
+						if decodeQtJSON(b[10:], &query) != nil {
+							t.Error("invalid resume query")
+						}
+						if got := (*transfer.Sender)(host.sender).Snapshot().BytesTransferred; got != 0 || ctrl.snapshot()[0].BytesTransferred != 0 {
+							t.Error("prehash counted as transferred payload")
+						}
+					}
+				}
+				if mode == "legacy controller" {
+					// Old controllers never send a capability request.
+					ctrl.peerAvailable.Store(true)
+				} else if err := host.control(fileManagerControl{Op: "availability", Available: true}); err != nil {
+					t.Fatal(err)
+				}
+				go ctrl.runReceiver()
+				go ctrl.runTasks()
+				paths := []string{"sample.bin"}
+				if mode == "rejected" {
+					host.epoch.active.Store(false)
+				}
+				if mode == "frozen" {
+					paths = append(paths, "next.bin")
+				}
+				if err := ctrl.enqueue("download", paths, dest, transfer.ConflictRename); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				if len(pulls) != 1 || (pulls[0].Attempt == "") != legacy {
+					t.Fatal(pulls)
+				}
+				if mode == "rejected" {
+					if ctrl.snapshot()[0].State != "failed" || len(host.pulls) != 0 {
+						t.Fatal("rejected pull waited for a preparation timeout")
+					}
+					return
+				}
+				a, remote := ctrl.download, <-host.pulls
+				if err := host.acknowledgePull(remote); err != nil {
+					t.Fatal(err)
+				}
+				if mode == "late ack" {
+					ctrl.onControl([]byte(`{"op":"prepare_ack_v1"}`))
+					if !ctrl.prepareEnabled.Load() || a.attempt != "" {
+						t.Fatal("late ACK changed active pull")
+					}
+				}
+				data := []byte("12345")
+				switch mode {
+				case "total limit":
+					data = bytes.Repeat([]byte("a"), 32)
+				case "zero":
+					data = nil
+				}
+				src := &preparationSource{Reader: bytes.NewReader(data), reads: make(chan struct{}, len(data)), closed: make(chan struct{})}
+				done := make(chan error, 1)
+				go func() {
+					q := transfer.ResumeQuery{TransferID: remote.id, FileID: 1, RelativePath: "sample.bin",
+						TotalSize: int64(len(data)), ConflictPolicy: transfer.ConflictRename}
+					_, err := host.sendSource(remote, q, src, asUser)
+					done <- err
+				}()
+				synctest.Wait()
+				advance := func(d time.Duration) {
+					time.Sleep(d) // advance virtual time with all I/O at a read barrier
+					synctest.Wait()
+				}
+				read := func() {
+					src.reads <- struct{}{}
+					synctest.Wait()
+				}
+				want := "failed"
+				switch mode {
+				case "advancing":
+					for i := range data {
+						advance(30 * time.Second)
+						read()
+						if i < 4 && (a.hashed != int64(i+1) || a.progress.BytesTransferred != 0 || a.phase != downloadPreparing) {
+							t.Fatalf("read %d: hashed=%d phase=%d progress=%+v", i+1, a.hashed, a.phase, a.progress)
+						}
+					}
+					if a.phase != downloadTransferring || a.progress.BytesTransferred != 0 || a.updated.Sub(a.prepStart) != 150*time.Second {
+						t.Fatal("first valid query did not start a fresh transfer clock")
+					}
+					advance(119 * time.Second)
+					if a.ctx.Err() != nil {
+						t.Fatal("preparation consumed transfer idle time")
+					}
+					close(firstChunk)
+					synctest.Wait()
+					want = "complete"
+				case "zero":
+					want = "complete"
+				case "frozen":
+					read()
+					read()
+					read()
+					advance(time.Second)
+					if len(reports) != 2 || a.hashed != 3 {
+						t.Fatalf("not coalesced: %+v", reports)
+					}
+					stamp := a.lastAdvance
+					advance(time.Minute)
+					for _, change := range []func(*fileManagerControl){
+						func(c *fileManagerControl) { c.Hashed = 0 },
+						func(c *fileManagerControl) { c.Hashed = 2 },
+						func(c *fileManagerControl) { c.Hashed = 3 },
+						func(c *fileManagerControl) { c.Hashed = c.Total + 1 },
+						func(c *fileManagerControl) { c.Total++ },
+						func(c *fileManagerControl) { c.TransferID += 2 },
+						func(c *fileManagerControl) { c.Attempt = operationID() },
+					} {
+						msg := reports[1]
+						msg.Hashed = 4
+						change(&msg)
+						ctrl.advancePreparation(msg)
+					}
+					if a.lastAdvance != stamp || a.hashed != 3 {
+						t.Fatal("invalid progress refreshed deadline")
+					}
+					advance(time.Minute)
+					if a.ctx.Err() != nil {
+						t.Fatal("timed out at exactly 120s")
+					}
+					advance(time.Second)
+					if len(pulls) != 2 || ctrl.snapshot()[1].State != "running" {
+						t.Fatal("next task did not start")
+					}
+				case "total limit":
+					for range 29 {
+						advance(time.Minute)
+						read()
+					}
+					if a.hashed != 29 || a.ctx.Err() != nil {
+						t.Fatal("premature timeout", a.hashed)
+					}
+					advance(time.Minute)
+				case "revoked":
+					read()
+					if err := host.control(fileManagerControl{Op: "availability", Available: false}); err != nil {
+						t.Fatal(err)
+					}
+					synctest.Wait()
+					want = "paused"
+				case "cancel and retry":
+					read()
+					if err := ctrl.taskAction(a.id, "pause"); err != nil {
+						t.Fatal(err)
+					}
+					synctest.Wait()
+					if err := ctrl.taskAction(a.id, "resume"); err != nil {
+						t.Fatal(err)
+					}
+					synctest.Wait()
+					next, nextRemote := ctrl.download, <-host.pulls
+					if next.id != a.id || next.attempt == a.attempt || len(stops) != 1 {
+						t.Fatal("reused attempt")
+					}
+					// The old host query can arrive after re-pull but before
+					// the new sender takes over the ordered channel.
+					stale, err := json.Marshal(transfer.ResumeQuery{TransferID: a.id, FileID: 1, RelativePath: "sample.bin",
+						TotalSize: int64(len(data)), ConflictPolicy: transfer.ConflictRename, FinalSHA256: fmt.Sprintf("%x", sha256.Sum256(data))})
+					if err != nil {
+						t.Fatal(err)
+					}
+					ctrl.onMessage(webrtc.DataChannelMessage{Data: fileManagerPacket(transfer.ResumeQueryFrame, a.id, stale)})
+					synctest.Wait()
+					if err := host.acknowledgePull(nextRemote); err != nil {
+						t.Fatal(err)
+					}
+					ctrl.advancePreparation(reports[0])
+					host.handlePull(stops[0])
+					if next.hashed != 0 || nextRemote.ctx.Err() != nil || next.phase != downloadPreparing || !next.acknowledged {
+						t.Fatal("stale query, progress or stop applied")
+					}
+					if err := ctrl.taskAction(a.id, "cancel"); err != nil {
+						t.Fatal(err)
+					}
+					synctest.Wait()
+					if len(stops) != 2 || !stops[1].Cancel || stops[1].Attempt != next.attempt || nextRemote.ctx.Err() == nil {
+						t.Fatal(stops)
+					}
+					want = "cancelled"
+				default:
+					read()
+					advance(121 * time.Second)
+					if len(reports) != 0 || ctrl.snapshot()[0].Error != errLegacyDownloadTimeout.Error() {
+						t.Fatal("lost legacy timeout")
+					}
+				}
+				if task := ctrl.snapshot()[0]; task.State != want {
+					t.Fatalf("task=%+v want %s", task, want)
+				}
+				if err := <-done; (err == nil) != (want == "complete") {
+					t.Fatal("sender result", err)
+				}
+				select {
+				case <-src.closed:
+				default:
+					t.Fatal("source left open")
+				}
+				a.finish(transfer.ResumeResult{}, errFileManagerFailed)
+				if len(a.finished) != 0 {
+					t.Fatal("duplicate terminal outcome")
+				}
+				if want == "complete" {
+					got, err := os.ReadFile(filepath.Join(dest, "sample.bin"))
+					if err != nil || !bytes.Equal(got, data) || query.FinalSHA256 != fmt.Sprintf("%x", sha256.Sum256(data)) ||
+						a.phase != downloadTransferring || len(stops) != 0 || len(data) == 0 && len(reports) != 0 {
+						t.Fatalf("query=%+v reports=%v destination=%q err=%v", query, reports, got, err)
+					}
+				} else if len(stops) == 0 || stops[0].Attempt != a.attempt {
+					t.Fatal("missing bound stop", stops)
+				}
+			})
+		})
+	}
 }

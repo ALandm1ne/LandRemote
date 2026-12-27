@@ -15,6 +15,12 @@ type TempFile interface {
 	Abort() error
 }
 
+// Terminal cleanup categories can be reported without exposing local paths.
+var (
+	ErrTempUnremoved = errors.New("temporary file was not removed")
+	ErrTempClose     = errors.New("local temporary file or directory handle close failed")
+)
+
 type FileStore interface {
 	Resolve(Offer) (directory string, err error)
 	Create(directory string, file OfferFile) (*Incoming, error)
@@ -71,4 +77,20 @@ func (f *Incoming) Abort() error {
 		f.closed = true
 	}
 	return err
+}
+
+// TerminalAbort is the last owner's one remaining attempt after Abort failed.
+// A backend with raw handles must release them even if removal still fails.
+func (f *Incoming) TerminalAbort() error {
+	if f.closed {
+		return nil
+	}
+	f.closed = true
+	if t, ok := f.temp.(interface{ TerminalAbort() error }); ok {
+		return t.TerminalAbort()
+	}
+	if err := f.temp.Abort(); err != nil {
+		return errors.Join(ErrTempUnremoved, err)
+	}
+	return nil
 }

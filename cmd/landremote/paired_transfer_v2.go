@@ -6,8 +6,10 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -29,6 +31,7 @@ const (
 	fileManagerTextLimit     = 4096
 	fileManagerGrantInterval = 50 * time.Millisecond
 	fileManagerIdleTimeout   = 2 * time.Minute
+	fileManagerPrepLimit     = 30 * time.Minute
 )
 
 var (
@@ -37,6 +40,7 @@ var (
 	errFileManagerTask        = errors.New("此任务无法执行该操作")
 	errFileManagerCancelled   = errors.New("已取消")
 	errFileManagerFailed      = errors.New("文件传输失败，可重试")
+	errLegacyDownloadTimeout  = errors.New("对端未协商准备进度，下载准备超过两分钟，请重试")
 )
 
 func init() {
@@ -98,17 +102,34 @@ func interactiveFileManagerProfile() (string, error) {
 	return dir, nil
 }
 
+type downloadPhase uint8
+
+const (
+	downloadWaiting downloadPhase = iota // legacy pull, no progress protocol
+	downloadPreparing
+	downloadTransferring
+)
+
 type fileManagerAttempt struct {
-	id          uint64
-	task        fileManagerTask
-	grant       sharingGrant
-	ctx         context.Context
-	stop        context.CancelCauseFunc
-	finished    chan fileManagerOutcome
-	progress    transfer.Progress
-	updated     time.Time
-	speed       int64
-	sampleBytes int64
+	id         uint64
+	task       fileManagerTask
+	grant      sharingGrant
+	ctx        context.Context
+	stop       context.CancelCauseFunc
+	finished   chan fileManagerOutcome
+	finishOnce sync.Once
+	attempt    string // frozen for this pull, empty for legacy peers
+	// Controller state below is protected by v.mu.
+	acknowledged bool
+	phase        downloadPhase
+	prepStart    time.Time
+	lastAdvance  time.Time
+	hashed       int64
+	prepTotal    int64
+	progress     transfer.Progress
+	updated      time.Time
+	speed        int64
+	sampleBytes  int64
 }
 
 type fileManagerOutcome struct {
@@ -122,6 +143,9 @@ type fileManagerControl struct {
 	RemotePath     string                  `json:"remotePath,omitempty"`
 	ConflictPolicy transfer.ConflictPolicy `json:"conflictPolicy,omitempty"`
 	Cancel         bool                    `json:"cancel,omitempty"`
+	Attempt        string                  `json:"attempt,omitempty"`
+	Total          int64                   `json:"total,omitempty"`
+	Hashed         int64                   `json:"hashed,omitempty"`
 	ID             uint64                  `json:"id,omitempty"`
 	Chunks         uint64                  `json:"chunks,omitempty"`
 	Available      bool                    `json:"available,omitempty"`
@@ -131,29 +155,43 @@ type fileManagerControl struct {
 }
 
 type fileManagerFrame struct {
-	data    []byte
-	kind    transfer.FrameType
-	id      uint64
-	grant   sharingGrant
-	expires time.Time
+	data     []byte
+	kind     transfer.FrameType
+	id       uint64
+	grant    sharingGrant
+	expires  time.Time
+	download *fileManagerAttempt
 }
 
 type fileManagerSend struct {
 	*fileManagerAttempt
-	window   sendWindow
-	sent     atomic.Uint64
-	activity atomic.Int64
+	stopPreparation context.CancelFunc
+	window          sendWindow
+	sent            atomic.Uint64
+	activity        atomic.Int64
+}
+
+type fileManagerChannel interface {
+	Send([]byte) error
+	SendText(string) error
+	BufferedAmount() uint64
+	SetBufferedAmountLowThreshold(uint64)
+	OnBufferedAmountLow(func())
+	ReadyState() webrtc.DataChannelState
+	Close() error
 }
 
 type pairedTransferV2 struct {
-	epoch         *sharingEpoch
-	dc            *webrtc.DataChannel
-	ctx           context.Context
-	stop          context.CancelFunc
-	sender        *transfer.ResumableSender
-	sending       atomic.Pointer[fileManagerSend]
-	peerAvailable atomic.Bool
-	peerRoots     atomic.Pointer[fileManagerRoots]
+	epoch          *sharingEpoch
+	dc             fileManagerChannel
+	ctx            context.Context
+	stop           context.CancelFunc
+	sender         *transfer.ResumableSender
+	sending        atomic.Pointer[fileManagerSend]
+	peerAvailable  atomic.Bool
+	prepareSent    atomic.Bool
+	prepareEnabled atomic.Bool
+	peerRoots      atomic.Pointer[fileManagerRoots]
 	// A profile fixture stays single-root unless the test explicitly maps drives.
 	fileDrives  atomic.Pointer[transfer.DriveRoots]
 	requestID   atomic.Uint64
@@ -174,6 +212,15 @@ type pairedTransferV2 struct {
 }
 
 func startTransferV2(s *sharingEpoch, d *webrtc.DataChannel) fileManagerSession {
+	v := newPairedTransferV2(s, d)
+	d.OnMessage(v.onMessage)
+	for _, work := range []func(){v.watchGrant, v.runDirectories, v.runReceiver, v.runTasks} {
+		s.workers.Go(work)
+	}
+	return v
+}
+
+func newPairedTransferV2(s *sharingEpoch, d fileManagerChannel) *pairedTransferV2 {
 	ctx, stop := context.WithCancel(s.ctx)
 	var seed [8]byte
 	rand.Read(seed[:])
@@ -187,11 +234,7 @@ func startTransferV2(s *sharingEpoch, d *webrtc.DataChannel) fileManagerSession 
 		pending:     make(map[uint64]chan transfer.DirResponse),
 		wake:        make(chan struct{}, 1), receiveWake: make(chan struct{}, 1),
 	}
-	v.sender = transfer.NewResumableSender(fileManagerTransport{DataChannel: d, manager: v})
-	d.OnMessage(v.onMessage)
-	for _, work := range []func(){v.watchGrant, v.runDirectories, v.runReceiver, v.runTasks} {
-		s.workers.Go(work)
-	}
+	v.sender = transfer.NewResumableSender(fileManagerTransport{fileManagerChannel: d, manager: v})
 	return v
 }
 
@@ -204,8 +247,11 @@ func (v *pairedTransferV2) ready() bool {
 
 func (v *pairedTransferV2) control(c fileManagerControl) error {
 	b, err := json.Marshal(c)
-	if err != nil || len(b) > fileManagerTextLimit {
+	if err != nil {
 		return transfer.ErrInvalidRequest
+	}
+	if len(b) > fileManagerTextLimit {
+		return transfer.ErrLimitExceeded
 	}
 	return v.dc.SendText(string(b))
 }
@@ -273,14 +319,14 @@ func (v *pairedTransferV2) watchGrant() {
 }
 
 type fileManagerTransport struct {
-	*webrtc.DataChannel
+	fileManagerChannel
 	manager  *pairedTransferV2
 	receiver *fileManagerReceive
 }
 
 func (t fileManagerTransport) OnBufferedAmountLow(n uint64, f func()) {
 	t.SetBufferedAmountLowThreshold(n)
-	t.DataChannel.OnBufferedAmountLow(f)
+	t.fileManagerChannel.OnBufferedAmountLow(f)
 }
 
 func (t fileManagerTransport) Send(b []byte) error {
@@ -290,7 +336,7 @@ func (t fileManagerTransport) Send(b []byte) error {
 	}
 	switch k {
 	case transfer.ResumePauseFrame, transfer.ResumeCancelFrame, transfer.ResumeRejectFrame:
-		return t.DataChannel.Send(b)
+		return t.fileManagerChannel.Send(b)
 	}
 	v := t.manager
 	if r := t.receiver; r != nil {
@@ -308,11 +354,14 @@ func (t fileManagerTransport) Send(b []byte) error {
 		if !r.grant.sameFiles(v.epoch.grant()) {
 			return transfer.ErrPermissionDenied
 		}
-		return t.DataChannel.Send(b)
+		return t.fileManagerChannel.Send(b)
 	}
 	a := v.sending.Load()
 	if a == nil || a.id != id || !a.grant.sameFiles(v.epoch.grant()) {
 		return transfer.ErrPermissionDenied
+	}
+	if k == transfer.ResumeQueryFrame && a.stopPreparation != nil {
+		a.stopPreparation()
 	}
 	if k == transfer.ResumeChunkFrame {
 		if err := a.window.wait(); err != nil {
@@ -328,7 +377,7 @@ func (t fileManagerTransport) Send(b []byte) error {
 		return err
 	}
 	a.activity.Store(time.Now().UnixNano())
-	return t.DataChannel.Send(b)
+	return t.fileManagerChannel.Send(b)
 }
 
 func (v *pairedTransferV2) onMessage(m webrtc.DataChannelMessage) {
@@ -351,7 +400,7 @@ func (v *pairedTransferV2) onMessage(m webrtc.DataChannelMessage) {
 			return
 		}
 		select {
-		case v.directories <- fileManagerFrame{m.Data, k, id, grant, time.Now().Add(fileManagerDirTimeout)}:
+		case v.directories <- fileManagerFrame{data: m.Data, kind: k, id: id, grant: grant, expires: time.Now().Add(fileManagerDirTimeout)}:
 		default:
 			v.directoryError(id, transfer.ErrLimitExceeded)
 		}
@@ -390,8 +439,17 @@ func (v *pairedTransferV2) onMessage(m webrtc.DataChannelMessage) {
 		switch k {
 		case transfer.ResumeQueryFrame, transfer.ResumeProofFrame, transfer.ResumeChunkFrame,
 			transfer.ResumeDoneFrame, transfer.ResumePauseFrame, transfer.ResumeCancelFrame, transfer.ResumeRejectFrame:
+			f := fileManagerFrame{data: m.Data, kind: k, id: id, grant: v.epoch.grant()}
+			if v.epoch.controller {
+				// Bind before queueing. A retry can reuse the transfer ID while
+				// the disk worker still has old frames to drain.
+				f.download = v.receiveAttempt(id)
+				if f.download == nil {
+					return
+				}
+			}
 			select {
-			case v.receive <- fileManagerFrame{data: m.Data, kind: k, id: id, grant: v.epoch.grant()}:
+			case v.receive <- f:
 			default:
 				v.stop()
 				_ = v.dc.Close()
@@ -406,12 +464,47 @@ func (v *pairedTransferV2) onControl(b []byte) {
 		return
 	}
 	switch c.Op {
+	case "prepare_cap_v1":
+		if !v.epoch.controller && v.epoch.grant().Files && v.prepareEnabled.CompareAndSwap(false, true) {
+			if v.control(fileManagerControl{Op: "prepare_ack_v1"}) != nil {
+				v.prepareEnabled.Store(false)
+			}
+		}
+	case "prepare_ack_v1":
+		if !v.epoch.controller || !v.prepareSent.Load() {
+			return
+		}
+		if c.TransferID == 0 && c.Attempt == "" && !c.Cancel {
+			v.prepareEnabled.Store(true)
+			return
+		}
+		v.mu.Lock()
+		if a := v.download; a != nil && a.phase == downloadPreparing && !a.acknowledged && c.TransferID == a.id &&
+			c.Attempt == a.attempt && a.ctx.Err() == nil && a.grant.sameFiles(v.epoch.grant()) {
+			if c.Cancel {
+				a.finish(transfer.ResumeResult{}, errFileManagerFailed)
+			} else {
+				a.acknowledged = true
+			}
+		}
+		v.mu.Unlock()
+	case "prepare_progress_v1":
+		if v.epoch.controller && v.prepareEnabled.Load() {
+			v.advancePreparation(c)
+		}
 	case "roots":
 		if v.epoch.controller && v.peerAvailable.Load() && c.MultiDrive && validRemoteRoots(c) {
 			v.peerRoots.Store(&fileManagerRoots{Home: c.Home, QuickRoots: c.QuickRoots})
 		}
 	case "availability":
 		if v.epoch.controller {
+			// Capability ops contain no new keys so strict legacy decoders
+			// can ignore them. Never wait for an ACK to start a pull.
+			if c.Available && v.dc != nil && v.prepareSent.CompareAndSwap(false, true) {
+				if v.control(fileManagerControl{Op: "prepare_cap_v1"}) != nil {
+					v.prepareSent.Store(false)
+				}
+			}
 			if !c.Available {
 				v.peerRoots.Store(nil)
 			}
@@ -438,12 +531,55 @@ func (v *pairedTransferV2) onControl(b []byte) {
 	}
 }
 
-func (v *pairedTransferV2) handlePull(c fileManagerControl) {
+// Caller holds v.mu. A late progress message or query must not revive
+// an expired attempt between two ticks of the cancellation loop.
+func (a *fileManagerAttempt) checkDeadline(now time.Time) bool {
+	if a.phase == downloadPreparing {
+		if now.Sub(a.lastAdvance) <= fileManagerIdleTimeout && now.Sub(a.prepStart) < fileManagerPrepLimit {
+			return true
+		}
+	} else if now.Sub(a.updated) <= fileManagerIdleTimeout {
+		return true
+	}
+	if a.phase == downloadWaiting {
+		a.stop(errLegacyDownloadTimeout)
+	} else {
+		a.stop(errFileManagerFailed)
+	}
+	return false
+}
+
+func (v *pairedTransferV2) advancePreparation(c fileManagerControl) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	a := v.download
+	if a == nil || a.phase != downloadPreparing || !a.acknowledged || a.id != c.TransferID || a.attempt != c.Attempt ||
+		a.ctx.Err() != nil || !v.peerAvailable.Load() || !a.grant.sameFiles(v.epoch.grant()) ||
+		c.Hashed <= a.hashed || c.Hashed > c.Total || a.hashed != 0 && c.Total != a.prepTotal {
+		return
+	}
+	now := time.Now()
+	if a.checkDeadline(now) {
+		a.hashed, a.prepTotal, a.lastAdvance = c.Hashed, c.Total, now
+	}
+}
+
+func (v *pairedTransferV2) rejectPull(c fileManagerControl) {
+	// Before admission there is no binary stream for this attempt. A bare
+	// reject would be indistinguishable from the previous sender's reply.
+	if c.Attempt != "" && v.prepareEnabled.Load() {
+		_ = v.control(fileManagerControl{Op: "prepare_ack_v1", TransferID: c.TransferID, Attempt: c.Attempt, Cancel: true})
+		return
+	}
+	_ = v.dc.Send(fileManagerPacket(transfer.ResumeRejectFrame, c.TransferID, nil))
+}
+
+func (v *pairedTransferV2) handlePull(c fileManagerControl) {
+	v.mu.Lock()
 	previous := v.hostPulls[c.TransferID]
 	if c.Op == "pull_stop" {
-		if previous != nil {
+		defer v.mu.Unlock()
+		if previous != nil && previous.attempt == c.Attempt {
 			sending := v.sending.Load()
 			if c.Cancel {
 				if sending != nil && sending.fileManagerAttempt == previous {
@@ -460,19 +596,25 @@ func (v *pairedTransferV2) handlePull(c fileManagerControl) {
 		return
 	}
 	grant := v.epoch.grant()
-	if !grant.Files || len(v.hostPulls) >= 2 || previous != nil && previous.ctx.Err() == nil {
-		_ = v.dc.Send(fileManagerPacket(transfer.ResumeRejectFrame, c.TransferID, nil))
+	nonce, err := hex.DecodeString(c.Attempt)
+	if !grant.Files || len(v.hostPulls) >= 2 || previous != nil && previous.ctx.Err() == nil ||
+		c.Attempt != "" && (!v.prepareEnabled.Load() || err != nil || len(nonce) != 16) {
+		v.mu.Unlock()
+		v.rejectPull(c)
 		return
 	}
 	a := v.newAttempt(fileManagerTask{
 		id: c.TransferID, RemotePath: c.RemotePath, ConflictPolicy: c.ConflictPolicy,
 	}, grant)
+	a.attempt = c.Attempt
 	select {
 	case v.pulls <- a:
 		v.hostPulls[a.id] = a
+		v.mu.Unlock()
 	default:
+		v.mu.Unlock()
 		a.stop(errFileManagerFailed)
-		_ = v.dc.Send(fileManagerPacket(transfer.ResumeRejectFrame, a.id, nil))
+		v.rejectPull(c)
 	}
 }
 
@@ -787,17 +929,14 @@ type fileManagerCheckpoint struct {
 func (v *pairedTransferV2) receiveAttempt(id uint64) *fileManagerAttempt {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if v.download != nil && v.download.id == id {
-		return v.download
+	if a := v.download; a != nil && a.id == id && (a.attempt == "" || a.acknowledged) {
+		return a
 	}
 	return nil
 }
 
 func (a *fileManagerAttempt) finish(result transfer.ResumeResult, err error) {
-	select {
-	case a.finished <- fileManagerOutcome{result, err}:
-	default:
-	}
+	a.finishOnce.Do(func() { a.finished <- fileManagerOutcome{result, err} })
 }
 
 func (v *pairedTransferV2) newReceiver(f fileManagerFrame, saved map[uint64]fileManagerCheckpoint) (*fileManagerReceive, error) {
@@ -807,7 +946,7 @@ func (v *pairedTransferV2) newReceiver(f fileManagerFrame, saved map[uint64]file
 	}
 	r := &fileManagerReceive{id: f.id, grant: g, updated: time.Now()}
 	if v.epoch.controller {
-		r.attempt = v.receiveAttempt(f.id)
+		r.attempt = f.download
 		if r.attempt == nil || r.attempt.ctx.Err() != nil || !r.attempt.grant.sameFiles(g) {
 			return nil, transfer.ErrPermissionDenied
 		}
@@ -843,17 +982,22 @@ func (v *pairedTransferV2) newReceiver(f fileManagerFrame, saved map[uint64]file
 		closeUser()
 		return nil, err
 	}
-	r.receiver = transfer.NewResumableReceiver(fileManagerTransport{DataChannel: v.dc, manager: v, receiver: r}, r.store, func(q transfer.ResumeQuery) error {
+	r.receiver = transfer.NewResumableReceiver(fileManagerTransport{fileManagerChannel: v.dc, manager: v, receiver: r}, r.store, func(q transfer.ResumeQuery) error {
 		if !r.grant.sameFiles(v.epoch.grant()) || q.FileID != 1 {
 			return transfer.ErrPermissionDenied
 		}
 		if a := r.attempt; a != nil {
-			if a.ctx.Err() != nil || q.RelativePath != a.task.FileName || q.ConflictPolicy != a.task.ConflictPolicy {
+			v.mu.Lock()
+			defer v.mu.Unlock()
+			now := time.Now()
+			if v.download != a || a.ctx.Err() != nil || q.TransferID != a.id || q.RelativePath != a.task.FileName ||
+				q.ConflictPolicy != a.task.ConflictPolicy || a.phase == downloadTransferring ||
+				a.phase == downloadPreparing && (q.FinalSHA256 == "" || a.hashed > 0 && a.prepTotal != q.TotalSize) ||
+				!a.checkDeadline(now) {
 				return transfer.ErrPermissionDenied
 			}
-			v.mu.Lock()
+			a.phase, a.updated = downloadTransferring, now
 			a.task.checkpoint = q
-			v.mu.Unlock()
 		} else if prior, ok := saved[q.TransferID]; ok {
 			if prior.profile != r.profile || prior.root != r.root || prior.query.RelativePath != q.RelativePath || prior.query.ConflictPolicy != q.ConflictPolicy {
 				return transfer.ErrPermissionDenied
@@ -939,6 +1083,9 @@ func (v *pairedTransferV2) runReceiver() {
 		case <-v.receiveWake:
 			continue
 		case f := <-v.receive:
+			if f.download != nil && (f.download.ctx.Err() != nil || f.download != v.receiveAttempt(f.id)) {
+				continue
+			}
 			if r != nil && r.id != f.id {
 				if f.kind == transfer.ResumeQueryFrame {
 					_ = v.dc.Send(fileManagerPacket(transfer.ResumeRejectFrame, f.id, nil))
@@ -957,7 +1104,7 @@ func (v *pairedTransferV2) runReceiver() {
 					if cp, ok := saved[f.id]; ok && v.discardCheckpoint(f.grant, cp, true) == nil {
 						delete(saved, f.id)
 					}
-				} else if a := v.receiveAttempt(f.id); a != nil && f.kind == transfer.ResumeRejectFrame {
+				} else if a := f.download; a != nil && f.kind == transfer.ResumeRejectFrame {
 					a.finish(transfer.ResumeResult{}, errFileManagerFailed)
 				}
 				continue
@@ -970,7 +1117,7 @@ func (v *pairedTransferV2) runReceiver() {
 				r, err = v.newReceiver(f, saved)
 				if err != nil {
 					_ = v.dc.Send(fileManagerPacket(transfer.ResumeRejectFrame, f.id, nil))
-					if a := v.receiveAttempt(f.id); a != nil {
+					if a := f.download; a != nil {
 						a.finish(transfer.ResumeResult{}, errFileManagerFailed)
 					}
 					continue
@@ -1171,12 +1318,12 @@ func (a *fileManagerAttempt) publishProgress(p transfer.Progress) {
 }
 
 type fileManagerSource struct {
-	*os.File
+	io.ReadSeeker
 	activity *atomic.Int64
 }
 
 func (f fileManagerSource) Read(b []byte) (int, error) {
-	n, err := f.File.Read(b)
+	n, err := f.ReadSeeker.Read(b)
 	f.activity.Store(time.Now().UnixNano())
 	return n, err
 }
@@ -1215,22 +1362,90 @@ func (v *pairedTransferV2) runSender(a *fileManagerAttempt, host bool) (transfer
 	if err != nil {
 		return transfer.ResumeResult{}, err
 	}
-	defer file.Close()
-	interrupt := context.AfterFunc(a.ctx, func() { _ = file.Close() })
+	return v.sendSource(a, q, file, asUser)
+}
+
+// Readers only replace a counter and signal a buffered wakeup. A slow text
+// send cannot hold the file reader or the manager lock. Stop at the query,
+// even if the remainder of the transfer takes a long time.
+func (v *pairedTransferV2) reportPreparation(w *fileManagerSend, total int64) (func(int64), func()) {
+	ctx, stop := context.WithCancel(w.ctx)
+	w.stopPreparation = stop
+	var latest atomic.Int64
+	wake, done := make(chan struct{}, 1), make(chan struct{})
+	go func() {
+		defer close(done)
+		var sent int64
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-wake:
+			}
+			n := latest.Load()
+			if n <= sent {
+				continue
+			}
+			if ctx.Err() != nil || !w.grant.sameFiles(v.epoch.grant()) {
+				return
+			}
+			if v.control(fileManagerControl{Op: "prepare_progress_v1", TransferID: w.id,
+				Attempt: w.attempt, Total: total, Hashed: n}) != nil {
+				return
+			}
+			sent = n
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Second):
+			}
+		}
+	}()
+	report := func(n int64) {
+		latest.Store(n)
+		fileManagerPulse(wake)
+	}
+	join := func() {
+		stop()
+		<-done
+	}
+	return report, join
+}
+
+func (v *pairedTransferV2) sendSource(a *fileManagerAttempt, q transfer.ResumeQuery, file io.ReadSeekCloser, asUser func(func() error) error) (transfer.ResumeResult, error) {
+	closeFile := sync.OnceFunc(func() { _ = file.Close() })
+	defer closeFile()
+	interrupt := context.AfterFunc(a.ctx, closeFile)
 	defer interrupt()
 	window := &fileManagerSend{fileManagerAttempt: a}
 	window.window = sendWindow{id: a.id, ctx: a.ctx, wake: make(chan struct{}, 1)}
 	window.activity.Store(time.Now().UnixNano())
+	var report func(int64)
+	if a.attempt != "" {
+		var join func()
+		report, join = v.reportPreparation(window, q.TotalSize)
+		defer join()
+	}
 	v.sending.Store(window)
 	defer v.sending.CompareAndSwap(window, nil)
 	// Opening and reading the source run under the same interactive token.
 	var result transfer.ResumeResult
-	err = asUser(func() error {
+	err := asUser(func() error {
 		var err error
-		result, err = v.sender.Send(a.ctx, q, fileManagerSource{File: file, activity: &window.activity})
+		result, err = v.sender.SendWithPreparation(a.ctx, q, fileManagerSource{ReadSeeker: file, activity: &window.activity}, report)
 		return err
 	})
 	return result, err
+}
+
+// The serial host worker emits this marker only after the previous sender
+// retires. On the ordered channel it separates unchanged binary frames for
+// successive attempts with the same transfer ID, including zero-byte files.
+func (v *pairedTransferV2) acknowledgePull(a *fileManagerAttempt) error {
+	if a.attempt == "" {
+		return nil
+	}
+	return v.control(fileManagerControl{Op: "prepare_ack_v1", TransferID: a.id, Attempt: a.attempt})
 }
 
 func (v *pairedTransferV2) runTasks() {
@@ -1241,7 +1456,11 @@ func (v *pairedTransferV2) runTasks() {
 				return
 			case a := <-v.pulls:
 				if a.ctx.Err() == nil {
-					if _, err := v.runSender(a, true); err != nil && a.ctx.Err() == nil {
+					err := v.acknowledgePull(a)
+					if err == nil {
+						_, err = v.runSender(a, true)
+					}
+					if err != nil && a.ctx.Err() == nil {
 						_ = v.dc.Send(fileManagerPacket(transfer.ResumeRejectFrame, a.id, nil))
 					}
 				}
@@ -1276,7 +1495,15 @@ func (v *pairedTransferV2) pauseQueued() {
 }
 
 func (v *pairedTransferV2) runDownload(a *fileManagerAttempt) (transfer.ResumeResult, error) {
+	pull := fileManagerControl{Op: "pull", TransferID: a.id, RemotePath: a.task.RemotePath, ConflictPolicy: a.task.ConflictPolicy}
+	if v.prepareEnabled.Load() {
+		pull.Attempt = operationID()
+	}
 	v.mu.Lock()
+	if pull.Attempt != "" {
+		now := time.Now()
+		a.attempt, a.phase, a.prepStart, a.lastAdvance = pull.Attempt, downloadPreparing, now, now
+	}
 	v.download = a
 	v.mu.Unlock()
 	defer func() {
@@ -1284,20 +1511,24 @@ func (v *pairedTransferV2) runDownload(a *fileManagerAttempt) (transfer.ResumeRe
 		v.download = nil
 		v.mu.Unlock()
 	}()
-	if err := v.control(fileManagerControl{
-		Op: "pull", TransferID: a.id, RemotePath: a.task.RemotePath, ConflictPolicy: a.task.ConflictPolicy,
-	}); err != nil {
+	if err := v.control(pull); err != nil {
 		return transfer.ResumeResult{}, err
+	}
+	stopPull := func() {
+		_ = v.control(fileManagerControl{Op: "pull_stop", TransferID: a.id, Attempt: a.attempt, Cancel: errors.Is(context.Cause(a.ctx), errFileManagerCancelled)})
+		fileManagerPulse(v.receiveWake)
 	}
 	tick := time.NewTicker(fileManagerGrantInterval)
 	defer tick.Stop()
 	for {
 		select {
 		case out := <-a.finished:
+			if a.ctx.Err() != nil {
+				stopPull()
+			}
 			return out.result, out.err
 		case <-a.ctx.Done():
-			_ = v.control(fileManagerControl{Op: "pull_stop", TransferID: a.id, Cancel: errors.Is(context.Cause(a.ctx), errFileManagerCancelled)})
-			fileManagerPulse(v.receiveWake)
+			stopPull()
 			select {
 			case out := <-a.finished:
 				return out.result, out.err
@@ -1306,11 +1537,8 @@ func (v *pairedTransferV2) runDownload(a *fileManagerAttempt) (transfer.ResumeRe
 			}
 		case <-tick.C:
 			v.mu.Lock()
-			idle := time.Since(a.updated)
+			a.checkDeadline(time.Now())
 			v.mu.Unlock()
-			if idle > fileManagerIdleTimeout {
-				a.stop(errFileManagerFailed)
-			}
 		}
 	}
 }
@@ -1393,6 +1621,8 @@ func (v *pairedTransferV2) runNextTask() bool {
 	case errors.Is(err, transfer.ErrPaused), errors.Is(cause, transfer.ErrPaused),
 		errors.Is(err, transfer.ErrPermissionDenied), errors.Is(cause, transfer.ErrPermissionDenied), v.ctx.Err() != nil:
 		t.State = "paused"
+	case errors.Is(cause, errLegacyDownloadTimeout):
+		t.State, t.Error = "failed", errLegacyDownloadTimeout.Error()
 	default:
 		t.State, t.Error = "failed", errFileManagerFailed.Error()
 	}
@@ -1440,6 +1670,9 @@ func (v *pairedTransferV2) enqueue(direction string, paths []string, destination
 			t.FileName = filepath.Base(filepath.FromSlash(t.RemotePath))
 			t.LocalPath = filepath.Join(destination, t.FileName)
 			probe := fileManagerControl{Op: "pull", TransferID: 1 << 53, RemotePath: t.RemotePath, ConflictPolicy: policy}
+			if v.prepareEnabled.Load() {
+				probe.Attempt = strings.Repeat("0", 32)
+			}
 			if b, _ := json.Marshal(probe); len(b) > fileManagerTextLimit {
 				return transfer.ErrLimitExceeded
 			}

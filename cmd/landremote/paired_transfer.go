@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -112,7 +113,13 @@ func (s *sharingEpoch) bindTransfer(d *webrtc.DataChannel) {
 	s.workers.Add(1)
 	go func() {
 		defer s.workers.Done()
-		defer s.receiver.Disconnect()
+		defer func() {
+			if err := s.receiver.TerminalDisconnect(); err != nil {
+				// Never log the underlying errors, which may contain paths.
+				fmt.Fprintf(os.Stderr, "transfer cleanup encountered an error unremoved_temp=%t local_close_failed=%t\n",
+					errors.Is(err, transfer.ErrTempUnremoved), errors.Is(err, transfer.ErrTempClose))
+			}
+		}()
 		var firstGrant sharingGrant
 		var current, chunks uint64
 		for {

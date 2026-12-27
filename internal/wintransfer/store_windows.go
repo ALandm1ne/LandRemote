@@ -65,11 +65,17 @@ func nativeOpen(parent windows.Handle, name string, access, share, disposition, 
 
 type directory []windows.Handle
 
-func (d directory) close() {
+func (d directory) closeWith(closePin func(windows.Handle) error) error {
+	var err error
 	for i := len(d) - 1; i >= 0; i-- {
-		windows.CloseHandle(d[i])
+		if e := closePin(d[i]); e != nil {
+			err = errors.Join(err, e)
+		}
 	}
+	return err
 }
+
+func (d directory) close() { _ = d.closeWith(windows.CloseHandle) }
 
 func (d directory) last() windows.Handle { return d[len(d)-1] }
 
@@ -127,9 +133,21 @@ type temp struct {
 	dir  directory
 	file *os.File
 	base string
+
+	dispose   func(windows.Handle) error
+	closePin  func(windows.Handle) error
+	closeFile func(*os.File) error
 }
 
-func (s Store) Create(dir string, f transfer.OfferFile) (out *transfer.Incoming, err error) {
+func (s Store) Create(dir string, f transfer.OfferFile) (*transfer.Incoming, error) {
+	t, err := s.createTemp(dir, f)
+	if err != nil {
+		return nil, err
+	}
+	return transfer.NewIncoming(t, f.Size), nil
+}
+
+func (s Store) createTemp(dir string, f transfer.OfferFile) (out *temp, err error) {
 	if e := transfer.ValidateFileName(f.Name); e != nil {
 		return nil, e
 	}
@@ -149,7 +167,10 @@ func (s Store) Create(dir string, f transfer.OfferFile) (out *transfer.Incoming,
 			d.close()
 			return e
 		}
-		out = transfer.NewIncoming(&temp{s.User, d, os.NewFile(uintptr(h), filepath.Join(dir, name)), f.Name}, f.Size)
+		out = &temp{
+			user: s.User, dir: d, file: os.NewFile(uintptr(h), filepath.Join(dir, name)), base: f.Name,
+			dispose: markForDeletion, closePin: windows.CloseHandle, closeFile: (*os.File).Close,
+		}
 		return nil
 	})
 	return
@@ -164,11 +185,19 @@ func (t *temp) Write(p []byte) (n int, err error) {
 }
 
 func (t *temp) close() error {
-	e := t.file.Close()
-	t.dir.close()
-	t.dir = nil
-	t.file = nil
-	return e
+	file, pins := t.file, t.dir
+	t.file, t.dir = nil, nil
+	err := t.closeFile(file)
+	if err = errors.Join(err, pins.closeWith(t.closePin)); err != nil {
+		return errors.Join(transfer.ErrTempClose, err)
+	}
+	return nil
+}
+
+func markForDeletion(h windows.Handle) error {
+	var del byte = 1
+	var io windows.IO_STATUS_BLOCK
+	return windows.NtSetInformationFile(h, &io, &del, 1, windows.FileDispositionInformation)
 }
 
 func (t *temp) Abort() error {
@@ -176,13 +205,26 @@ func (t *temp) Abort() error {
 		return nil
 	}
 	return WithUserImpersonation(t.user, func() error {
-		var del byte = 1
-		var io windows.IO_STATUS_BLOCK
-		if e := windows.NtSetInformationFile(windows.Handle(t.file.Fd()), &io, &del, 1, windows.FileDispositionInformation); e != nil {
+		if e := t.dispose(windows.Handle(t.file.Fd())); e != nil {
 			return e
 		}
 		return t.close()
 	})
+}
+
+// Only the disposition needs impersonation. Releasing our handles must
+// also work when the token is unavailable and the callback never runs.
+func (t *temp) TerminalAbort() error {
+	if t.file == nil {
+		return nil
+	}
+	err := WithUserImpersonation(t.user, func() error {
+		return t.dispose(windows.Handle(t.file.Fd()))
+	})
+	if err != nil {
+		err = errors.Join(transfer.ErrTempUnremoved, err)
+	}
+	return errors.Join(err, t.close())
 }
 
 type renameInfo struct {

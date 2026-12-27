@@ -53,6 +53,11 @@ func (r *Receiver) clear() error {
 			return err
 		}
 	}
+	r.reset()
+	return nil
+}
+
+func (r *Receiver) reset() {
 	r.current = nil
 	r.id = 0
 	r.pageTotal = 0
@@ -61,16 +66,32 @@ func (r *Receiver) clear() error {
 	r.dir = ""
 	r.index = 0
 	r.offset = 0
-	return nil
 }
 
 func (r *Receiver) Disconnect() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.disconnect()
+}
+
+func (r *Receiver) disconnect() error {
 	if r.id != 0 {
 		r.fail(errors.New("disconnected"))
 	}
 	return r.clear()
+}
+
+// TerminalDisconnect is for the final disk worker exit only. A failed
+// ordinary disconnect gets one bounded retry and cannot retain ownership.
+func (r *Receiver) TerminalDisconnect() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if first := r.disconnect(); first != nil {
+		err := r.current.TerminalAbort()
+		r.reset()
+		return errors.Join(first, err)
+	}
+	return nil
 }
 
 func (r *Receiver) Cancel() error {

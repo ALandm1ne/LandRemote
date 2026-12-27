@@ -718,6 +718,7 @@ Views.KleinDialog {
                 required property string resolvedPath
                 required property string transferError
                 readonly property bool canPause: transferState === "running"
+                readonly property bool preparing: transferState === "running" && direction === "download" && bytesTransferred === 0
                 readonly property bool canResume: transferState === "paused" || transferState === "failed"
                 readonly property bool canCancel: canPause || canResume || transferState === "queued"
                 objectName: "fileManagerTask." + transferId
@@ -756,13 +757,13 @@ Views.KleinDialog {
                     }
                     Views.PlainLabel {
                         Layout.preferredWidth: dialog.compact ? 76 : 90
-                        text: task.canPause ? dialog.bytes(task.bytesPerSecond) + "/s" : ""
+                        text: task.canPause && !task.preparing ? dialog.bytes(task.bytesPerSecond) + "/s" : ""
                         font.pixelSize: Views.Theme.caption; color: Views.Theme.secondary
                         horizontalAlignment: Text.AlignRight
                     }
                     Views.StatusBadge {
                         objectName: "fileManagerTaskState." + task.transferId
-                        text: dialog.taskState(task.transferState)
+                        text: task.preparing ? qsTr("准备中…") : dialog.taskState(task.transferState)
                         tone: task.transferState === "failed" ? "danger" : task.transferState === "complete" ? "online"
                             : task.canPause ? "brand" : task.transferState === "paused" ? "warning" : "neutral"
                     }
