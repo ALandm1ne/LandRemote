@@ -3,14 +3,23 @@ package controller
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"landremote/internal/clientcore"
 	"landremote/internal/media"
+	"landremote/internal/rendezvous"
 	"landremote/internal/viewerwire"
 )
 
@@ -292,5 +301,314 @@ func TestSinkRejectionAndBackpressure(t *testing.T) {
 	}
 	if c.SendViewerFrame(b) == nil {
 		t.Fatal("accepted frame after background")
+	}
+}
+
+type memorySecrets struct {
+	mu      sync.Mutex
+	items   map[string][]byte
+	locked  bool
+	readErr error
+	writes  int
+}
+
+func newMemorySecrets() *memorySecrets {
+	return &memorySecrets{items: make(map[string][]byte)}
+}
+
+func (s *memorySecrets) Available() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return !s.locked
+}
+
+func (s *memorySecrets) Get(key string) ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.locked {
+		return nil, errStoreLocked
+	}
+	return bytes.Clone(s.items[key]), s.readErr
+}
+
+func (s *memorySecrets) Put(key string, value []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.locked {
+		return errStoreLocked
+	}
+	s.items[key] = bytes.Clone(value)
+	s.writes++
+	return nil
+}
+
+func (s *memorySecrets) Delete(key string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.locked {
+		return errStoreLocked
+	}
+	delete(s.items, key)
+	return nil
+}
+
+func openStoredClient(t *testing.T, dir string, secrets SecretStore) *Client {
+	t.Helper()
+	c, err := NewClientWithSecrets(dir, secrets, &callbacks{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	return c
+}
+
+func TestMobileControllerLockedSecretStoreNeverCreatesDuplicateIdentity(t *testing.T) {
+	dir, secrets := t.TempDir(), newMemorySecrets()
+	reject := func(store SecretStore, want error) {
+		t.Helper()
+		writes := secrets.writes
+		c, err := NewClientWithSecrets(dir, store, &callbacks{})
+		if c != nil || !errors.Is(err, want) || secrets.writes != writes {
+			t.Fatalf("unexpected provisioning result: %v", err)
+		}
+	}
+	reject(nil, errSecretUnavailable)
+	secrets.locked = true
+	reject(secrets, errStoreLocked)
+	secrets.locked = false
+	secrets.readErr = errors.New("sensitive native diagnostic")
+	reject(secrets, errStoreLocked)
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
+		t.Fatal("locked store created a file", err)
+	}
+	secrets.readErr = nil
+	c := openStoredClient(t, dir, secrets)
+	listing := c.Request(`{"command":"list_peers"}`)
+	seed := secrets.items[identityKey]
+	if len(seed) != 32 || secrets.writes != 1 || !strings.Contains(listing, `"peers":[]`) {
+		t.Fatal("expected one protected Ed25519 identity")
+	}
+	secrets.locked = true
+	if c.Request(`{"command":"list_peers"}`) != `{"ok":false,"error":"store_locked"}` {
+		t.Fatal("native store locked after initialization")
+	}
+	c.Close()
+	reject(secrets, errStoreLocked)
+	secrets.locked = false
+	for _, invalid := range [][]byte{nil, {1}, bytes.Repeat([]byte{77}, 32)} {
+		secrets.items[identityKey] = invalid
+		reject(secrets, errStoreLocked)
+	}
+	secrets.items[identityKey] = seed
+	if openStoredClient(t, dir, secrets).Request(`{"command":"list_peers"}`) != listing || secrets.writes != 1 {
+		t.Fatal("identity changed after unlock")
+	}
+}
+
+func TestMobileControllerRevokedPeerRejected(t *testing.T) {
+	dir, secrets := t.TempDir(), newMemorySecrets()
+	c := openStoredClient(t, dir, secrets)
+	host, err := rendezvous.NewEphemeralIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := rendezvous.PeerRecord{DeviceID: host.DeviceID, PubKey: base64.StdEncoding.EncodeToString(host.Public),
+		Role: rendezvous.RoleHost, PairedAt: 123, Revoked: new(bool)}
+	upsert := func(r rendezvous.PeerRecord) string {
+		raw, err := json.Marshal(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c.Request(fmt.Sprintf(`{"command":"upsert_peer","peer":%s}`, raw))
+	}
+	pinned := func() rendezvous.PeerRecord {
+		t.Helper()
+		var got struct {
+			Peers []rendezvous.PeerRecord
+		}
+		if json.Unmarshal([]byte(c.Request(`{"command":"list_peers"}`)), &got) != nil || len(got.Peers) != 1 {
+			t.Fatal("missing pinned host")
+		}
+		return got.Peers[0]
+	}
+	for _, field := range []func(*rendezvous.PeerRecord){
+		func(r *rendezvous.PeerRecord) { r.Revoked = nil },
+		func(r *rendezvous.PeerRecord) { r.Role = rendezvous.RoleController },
+		func(r *rendezvous.PeerRecord) { r.DeviceID = strings.Repeat("0", 64) },
+		func(r *rendezvous.PeerRecord) { r.LastLANIP = "not an IP address" },
+	} {
+		bad := rec
+		field(&bad)
+		if upsert(bad) != invalid {
+			t.Fatal("accepted invalid peer")
+		}
+	}
+	if upsert(rec) != success {
+		t.Fatal("initial host registration failed")
+	}
+	original := pinned()
+	if upsert(original) != success || pinned().RevokedEpoch <= original.RevokedEpoch {
+		t.Fatal("host update did not advance the epoch")
+	}
+	const refused = `{"ok":false,"error":"peer_revoked"}`
+	if upsert(original) != refused {
+		t.Fatal("accepted a stale pairing generation")
+	}
+	atRevoke := pinned()
+	revoke := fmt.Sprintf(`{"command":"revoke_peer","peer_id":%q}`, host.DeviceID)
+	if c.Request(revoke) != success || !pinned().IsRevoked() || pinned().RevokedEpoch <= atRevoke.RevokedEpoch {
+		t.Fatal("revoke failed to advance the epoch")
+	}
+	revoked := pinned()
+	for range 2 {
+		if c.SetForeground(true) != nil || !strings.Contains(c.Request(budgetRequest), `"ok":true`) {
+			t.Fatal("client not ready")
+		}
+		if upsert(atRevoke) != refused || c.Request(fmt.Sprintf(`{"command":"connect","peer":%q}`, host.DeviceID)) != refused {
+			t.Fatal("old credentials restored a revoked host")
+		}
+		c.Close()
+		c = openStoredClient(t, dir, secrets)
+	}
+	if c.store.pairPeer(rec) != nil || pinned().IsRevoked() || pinned().RevokedEpoch <= revoked.RevokedEpoch ||
+		upsert(atRevoke) != refused || c.store.UpdateHint(atRevoke, "192.168.1.2") == nil {
+		t.Fatal("re-pair did not fence off old credentials")
+	}
+	c.Close()
+	if err := os.WriteFile(filepath.Join(dir, peerFile), []byte(`{"version":1,"version":1}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if client, err := NewClientWithSecrets(dir, secrets, &callbacks{}); client != nil || !errors.Is(err, rendezvous.ErrStoreCorrupt) {
+		t.Fatal("corrupt peer store accepted or reset")
+	}
+}
+
+func TestMobileSignalConfigurationBindsTokenToDestination(t *testing.T) {
+	dir, secrets := t.TempDir(), newMemorySecrets()
+	c := openStoredClient(t, dir, secrets)
+	for _, request := range []string{
+		`{"command":"configure_signal","url":"ws://host"}`,
+		`{"command":"configure_signal","url":"wss://user:password@host"}`,
+		`{"command":"configure_signal","url":"wss://host/?token=secret"}`,
+		`{"command":"configure_signal","url":"wss://host","cert_pin":"bad"}`,
+		`{"command":"configure_signal","url":"wss://host","token":null}`,
+		`{"command":"configure_signal","url":"tcp://host:9","token":"x"}`,
+		`{"command":"list_peers","extra":true}`,
+		`{"command":"upsert_peer","peer":{"device_id":"host","private_key":"key"}}`,
+		`{"command":"revoke_peer","peer_id":"deadbeef"}`,
+		`{"command":"pair","code":null}`,
+	} {
+		if c.Request(request) != invalid {
+			t.Fatal("malformed management command accepted")
+		}
+	}
+	const token = "fixture-private-enrollment"
+	if c.Request(`{"command":"configure_signal","url":"wss://host/ws","token":"`+token+`"}`) != success {
+		t.Fatal("failed to configure system CA endpoint")
+	}
+	c.Close()
+	c = openStoredClient(t, dir, secrets)
+	cfg, got, err := c.store.signalConfig()
+	if err != nil || cfg.URL != "wss://host/ws" || cfg.TokenFile != "" || got != token {
+		t.Fatal("protected signal config not restored")
+	}
+	files, err := os.ReadDir(dir)
+	if err != nil || len(files) != 2 {
+		t.Fatal("unexpected controller state files", err)
+	}
+	seed := secrets.items[identityKey]
+	checkPublic := func(raw []byte) {
+		t.Helper()
+		if bytes.Contains(raw, seed) || bytes.Contains(raw, []byte(base64.StdEncoding.EncodeToString(seed))) ||
+			bytes.Contains(raw, []byte(token)) {
+			t.Fatal("secret exposed in public data")
+		}
+	}
+	checkPublic([]byte(c.Request(`{"command":"list_peers"}`)))
+	if info, err := os.Stat(dir); err != nil || runtime.GOOS != "windows" && info.Mode().Perm() != 0700 {
+		t.Fatal("state directory permissions")
+	}
+	for _, file := range files {
+		if info, err := file.Info(); err != nil || runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
+			t.Fatal("state file permissions")
+		}
+		raw, err := os.ReadFile(filepath.Join(dir, file.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkPublic(raw)
+		if file.Name() == signalFile {
+			raw = bytes.ReplaceAll(raw, []byte("wss://host"), []byte("wss://changed"))
+			if err := os.WriteFile(filepath.Join(dir, signalFile), raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if _, got, err := c.store.signalConfig(); err == nil || got != "" {
+		t.Fatal("old token forwarded after endpoint changed")
+	}
+}
+
+func TestMobileSignalRouteAndRotation(t *testing.T) {
+	dir, secrets := t.TempDir(), newMemorySecrets()
+	c := openStoredClient(t, dir, secrets)
+	peer := strings.Repeat("a", 64)
+	if c.Request(`{"command":"configure_signal","url":"wss://first.example/ws","token":"original"}`) != success {
+		t.Fatal("first configuration")
+	}
+	first, err := c.store.route("", peer)
+	if err != nil || first.server.Token != "original" {
+		t.Fatal("missing first route")
+	}
+	if c.Request(`{"command":"configure_signal","url":"wss://second.example/ws","token":"rotated"}`) != success {
+		t.Fatal("change endpoint")
+	}
+	second, err := c.store.route("", peer)
+	if err != nil || first.server.URL == second.server.URL || second.server.Token != "rotated" || len(secrets.items) != 2 {
+		t.Fatal("rotation did not retire the old credential")
+	}
+	home := rendezvous.SignalProfile{ID: "home", Name: "Home", Mode: rendezvous.ModeSignalServer,
+		URL: second.server.URL, TLSPolicy: rendezvous.TLSSystemCA, TokenRequired: true, AllowedInterfaces: []string{"wlan*"}}
+	other := home
+	other.ID, other.URL = "other", first.server.URL
+	bundle := rendezvous.ProfileConfig{DefaultProfileID: other.ID, Profiles: []rendezvous.SignalProfile{home, other},
+		PeerPolicies: map[string]rendezvous.PeerConnectPolicy{peer: {BoundProfileID: home.ID}}}
+	if err := rendezvous.NewProfileStore(dir).Save(bundle); err != nil {
+		t.Fatal(err)
+	}
+	selected, err := c.store.route("", peer)
+	if err != nil || selected.profile.ID != home.ID || selected.server.Token != "rotated" {
+		t.Fatal("lost explicit peer policy")
+	}
+	if _, err := c.store.route(other.ID, peer); !errors.Is(err, rendezvous.ErrNoSignalProfile) {
+		t.Fatal("bypassed peer binding")
+	}
+	if _, err := c.store.route("unknown", ""); !errors.Is(err, rendezvous.ErrNoSignalProfile) {
+		t.Fatal("unknown profile fell back to default")
+	}
+	if _, err := c.store.route(other.ID, ""); !errors.Is(err, errStoreLocked) {
+		t.Fatal("unrelated profile inherited a token")
+	}
+}
+
+func TestMobilePairRejectsWrongCertificateBeforeUpgrade(t *testing.T) {
+	c := openStoredClient(t, t.TempDir(), newMemorySecrets())
+	server := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("untrusted endpoint received WebSocket request")
+	}))
+	defer server.Close()
+	address := "wss://" + server.Listener.Addr().String() + "/v1/ws"
+	if c.Request(fmt.Sprintf(`{"command":"configure_signal","url":%q,"cert_pin":%q}`, address, strings.Repeat("a", 64))) != success {
+		t.Fatal("invalid fixture")
+	}
+	code, err := rendezvous.GeneratePairCode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Request(fmt.Sprintf(`{"command":"pair","code":%q}`, code)) != `{"ok":false,"error":"pair_failed"}` {
+		t.Fatal("expected a sanitized pairing failure")
+	}
+	if peers, err := c.store.List(); err != nil || len(peers) != 0 {
+		t.Fatal("failed pairing changed trust")
 	}
 }

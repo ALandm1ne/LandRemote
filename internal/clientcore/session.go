@@ -165,7 +165,7 @@ func (s *Session) connect() error {
 	if err != nil {
 		return err
 	}
-	if !policy.LocalEndpoint.IsPrivate() || policy.Mode != LegacyLAN && policy.Mode != Configured ||
+	if !policy.LocalEndpoint.IsPrivate() && !localOnly(policy) || policy.Mode != LegacyLAN && policy.Mode != Configured ||
 		policy.ProfileID != s.req.ProfileID || policy.Mode == Configured && (policy.ProfileID == "" || policy.CandidateFilter == nil) {
 		return ErrNegotiation
 	}
@@ -281,10 +281,17 @@ func withinOffer(chosen, offer rendezvous.VideoFormat) bool {
 	return chosen == offer
 }
 
+// Loopback is opt-in and confined to one local address. It must never
+// provide a fallback for an unavailable LAN or a path onto another network.
+func localOnly(p NetworkPolicySnapshot) bool {
+	return p.Mode == Configured && p.ProfileID != "" && p.CandidateFilter != nil && p.LocalEndpoint.IsLoopback()
+}
+
 func allowedPath(p NetworkPolicySnapshot, path rendezvous.PathPayload) bool {
 	a, err := netip.ParseAddrPort(path.Local)
 	b, err2 := netip.ParseAddrPort(path.Remote)
-	return err == nil && err2 == nil && a.Port() != 0 && b.Port() != 0 && a.Addr() == p.LocalEndpoint && b.Addr().IsPrivate() &&
+	approved := a.Addr().IsPrivate() && b.Addr().IsPrivate() || localOnly(p) && b.Addr() == p.LocalEndpoint
+	return err == nil && err2 == nil && a.Port() != 0 && b.Port() != 0 && a.Addr() == p.LocalEndpoint && approved &&
 		a.Addr().BitLen() == b.Addr().BitLen() && path.Version == 0 && path.LocalType == "" && path.RemoteType == "" && path.Transport == "" &&
 		(p.CandidateFilter == nil || p.CandidateFilter(a) && p.CandidateFilter(b))
 }

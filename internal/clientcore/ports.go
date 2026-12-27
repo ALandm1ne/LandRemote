@@ -35,6 +35,7 @@ const (
 type NetworkPolicySnapshot struct {
 	Mode          PolicyMode
 	ProfileID     string
+	Interface     string
 	LocalEndpoint netip.Addr
 	// CandidateFilter is an immutable, compiled profile for both directions.
 	CandidateFilter func(netip.AddrPort) bool
