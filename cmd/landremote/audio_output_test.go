@@ -25,6 +25,43 @@ func TestAudioOutputResolution(t *testing.T) {
 	}
 }
 
+func TestNoOutputIsNotHealthy(t *testing.T) {
+	at := time.Unix(500, 0)
+	route := winaudio.RouteSnapshot{Phase: winaudio.RoutePlaying, ActiveID: "device", Generation: 3}
+	status := winaudio.PlayoutStatus{Bound: true, EndpointGeneration: 3, LastSubmit: at}
+	for _, ms := range []int{249, 250, 251} {
+		h := AudioHealth{Negotiated: true, ReceiverBound: true, RouteInitialized: true}
+		h.update(at.Add(time.Duration(ms)*time.Millisecond), route, status)
+		if h.PlayoutHealthy != (ms <= 250) {
+			t.Fatalf("age=%dms %+v", ms, h)
+		}
+	}
+	for _, fault := range []string{"no-output", "route-only", "new endpoint", "error", "revoking", "no receiver", "suspect"} {
+		h := AudioHealth{Negotiated: true, ReceiverBound: true, RouteInitialized: true}
+		r, b := route, status
+		switch fault {
+		case "no-output":
+			r.Phase = winaudio.RouteWaiting
+		case "route-only":
+			b.LastSubmit = time.Time{}
+		case "new endpoint":
+			r.Generation++
+		case "error":
+			b.Failed = true
+		case "revoking":
+			b.Bound = false
+		case "no receiver":
+			h.ReceiverBound = false
+		case "suspect":
+			r.Suspect = true
+		}
+		h.update(at, r, b)
+		if h.PlayoutHealthy {
+			t.Fatal(fault, h)
+		}
+	}
+}
+
 func TestAudioOutputUnsupportedPreferences(t *testing.T) {
 	if winaudio.Available {
 		t.Skip("stub build only")

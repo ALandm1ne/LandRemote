@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/pion/webrtc/v4"
 	"landremote/internal/audio"
@@ -102,20 +104,29 @@ type pairedPlayout struct {
 	output      *outputWorker
 	sink        *winaudio.RenderSink
 	diagnostics *audioDiagnostics
+	// lifecycle serializes coordinator operations. The renderer and RTP
+	// callbacks never take it, so it can span the owner acknowledgement.
+	lifecycle   sync.Mutex
+	ownerDriven bool
+	logLine     func(string)
 
-	mu        sync.Mutex
-	jitter    *audio.JitterBuffer
-	decoder   *audio.Decoder
-	epoch     uint64
-	boundary  atomic.Uint64
-	plcStreak int
-	wasSilent bool
-	routeFade bool
-	previous  audio.JitterStats
+	mu         sync.Mutex
+	jitter     *audio.JitterBuffer
+	decoder    *audio.Decoder
+	epoch      uint64
+	negotiated bool
+	reader     interface{ SetReadDeadline(time.Time) error }
+	readerDone <-chan struct{}
+	boundary   atomic.Uint64
+	plcStreak  int
+	wasSilent  bool
+	routeFade  bool
+	previous   audio.JitterStats
 }
 
 func (p *pairedPlayout) open(ctx context.Context, render renderAudio, logLine func(string)) {
 	c := p.control
+	p.logLine = logLine
 	decoder, err := audio.NewDecoder()
 	for retry := 0; err != nil && retry < 2 && ctx.Err() == nil; retry++ {
 		decoder, err = audio.NewDecoder()
@@ -138,6 +149,7 @@ func (p *pairedPlayout) open(ctx context.Context, render renderAudio, logLine fu
 			p.sink.SetMuted(c.current.Load().Muted)
 		}
 	} else {
+		p.ownerDriven = true
 		var onEvent func(winaudio.RenderEvent)
 		if p.diagnostics != nil {
 			go p.diagnostics.collect(ctx)
@@ -160,6 +172,9 @@ func (p *pairedPlayout) open(ctx context.Context, render renderAudio, logLine fu
 			c.state = winaudio.PlaybackManaged
 			go watchAudioSession(ctx, c)
 		}
+	}
+	if err == nil && p.sink != nil {
+		p.sink.RequirePlayoutBinding()
 	}
 	c.sink = p.sink
 	if err != nil {
@@ -195,7 +210,13 @@ func (p *pairedPlayout) pullFrame(dst []float32, a *winaudio.PlaybackAuthorizati
 }
 
 func (p *pairedPlayout) decodeLocked(dst []float32, a *winaudio.PlaybackAuthorization) (winaudio.FrameKind, bool) {
-	payload, action := p.jitter.Pop()
+	var payload []byte
+	var action audio.PopAction
+	if p.ownerDriven {
+		payload, action = p.jitter.PopForRender()
+	} else {
+		payload, action = p.jitter.Pop()
+	}
 	var n int
 	var err error
 	var kind winaudio.FrameKind
@@ -208,6 +229,9 @@ func (p *pairedPlayout) decodeLocked(dst []float32, a *winaudio.PlaybackAuthoriz
 		p.plcStreak = 0
 		kind = winaudio.FrameDecoded
 		n, err = p.decoder.Decode(payload, dst)
+		if p.ownerDriven {
+			p.jitter.FinishDecode(err == nil && n == audio.FrameSamples)
+		}
 	case audio.PopFEC:
 		p.plcStreak = 0
 		kind = winaudio.FrameFEC
@@ -232,6 +256,8 @@ func (p *pairedPlayout) decodeLocked(dst []float32, a *winaudio.PlaybackAuthoriz
 		applyStereoRamp(frame, gains[p.plcStreak-1], gains[p.plcStreak])
 		p.wasSilent = p.plcStreak == len(gains)-1
 	} else {
+		// Opus leaves a noise floor after digital silence. This flag controls
+		// PLC and talkspurt ramps only. Never zero the decoded samples here.
 		silent := audio.IsSilent(frame)
 		if p.wasSilent && !silent && !p.routeFade {
 			const fadeFrames = audio.SampleRate * 3 / 1000
@@ -316,19 +342,27 @@ func (p *pairedPlayout) reprime(epoch, barrier uint64) bool {
 	return true
 }
 
-func (p *pairedPlayout) resetEpochLocked() {
+func (p *pairedPlayout) resetEpochLocked(ownerReset bool) {
 	p.previous = p.statsLocked()
 	p.jitter.Reset()
-	p.resetHistoryLocked()
+	// A successful managed ACK already reset the decoder on the render
+	// thread. Callback-only or exited owners need local cleanup.
+	if !ownerReset {
+		p.resetHistoryLocked()
+	}
 	p.epoch = 0
+	p.negotiated = false
 }
 
 func (p *pairedPlayout) close() {
+	p.lifecycle.Lock()
+	defer p.lifecycle.Unlock()
 	p.control.close()
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.epoch != 0 {
-		p.resetEpochLocked()
+	epoch := p.epoch
+	p.mu.Unlock()
+	if epoch != 0 {
+		p.retire(epoch)
 	}
 }
 
@@ -338,26 +372,102 @@ func (p *pairedPlayout) beginEpoch(epoch uint64) mediaReadToken {
 	if p.jitter == nil {
 		return mediaReadToken{}
 	}
+	p.lifecycle.Lock()
+	defer p.lifecycle.Unlock()
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	previous := p.epoch
+	p.mu.Unlock()
+	if epoch <= previous {
+		return mediaReadToken{}
+	}
+	if previous != 0 {
+		p.control.authorize(mediaReadToken{previous}, false)
+		p.retire(previous)
+	}
 	if !p.control.reserveEpoch(epoch) {
 		return mediaReadToken{}
 	}
-	if p.epoch != 0 {
-		p.resetEpochLocked()
-	}
+	p.mu.Lock()
 	p.epoch = epoch
+	p.mu.Unlock()
 	return mediaReadToken{epoch}
 }
 
+// There is exactly one verified receiver per monotonically increasing epoch.
+// A route or mute revision does not grant a new receiver generation.
+func (p *pairedPlayout) bind(ctx context.Context, token mediaReadToken) bool {
+	p.lifecycle.Lock()
+	defer p.lifecycle.Unlock()
+	if ctx.Err() != nil || token.Epoch == 0 {
+		return false
+	}
+	p.mu.Lock()
+	valid := p.epoch == token.Epoch && p.jitter != nil && p.decoder != nil
+	if valid {
+		p.negotiated = true
+	}
+	p.mu.Unlock()
+	if !valid || !p.control.authorize(token, true) {
+		return false
+	}
+	if p.sink != nil {
+		err := p.sink.BindPlayout(ctx, winaudio.PlayoutBinding{Epoch: token.Epoch, Generation: token.Epoch, Queue: p.jitter})
+		if err != nil {
+			p.control.authorize(token, false)
+			p.retire(token.Epoch)
+			if p.logLine != nil && ctx.Err() == nil {
+				p.logLine("audio: playout binding failed")
+			}
+			return false
+		}
+	}
+	return true
+}
+
 func (p *pairedPlayout) revoke(token mediaReadToken) {
-	if !p.control.authorize(token, false) {
+	if token.Epoch == 0 {
 		return
+	}
+	p.lifecycle.Lock()
+	defer p.lifecycle.Unlock()
+	if p.control.authorize(token, false) {
+		p.retire(token.Epoch)
+	}
+}
+
+// The control fence already rejects in-flight reads. Never wait on the owner
+// with the media lock held, including on no-track and no-output exits.
+func (p *pairedPlayout) retire(epoch uint64) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	p.mu.Lock()
+	reader, done := p.reader, p.readerDone
+	p.reader, p.readerDone = nil, nil
+	p.mu.Unlock()
+	if reader != nil {
+		// ReadRTP otherwise waits for the next packet or peer teardown.
+		// Its deferred completion runs before the reader's own revoke.
+		_ = reader.SetReadDeadline(time.Now())
+		select {
+		case <-done:
+		case <-ctx.Done():
+			if p.logLine != nil {
+				p.logLine("audio: receiver stop timed out")
+			}
+		}
+	}
+	ownerReset := false
+	if p.sink != nil {
+		err := p.sink.RevokePlayout(ctx, epoch)
+		ownerReset = p.ownerDriven && err == nil
+		if err != nil && !errors.Is(err, winaudio.ErrRenderClosed) && p.logLine != nil {
+			p.logLine("audio: playout revoke failed")
+		}
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.epoch == token.Epoch {
-		p.resetEpochLocked()
+	if p.epoch == epoch {
+		p.resetEpochLocked(ownerReset)
 	}
 }
 
@@ -376,13 +486,27 @@ func (p *pairedPlayout) push(ctx context.Context, token mediaReadToken, boundary
 
 func (p *pairedPlayout) receive(ctx context.Context, token mediaReadToken, incoming <-chan *webrtc.TrackRemote) {
 	defer p.revoke(token)
+	p.mu.Lock()
+	if token.Epoch != 0 && p.epoch == token.Epoch {
+		p.negotiated = true
+	}
+	p.mu.Unlock()
 	select {
 	case <-ctx.Done():
 		return
 	case track := <-incoming:
-		if ctx.Err() != nil || !p.control.authorize(token, true) {
+		if track == nil || !p.bind(ctx, token) {
 			return
 		}
+		p.mu.Lock()
+		if a := p.control.current.Load(); !a.MediaAllowed || a.MediaEpoch != token.Epoch {
+			p.mu.Unlock()
+			return
+		}
+		done := make(chan struct{})
+		p.reader, p.readerDone = track, done
+		p.mu.Unlock()
+		defer close(done)
 		for ctx.Err() == nil {
 			boundary := p.boundary.Load()
 			pkt, _, err := track.ReadRTP()

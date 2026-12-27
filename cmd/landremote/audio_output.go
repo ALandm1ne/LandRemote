@@ -6,10 +6,54 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unicode/utf8"
 
 	"landremote/internal/winaudio"
 )
+
+// Health is sampled on demand. Route readiness alone can outlive a stalled
+// endpoint, and a healthy muted endpoint may have submitted only silence.
+type AudioHealth struct {
+	Negotiated, ReceiverBound, RouteInitialized bool
+	EndpointActive, PlayoutHealthy              bool
+	EndpointGeneration                          uint64
+	LastSubmit                                  time.Time
+}
+
+func (p *pairedPlayout) AudioHealth(now time.Time) AudioHealth {
+	p.mu.Lock()
+	epoch, negotiated := p.epoch, p.negotiated
+	p.mu.Unlock()
+	a := p.control.current.Load()
+	h := AudioHealth{Negotiated: negotiated && epoch != 0 && a.MediaEpoch == epoch && !a.Closing}
+	if p.sink == nil {
+		return h
+	}
+	r := p.sink.RouteSnapshot()
+	b := p.sink.PlayoutStatus()
+	h.ReceiverBound = h.Negotiated && a.MediaAllowed && b.Bound && b.Epoch == epoch && b.Generation == epoch
+	h.RouteInitialized = a.PreferenceVerified && r.Seq == a.RouteSeq && r.RequestedID == a.RequestedID && r.Phase != winaudio.RouteClosed
+	h.update(now, r, b)
+	if !a.SessionAllowed || a.Revision != r.AppliedRevision || p.control.current.Load() != a {
+		h.PlayoutHealthy = false
+	}
+	return h
+}
+
+func (h *AudioHealth) update(now time.Time, r winaudio.RouteSnapshot, b winaudio.PlayoutStatus) {
+	h.EndpointGeneration = r.Generation
+	h.EndpointActive = r.Phase == winaudio.RoutePlaying && r.ActiveID != "" &&
+		(r.RequestedID == "" || r.ActiveID == r.RequestedID) && r.Generation != 0
+	h.LastSubmit = time.Time{}
+	if b.EndpointGeneration == r.Generation && h.EndpointActive && b.Bound {
+		h.LastSubmit = b.LastSubmit
+	}
+	age := now.Sub(h.LastSubmit)
+	h.PlayoutHealthy = h.Negotiated && h.ReceiverBound && h.RouteInitialized && h.EndpointActive &&
+		!b.Failed && !r.Suspect && r.Reason == winaudio.ReasonNone &&
+		!h.LastSubmit.IsZero() && age >= 0 && age <= 250*time.Millisecond
+}
 
 func validOutputID(id string) bool {
 	return len(id) <= 512 && utf8.ValidString(id) && !strings.ContainsRune(id, 0)

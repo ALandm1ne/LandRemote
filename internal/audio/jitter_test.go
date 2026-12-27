@@ -41,7 +41,7 @@ func TestReprimeSequenceFloor(t *testing.T) {
 		t.Fatal("empty after playout and concealment", got)
 	}
 	if j.cfg != cfg || j.Stats() != before || j.active || j.underrunPLC != 0 || j.consecutivePLC != 0 ||
-		j.cleanFrames != 0 || j.depthError != 0 || j.primeWaits != 0 {
+		j.cleanFrames != 0 || j.drift != (DriftController{}) || j.ledger != (playoutLedger{}) || j.primeWaits != 0 {
 		t.Fatalf("config, history or counters incorrect after Reprime: %+v", j.Snapshot())
 	}
 	tele.BufferedMs, tele.TargetMs, tele.DriftPPM = 0, tele.MinMs, 0
@@ -346,5 +346,49 @@ func TestJitterLiveConfig(t *testing.T) {
 	}
 	if _, ok := JitterPolicyConfig("unknown"); ok {
 		t.Fatal("unknown policy")
+	}
+}
+
+func TestJitterFailedDecodeAndUnavailable(t *testing.T) {
+	j := NewJitterBuffer(JitterConfig{})
+	for seq := range uint16(12) {
+		pushSeq(j, seq)
+	}
+	for range 5 {
+		j.PopForRender()
+		j.FinishDecode(true)
+		j.AdvancePlayout(FrameSamples)
+	}
+	before := j.drift
+	if before.ppm != 500 {
+		t.Fatal(before)
+	}
+	j.PopForRender()
+	j.FinishDecode(false)
+	if o := j.inventoryLocked(); o.Contiguous != 0 || o.Prefetched != 0 {
+		t.Fatal("counted a failed decode", o)
+	}
+	j.AdvancePlayout(FrameSamples)
+	j.PlayoutUnavailable()
+	if j.drift.ppm != before.ppm-200 || j.drift.smooth != before.smooth {
+		t.Fatal("failed decode or device absence changed the estimator", j.drift)
+	}
+	j.PopForRender()
+	j.AdvancePlayout(200)
+	j.DiscardPrefetch()
+	if j.ledger != (playoutLedger{}) || j.drift.ppm != before.ppm-200 {
+		t.Fatal("discarded FIR input advanced the controller")
+	}
+	j.PopForRender()
+	j.AdvancePlayout(FrameSamples)
+	if j.drift.ppm != before.ppm-300 || j.drift.smooth != before.smooth {
+		t.Fatal("device switch did not freeze integration")
+	}
+	j.PopForRender()
+	j.AdvancePlayout(200)
+	j.ResetPlayout()
+	j.AdvancePlayout(FrameSamples - 200)
+	if j.drift != (DriftController{}) || j.ledger != (playoutLedger{}) || j.Snapshot().QueuedFrames != 3 {
+		t.Fatal("stale allocation survived reset or network queue lost")
 	}
 }

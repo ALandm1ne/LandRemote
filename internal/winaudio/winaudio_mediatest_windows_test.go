@@ -26,11 +26,20 @@ func TestNativePCMConversion(t *testing.T) {
 		{4, 32, -1, 0x80000000, -1}, {4, 32, 1, 0x7fffffff, 1},
 		{4, 24, 1, 0x7fffff00, 8388607.0 / 8388608},
 		{3, 20, -.5, 0xc00000, -.5}, {2, 16, float32(math.NaN()), 0, 0},
+		{4, 24, 1.0 / 8388608, 0x100, 1.0 / 8388608},
+		{3, 24, -1.0 / 8388608, 0xffffff, -1.0 / 8388608},
+		{3, 24, float32(math.Inf(1)), 0, 0}, {4, 32, float32(math.Inf(-1)), 0, 0},
 	} {
 		packed, output := testPCM(tc.bytes, tc.bits, tc.input)
 		if packed != tc.packed || output != tc.output {
 			t.Errorf("%d-in-%d PCM %g: got %#x, %g; want %#x, %g", tc.bits, 8*tc.bytes, tc.input, packed, output, tc.packed, tc.output)
 		}
+	}
+}
+
+func TestFormatV2NativePackets(t *testing.T) {
+	if step := testNativeFormatV2(); step != 0 {
+		t.Fatalf("native format or packet check failed at step %d", step)
 	}
 }
 
@@ -45,7 +54,7 @@ func TestLoopbackCaptureSmoke(t *testing.T) {
 			missing = true
 		}
 	}, func(frame []float32, silent bool) error {
-		if len(frame) != audio.FrameFloats || silent != audio.IsSilent(frame) {
+		if len(frame) != audio.FrameFloats || silent != audio.IsExactSilence(frame) {
 			return errors.New("invalid capture frame")
 		}
 		frames++

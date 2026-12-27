@@ -233,3 +233,22 @@ func TestTelemetryConcurrentPublication(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestTelemetryNoPublicationAllocations(t *testing.T) {
+	j := NewJitterBuffer(JitterConfig{TargetFrames: 1})
+	p := Packet{Payload: []byte{1}}
+	j.Push(p)
+	before := j.Telemetry()
+	// Duplicate packets don't need to clone a new payload. They exercise
+	// both sides of telemetry publication without measuring payload ownership.
+	if allocs := testing.AllocsPerRun(1000, func() {
+		j.Push(p)
+		_ = j.Telemetry()
+	}); allocs != 0 {
+		t.Fatalf("telemetry publication allocated %.2f times per packet", allocs)
+	}
+	j.Reset()
+	if before.BufferedMs != 20 || j.Telemetry().BufferedMs != 0 {
+		t.Fatalf("snapshot changed across reset: %+v", before)
+	}
+}

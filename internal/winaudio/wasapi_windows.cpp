@@ -20,6 +20,15 @@
 
 static_assert(eRender == 0 && eConsole == 0 && eMultimedia == 1 && eCommunications == 2);
 #define LR_OFFSET(type, field, offset) static_assert(offsetof(type, field) == offset)
+static_assert(sizeof(lr_audio_format_v2) == 36);
+LR_OFFSET(lr_audio_format_v2, channel_mask, 28);
+LR_OFFSET(lr_audio_format_v2, flags, 32);
+static_assert(sizeof(lr_audio_capture_info_v2) == 24);
+LR_OFFSET(lr_audio_capture_info_v2, device_position, 8);
+LR_OFFSET(lr_audio_capture_info_v2, qpc_100ns, 16);
+static_assert(unsigned(AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) == LR_CAPTURE_DISCONTINUITY &&
+              unsigned(AUDCLNT_BUFFERFLAGS_SILENT) == LR_CAPTURE_SILENT &&
+              unsigned(AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) == LR_CAPTURE_TIMESTAMP_ERROR);
 static_assert(sizeof(lr_audio_progress_v1) == 48 && alignof(lr_audio_progress_v1) == 8);
 LR_OFFSET(lr_audio_progress_v1, submitted_frames, 0);
 LR_OFFSET(lr_audio_progress_v1, position, 8);
@@ -178,10 +187,12 @@ struct AudioDevices {
             object = nullptr;
         }
     }
-    HRESULT connect() {
+    HRESULT connect(bool enumeration_only = false) {
         HRESULT hr = call(com_initialize, [] { return CoInitializeEx(nullptr, COINIT_MULTITHREADED); });
         uninit = SUCCEEDED(hr); // S_FALSE also requires a matching CoUninitialize.
-        if (!uninit && (control || hr != RPC_E_CHANGED_MODE))
+        // Read-only enumeration may borrow the caller's existing apartment.
+        // A capture or render endpoint must own an MTA initialization.
+        if (!uninit && !(enumeration_only && hr == RPC_E_CHANGED_MODE))
             return hr;
         return call(create_enumerator, [&] {
             return CoCreateInstance(CLSID_MMDeviceEnumerator, nullptr, CLSCTX_ALL, IID_IMMDeviceEnumerator,
@@ -217,7 +228,7 @@ struct lr_audio_outputs : AudioDevices {
     PROPVARIANT name{};
 
     HRESULT enumerate(UINT *count) {
-        HRESULT hr = connect();
+        HRESULT hr = connect(true);
         if (FAILED(hr))
             return hr;
 #ifdef LR_AUDIO_MEDIATEST
@@ -337,7 +348,7 @@ class NotificationSlot : public IMMNotificationClient {
 
 class CaptureNotifications final : public NotificationSlot {
   public:
-    std::atomic<bool> changed{false}, removed{false};
+    std::atomic<bool> changed{false}, removed{false}, format_dirty{false};
     HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR) override {
         return callback([&] {
             if (lr_audio_capture_default(flow, role))
@@ -351,16 +362,26 @@ class CaptureNotifications final : public NotificationSlot {
     HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD state) override {
         return state == DEVICE_STATE_ACTIVE ? S_OK : OnDeviceRemoved(nullptr);
     }
-    HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY key) override {
+        if (IsEqualPropertyKey(key, PKEY_AudioEngine_DeviceFormat))
+            return callback([&] { format_dirty.store(true); });
+        return S_OK;
+    }
 };
+
+// Property notifications can concern a different endpoint. Only the owner
+// may query its mix and decide whether an installed client needs replacing.
+static std::atomic<uint64_t> render_format_revision{0};
 
 class RenderNotifications final : public NotificationSlot {
     std::atomic<uint64_t> sequence{0};
     std::atomic<uint32_t> dirty_mask{0}, counts[8]{};
     HANDLE wake = nullptr;
 
-    HRESULT signal(unsigned bit) {
+    HRESULT signal(unsigned bit, bool format_dirty = false) {
         return callback([&] {
+            if (format_dirty)
+                render_format_revision.fetch_add(1);
             uint32_t n = counts[bit].load();
             while (n != UINT32_MAX && !counts[bit].compare_exchange_weak(n, n + 1)) {}
             dirty_mask.fetch_or((1u << bit) | (n == UINT32_MAX ? 0x80u : 0u));
@@ -399,7 +420,9 @@ class RenderNotifications final : public NotificationSlot {
     HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override { return signal(3); }
     HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override { return signal(4); }
     HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD) override { return signal(5); }
-    HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override { return signal(6); }
+    HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY key) override {
+        return signal(6, IsEqualPropertyKey(key, PKEY_AudioEngine_DeviceFormat));
+    }
 };
 
 static CaptureNotifications capture_slots[8];
@@ -537,10 +560,35 @@ int lr_audio_watch_resolve_v1(lr_audio_watch *watch, uint32_t role, const uint16
     return LR_AUDIO_OK;
 }
 
+// A driver may report a valid WAVEFORMATEX that cannot be mapped safely.
+// Keep the raw descriptor for diagnostics even if we need a different stream.
+static bool known_layout(uint32_t channels, uint32_t mask, bool extensible) {
+    if (!extensible)
+        return channels == 1 || channels == 2;
+    // Each recognized mask fixes both the speaker order and the popcount.
+    return (channels == 1 && mask == 4) || (channels == 2 && mask == 3) ||
+           (channels == 6 && (mask == 0x3f || mask == 0x60f)) || (channels == 8 && mask == 0x63f);
+}
+
+static bool bounded_block(const lr_audio_format_v2 &f, uint32_t frames) {
+    if (f.rate < 8000 || f.rate > 192000 || !f.channels || f.channels > 8 ||
+        !frames || frames > 96000 || frames > f.rate / 2)
+        return false;
+    // float32 scratch is at least as wide as every supported native sample.
+    return uint64_t(frames) * f.channels * sizeof(float) <= 4 * 1024 * 1024;
+}
+
+static bool render_rate(uint32_t rate) {
+    // Request shared 48 kHz stereo for native rates without a calibrated
+    // output filter. In particular, avoid unfiltered linear downsampling.
+    return rate == 44100 || rate == 48000 || rate == 96000;
+}
+
 struct Endpoint : AudioDevices {
     IMMDevice *device = nullptr;
     IAudioClient *client = nullptr;
     WAVEFORMATEX *mix = nullptr;
+    lr_audio_format_v2 stream{}, original_mix{};
     UINT32 capacity = 0;
     unsigned bytes = 0, valid_bits = 0;
     bool floating = false, started = false;
@@ -551,27 +599,19 @@ struct Endpoint : AudioDevices {
         CoTaskMemFree(mix);
     }
 
-    bool supported_format(bool loopback) {
-        if (!loopback) {
-            if (mix->nSamplesPerSec > 384000 || mix->nChannels > 32)
-                return false;
-            if (mix->nChannels > 2 && mix->wFormatTag != WAVE_FORMAT_EXTENSIBLE)
-                return false;
-        }
+    // Parse v1 hardware geometry separately from the narrower v2 DSP limits.
+    bool supported_format() {
         WORD tag = mix->wFormatTag;
+        stream = {sizeof(stream), 2, mix->nSamplesPerSec, mix->nChannels, 0,
+                  mix->wBitsPerSample, mix->wBitsPerSample, 0, 0};
         valid_bits = mix->wBitsPerSample;
         if (tag == WAVE_FORMAT_EXTENSIBLE) {
+            stream.flags |= LR_FORMAT_EXTENSIBLE;
             if (mix->cbSize < sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX))
                 return false;
             auto *ext = reinterpret_cast<WAVEFORMATEXTENSIBLE *>(mix);
-            // Extensible channels follow ascending speaker-bit order.
-            if (!loopback && mix->nChannels > 2) {
-                unsigned speakers = 0;
-                for (DWORD mask = ext->dwChannelMask; mask; mask &= mask - 1)
-                    ++speakers;
-                if ((ext->dwChannelMask & 3u) != 3u || speakers != mix->nChannels)
-                    return false;
-            }
+            stream.channel_mask = ext->dwChannelMask;
+            stream.valid_bits = valid_bits = ext->Samples.wValidBitsPerSample;
             // MinGW's libuuid does not always export the KS subtype symbols.
             static constexpr GUID pcm = {STATIC_KSDATAFORMAT_SUBTYPE_PCM};
             static constexpr GUID ieee = {STATIC_KSDATAFORMAT_SUBTYPE_IEEE_FLOAT};
@@ -579,16 +619,32 @@ struct Endpoint : AudioDevices {
                 tag = WAVE_FORMAT_PCM;
             if (ext->SubFormat == ieee)
                 tag = WAVE_FORMAT_IEEE_FLOAT;
-            if (ext->Samples.wValidBitsPerSample)
-                valid_bits = ext->Samples.wValidBitsPerSample;
         }
         floating = tag == WAVE_FORMAT_IEEE_FLOAT;
-        WORD bits = mix->wBitsPerSample;
-        if (floating ? bits != 32 : (tag != WAVE_FORMAT_PCM || (bits != 16 && bits != 24 && bits != 32)))
+        if (floating)
+            stream.flags |= LR_FORMAT_FLOAT;
+        if (known_layout(stream.channels, stream.channel_mask, stream.flags & LR_FORMAT_EXTENSIBLE))
+            stream.flags |= LR_FORMAT_LAYOUT_KNOWN;
+        if (!stream.rate || stream.rate > 384000 || !stream.channels || stream.channels > 32)
+            return false;
+        if (stream.flags & LR_FORMAT_EXTENSIBLE) {
+            unsigned speakers = 0;
+            for (uint32_t mask = stream.channel_mask; mask; mask &= mask - 1)
+                ++speakers;
+            if (speakers != stream.channels || (stream.channels > 1 && (stream.channel_mask & 3) != 3))
+                return false;
+        } else if (stream.channels > 2 || mix->cbSize != 0)
+            return false;
+        const unsigned bits = stream.container_bits;
+        if (floating) {
+            if (bits != 32 || valid_bits != 32)
+                return false;
+        } else if (tag != WAVE_FORMAT_PCM || (bits != 16 && bits != 24 && bits != 32) ||
+                   (valid_bits != bits && !(bits == 32 && valid_bits == 24)))
             return false;
         bytes = bits / 8;
-        return valid_bits > 0 && valid_bits <= bits && mix->nSamplesPerSec && mix->nChannels &&
-               mix->nBlockAlign == bytes * mix->nChannels;
+        return mix->nBlockAlign == uint64_t(bytes) * stream.channels &&
+               mix->nAvgBytesPerSec == uint64_t(mix->nBlockAlign) * stream.rate;
     }
 
     HRESULT activate_client() {
@@ -602,10 +658,15 @@ struct Endpoint : AudioDevices {
         });
     }
 
-    HRESULT initialize_shared(DWORD flags, REFERENCE_TIME duration) {
+    HRESULT initialize_shared(DWORD flags, REFERENCE_TIME duration, bool closest = false) {
         stage = parse_format;
-        if (!supported_format((flags & AUDCLNT_STREAMFLAGS_LOOPBACK) != 0))
+        if (!supported_format() || !(stream.flags & LR_FORMAT_LAYOUT_KNOWN) ||
+            !bounded_block(stream, 1) || (!(flags & AUDCLNT_STREAMFLAGS_LOOPBACK) && !render_rate(stream.rate)))
             return AUDCLNT_E_UNSUPPORTED_FORMAT;
+        if (closest)
+            stream.flags |= LR_FORMAT_CLOSEST;
+        if (flags & AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM)
+            stream.flags |= LR_FORMAT_AUTOCONVERT;
         return call(initialize, [&] {
             return client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, duration, 0, mix, nullptr);
         });
@@ -629,18 +690,23 @@ struct Endpoint : AudioDevices {
         hr = call(is_format_supported, [&] {
             return client->IsFormatSupported(AUDCLNT_SHAREMODE_SHARED, mix, &closest);
         });
-        if (hr == S_FALSE && closest) {
+        const bool use_closest = hr == S_FALSE && closest;
+        if (use_closest) {
             CoTaskMemFree(mix);
             mix = closest;
             closest = nullptr;
         }
         CoTaskMemFree(closest);
         if (SUCCEEDED(hr))
-            hr = initialize_shared(0, 0);
+            hr = initialize_shared(0, 0, use_closest);
         if (!format_error(hr))
             return hr;
         record(trace, hr);
-        hr = activate_client();
+        return autoconvert();
+    }
+
+    HRESULT autoconvert() {
+        HRESULT hr = activate_client();
         if (FAILED(hr))
             return hr;
         *mix = {WAVE_FORMAT_IEEE_FLOAT, 2, 48000, 48000 * 8, 8, 32, 0};
@@ -654,17 +720,43 @@ struct Endpoint : AudioDevices {
         hr = call(get_mix_format, [&] { return client->GetMixFormat(&mix); });
         if (FAILED(hr))
             return hr;
+        if (!mix)
+            return E_POINTER;
         hr = initialize_shared(loopback ? AUDCLNT_STREAMFLAGS_LOOPBACK : 0, loopback ? 400000 : 800000);
+        original_mix = stream;
         if (!loopback && format_error(hr)) {
             record(trace, hr);
-            hr = retry_render(trace);
+            // Never pass a malformed/truncated driver format to IsFormatSupported.
+            hr = stage == parse_format ? autoconvert() : retry_render(trace);
         }
         if (FAILED(hr))
             return hr;
         hr = call(get_buffer_size, [&] { return client->GetBufferSize(&capacity); });
-        if (SUCCEEDED(hr) && !loopback && (!capacity || capacity > 2 * mix->nSamplesPerSec))
+        if (FAILED(hr))
+            return hr;
+        if (!bounded_block(stream, capacity))
             return AUDCLNT_E_UNSUPPORTED_FORMAT;
-        return hr;
+        stream.buffer_frames = capacity;
+        // A fallback's application capacity does not describe the raw mix.
+        if (!(stream.flags & (LR_FORMAT_AUTOCONVERT | LR_FORMAT_CLOSEST)))
+            original_mix.buffer_frames = capacity;
+        return S_OK;
+    }
+
+    HRESULT verify_mix() {
+        Endpoint current; // owns only the returned CoTaskMem allocation
+        HRESULT hr = call(get_mix_format, [&] { return client->GetMixFormat(&current.mix); });
+        if (FAILED(hr))
+            return hr;
+        if (!current.mix)
+            return E_POINTER;
+        // The original mix can be unsupported on an autoconverting endpoint.
+        // Compare its raw shape, never the fallback stream's rate or capacity.
+        current.supported_format();
+        const auto &a = original_mix, &b = current.stream;
+        return a.rate == b.rate && a.channels == b.channels && a.channel_mask == b.channel_mask &&
+               a.container_bits == b.container_bits && a.valid_bits == b.valid_bits && a.flags == b.flags
+                   ? S_OK : AUDCLNT_E_DEVICE_INVALIDATED;
     }
     lr_audio_format format() const { return {mix->nSamplesPerSec, mix->nChannels, capacity}; }
 };
@@ -682,6 +774,7 @@ struct lr_audio_capture : Endpoint {
                 continue;
             slot.changed.store(false);
             slot.removed.store(false);
+            slot.format_dirty.store(false);
             slot.enable();
             hr = devices->RegisterEndpointNotificationCallback(&slot);
             if (FAILED(hr)) {
@@ -709,6 +802,8 @@ struct lr_audio_capture : Endpoint {
 
     bool changed() {
         if (notify->changed.load())
+            return true;
+        if (notify->format_dirty.exchange(false) && FAILED(verify_mix()))
             return true;
         if (!notify->removed.exchange(false))
             return false;
@@ -753,6 +848,7 @@ struct lr_audio_render : Endpoint {
     IAudioClock *clock = nullptr;
     HRESULT clock_hr = E_NOINTERFACE;
     UINT64 frequency = 0, submitted = 0;
+    uint64_t format_revision = render_format_revision.load();
 #ifdef LR_AUDIO_MEDIATEST
     struct SimulatedIO *simulated = nullptr;
 #endif
@@ -823,27 +919,61 @@ int lr_audio_render_prepare_v1(lr_audio_control_v1 *c, lr_audio_render **out,
 const uint16_t *lr_audio_render_id(lr_audio_render *h) { return reinterpret_cast<const uint16_t *>(h->id); }
 lr_audio_format lr_audio_render_format(lr_audio_render *h) { return h->format(); }
 
+static int get_format(const Endpoint *h, lr_audio_format_v2 *out, bool original) {
+    if (!h || !out || out->size < sizeof(*out) || !bounded_block(h->stream, h->capacity))
+        return LR_AUDIO_ERR;
+    *out = original ? h->original_mix : h->stream;
+    return LR_AUDIO_OK;
+}
+
+int lr_audio_capture_get_format_v2(lr_audio_capture *h, lr_audio_format_v2 *out) {
+    return get_format(h, out, false);
+}
+int lr_audio_render_get_format_v2(lr_audio_render *h, lr_audio_format_v2 *out) {
+    return get_format(h, out, false);
+}
+int lr_audio_render_get_mix_format_v2(lr_audio_render *h, lr_audio_format_v2 *out) {
+    return get_format(h, out, true);
+}
+
+static HRESULT stop_render(lr_audio_render *h, bool discard) {
+    if (h->started) {
+        HRESULT hr = h->call(stop, [&] { return h->client->Stop(); });
+        if (FAILED(hr))
+            return hr;
+        h->started = false;
+    }
+    if (discard) {
+        HRESULT hr = h->call(reset, [&] { return h->client->Reset(); });
+        if (FAILED(hr))
+            return hr;
+        h->submitted = 0;
+    }
+    return S_OK;
+}
+
+int lr_audio_render_stop_reset(lr_audio_render *h) {
+    return h && h->client ? status(stop_render(h, true)) : LR_AUDIO_ERR;
+}
+
 int lr_audio_render_close_v1(lr_audio_render *h, uint32_t discard, lr_audio_error_v1 *error) {
     *error = {};
-    HRESULT hr = S_OK;
-    if (h->started)
-        hr = h->call(stop, [&] { return h->client->Stop(); });
-    if (SUCCEEDED(hr) && discard && h->submitted)
-        hr = h->call(reset, [&] { return h->client->Reset(); });
+    HRESULT hr = stop_render(h, discard && h->submitted);
     int result = FAILED(hr) ? failure(error, h->stage, hr) : LR_AUDIO_OK;
     delete h;
     return result;
 }
 
 // Extensible integer PCM is left-aligned in its little-endian container.
-static float read_pcm(const BYTE *p, unsigned bytes) {
+static float read_pcm(const BYTE *p, unsigned bytes, unsigned bits) {
     uint32_t word = 0;
     std::memcpy(&word, p, bytes);
-    return static_cast<int32_t>(word << (32 - 8 * bytes)) / 2147483648.0f;
+    word >>= 8 * bytes - bits; // Ignore unused low bits in left-aligned PCM.
+    return static_cast<int32_t>(word << (32 - bits)) / 2147483648.0f;
 }
 static void write_pcm(BYTE *p, unsigned bytes, unsigned bits, float value) {
     const int64_t scale = int64_t{1} << (bits - 1);
-    double sample = std::isnan(value) ? 0 : std::clamp<double>(value, -1, 1);
+    double sample = std::isfinite(value) ? std::clamp<double>(value, -1, 1) : 0;
     int64_t rounded = std::llround(sample * scale);
     uint32_t word = static_cast<uint32_t>(std::min(rounded, scale - 1)) << (8 * bytes - bits);
     std::memcpy(p, &word, bytes);
@@ -855,13 +985,18 @@ extern "C" float lr_audio_test_pcm(unsigned bytes, unsigned bits, float sample, 
     BYTE packed[4]{};
     write_pcm(packed, bytes, bits, sample);
     std::memcpy(encoded, packed, sizeof(packed));
-    return read_pcm(packed, bytes);
+    return read_pcm(packed, bytes, bits);
 }
 #endif
 
-int lr_audio_capture_read(lr_audio_capture *h, float *dst, uint32_t capacity, uint32_t *frames, int *silent) {
+int lr_audio_capture_read_v2(lr_audio_capture *h, float *dst, uint32_t capacity,
+                             uint32_t *frames, lr_audio_capture_info_v2 *info) {
+    if (!frames || !info || info->size < sizeof(*info))
+        return LR_AUDIO_ERR;
     *frames = 0;
-    *silent = 0;
+    *info = {sizeof(*info), 0, 0, 0};
+    if (!h || !h->service || !dst || !bounded_block(h->stream, capacity))
+        return LR_AUDIO_ERR;
     UINT32 n = 0;
     HRESULT hr = h->service->GetNextPacketSize(&n);
     if (FAILED(hr))
@@ -870,32 +1005,59 @@ int lr_audio_capture_read(lr_audio_capture *h, float *dst, uint32_t capacity, ui
         return LR_AUDIO_AGAIN;
     BYTE *data = nullptr;
     DWORD flags = 0;
-    hr = h->service->GetBuffer(&data, &n, &flags, nullptr, nullptr);
+    UINT64 position = 0, qpc = 0;
+    hr = h->service->GetBuffer(&data, &n, &flags, &position, &qpc);
     if (FAILED(hr))
         return status(hr);
-    if (hr == AUDCLNT_S_BUFFER_EMPTY)
+    if (hr == AUDCLNT_S_BUFFER_EMPTY || !n)
         return LR_AUDIO_AGAIN;
-    if (n > capacity) {
-        h->service->ReleaseBuffer(0);
-        return LR_AUDIO_ERR;
+    bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
+    if (n > capacity || n > h->capacity || (!silent && !data)) {
+        hr = h->service->ReleaseBuffer(0);
+        return FAILED(hr) ? status(hr) : LR_AUDIO_ERR;
     }
-    size_t count = size_t(n) * h->mix->nChannels;
-    *silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
-    if (*silent)
+    const size_t count = uint64_t(n) * h->stream.channels;
+    if (silent)
         std::fill_n(dst, count, 0.0f);
     else if (h->floating)
         std::memcpy(dst, data, count * sizeof(float));
     else
         for (size_t i = 0; i < count; ++i)
-            dst[i] = read_pcm(data + i * h->bytes, h->bytes);
+            dst[i] = read_pcm(data + i * h->bytes, h->bytes, h->valid_bits);
+    hr = h->service->ReleaseBuffer(n);
+    if (FAILED(hr))
+        return status(hr);
     *frames = n;
-    return status(h->service->ReleaseBuffer(n));
+    info->flags = flags & 7u;
+    if (!(flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR)) {
+        info->device_position = position;
+        info->qpc_100ns = qpc;
+    }
+    return LR_AUDIO_OK;
+}
+
+int lr_audio_capture_read(lr_audio_capture *h, float *dst, uint32_t capacity, uint32_t *frames, int *silent) {
+    if (!silent)
+        return LR_AUDIO_ERR;
+    lr_audio_capture_info_v2 info{sizeof(info), 0, 0, 0};
+    int result = lr_audio_capture_read_v2(h, dst, capacity, frames, &info);
+    *silent = (info.flags & LR_CAPTURE_SILENT) != 0;
+    return result;
 }
 
 int lr_audio_render_probe_v1(lr_audio_render *h, uint32_t query_clock, lr_audio_progress_v1 *p,
                              lr_audio_error_v1 *error) {
     *error = {};
     *p = {};
+    if (query_clock) {
+        const uint64_t revision = render_format_revision.load();
+        if (revision != h->format_revision) {
+            h->format_revision = revision;
+            HRESULT hr = h->verify_mix();
+            if (FAILED(hr))
+                return failure(error, get_mix_format, hr);
+        }
+    }
     uint32_t padding = 0;
     HRESULT hr = h->call(get_padding, [&] { return h->client->GetCurrentPadding(&padding); });
     if (FAILED(hr))
@@ -933,7 +1095,7 @@ static void convert_pcm(const lr_audio_render &h, BYTE *data, const float *src, 
     size_t count = size_t(frames) * h.mix->nChannels;
     if (h.floating) {
         for (size_t i = 0; i < count; ++i) {
-            float value = std::isnan(src[i]) ? 0 : std::clamp(src[i], -1.0f, 1.0f);
+            float value = std::isfinite(src[i]) ? std::clamp(src[i], -1.0f, 1.0f) : 0;
             std::memcpy(data + i * sizeof(float), &value, sizeof(value));
         }
     } else {
@@ -1067,6 +1229,99 @@ int lr_audio_render_start_v1(lr_audio_render *h, lr_audio_error_v1 *error) {
 }
 
 #ifdef LR_AUDIO_MEDIATEST
+// Drive the public read and format functions with a synchronous in-memory
+// client. In particular, buffer-empty does not overwrite any output pointers.
+struct CaptureProbe final : IAudioCaptureClient {
+    HRESULT get = S_OK, release_result = S_OK;
+    DWORD flags = AUDCLNT_BUFFERFLAGS_SILENT;
+    unsigned releases = 0;
+    UINT32 consumed = 0;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void **) override { return E_NOINTERFACE; }
+    ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
+    ULONG STDMETHODCALLTYPE Release() override { return 1; }
+    HRESULT STDMETHODCALLTYPE GetNextPacketSize(UINT32 *n) override { *n = 2; return S_OK; }
+    HRESULT STDMETHODCALLTYPE GetBuffer(BYTE **data, UINT32 *n, DWORD *f, UINT64 *pos, UINT64 *qpc) override {
+        if (get != S_OK)
+            return get;
+        *data = nullptr;
+        *n = 2;
+        *f = flags;
+        *pos = UINT64_MAX - 5;
+        *qpc = 1ull << 40;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE ReleaseBuffer(UINT32 n) override {
+        ++releases;
+        consumed = n;
+        return release_result;
+    }
+};
+
+extern "C" int lr_audio_test_format_v2() {
+    CaptureProbe probe;
+    lr_audio_capture h;
+    h.service = &probe;
+    h.capacity = 4;
+    h.stream = {36, 2, 48000, 2, 4, 32, 32, 0, LR_FORMAT_FLOAT | LR_FORMAT_LAYOUT_KNOWN};
+    lr_audio_format_v2 f{};
+    f.size = sizeof(f) - 1;
+    if (lr_audio_capture_get_format_v2(&h, &f) != LR_AUDIO_ERR)
+        return 1;
+    f.size = sizeof(f);
+    if (lr_audio_capture_get_format_v2(&h, &f) != LR_AUDIO_OK || f.rate != 48000 || f.buffer_frames != 4)
+        return 2;
+    lr_audio_capture_info_v2 info{23, 9, 11, 13};
+    uint32_t frames = 1;
+    float samples[8] = {1, 2, 3, 4};
+    auto read = [&](uint32_t capacity) { return lr_audio_capture_read_v2(&h, samples, capacity, &frames, &info); };
+    if (read(4) != LR_AUDIO_ERR || info.flags != 9 || probe.releases)
+        return 3;
+    info.size = sizeof(info);
+    probe.get = AUDCLNT_S_BUFFER_EMPTY;
+    if (read(4) != LR_AUDIO_AGAIN || frames || info.flags || info.device_position || info.qpc_100ns || probe.releases)
+        return 4;
+    probe.get = S_OK;
+    probe.flags = 0xfffffffbu; // silent + discontinuity, with reserved bits set
+    if (read(4) != LR_AUDIO_OK || frames != 2 || info.flags != 3 || info.device_position != UINT64_MAX - 5 ||
+        info.qpc_100ns != (1ull << 40) || samples[0] || samples[3] || probe.releases != 1 || probe.consumed != 2)
+        return 5;
+    probe.flags = 6;
+    if (read(4) != LR_AUDIO_OK || frames != 2 || info.flags != 6 || info.device_position || info.qpc_100ns)
+        return 6;
+    if (read(1) != LR_AUDIO_ERR || frames || probe.releases != 3 || probe.consumed)
+        return 7;
+    probe.release_result = AUDCLNT_E_DEVICE_INVALIDATED;
+    if (read(4) != LR_AUDIO_DEVICE_INVALIDATED || frames || info.flags || probe.releases != 4)
+        return 8;
+    lr_audio_render render;
+    render.capacity = h.capacity;
+    render.stream = h.stream;
+    render.stream.flags |= LR_FORMAT_AUTOCONVERT;
+    render.original_mix = {36, 2, 44100, 6, 0, 32, 24, 0x60f, LR_FORMAT_LAYOUT_KNOWN | LR_FORMAT_EXTENSIBLE};
+    if (lr_audio_render_get_format_v2(&render, &f) != LR_AUDIO_OK || f.rate != 48000 ||
+        !(f.flags & LR_FORMAT_AUTOCONVERT) || lr_audio_render_get_mix_format_v2(&render, &f) != LR_AUDIO_OK ||
+        f.rate != 44100 || f.channel_mask != 0x60f || (f.flags & LR_FORMAT_AUTOCONVERT))
+        return 9;
+    WAVEFORMATEXTENSIBLE fmt{};
+    fmt.Format = {WAVE_FORMAT_EXTENSIBLE, 2, 48000, 384000, 8, 32, 22};
+    fmt.Samples.wValidBitsPerSample = 24;
+    fmt.dwChannelMask = 3;
+    fmt.SubFormat = {STATIC_KSDATAFORMAT_SUBTYPE_PCM};
+    render.mix = &fmt.Format;
+    bool ok = render.supported_format() && bounded_block(render.stream, 24000) &&
+              !bounded_block(render.stream, 24001);
+    fmt.Format.cbSize = 21;
+    ok &= !render.supported_format();
+    fmt.Format.cbSize = 22;
+    fmt.Format.nBlockAlign = 7;
+    ok &= !render.supported_format();
+    fmt.Format.nBlockAlign = 8;
+    fmt.SubFormat = GUID{};
+    ok &= !render.supported_format();
+    render.mix = nullptr;
+    return ok ? 0 : 10;
+}
+
 extern "C" void lr_audio_test_activations(const uint64_t *times, uint8_t *accepted, size_t count) {
     ActivationBudget budget;
     for (size_t i = 0; i < count; ++i)
@@ -1103,7 +1358,7 @@ extern "C" int lr_audio_test_format(uint32_t rate, uint16_t channels, uint32_t m
     fmt.dwChannelMask = mask;
     fmt.SubFormat = {STATIC_KSDATAFORMAT_SUBTYPE_IEEE_FLOAT};
     endpoint.mix = &fmt.Format;
-    bool ok = endpoint.supported_format(false);
+    bool ok = endpoint.supported_format();
     endpoint.mix = nullptr;
     return ok;
 }

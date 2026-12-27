@@ -3,7 +3,6 @@ package audio
 import (
 	"bytes"
 	"sync"
-	"sync/atomic"
 
 	"github.com/thesyncim/gopus"
 )
@@ -45,8 +44,9 @@ type JitterBuffer struct {
 	stats                    JitterStats
 	underruns, rebuffers     uint64
 	overflowDrops            uint64
-	depthError, driftPPM     int
-	telemetry                atomic.Pointer[TelemetrySnapshot]
+	drift                    DriftController
+	ledger                   playoutLedger
+	discontinuity            bool
 }
 
 func JitterPolicyConfig(mode string) (JitterConfig, bool) {
@@ -70,7 +70,6 @@ func NewJitterBuffer(cfg JitterConfig) *JitterBuffer {
 func (j *JitterBuffer) SetConfig(cfg JitterConfig) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	defer j.publishTelemetry()
 	if cfg.MaxFrames <= 0 {
 		cfg.MaxFrames = 12
 	}
@@ -83,7 +82,7 @@ func (j *JitterBuffer) SetConfig(cfg JitterConfig) {
 		cfg.MaxConsecutivePLC = 4
 	}
 	if cfg != j.cfg {
-		j.cleanFrames, j.depthError = 0, 0
+		j.cleanFrames = 0
 	}
 	j.cfg = cfg
 	j.maxTarget = max(cfg.TargetFrames, min(cfg.MaxFrames-2, cfg.TargetFrames+3))
@@ -95,6 +94,7 @@ func (j *JitterBuffer) SetConfig(cfg JitterConfig) {
 		trim = max(trim, int(uint16(seq-j.nextSeq))+1-cfg.MaxFrames)
 	}
 	for range trim {
+		j.discontinuity = true
 		if _, ok := j.packets[j.nextSeq]; ok {
 			delete(j.packets, j.nextSeq)
 			j.stats.DroppedOverrun++
@@ -109,11 +109,10 @@ func (j *JitterBuffer) SetConfig(cfg JitterConfig) {
 func (j *JitterBuffer) Push(p Packet) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	defer j.publishTelemetry()
-	j.stats.PacketsReceived++
 	if len(p.Payload) == 0 || len(p.Payload) > MaxPacketBytes {
 		return
 	}
+	j.stats.PacketsReceived++
 	if _, ok := j.packets[p.Seq]; ok {
 		j.stats.DroppedDuplicate++
 		return
@@ -139,6 +138,7 @@ func (j *JitterBuffer) Push(p Packet) {
 		j.nextSeq = p.Seq
 	}
 	if delta >= j.cfg.MaxFrames {
+		j.discontinuity = true
 		drop := delta - j.cfg.MaxFrames + 1
 		for seq := range j.packets {
 			if int(uint16(seq-j.nextSeq)) < drop {
@@ -155,10 +155,21 @@ func (j *JitterBuffer) Push(p Packet) {
 	j.packets[p.Seq] = bytes.Clone(p.Payload)
 }
 
+// Pop is the synchronous consumer API. Its caller consumes the whole block
+// immediately, without carrying any unallocated FIR input across calls.
 func (j *JitterBuffer) Pop() ([]byte, PopAction) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	defer j.publishTelemetry()
+	o := j.inventoryLocked()
+	discontinuity := j.discontinuity || j.underrunPLC != 0
+	payload, action := j.popLocked()
+	o.Normal = action == PopDecode && !discontinuity
+	j.discontinuity = false
+	j.consumeLocked(o, action == PopDecode)
+	return payload, action
+}
+
+func (j *JitterBuffer) popLocked() ([]byte, PopAction) {
 	if !j.active {
 		if len(j.packets) == 0 {
 			j.primeWaits = 0
@@ -176,14 +187,13 @@ func (j *JitterBuffer) Pop() ([]byte, PopAction) {
 		if j.underrunPLC == 0 {
 			j.underruns++
 			j.currentTarget = min(j.currentTarget+1, j.maxTarget)
-			j.cleanFrames, j.depthError = 0, 0
+			j.cleanFrames = 0
 		}
 		if j.consecutivePLC >= j.cfg.MaxConsecutivePLC {
 			return j.idle()
 		}
 		j.consecutivePLC++
 		j.underrunPLC++
-		j.slewDrift(0)
 		j.stats.PLCFrames++
 		return nil, PopPLC
 	}
@@ -220,14 +230,13 @@ func (j *JitterBuffer) Pop() ([]byte, PopAction) {
 	j.minSeq, j.hasMinSeq = j.nextSeq, true
 	j.consecutivePLC, j.underrunPLC = 0, 0
 	j.stats.PacketsPlayed++
-	j.trackPlayout()
 	return packet, PopDecode
 }
 
 func (j *JitterBuffer) idle() ([]byte, PopAction) {
 	j.active = false
 	j.rebuffers++
-	j.cleanFrames, j.depthError, j.driftPPM = 0, 0, 0
+	j.cleanFrames = 0
 	j.primeWaits, j.consecutivePLC, j.underrunPLC = 0, 0, 0
 	j.stats.SilenceFrames++
 	return nil, PopSilence
@@ -250,7 +259,6 @@ type ReprimeResult struct {
 func (j *JitterBuffer) Reprime() ReprimeResult {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	defer j.publishTelemetry()
 
 	discarded := len(j.packets)
 	furthest := -1
@@ -276,13 +284,12 @@ func (j *JitterBuffer) clearPlayout() {
 	j.active = false
 	j.currentTarget = j.cfg.TargetFrames
 	j.primeWaits, j.cleanFrames, j.consecutivePLC, j.underrunPLC = 0, 0, 0, 0
-	j.depthError, j.driftPPM = 0, 0
+	j.resetPlayoutLocked()
 }
 
 func (j *JitterBuffer) Reset() {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	defer j.publishTelemetry()
 	j.clearPlayout()
 	j.nextSeq, j.minSeq, j.hasMinSeq = 0, 0, false
 	j.stats = JitterStats{}

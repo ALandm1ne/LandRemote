@@ -46,7 +46,7 @@ func TestStreamingResampler(t *testing.T) {
 
 func TestResamplerResetDiscardsHistory(t *testing.T) {
 	for _, channels := range []int{1, 2, 6, 8} {
-		var r Resampler = NewLinearResampler(48000, 2, 96000, channels)
+		r := NewLinearResampler(48000, 2, 96000, channels)
 		r.SetDriftPPM(-500)
 		scratch := r.Process([]float32{1, .5, 1, .5}, nil)
 		r.Reset()
@@ -54,6 +54,62 @@ func TestResamplerResetDiscardsHistory(t *testing.T) {
 		got := r.Process([]float32{0, 0, 0, 0}, scratch)
 		if len(got) != 3*channels || !IsSilent(got) {
 			t.Fatalf("%d channels retained old interpolation history: %v", channels, got)
+		}
+	}
+}
+
+func TestResamplerSelectionAndLinearAdapter(t *testing.T) {
+	for _, pair := range testDirections {
+		r, err := NewResampler(ResampleConfig{pair[0], pair[1], StereoFLFR, StereoFLFR})
+		if _, ok := r.(*SincResampler); !ok || err != nil {
+			t.Fatal(pair, err)
+		}
+	}
+	for _, pair := range [][2]int{{8000, 48000}, {16000, 48000}, {48000, 24000}, {48000, 32000}, {48000, 88200}} {
+		cfg := ResampleConfig{pair[0], pair[1], StereoFLFR, StereoFLFR}
+		if _, err := NewSincResampler(cfg); err == nil {
+			t.Fatal("uncalibrated direction", pair)
+		}
+		r, err := NewResampler(cfg)
+		if _, ok := r.(*linearAdapter); !ok || err != nil {
+			t.Fatal(pair, err)
+		}
+		const frames = 240
+		src := make([]float32, 2*frames)
+		for i := range src {
+			src[i] = float32(i) / float32(len(src))
+		}
+		want := NewLinearResampler(pair[0], 2, pair[1], 2).Process(src, nil)
+		var dst [2]float32
+		var edges [2]SourcePosition
+		var got []float32
+		for {
+			start := r.Position()
+			res, err := r.ProcessWithPositions(src, dst[:], edges[:])
+			if err != nil || edges[0] != start || edges[res.ProducedFrames] != r.Position() {
+				t.Fatal(res, err)
+			}
+			src = src[2*res.AcceptedFrames:]
+			got = append(got, dst[:res.ProducedFrames*2]...)
+			if res.NeedInputFrames > 0 {
+				break
+			}
+		}
+		if !slices.Equal(want, got) {
+			t.Fatalf("legacy stream changed %v lengths %d/%d", pair, len(want), len(got))
+		}
+		for {
+			res, err := r.Flush(dst[:])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.ProducedFrames == 0 {
+				break
+			}
+			got = append(got, dst[:]...)
+		}
+		if len(got)/2 != (frames*pair[1]+pair[0]-1)/pair[0] {
+			t.Fatal("tail", pair, len(got))
 		}
 	}
 }
@@ -70,6 +126,23 @@ func TestRemix(t *testing.T) {
 		got := r.Process(tc.src, make([]float32, 0, len(tc.dst)))
 		if !slices.Equal(got, tc.dst) {
 			t.Errorf("remix %v -> %v want %v", tc.src, got, tc.dst)
+		}
+	}
+}
+
+func TestLinearAdapterBoundedEdges(t *testing.T) {
+	r, err := NewResampler(ResampleConfig{48000, 8000, StereoFLFR, Mono})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.SetDriftPPM(5000)
+	var src [2]float32
+	var dst [1]float32
+	var edges [2]SourcePosition
+	for i := int64(1); i <= 400; i++ {
+		res, err := r.ProcessWithPositions(src[:], dst[:], edges[:])
+		if err != nil || res.AcceptedFrames != 1 || r.Position().Frame > i {
+			t.Fatalf("linear rollback exceeded accepted input %d: %v %v", i, r.Position(), err)
 		}
 	}
 }

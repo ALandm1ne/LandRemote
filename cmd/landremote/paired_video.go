@@ -3015,7 +3015,7 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 
 		var inputDC *webrtc.DataChannel
 		inputOpenCh := make(chan *webrtc.DataChannel, 1)
-		epCtx, epCancel := context.WithCancel(ctx)
+		epCtx, cancelEpoch := context.WithCancel(ctx)
 		// A local failure before SendOffer still consumes an audio token.
 		// Never revive an old device callback when the wire epoch is reused.
 		if cfg.Signaling != nil {
@@ -3024,6 +3024,11 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 			localAudioEpoch = epoch
 		}
 		audioToken := playout.beginEpoch(localAudioEpoch)
+		// Pre-verification exits also own a token, even for video-only peers.
+		epCancel := func() {
+			playout.revoke(audioToken)
+			cancelEpoch()
+		}
 		epFail := make(chan error, 1)
 		failEp := func(e error) {
 			playout.revoke(audioToken)

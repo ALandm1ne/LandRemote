@@ -69,7 +69,11 @@ type mockOutput struct {
 
 func (m *mockOutput) device(id string, rate, channels, capacity int) *renderDevice {
 	m.capacity, m.channels = capacity, channels
-	return &renderDevice{m, id, rate, channels, capacity}
+	layout, _ := audio.NormalizeLayout(channels, 0, false)
+	if channels == 6 {
+		layout = audio.Surround51Back
+	}
+	return &renderDevice{renderDriver: m, id: id, rate: rate, channels: channels, capacity: capacity, layout: layout}
 }
 func (m *mockOutput) prime(n int) error {
 	m.control.hit("prime")

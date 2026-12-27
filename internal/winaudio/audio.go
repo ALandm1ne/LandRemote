@@ -65,7 +65,7 @@ type RenderSink struct {
 	done                 chan struct{}
 	err                  error // published by closing done
 	requests             chan deviceRequest
-	jitter               atomic.Pointer[audio.JitterBuffer]
+	playout              playoutState
 
 	opts          RoutedRenderOptions
 	managed       bool
@@ -102,7 +102,7 @@ func (s *RenderSink) Close() error {
 func (s *RenderSink) pull(dst []float32, pullFrame func([]float32) bool) bool {
 	have := pullFrame(dst)
 	s.pulls.Add(1)
-	silent := !have || s.Muted() || audio.IsSilent(dst)
+	silent := !have || s.Muted() || audio.IsExactSilence(dst)
 	if silent {
 		clear(dst)
 		s.silent.Add(1)

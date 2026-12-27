@@ -1,11 +1,73 @@
 package audio
 
-// Resampler converts interleaved PCM on a single playout thread.
+import "errors"
+
+type ResampleConfig struct {
+	SrcRate, DstRate     int
+	SrcLayout, DstLayout ChannelLayout
+}
+
+// SourcePosition is the next source time, Frame + Rem/phaseDen.
+type SourcePosition struct {
+	Frame int64
+	Rem   uint64
+}
+
+type ResampleResult struct {
+	AcceptedFrames, ProducedFrames, NeedInputFrames int
+	RetainFromFrame                                 int64
+}
+
+var (
+	ErrResamplerDrained = errors.New("audio: reset required after flush")
+	errResampleFormat   = errors.New("audio: unsupported rate or layout conversion")
+	errResampleBuffers  = errors.New("audio: incomplete, overlapping or undersized resampler buffers")
+)
+
+// Resampler converts interleaved PCM on a single owner thread. dst's length
+// is the writable space. ProcessWithPositions needs one additional boundary
+// beyond that many output frames. All frame counts are per channel.
 type Resampler interface {
 	SetDriftPPM(ppm int)
+	Process(src, dst []float32) (ResampleResult, error)
+	ProcessWithPositions(src, dst []float32, edges []SourcePosition) (ResampleResult, error)
+	Flush(dst []float32) (ResampleResult, error)
 	Reset()
-	Process(src, dst []float32) []float32
+	DelayFrames() int
+	Position() SourcePosition
 }
+
+// NewResampler selects a calibrated filter where available. Only the legacy
+// device rates below retain linear interpolation, without a quality guarantee.
+func NewResampler(cfg ResampleConfig) (Resampler, error) {
+	if _, ok := filterFor(cfg.SrcRate, cfg.DstRate); ok {
+		r, err := NewSincResampler(cfg)
+		if err != nil {
+			return nil, err
+		}
+		return r, nil
+	}
+	if !validLayouts(cfg) || cfg.SrcRate != SampleRate && cfg.DstRate != SampleRate {
+		return nil, errResampleFormat
+	}
+	deviceRate := cfg.DstRate
+	if deviceRate == SampleRate {
+		deviceRate = cfg.SrcRate
+	}
+	switch deviceRate {
+	case 8000, 16000, 22050, 24000, 32000, 88200, 176400:
+		stream := newResampleStream(cfg)
+		stream.linear = NewLinearResampler(cfg.SrcRate, stream.in, cfg.DstRate, stream.out)
+		return &linearAdapter{stream}, nil
+	}
+	return nil, errResampleFormat
+}
+
+// The adapter reuses the legacy ratio and interpolation kernel. The shared
+// stream owns buffering and phase so even a partial write has exact edges.
+type linearAdapter struct{ resampleStream }
+
+var _ Resampler = (*linearAdapter)(nil)
 
 // LinearResampler accepts complete interleaved source frames. phase measures
 // the next output position from the previous source frame in 1/dstRate units.
@@ -40,6 +102,8 @@ func (r *LinearResampler) SetDriftPPM(ppm int) {
 func (r *LinearResampler) Reset() {
 	r.started = false
 	r.phase = 0
+	clear(r.previous)
+	clear(r.current)
 }
 
 func remix(src, dst []float32) {
@@ -66,6 +130,12 @@ func remix(src, dst []float32) {
 	dst[0], dst[1] = left, right
 }
 
+func (r *LinearResampler) interpolate(dst, previous, current []float32, fraction float32) {
+	for ch := range r.dstChannels {
+		dst[ch] = previous[ch] + fraction*(current[ch]-previous[ch])
+	}
+}
+
 // Process reuses dst's capacity. src and dst must not overlap.
 func (r *LinearResampler) Process(src, dst []float32) []float32 {
 	dst = dst[:0]
@@ -88,9 +158,9 @@ func (r *LinearResampler) Process(src, dst []float32) []float32 {
 					dst = append(dst, r.current...)
 				} else {
 					fraction := float32(float64(r.phase) / float64(r.dstRate))
-					for ch, sample := range r.current {
-						dst = append(dst, r.previous[ch]+fraction*(sample-r.previous[ch]))
-					}
+					i := len(dst)
+					dst = append(dst, r.current...)
+					r.interpolate(dst[i:], r.previous, r.current, fraction)
 				}
 				r.phase += r.step
 			}
@@ -108,7 +178,12 @@ type FrameAccumulator struct {
 	used  int
 }
 
-func (a *FrameAccumulator) Reset() { a.used = 0 }
+func (a *FrameAccumulator) Reset() {
+	clear(a.frame[:])
+	a.used = 0
+}
+
+func (a *FrameAccumulator) PendingFrames() int { return a.used / Channels }
 
 // PadSilence completes the current frame with zeros. If the buffer is empty,
 // it emits one whole silent frame for the idle playout clock.
@@ -136,6 +211,17 @@ func (a *FrameAccumulator) Push(pcm []float32, onFrame func([]float32) error) er
 func IsSilent(pcm []float32) bool {
 	for _, s := range pcm {
 		if !(s >= -1e-6 && s <= 1e-6) {
+			return false
+		}
+	}
+	return true
+}
+
+// IsExactSilence preserves subnormal values and single-LSB PCM on production
+// paths. IsSilent remains the legacy threshold-based level check.
+func IsExactSilence(pcm []float32) bool {
+	for _, x := range pcm {
+		if x != 0 {
 			return false
 		}
 	}

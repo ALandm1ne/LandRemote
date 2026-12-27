@@ -205,6 +205,145 @@ func authorizeTestPlayout(t *testing.T, p *pairedPlayout) mediaReadToken {
 	return token
 }
 
+func TestProductionBindsCurrentQueue(t *testing.T) {
+	p := pairedPlayout{control: newAudioControl(nil), jitter: audio.NewJitterBuffer(audio.JitterConfig{})}
+	sink := new(winaudio.RenderSink)
+	var pull func([]float32) bool
+	p.open(t.Context(), func(_ context.Context, _ winaudio.LogFunc, f func([]float32) bool) (*winaudio.RenderSink, error) {
+		pull = f
+		return sink, nil
+	}, func(msg string) { t.Error(msg) })
+	defer p.close()
+	p.control.route(outputRequest{seq: 1})
+	token := p.beginEpoch(1)
+	if sink.Telemetry().TargetMs != 0 || sink.PlayoutStatus().Bound {
+		t.Fatal("queue visible before verified receiver")
+	}
+	if !p.bind(t.Context(), token) {
+		t.Fatal("initial bind")
+	}
+	// A callback-driven output consumes the real queue and samples the same
+	// telemetry as the render owner. Its local clock is deterministic.
+	r, err := audio.NewSincResampler(audio.ResampleConfig{SrcRate: 48000, DstRate: 48000, SrcLayout: audio.StereoFLFR, DstLayout: audio.StereoFLFR})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var frame, out [audio.FrameFloats]float32
+	played := 0
+	for seq := range 108 {
+		if !p.push(t.Context(), token, p.boundary.Load(), audio.Packet{Seq: uint16(seq), Payload: []byte{0xf8, 0xff, 0xfe}}) {
+			t.Fatal("push")
+		}
+		if seq < 8 {
+			continue
+		}
+		pull(frame[:])
+		r.SetDriftPPM(sink.Telemetry().DriftPPM)
+		result, err := r.Process(frame[:], out[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		played += result.ProducedFrames
+	}
+	if got := sink.Telemetry(); got.DriftPPM <= 0 || got.BufferedMs != 160 || got != p.jitter.Telemetry() || played >= 96000 || played < 95040 {
+		t.Fatal(got, played)
+	}
+	p.revoke(token)
+	if sink.PlayoutStatus().Bound || sink.Telemetry().DriftPPM != 0 || p.push(t.Context(), token, p.boundary.Load(), audio.Packet{}) {
+		t.Fatal("old receiver still active")
+	}
+	next := p.beginEpoch(2)
+	if !p.bind(t.Context(), next) || sink.PlayoutStatus().Generation != 2 || sink.Telemetry().BufferedMs != 0 {
+		t.Fatal("replacement")
+	}
+	p.revoke(token)
+	if !sink.PlayoutStatus().Bound || sink.Telemetry().TargetMs != 60 {
+		t.Fatal("late revoke crossed generation")
+	}
+}
+
+func TestRevokeWithoutReceiver(t *testing.T) {
+	p := pairedPlayout{control: newAudioControl(nil), jitter: audio.NewJitterBuffer(audio.JitterConfig{})}
+	sink := new(winaudio.RenderSink)
+	p.open(t.Context(), func(context.Context, winaudio.LogFunc, func([]float32) bool) (*winaudio.RenderSink, error) {
+		return sink, nil
+	}, func(msg string) { t.Error(msg) })
+	defer p.close()
+	p.control.route(outputRequest{seq: 1})
+	first := p.beginEpoch(1)
+	if !p.bind(t.Context(), first) {
+		t.Fatal("grant")
+	}
+	second := p.beginEpoch(2)
+	if sink.PlayoutStatus().Bound || p.bind(t.Context(), first) {
+		t.Fatal("retained old receiver")
+	}
+	p.revoke(second)
+	if p.control.current.Load().MediaEpoch != 0 || p.bind(t.Context(), second) || p.AudioHealth(time.Now()).PlayoutHealthy {
+		t.Fatal("no-track epoch survived teardown")
+	}
+	if err := sink.BindPlayout(t.Context(), winaudio.PlayoutBinding{Epoch: 2, Generation: 2, Queue: p.jitter}); !errors.Is(err, winaudio.ErrStaleAuthorization) {
+		t.Fatal("missing owner barrier", err)
+	}
+}
+
+type pausedAudioReader struct{ interrupted chan struct{} }
+
+func (r pausedAudioReader) SetReadDeadline(time.Time) error {
+	close(r.interrupted)
+	return nil
+}
+
+func TestRevokeDuringAgainAndReopen(t *testing.T) {
+	p := pairedPlayout{control: newAudioControl(nil), jitter: audio.NewJitterBuffer(audio.JitterConfig{})}
+	s := new(winaudio.RenderSink)
+	p.open(t.Context(), func(context.Context, winaudio.LogFunc, func([]float32) bool) (*winaudio.RenderSink, error) {
+		return s, nil
+	}, func(msg string) { t.Error(msg) })
+	defer p.close()
+	p.control.route(outputRequest{seq: 1})
+	first := p.beginEpoch(1)
+	if !p.bind(t.Context(), first) {
+		t.Fatal("initial grant")
+	}
+	// Hold the receiver while the output has a borrowed old frame to retry.
+	// The owner tests exercise the corresponding WASAPI write and reopen.
+	a := p.control.current.Load()
+	reader := pausedAudioReader{make(chan struct{})}
+	done := make(chan struct{})
+	p.reader, p.readerDone = reader, done
+	ack := make(chan struct{})
+	go func() { p.revoke(first); close(ack) }()
+	select {
+	case <-reader.interrupted:
+	case <-time.After(time.Second):
+		t.Fatal("reader not interrupted")
+	}
+	select {
+	case <-ack:
+		t.Fatal("ACK preceded reader stop")
+	default:
+	}
+	if p.push(t.Context(), first, p.boundary.Load(), audio.Packet{Seq: 1, Payload: []byte{1}}) || p.AudioHealth(time.Now()).ReceiverBound {
+		t.Fatal("in-flight reader could still publish")
+	}
+	close(done)
+	select {
+	case <-ack:
+	case <-time.After(time.Second):
+		t.Fatal("no revoke ACK")
+	}
+	second := p.beginEpoch(2)
+	if !p.bind(t.Context(), second) {
+		t.Fatal("replacement")
+	}
+	var dst [audio.FrameFloats]float32
+	dst[0] = 1
+	if frame := p.pullFrame(dst[:], a); frame.HavePCM || !audio.IsExactSilence(dst[:]) || s.PlayoutStatus().Generation != 2 {
+		t.Fatal("old retry crossed reopen")
+	}
+}
+
 func TestPairedAudioPlayoutResetAndMute(t *testing.T) {
 	p := pairedPlayout{jitter: audio.NewJitterBuffer(audio.JitterConfig{TargetFrames: 1}), control: newAudioControl(nil)}
 	device := new(winaudio.RenderSink)

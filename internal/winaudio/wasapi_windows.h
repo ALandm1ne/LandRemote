@@ -17,6 +17,29 @@ typedef struct {
     uint32_t rate, channels, buffer_frames;
 } lr_audio_format;
 
+// Zero-initialize these structs and supply size before each v2 call.
+typedef struct {
+    uint32_t size, version, rate, channels, buffer_frames;
+    uint32_t container_bits, valid_bits, channel_mask, flags;
+} lr_audio_format_v2;
+typedef struct {
+    uint32_t size, flags;
+    uint64_t device_position, qpc_100ns;
+} lr_audio_capture_info_v2;
+enum {
+    LR_FORMAT_FLOAT = 1, LR_FORMAT_EXTENSIBLE = 2, LR_FORMAT_AUTOCONVERT = 4,
+    LR_FORMAT_CLOSEST = 8, LR_FORMAT_LAYOUT_KNOWN = 16
+};
+enum {
+    LR_CAPTURE_DISCONTINUITY = 1, LR_CAPTURE_SILENT = 2, LR_CAPTURE_TIMESTAMP_ERROR = 4
+};
+int lr_audio_capture_read_v2(lr_audio_capture *h, float *dst, uint32_t capacity_frames,
+                             uint32_t *frames, lr_audio_capture_info_v2 *info);
+int lr_audio_capture_get_format_v2(lr_audio_capture *h, lr_audio_format_v2 *out);
+int lr_audio_render_get_format_v2(lr_audio_render *h, lr_audio_format_v2 *out);
+int lr_audio_render_get_mix_format_v2(lr_audio_render *h, lr_audio_format_v2 *out);
+int lr_audio_render_stop_reset(lr_audio_render *h);
+
 int lr_audio_outputs_open(lr_audio_outputs **out, uint32_t *count);
 // Strings are borrowed until the next item or close on the same COM thread.
 int lr_audio_outputs_at(lr_audio_outputs *h, uint32_t index, lr_audio_output *info);

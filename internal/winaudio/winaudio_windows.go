@@ -75,52 +75,184 @@ func RunLoopbackCapture(ctx context.Context, logf LogFunc, onFrame func([]float3
 			return err
 		}
 		defer C.lr_audio_capture_close(h)
-		f := C.lr_audio_capture_format(h)
-		opened(int(f.rate), int(f.channels))
+		format := newFormatV2()
+		if err := audioStatus("capture format", C.lr_audio_capture_get_format_v2(h, &format)); err != nil {
+			return err
+		}
+		f, err := parseStreamFormat(format)
+		if err != nil {
+			return err
+		}
+		opened(f.rate, f.channels)
 		return capturePackets(ctx, h, f, onFrame)
 	})
 }
 
-func capturePackets(ctx context.Context, h *C.lr_audio_capture, f C.lr_audio_format, onFrame func([]float32, bool) error) error {
-	r := audio.NewLinearResampler(int(f.rate), int(f.channels), audio.SampleRate, audio.Channels)
-	raw := make([]float32, int(f.buffer_frames)*int(f.channels))
-	var converted []float32
-	var acc audio.FrameAccumulator
+// captureDSP owns one continuous segment. A trusted idle boundary drains the
+// filter once. Cancellation, device invalidation and untrusted gaps discard it.
+type captureDSP struct {
+	format              streamFormat
+	resampler           audio.Resampler
+	acc                 audio.FrameAccumulator
+	converted           [audio.FrameFloats]float32
+	zeros               []float32
+	emit                func([]float32) error
+	idle, positionValid bool
+	nextPosition        uint64
+}
+
+func newCaptureDSP(f streamFormat, emit func([]float32) error) (*captureDSP, error) {
+	r, err := audio.NewResampler(audio.ResampleConfig{
+		SrcRate: f.rate, SrcLayout: f.layout, DstRate: audio.SampleRate, DstLayout: audio.StereoFLFR,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &captureDSP{format: f, resampler: r, emit: emit, idle: true,
+		zeros: make([]float32, int(uint64(f.rate/50)*uint64(f.channels)))}, nil
+}
+
+func (d *captureDSP) discard() {
+	d.resampler.Reset()
+	d.acc = audio.FrameAccumulator{}
+	clear(d.converted[:])
+	d.idle, d.positionValid, d.nextPosition = true, false, 0
+}
+
+func (d *captureDSP) push(frames int) error {
+	return d.acc.Push(d.converted[:frames*audio.Channels], d.emit)
+}
+
+func (d *captureDSP) convert(src []float32) error {
+	// Limit both sides of each DSP invocation to 20 ms. If dst filled,
+	// drain any remaining ready output even after accepting the last input.
+	for {
+		part := src[:min(len(src), len(d.zeros))]
+		result, err := d.resampler.Process(part, d.converted[:])
+		if err != nil {
+			return err
+		}
+		if err := d.push(result.ProducedFrames); err != nil {
+			return err
+		}
+		src = src[result.AcceptedFrames*d.format.channels:]
+		if len(src) == 0 && result.ProducedFrames < audio.FrameSamples {
+			return nil
+		}
+		if result.AcceptedFrames == 0 && result.ProducedFrames == 0 {
+			return errors.New("audio: capture conversion stalled")
+		}
+	}
+}
+
+func (d *captureDSP) drain() (int, error) {
+	total := d.acc.PendingFrames()
+	for {
+		result, err := d.resampler.Flush(d.converted[:])
+		if err != nil {
+			return 0, err
+		}
+		if result.ProducedFrames == 0 {
+			d.resampler.Reset()
+			return total / audio.FrameSamples, nil
+		}
+		total += result.ProducedFrames
+		if err := d.push(result.ProducedFrames); err != nil {
+			return 0, err
+		}
+	}
+}
+
+func (d *captureDSP) packet(src []float32, info nativeCaptureInfoV2) error {
+	position := uint64(info.device_position)
+	valid := info.flags&C.LR_CAPTURE_TIMESTAMP_ERROR == 0
+	if !d.idle && info.flags&C.LR_CAPTURE_DISCONTINUITY != 0 {
+		// A short, measured device gap belongs to the local source clock.
+		// Treat unknown or longer gaps as a fresh segment.
+		if valid && d.positionValid && position >= d.nextPosition && position-d.nextPosition <= uint64(d.format.rate/25) {
+			if _, err := d.drain(); err != nil {
+				return err
+			}
+			missing := int(position-d.nextPosition) * d.format.channels
+			for missing > 0 {
+				n := min(missing, len(d.zeros))
+				if err := d.convert(d.zeros[:n]); err != nil {
+					return err
+				}
+				missing -= n
+			}
+		} else {
+			d.discard()
+		}
+	}
+	d.idle = false
+	d.nextPosition = position + uint64(len(src)/d.format.channels)
+	d.positionValid = valid && d.nextPosition >= position
+	return d.convert(src)
+}
+
+// Return the number of complete 20 ms deadlines consumed by this idle tick.
+func (d *captureDSP) idleTick() (int, error) {
+	frames := 0
+	if !d.idle {
+		var err error
+		frames, err = d.drain()
+		if err != nil {
+			return 0, err
+		}
+		d.idle, d.positionValid = true, false
+	}
+	if d.acc.PendingFrames() != 0 || frames == 0 {
+		return frames + 1, d.acc.PadSilence(d.emit)
+	}
+	return frames, nil
+}
+
+func capturePackets(ctx context.Context, h *C.lr_audio_capture, f streamFormat, onFrame func([]float32, bool) error) error {
+	d, err := newCaptureDSP(f, func(frame []float32) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return onFrame(frame, audio.IsExactSilence(frame))
+	})
+	if err != nil {
+		return err
+	}
+	defer d.discard()
+	raw := make([]float32, int(uint64(f.capacity)*uint64(f.channels)))
+	defer clear(raw)
 	var clock idleClock
 	clock.packet(time.Now())
-	idle := false
-	emit := func(frame []float32) error { return onFrame(frame, audio.IsSilent(frame)) }
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
+	var n C.uint32_t
+	var info nativeCaptureInfoV2
 	for ctx.Err() == nil {
 		if C.lr_audio_capture_device_changed(h) != 0 {
 			return errChanged
 		}
-		var n C.uint32_t
-		var silent C.int
-		status := C.lr_audio_capture_read(h, ptr(raw), f.buffer_frames, &n, &silent)
+		info = nativeCaptureInfoV2{size: C.uint32_t(unsafe.Sizeof(info))}
+		status := C.lr_audio_capture_read_v2(h, ptr(raw), C.uint32_t(f.capacity), &n, &info)
 		if status != C.LR_AUDIO_AGAIN {
 			if err := audioStatus("read loopback", status); err != nil {
 				return err
 			}
+			if n == 0 || uint64(n) > uint64(f.capacity) || info.flags&^7 != 0 {
+				return errStreamFormat
+			}
 			clock.packet(time.Now())
-			idle = false
-			converted = r.Process(raw[:int(n)*int(f.channels)], converted)
-			if err := acc.Push(converted, emit); err != nil {
+			if err := d.packet(raw[:int(uint64(n)*uint64(f.channels))], info); err != nil {
 				return err
 			}
 			continue // drain all ready packets before sleeping
 		}
 		now := time.Now()
 		for clock.due(now) && ctx.Err() == nil {
-			if !idle {
-				r.Reset()
-				idle = true
-			}
-			// Pad the last partial real frame before emitting whole idle frames.
-			if err := acc.PadSilence(emit); err != nil {
+			frames, err := d.idleTick()
+			if err != nil {
 				return err
 			}
+			clock.next = clock.next.Add(time.Duration(frames-1) * audio.FrameDuration)
 		}
 		select {
 		case <-ctx.Done():
@@ -304,11 +436,23 @@ func (w *wasapiWatch) prepare(id string) (*renderDevice, error) {
 	if err := renderStatus(result, detail); err != nil {
 		return nil, err
 	}
-	f := C.lr_audio_render_format(h)
+	driver := &wasapiDriver{h: h, mix: newFormatV2()}
+	format := newFormatV2()
+	if err := audioStatus("render format", C.lr_audio_render_get_format_v2(h, &format)); err != nil {
+		return nil, errors.Join(err, driver.close())
+	}
+	if err := audioStatus("render mix format", C.lr_audio_render_get_mix_format_v2(h, &driver.mix)); err != nil {
+		return nil, errors.Join(err, driver.close())
+	}
+	f, err := parseStreamFormat(format)
+	if err != nil {
+		return nil, errors.Join(err, driver.close())
+	}
+	driver.rate, driver.channels = uint32(f.rate), f.channels
 	return &renderDevice{
-		renderDriver: &wasapiDriver{h, int(f.channels), uint32(f.rate)},
+		renderDriver: driver,
 		id:           windows.UTF16PtrToString((*uint16)(unsafe.Pointer(C.lr_audio_render_id(h)))),
-		rate:         int(f.rate), channels: int(f.channels), capacity: int(f.buffer_frames),
+		rate:         f.rate, channels: f.channels, capacity: f.capacity, layout: f.layout,
 	}, nil
 }
 
@@ -316,6 +460,11 @@ type wasapiDriver struct {
 	h        *C.lr_audio_render
 	channels int
 	rate     uint32
+	mix      nativeFormatV2 // original shared mix, independent of the stream
+}
+
+func (d *wasapiDriver) stopReset() error {
+	return audioStatus("stop/reset render", C.lr_audio_render_stop_reset(d.h))
 }
 
 func (d *wasapiDriver) prime(frames int) error {
