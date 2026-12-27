@@ -18,7 +18,6 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
-	"landremote/internal/audio"
 )
 
 const Available = true
@@ -36,131 +35,115 @@ func audioStatus(op string, status C.int) error {
 
 func ptr(p []float32) *C.float { return (*C.float)(unsafe.Pointer(unsafe.SliceData(p))) }
 
-// Each attempt owns its COM objects and releases them before the retry delay.
-func runEndpoint(ctx context.Context, kind string, logf LogFunc, attempt func(opened func(rate, channels int)) error) error {
+func runCapture(ctx context.Context, cfg CaptureConfig) (CaptureStats, error) {
+	var open captureOpener
+	switch cfg.Backend {
+	case CaptureBackendEndpoint:
+		open = openEndpointCapture
+	case CaptureBackendProcessLoopback:
+		if !processLoopbackAvailable {
+			return CaptureStats{}, ErrProcessLoopbackUnavailable
+		}
+		open = openProcessLoopback
+	default:
+		return CaptureStats{}, errors.New("audio capture: unknown backend")
+	}
+	session, err := newCaptureSession(ctx, cfg)
+	if err != nil {
+		return CaptureStats{}, err
+	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	waiting := false
-	opened := func(rate, channels int) {
-		waiting = false
-		if logf != nil {
-			logf("audio %s: opened (%d Hz, %d ch)", kind, rate, channels)
-		}
-	}
-	for ctx.Err() == nil {
-		err := attempt(opened)
-		if !errors.Is(err, errChanged) {
-			return err
-		}
-		if !waiting && logf != nil {
-			logf("audio %s: default device unavailable or changed; reopening", kind)
-		}
-		waiting = true
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(500 * time.Millisecond):
-		}
-	}
-	return ctx.Err()
+	session.qpc = func() uint64 { return uint64(C.lr_audio_capture_qpc_100ns()) }
+	err = session.run(open)
+	return session.stats, err
 }
 
-func RunLoopbackCapture(ctx context.Context, logf LogFunc, onFrame func([]float32, bool) error) error {
-	if onFrame == nil {
-		return errors.New("audio capture: missing frame callback")
+// lr_capture_packet has a frame count, while the v2 informational structure
+// starts with a size field. Neither ABI is a view of the other.
+type nativeCapturePacket = C.lr_capture_packet
+type nativeCaptureError = C.lr_capture_error
+
+func captureStatus(status C.int, detail nativeCaptureError) error {
+	var cause error
+	switch status {
+	case C.LR_AUDIO_OK:
+		return nil
+	case C.LR_AUDIO_AGAIN:
+		return errAgain
+	case C.LR_AUDIO_DEVICE_INVALIDATED:
+		cause = errChanged
+	case C.LR_AUDIO_ACCESS_DENIED:
+		cause = errCaptureRevoked
+	case C.LR_AUDIO_UNSUPPORTED:
+		cause = ErrProcessLoopbackUnavailable
+	default:
+		cause = fmt.Errorf("native status %d", status)
 	}
-	return runEndpoint(ctx, "capture", logf, func(opened func(int, int)) error {
-		var h *C.lr_audio_capture
-		if err := audioStatus("open capture", C.lr_audio_capture_open(&h)); err != nil {
-			return err
-		}
-		defer C.lr_audio_capture_close(h)
-		format := newFormatV2()
-		if err := audioStatus("capture format", C.lr_audio_capture_get_format_v2(h, &format)); err != nil {
-			return err
-		}
-		f, err := parseStreamFormat(format)
-		if err != nil {
-			return err
-		}
-		opened(f.rate, f.channels)
-		return capturePackets(ctx, h, f, onFrame)
-	})
+	return fmt.Errorf("audio capture stage=%d HRESULT=0x%08x: %w", detail.stage, detail.hr, cause)
 }
 
-// captureDSP owns one continuous segment. A trusted idle boundary drains the
-// filter once. Cancellation, device invalidation and untrusted gaps discard it.
-type captureDSP struct {
-	format              streamFormat
-	resampler           audio.Resampler
-	acc                 audio.FrameAccumulator
-	converted           [audio.FrameFloats]float32
-	zeros               []float32
-	emit                func([]float32) error
-	idle, positionValid bool
-	nextPosition        uint64
+func captureResult(status C.int, pkt nativeCapturePacket, detail nativeCaptureError) (capturePacket, error) {
+	if err := captureStatus(status, detail); err != nil {
+		return capturePacket{}, err
+	}
+	return capturePacket{int(pkt.frames), uint32(pkt.flags), uint64(pkt.device_position), uint64(pkt.qpc_100ns)}, nil
+}
+
+type endpointCapture struct {
+	h *C.lr_audio_capture
+	f captureFormat
+}
+
+func openEndpointCapture(_ func() error) (captureSource, error) {
+	var h *C.lr_audio_capture
+	var detail nativeCaptureError
+	result := C.lr_audio_capture_prepare(&h, &detail)
+	if err := captureStatus(result, detail); err != nil {
+		return nil, err
+	}
+	format := newFormatV2()
+	if err := audioStatus("capture format", C.lr_audio_capture_get_format_v2(h, &format)); err != nil {
+		C.lr_audio_capture_close(h)
+		return nil, err
+	}
+	f, err := parseStreamFormat(format)
+	if err != nil {
+		C.lr_audio_capture_close(h)
+		return nil, err
+	}
+	return &endpointCapture{h, captureFormat(f)}, nil
+}
+
+func (d *endpointCapture) format() captureFormat { return d.f }
+
+func (d *endpointCapture) start() error {
+	var detail nativeCaptureError
+	result := C.lr_audio_capture_start(d.h, &detail)
+	return captureStatus(result, detail)
+}
+
+func (d *endpointCapture) read(raw []float32) (capturePacket, error) {
+	if C.lr_audio_capture_device_changed(d.h) != 0 {
+		return capturePacket{}, errChanged
+	}
+	var detail nativeCaptureError
+	var pkt nativeCapturePacket
+	result := C.lr_audio_capture_read_ex(d.h, ptr(raw), C.uint32_t(len(raw)/d.f.channels), &pkt, &detail)
+	return captureResult(result, pkt, detail)
+}
+
+func (d *endpointCapture) wait(ctx context.Context, limit time.Duration) error {
+	return waitCapture(ctx, min(limit, pollInterval))
+}
+
+func (d *endpointCapture) close() {
+	C.lr_audio_capture_close(d.h)
+	d.h = nil
 }
 
 func newCaptureDSP(f streamFormat, emit func([]float32) error) (*captureDSP, error) {
-	r, err := audio.NewResampler(audio.ResampleConfig{
-		SrcRate: f.rate, SrcLayout: f.layout, DstRate: audio.SampleRate, DstLayout: audio.StereoFLFR,
-	})
-	if err != nil {
-		return nil, err
-	}
-	return &captureDSP{format: f, resampler: r, emit: emit, idle: true,
-		zeros: make([]float32, int(uint64(f.rate/50)*uint64(f.channels)))}, nil
-}
-
-func (d *captureDSP) discard() {
-	d.resampler.Reset()
-	d.acc = audio.FrameAccumulator{}
-	clear(d.converted[:])
-	d.idle, d.positionValid, d.nextPosition = true, false, 0
-}
-
-func (d *captureDSP) push(frames int) error {
-	return d.acc.Push(d.converted[:frames*audio.Channels], d.emit)
-}
-
-func (d *captureDSP) convert(src []float32) error {
-	// Limit both sides of each DSP invocation to 20 ms. If dst filled,
-	// drain any remaining ready output even after accepting the last input.
-	for {
-		part := src[:min(len(src), len(d.zeros))]
-		result, err := d.resampler.Process(part, d.converted[:])
-		if err != nil {
-			return err
-		}
-		if err := d.push(result.ProducedFrames); err != nil {
-			return err
-		}
-		src = src[result.AcceptedFrames*d.format.channels:]
-		if len(src) == 0 && result.ProducedFrames < audio.FrameSamples {
-			return nil
-		}
-		if result.AcceptedFrames == 0 && result.ProducedFrames == 0 {
-			return errors.New("audio: capture conversion stalled")
-		}
-	}
-}
-
-func (d *captureDSP) drain() (int, error) {
-	total := d.acc.PendingFrames()
-	for {
-		result, err := d.resampler.Flush(d.converted[:])
-		if err != nil {
-			return 0, err
-		}
-		if result.ProducedFrames == 0 {
-			d.resampler.Reset()
-			return total / audio.FrameSamples, nil
-		}
-		total += result.ProducedFrames
-		if err := d.push(result.ProducedFrames); err != nil {
-			return 0, err
-		}
-	}
+	return newClockDSP(captureFormat(f), emit)
 }
 
 func (d *captureDSP) packet(src []float32, info nativeCaptureInfoV2) error {
@@ -189,78 +172,6 @@ func (d *captureDSP) packet(src []float32, info nativeCaptureInfoV2) error {
 	d.nextPosition = position + uint64(len(src)/d.format.channels)
 	d.positionValid = valid && d.nextPosition >= position
 	return d.convert(src)
-}
-
-// Return the number of complete 20 ms deadlines consumed by this idle tick.
-func (d *captureDSP) idleTick() (int, error) {
-	frames := 0
-	if !d.idle {
-		var err error
-		frames, err = d.drain()
-		if err != nil {
-			return 0, err
-		}
-		d.idle, d.positionValid = true, false
-	}
-	if d.acc.PendingFrames() != 0 || frames == 0 {
-		return frames + 1, d.acc.PadSilence(d.emit)
-	}
-	return frames, nil
-}
-
-func capturePackets(ctx context.Context, h *C.lr_audio_capture, f streamFormat, onFrame func([]float32, bool) error) error {
-	d, err := newCaptureDSP(f, func(frame []float32) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		return onFrame(frame, audio.IsExactSilence(frame))
-	})
-	if err != nil {
-		return err
-	}
-	defer d.discard()
-	raw := make([]float32, int(uint64(f.capacity)*uint64(f.channels)))
-	defer clear(raw)
-	var clock idleClock
-	clock.packet(time.Now())
-	ticker := time.NewTicker(pollInterval)
-	defer ticker.Stop()
-	var n C.uint32_t
-	var info nativeCaptureInfoV2
-	for ctx.Err() == nil {
-		if C.lr_audio_capture_device_changed(h) != 0 {
-			return errChanged
-		}
-		info = nativeCaptureInfoV2{size: C.uint32_t(unsafe.Sizeof(info))}
-		status := C.lr_audio_capture_read_v2(h, ptr(raw), C.uint32_t(f.capacity), &n, &info)
-		if status != C.LR_AUDIO_AGAIN {
-			if err := audioStatus("read loopback", status); err != nil {
-				return err
-			}
-			if n == 0 || uint64(n) > uint64(f.capacity) || info.flags&^7 != 0 {
-				return errStreamFormat
-			}
-			clock.packet(time.Now())
-			if err := d.packet(raw[:int(uint64(n)*uint64(f.channels))], info); err != nil {
-				return err
-			}
-			continue // drain all ready packets before sleeping
-		}
-		now := time.Now()
-		for clock.due(now) && ctx.Err() == nil {
-			frames, err := d.idleTick()
-			if err != nil {
-				return err
-			}
-			clock.next = clock.next.Add(time.Duration(frames-1) * audio.FrameDuration)
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
-		}
-	}
-	return ctx.Err()
 }
 
 // OpenRenderSink returns after the first open attempt. A missing endpoint is

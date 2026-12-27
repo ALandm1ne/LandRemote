@@ -4,6 +4,7 @@ package winaudio
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -13,6 +14,11 @@ import (
 
 var ErrUnavailable = errors.New("audio requires the native Windows build: use tools/media-go.ps1")
 
+var (
+	ErrCaptureUnavailable         = fmt.Errorf("audio capture unavailable: %w", ErrUnavailable)
+	ErrProcessLoopbackUnavailable = fmt.Errorf("process loopback unavailable: %w", ErrCaptureUnavailable)
+)
+
 // OutputDevice identifies a local render endpoint. ID is opaque and may be
 // passed back to SetOutputDevice. IsDefault refers to the console role.
 type OutputDevice struct {
@@ -21,27 +27,50 @@ type OutputDevice struct {
 }
 
 type LogFunc func(format string, args ...any)
+
+type CaptureBackend uint8
+
+const (
+	CaptureBackendEndpoint CaptureBackend = iota
+	CaptureBackendProcessLoopback
+)
+
+// EnterStart reserves a start operation, returning a release function.
+// It must not hold the authorization lock across WASAPI Start.
+type CaptureHooks struct {
+	AuthorizeStart     func() error
+	EnterStart         func() (leave func(), ok bool)
+	ValidateAfterStart func() error
+	CheckActive        func() error
+	// OnSamples borrows exactly one stereo 20 ms frame until it returns.
+	OnSamples func(stereo48 []float32, silent bool) error
+	OnGap     func(frames20ms uint64) error
+}
+
 type CaptureConfig struct {
 	Logf LogFunc
 	// OnFrame borrows one 20 ms stereo frame until the callback returns.
 	OnFrame func(pcm []float32, silent bool) error
+	Backend CaptureBackend
+	Hooks   CaptureHooks
 }
-type CaptureStats struct{ Frames, SilentFrames uint64 }
+
+type CaptureStats struct {
+	Frames, SilentFrames                                             uint64
+	RealFrames, PaddedFrames, SynthFrames, GapFrames, DroppedSamples uint64
+	DeviceOpens, ProcessOpens, EndpointOpens, Reopens                uint64
+	Discontinuities, TimestampErrors, WaitTimeouts                   uint64
+}
 
 // Run reports the frames delivered by this capture session, including idle silence.
 func (cfg CaptureConfig) Run(ctx context.Context) (CaptureStats, error) {
-	var stats CaptureStats
-	if cfg.OnFrame == nil {
-		return stats, RunLoopbackCapture(ctx, cfg.Logf, nil)
-	}
-	err := RunLoopbackCapture(ctx, cfg.Logf, func(pcm []float32, silent bool) error {
-		stats.Frames++
-		if silent {
-			stats.SilentFrames++
-		}
-		return cfg.OnFrame(pcm, silent)
-	})
-	return stats, err
+	return runCapture(ctx, cfg)
+}
+
+// RunLoopbackCapture is the legacy default console endpoint entry point.
+func RunLoopbackCapture(ctx context.Context, logf LogFunc, onFrame func([]float32, bool) error) error {
+	_, err := runCapture(ctx, CaptureConfig{Logf: logf, OnFrame: onFrame})
+	return err
 }
 
 type RenderConfig struct {

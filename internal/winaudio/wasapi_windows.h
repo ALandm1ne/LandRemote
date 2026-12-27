@@ -5,7 +5,11 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-enum { LR_AUDIO_OK, LR_AUDIO_AGAIN, LR_AUDIO_DEVICE_INVALIDATED, LR_AUDIO_ERR };
+enum {
+    LR_AUDIO_OK, LR_AUDIO_AGAIN, LR_AUDIO_DEVICE_INVALIDATED, LR_AUDIO_ERR,
+    LR_AUDIO_TIMEOUT, LR_AUDIO_UNSUPPORTED, LR_AUDIO_ACCESS_DENIED,
+    LR_AUDIO_PENDING, LR_AUDIO_BAD_STATE, LR_AUDIO_LIMIT
+};
 typedef struct lr_audio_capture lr_audio_capture;
 typedef struct lr_audio_render lr_audio_render;
 typedef struct lr_audio_outputs lr_audio_outputs;
@@ -16,6 +20,19 @@ typedef struct {
 typedef struct {
     uint32_t rate, channels, buffer_frames;
 } lr_audio_format;
+
+typedef struct {
+    uint32_t stage, hr, flags;
+} lr_capture_error;
+typedef struct {
+    uint32_t frames, flags;
+    uint64_t device_position, qpc_100ns;
+} lr_capture_packet;
+int lr_audio_capture_prepare(lr_audio_capture **out, lr_capture_error *error);
+int lr_audio_capture_start(lr_audio_capture *h, lr_capture_error *error);
+int lr_audio_capture_read_ex(lr_audio_capture *h, float *dst, uint32_t capacity_frames,
+                             lr_capture_packet *packet, lr_capture_error *error);
+uint64_t lr_audio_capture_qpc_100ns(void);
 
 // Zero-initialize these structs and supply size before each v2 call.
 typedef struct {

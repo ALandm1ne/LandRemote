@@ -57,46 +57,6 @@ func audioEndpointLog(logLine func(string)) winaudio.LogFunc {
 	}
 }
 
-func sendEpochAudio(ctx context.Context, track *audioTrack, capture captureAudio, audioBitrateBps *atomic.Uint32, logLine func(string)) {
-	encoder, err := audio.NewEncoder(audio.DefaultBitrate)
-	if err != nil {
-		logLine("audio: encoder unavailable")
-		return
-	}
-	if capture == nil {
-		capture = winaudio.RunLoopbackCapture
-	}
-	var packet [audio.MaxPacketBytes]byte
-	var silentFrames uint64
-	err = capture(ctx, audioEndpointLog(logLine), func(pcm []float32, silent bool) error {
-		if audioBitrateBps != nil {
-			bps := int(audioBitrateBps.Load())
-			if bps >= audio.MinBitrate && bps <= audio.MaxBitrate && bps != encoder.Bitrate() {
-				if err := encoder.SetBitrate(bps); err != nil {
-					return err
-				}
-			}
-		}
-		if silent {
-			silentFrames++
-			if silentFrames > 5 {
-				track.advanceSilence(audio.FrameSamples)
-				return nil
-			}
-		} else {
-			silentFrames = 0
-		}
-		n, err := encoder.Encode(pcm, packet[:])
-		if err != nil {
-			return err
-		}
-		return track.write(packet[:n], audio.FrameSamples)
-	})
-	if err != nil && ctx.Err() == nil {
-		logLine("audio: capture or encode stopped")
-	}
-}
-
 // The render thread lives across epochs. mu protects the codec, jitter lifecycle
 // and content boundary. It is never held across an RTP read or a native call.
 type pairedPlayout struct {
@@ -428,9 +388,15 @@ func (p *pairedPlayout) revoke(token mediaReadToken) {
 	if token.Epoch == 0 {
 		return
 	}
+	// A transport callback may already have closed admission. Retirement
+	// still belongs to this token, and only runs once the reader can exit.
+	p.control.authorize(token, false)
 	p.lifecycle.Lock()
 	defer p.lifecycle.Unlock()
-	if p.control.authorize(token, false) {
+	p.mu.Lock()
+	current := p.epoch == token.Epoch
+	p.mu.Unlock()
+	if current {
 		p.retire(token.Epoch)
 	}
 }

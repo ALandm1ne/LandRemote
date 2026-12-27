@@ -20,6 +20,14 @@
 
 static_assert(eRender == 0 && eConsole == 0 && eMultimedia == 1 && eCommunications == 2);
 #define LR_OFFSET(type, field, offset) static_assert(offsetof(type, field) == offset)
+static_assert(sizeof(lr_capture_error) == 12 && sizeof(lr_capture_packet) == 24);
+LR_OFFSET(lr_capture_error, stage, 0);
+LR_OFFSET(lr_capture_error, hr, 4);
+LR_OFFSET(lr_capture_error, flags, 8);
+LR_OFFSET(lr_capture_packet, frames, 0);
+LR_OFFSET(lr_capture_packet, flags, 4);
+LR_OFFSET(lr_capture_packet, device_position, 8);
+LR_OFFSET(lr_capture_packet, qpc_100ns, 16);
 static_assert(sizeof(lr_audio_format_v2) == 36);
 LR_OFFSET(lr_audio_format_v2, channel_mask, 28);
 LR_OFFSET(lr_audio_format_v2, flags, 32);
@@ -69,7 +77,7 @@ enum Stage : uint32_t {
     get_id, get_state, get_dataflow, activate, get_mix_format, parse_format, is_format_supported,
     initialize, get_buffer_size, get_render_service, get_clock_service, get_frequency, prime, start,
     get_padding, get_position, get_buffer, release_buffer, stop, reset, release, unregister_notifications,
-    com_uninitialize, allocate
+    com_uninitialize, allocate, get_capture_service, get_packet_size
 };
 
 const char *lr_audio_stage_name_v1(uint32_t stage) {
@@ -78,10 +86,10 @@ const char *lr_audio_stage_name_v1(uint32_t stage) {
         "get_id", "get_state", "get_dataflow", "activate", "get_mix_format", "parse_format", "is_format_supported",
         "initialize", "get_buffer_size", "get_render_service", "get_clock_service", "get_frequency", "prime", "start",
         "get_padding", "get_position", "get_buffer", "release_buffer", "stop", "reset", "release", "unregister",
-        "com_uninitialize", "allocate"
+        "com_uninitialize", "allocate", "get_capture_service", "get_packet_size"
     };
-    static_assert(sizeof(names) / sizeof(names[0]) == allocate + 1);
-    return names[stage <= allocate ? stage : 0];
+    static_assert(sizeof(names) / sizeof(names[0]) == get_packet_size + 1);
+    return names[stage <= get_packet_size ? stage : 0];
 }
 
 // This ring belongs exclusively to the COM owner. Counting at prepare time
@@ -761,14 +769,29 @@ struct Endpoint : AudioDevices {
     lr_audio_format format() const { return {mix->nSamplesPerSec, mix->nChannels, capacity}; }
 };
 
+uint64_t lr_audio_capture_qpc_100ns(void) {
+    LARGE_INTEGER hz{}, ticks{};
+    if (!QueryPerformanceFrequency(&hz) || hz.QuadPart <= 0 ||
+        !QueryPerformanceCounter(&ticks) || ticks.QuadPart < 0)
+        return 0;
+    const uint64_t t = ticks.QuadPart, f = hz.QuadPart;
+    return t / f * 10000000 + (t % f) * 10000000 / f;
+}
+
+static int capture_failure(lr_capture_error *error, Stage stage, HRESULT hr) {
+    *error = {stage, static_cast<uint32_t>(hr), 0};
+    return hr == E_ACCESSDENIED ? LR_AUDIO_ACCESS_DENIED : status(hr);
+}
+
 struct lr_audio_capture : Endpoint {
     IAudioCaptureClient *service = nullptr;
     CaptureNotifications *notify = nullptr;
 
-    HRESULT open() {
+    HRESULT prepare() {
         HRESULT hr = connect();
         if (FAILED(hr))
             return hr;
+        stage = register_notifications;
         for (auto &slot : capture_slots) {
             if (!slot.claim())
                 continue;
@@ -788,16 +811,15 @@ struct lr_audio_capture : Endpoint {
         }
         if (!notify)
             return E_OUTOFMEMORY;
+        stage = resolve_default;
         hr = devices->GetDefaultAudioEndpoint(eRender, eConsole, &device);
         if (SUCCEEDED(hr))
             hr = configure(true, nullptr);
-        if (SUCCEEDED(hr))
-            hr = client->GetService(IID_IAudioCaptureClient, reinterpret_cast<void **>(&service));
-        if (SUCCEEDED(hr)) {
-            hr = client->Start();
-            started = SUCCEEDED(hr);
-        }
-        return hr;
+        if (FAILED(hr))
+            return hr;
+        stage = get_capture_service;
+        hr = client->GetService(IID_IAudioCaptureClient, reinterpret_cast<void **>(&service));
+        return SUCCEEDED(hr) && !service ? E_POINTER : hr;
     }
 
     bool changed() {
@@ -811,10 +833,16 @@ struct lr_audio_capture : Endpoint {
         return FAILED(device->GetState(&state)) || state != DEVICE_STATE_ACTIVE;
     }
 
-    ~lr_audio_capture() {
+    void close_stream() {
         if (started)
             client->Stop();
+        started = false;
         drop(service);
+        drop(client);
+    }
+
+    ~lr_audio_capture() {
+        close_stream();
         if (notify) {
             notify->disable();
             HRESULT hr = devices->UnregisterEndpointNotificationCallback(notify);
@@ -825,18 +853,49 @@ struct lr_audio_capture : Endpoint {
     }
 };
 
-int lr_audio_capture_open(lr_audio_capture **out) {
-    *out = nullptr;
+int lr_audio_capture_prepare(lr_audio_capture **out, lr_capture_error *error) {
+    if (out)
+        *out = nullptr;
+    if (error)
+        *error = {};
+    if (!out || !error)
+        return LR_AUDIO_BAD_STATE;
     auto *h = new (std::nothrow) lr_audio_capture;
     if (!h)
-        return LR_AUDIO_ERR;
-    HRESULT hr = h->open();
+        return capture_failure(error, allocate, E_OUTOFMEMORY);
+    HRESULT hr = h->prepare();
     if (FAILED(hr)) {
+        int result = capture_failure(error, h->stage, hr);
         delete h;
-        return status(hr);
+        return result;
     }
     *out = h;
     return LR_AUDIO_OK;
+}
+
+int lr_audio_capture_start(lr_audio_capture *h, lr_capture_error *error) {
+    if (error)
+        *error = {};
+    if (!error || !h || !h->service || h->started)
+        return LR_AUDIO_BAD_STATE;
+    HRESULT hr = h->client->Start();
+    if (FAILED(hr))
+        return capture_failure(error, start, hr);
+    h->started = true;
+    return LR_AUDIO_OK;
+}
+
+int lr_audio_capture_open(lr_audio_capture **out) {
+    lr_capture_error error{};
+    int result = lr_audio_capture_prepare(out, &error);
+    if (result == LR_AUDIO_OK) {
+        result = lr_audio_capture_start(*out, &error);
+        if (result != LR_AUDIO_OK) {
+            delete *out;
+            *out = nullptr;
+        }
+    }
+    return result <= LR_AUDIO_ERR ? result : LR_AUDIO_ERR;
 }
 lr_audio_format lr_audio_capture_format(lr_audio_capture *h) { return h->format(); }
 int lr_audio_capture_device_changed(lr_audio_capture *h) { return h->changed(); }
@@ -989,51 +1048,84 @@ extern "C" float lr_audio_test_pcm(unsigned bytes, unsigned bits, float sample, 
 }
 #endif
 
-int lr_audio_capture_read_v2(lr_audio_capture *h, float *dst, uint32_t capacity,
-                             uint32_t *frames, lr_audio_capture_info_v2 *info) {
-    if (!frames || !info || info->size < sizeof(*info))
-        return LR_AUDIO_ERR;
-    *frames = 0;
-    *info = {sizeof(*info), 0, 0, 0};
+// Share the driver transaction, keeping both caller-owned ABI layouts separate.
+static int read_capture(lr_audio_capture *h, float *dst, uint32_t capacity, uint32_t &frames,
+                        uint32_t &packet_flags, uint64_t &device_position, uint64_t &qpc_100ns,
+                        lr_capture_error *error) {
     if (!h || !h->service || !dst || !bounded_block(h->stream, capacity))
-        return LR_AUDIO_ERR;
+        return capture_failure(error, get_buffer, E_INVALIDARG);
     UINT32 n = 0;
     HRESULT hr = h->service->GetNextPacketSize(&n);
     if (FAILED(hr))
-        return status(hr);
-    if (!n)
+        return capture_failure(error, get_packet_size, hr);
+    if (!n || hr == AUDCLNT_S_BUFFER_EMPTY)
         return LR_AUDIO_AGAIN;
     BYTE *data = nullptr;
     DWORD flags = 0;
     UINT64 position = 0, qpc = 0;
     hr = h->service->GetBuffer(&data, &n, &flags, &position, &qpc);
     if (FAILED(hr))
-        return status(hr);
+        return capture_failure(error, get_buffer, hr);
     if (hr == AUDCLNT_S_BUFFER_EMPTY || !n)
         return LR_AUDIO_AGAIN;
     bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
     if (n > capacity || n > h->capacity || (!silent && !data)) {
         hr = h->service->ReleaseBuffer(0);
-        return FAILED(hr) ? status(hr) : LR_AUDIO_ERR;
+        return FAILED(hr) ? capture_failure(error, release_buffer, hr)
+                          : capture_failure(error, get_buffer, E_INVALIDARG);
     }
     const size_t count = uint64_t(n) * h->stream.channels;
     if (silent)
         std::fill_n(dst, count, 0.0f);
-    else if (h->floating)
+    else if (h->floating) {
         std::memcpy(dst, data, count * sizeof(float));
-    else
+        for (size_t i = 0; i < count; ++i)
+            if (!std::isfinite(dst[i]))
+                dst[i] = 0;
+    } else
         for (size_t i = 0; i < count; ++i)
             dst[i] = read_pcm(data + i * h->bytes, h->bytes, h->valid_bits);
     hr = h->service->ReleaseBuffer(n);
-    if (FAILED(hr))
-        return status(hr);
-    *frames = n;
-    info->flags = flags & 7u;
+    if (FAILED(hr)) {
+        std::fill_n(dst, count, 0.0f);
+        return capture_failure(error, release_buffer, hr);
+    }
+    frames = n;
+    packet_flags = flags & 7u;
     if (!(flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR)) {
-        info->device_position = position;
-        info->qpc_100ns = qpc;
+        device_position = position;
+        qpc_100ns = qpc;
     }
     return LR_AUDIO_OK;
+}
+
+int lr_audio_capture_read_ex(lr_audio_capture *h, float *dst, uint32_t capacity,
+                             lr_capture_packet *packet, lr_capture_error *error) {
+    if (packet)
+        *packet = {};
+    if (error)
+        *error = {};
+    if (!packet || !error || !h || !h->started)
+        return LR_AUDIO_BAD_STATE;
+    int result = read_capture(h, dst, capacity, packet->frames, packet->flags,
+                              packet->device_position, packet->qpc_100ns, error);
+    // In particular, never retry an undersized destination after releasing
+    // zero frames. Keep only the caller-owned handle for final close.
+    if (result != LR_AUDIO_OK && result != LR_AUDIO_AGAIN)
+        h->close_stream();
+    return result;
+}
+
+int lr_audio_capture_read_v2(lr_audio_capture *h, float *dst, uint32_t capacity,
+                             uint32_t *frames, lr_audio_capture_info_v2 *info) {
+    if (!frames || !info || info->size < sizeof(*info))
+        return LR_AUDIO_ERR;
+    *frames = 0;
+    *info = {sizeof(*info), 0, 0, 0};
+    lr_capture_error error{};
+    int result = read_capture(h, dst, capacity, *frames, info->flags,
+                              info->device_position, info->qpc_100ns, &error);
+    return result <= LR_AUDIO_ERR ? result : LR_AUDIO_ERR;
 }
 
 int lr_audio_capture_read(lr_audio_capture *h, float *dst, uint32_t capacity, uint32_t *frames, int *silent) {

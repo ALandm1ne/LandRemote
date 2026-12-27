@@ -123,6 +123,10 @@ func negotiatedH264Level(remote *webrtc.SessionDescription) int {
 
 var opus = webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus, ClockRate: audio.OpusClockRate, Channels: 2, SDPFmtpLine: "minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1"}
 
+// Pion's Opus payloader always emits the entire frame. Give the encoder
+// a byte budget including room for IPv4/UDP, RTP + TWCC, and SRTP.
+const opusPayloadBudget = videoMTU - (28 + 12 + 8 + 16)
+
 type audioTrack struct {
 	*webrtc.TrackLocalStaticRTP
 	packets rtp.Packetizer
@@ -138,11 +142,17 @@ func newAudioTrack() (*audioTrack, error) {
 }
 
 func (t *audioTrack) write(payload []byte, samples uint32) error {
-	for _, p := range t.packets.Packetize(payload, 0) {
-		p.Timestamp += t.stamp
-		if err := t.WriteRTP(p); err != nil {
-			return err
-		}
+	if len(payload) == 0 || len(payload) > opusPayloadBudget || samples != audio.FrameSamples {
+		return errors.New("audio: invalid Opus frame")
+	}
+	packets := t.packets.Packetize(payload, 0)
+	if len(packets) != 1 {
+		return errors.New("audio: invalid Opus packet count")
+	}
+	p := packets[0]
+	p.Timestamp += t.stamp
+	if err := t.WriteRTP(p); err != nil {
+		return err
 	}
 	t.stamp += samples
 	return nil

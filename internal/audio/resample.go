@@ -175,7 +175,25 @@ func (r *LinearResampler) Process(src, dst []float32) []float32 {
 // for the duration of the callback.
 type FrameAccumulator struct {
 	frame [FrameFloats]float32
+	size  int // interleaved floats; zero selects the default 20 ms frame
 	used  int
+}
+
+// NewFrameAccumulator selects a frame size in 48 kHz samples per channel.
+func NewFrameAccumulator(samplesPerChannel int) (*FrameAccumulator, error) {
+	switch samplesPerChannel {
+	case FrameSamples, 480, 160:
+		return &FrameAccumulator{size: samplesPerChannel * Channels}, nil
+	default:
+		return nil, errors.New("audio: unsupported frame size")
+	}
+}
+
+func (a *FrameAccumulator) buffer() []float32 {
+	if a.size == 0 {
+		return a.frame[:]
+	}
+	return a.frame[:a.size:a.size]
 }
 
 func (a *FrameAccumulator) Reset() {
@@ -188,19 +206,21 @@ func (a *FrameAccumulator) PendingFrames() int { return a.used / Channels }
 // PadSilence completes the current frame with zeros. If the buffer is empty,
 // it emits one whole silent frame for the idle playout clock.
 func (a *FrameAccumulator) PadSilence(onFrame func([]float32) error) error {
-	clear(a.frame[a.used:])
+	frame := a.buffer()
+	clear(frame[a.used:])
 	a.used = 0
-	return onFrame(a.frame[:])
+	return onFrame(frame)
 }
 
 func (a *FrameAccumulator) Push(pcm []float32, onFrame func([]float32) error) error {
+	frame := a.buffer()
 	for len(pcm) > 0 {
-		n := copy(a.frame[a.used:], pcm)
+		n := copy(frame[a.used:], pcm)
 		a.used += n
 		pcm = pcm[n:]
-		if a.used == FrameFloats {
+		if a.used == len(frame) {
 			a.used = 0
-			if err := onFrame(a.frame[:]); err != nil {
+			if err := onFrame(frame); err != nil {
 				return err
 			}
 		}

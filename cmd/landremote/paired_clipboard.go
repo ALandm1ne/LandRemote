@@ -205,6 +205,7 @@ type sharingEpoch struct {
 	active                       atomic.Bool
 	mu                           sync.Mutex
 	closed                       bool
+	stopOnce                     sync.Once
 	closeOnce                    sync.Once
 	workers                      sync.WaitGroup
 	clipDC, fileDC               *webrtc.DataChannel
@@ -363,7 +364,7 @@ func (s *sharingEpoch) refreshHostPolicy() {
 func (s *sharingEpoch) activate() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || s.active.Load() {
+	if s.closed || s.ctx.Err() != nil || s.active.Load() {
 		return
 	}
 	if !s.controller && s.hostDir != "" {
@@ -392,23 +393,47 @@ func (s *sharingEpoch) activate() {
 		}
 	}()
 }
-func (s *sharingEpoch) close() {
-	s.closeOnce.Do(func() {
-		s.stop()
+
+// A DataChannel close notification must not wait on a worker that may still
+// be inside Send. The peer owner joins those workers after closing transport.
+func (s *sharingEpoch) beginStop() {
+	s.stopOnce.Do(func() {
 		s.mu.Lock()
 		s.closed = true
-		hostClipboardEpochs.Delete(s)
-		if s.sender != nil {
-			s.sender.Cancel()
-		}
+		s.active.Store(false)
+		sender := s.sender
 		s.mu.Unlock()
+		hostClipboardEpochs.Delete(s)
+		s.stop()
+		if sender != nil {
+			sender.Cancel()
+		}
+		s.wakeReceiver()
 		s.closeTransferV2()
+	})
+}
+
+func (s *sharingEpoch) finishClose() {
+	s.beginStop()
+	s.closeOnce.Do(func() {
 		s.workers.Wait()
 		if s.closeStore != nil {
 			_ = s.closeStore()
 		}
 	})
 }
+
+func (s *sharingEpoch) close() {
+	s.beginStop()
+	s.finishClose()
+}
+
+func (s *sharingEpoch) closeWithPeer(closePeer func()) {
+	s.beginStop()
+	closePeer()
+	s.finishClose()
+}
+
 func (s *sharingEpoch) bind(d *webrtc.DataChannel) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -482,7 +507,7 @@ func (s *sharingEpoch) bind(d *webrtc.DataChannel) bool {
 		return false
 	}
 	// Loss of either negotiated channel invalidates staged clipboard offers.
-	d.OnClose(s.close)
+	d.OnClose(s.beginStop)
 	return true
 }
 func (s *sharingEpoch) runClipboard() {

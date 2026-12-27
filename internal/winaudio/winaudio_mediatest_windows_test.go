@@ -63,7 +63,7 @@ func TestLoopbackCaptureSmoke(t *testing.T) {
 		}
 		return nil
 	})
-	if missing && frames == 0 && errors.Is(err, context.DeadlineExceeded) {
+	if missing && frames == 0 && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errChanged)) {
 		t.Skip("default render endpoint unavailable for loopback")
 	}
 	if !errors.Is(err, stop) {
@@ -85,18 +85,23 @@ func TestEndpointReopen(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
-	err := runEndpoint(ctx, "capture", logf, func(opened func(int, int)) error {
+	session, err := newCaptureSession(ctx, CaptureConfig{
+		Logf:    logf,
+		OnFrame: func([]float32, bool) error { return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = session.run(func(func() error) (captureSource, error) {
 		attempts++
-		switch attempts {
-		case 1:
-			opened(48000, 2)
-			return errChanged
-		case 2:
-			return errChanged
-		default:
-			opened(44100, 1)
-			return stop
+		if attempts == 2 {
+			return nil, errChanged
 		}
+		d := &testCaptureSource{f: captureFormat{48000, 2, 960, audio.StereoFLFR}, readErr: errChanged}
+		if attempts > 2 {
+			d.f, d.readErr = captureFormat{44100, 1, 882, audio.Mono}, stop
+		}
+		return d, nil
 	})
 	if opens != 2 || outages != 1 || err != stop {
 		t.Fatalf("opens %d, outages %d, result %v", opens, outages, err)

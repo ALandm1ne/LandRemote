@@ -208,3 +208,44 @@ func TestAccumulatorPadsRealTailOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestNewFrameAccumulator(t *testing.T) {
+	for _, n := range []int{-1, 0, 80, 159, 161, 320, 479, 481, 959, 961, 1920} {
+		if a, err := NewFrameAccumulator(n); a != nil || err == nil {
+			t.Fatalf("accepted %d samples", n)
+		}
+	}
+	for _, n := range []int{160, 480, 960} {
+		a, err := NewFrameAccumulator(n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		width := n * Channels
+		src := make([]float32, width*2+2)
+		for i := range src {
+			src[i] = float32(i + 1)
+		}
+		var dst []float32
+		emit := func(frame []float32) error {
+			if len(frame) != width || cap(frame) != width {
+				t.Fatal(n, len(frame), cap(frame))
+			}
+			dst = append(dst, frame...)
+			return nil
+		}
+		if err := a.Push(src[:3], emit); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.Push(src[3:], emit); err != nil || a.PendingFrames() != 1 {
+			t.Fatal(n, err, a.PendingFrames())
+		}
+		if err := a.PadSilence(emit); err != nil || len(dst) != width*3 ||
+			!slices.Equal(dst[:len(src)], src) || !IsExactSilence(dst[len(src):]) {
+			t.Fatal("bad padded frame", n, err)
+		}
+		a.Reset()
+		if err := a.PadSilence(emit); err != nil || !IsExactSilence(dst[width*3:]) {
+			t.Fatal("reset discarded size or retained PCM", n, err)
+		}
+	}
+}

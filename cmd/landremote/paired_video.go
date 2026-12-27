@@ -826,6 +826,8 @@ type activeVideoHostEpoch struct {
 	pc          *webrtc.PeerConnection
 	closePeer   func()
 	cancel      context.CancelFunc
+	audio       *epochAudioSender
+	workers     sync.WaitGroup
 	track       *videoTrack
 	inputHost   *input.Host
 	inputBound  *atomic.Bool
@@ -840,6 +842,10 @@ type activeVideoHostEpoch struct {
 
 func (e *activeVideoHostEpoch) TearDown(reason string) {
 	e.tearOnce.Do(func() {
+		if e.audio != nil {
+			e.audio.revoke()
+		}
+		e.cancel()
 		e.peerVersion = ""
 		if e.inputBound != nil {
 			e.inputBound.Store(false)
@@ -850,12 +856,19 @@ func (e *activeVideoHostEpoch) TearDown(reason string) {
 		if e.activeTrack != nil && e.track != nil {
 			e.activeTrack.CompareAndSwap(e.track, nil)
 		}
+		e.closePeer()
 		if e.onTearDown != nil {
 			e.onTearDown(reason)
 		}
-		e.cancel()
-		e.closePeer()
 	})
+}
+
+// Only the setup owner calls finish, even when signaling fails before
+// workers launch. Closing transport first interrupts blocking RTP/RTCP.
+func (e *activeVideoHostEpoch) finish(reason string) {
+	e.TearDown(reason)
+	e.workers.Wait()
+	close(e.done)
 }
 
 func (cur *activeVideoHostEpoch) clearActiveEpoch(reason string) {
@@ -1911,11 +1924,18 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 				}
 
 				epCtx, epCancel := context.WithCancel(ctx)
+				var audioSender *epochAudioSender
+				if aTrack != nil {
+					audioSender = newEpochAudioSender(epCtx, env.Epoch)
+				}
 				var inputBound atomic.Bool
 				var epochIH *input.Host
 				inputOpenCh := make(chan *webrtc.DataChannel, 1)
 				epFail := make(chan error, 1)
 				failEp := func(e error) {
+					if audioSender != nil {
+						audioSender.revoke()
+					}
 					select {
 					case epFail <- e:
 					default:
@@ -1966,7 +1986,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 						return dropGeometry{hostIn.rect, w, h}
 					}
 					baseClose := closePeer
-					closePeer = sync.OnceFunc(func() { share.close(); baseClose() })
+					closePeer = sync.OnceFunc(func() { share.closeWithPeer(baseClose) })
 				}
 				if hostIn != nil {
 					epochIH = input.NewHostAt(hostIn.dev, nil, env.Epoch<<32)
@@ -2072,6 +2092,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					pc:          pc,
 					closePeer:   closePeer,
 					cancel:      epCancel,
+					audio:       audioSender,
 					track:       track,
 					inputHost:   epochIH,
 					inputBound:  &inputBound,
@@ -2099,21 +2120,15 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					rendezvous.SDPPayload{SDP: full.SDP, ControlMode: mode, VideoV2: (*rendezvous.VideoSDPV2)(hello.ready.VideoV2)}, cfg.Now(),
 				)
 				if err != nil || cfg.Client.SendRelay(msg.From, ansEnv) != nil {
-					close(epSess.done)
+					epSess.finish("send_answer_failed")
 					clearActiveEpoch("send_answer_failed")
 					startGrace()
 					continue
 				}
 
 				go func(s *activeVideoHostEpoch, lEP endpoint, pIP netip.Addr, sender *webrtc.RTPSender) {
-					defer func() {
-						s.TearDown("epoch_exit")
-
-						close(s.done)
-					}()
-
-					var epochWorkers sync.WaitGroup
-					defer func() { s.cancel(); epochWorkers.Wait() }()
+					defer s.finish("epoch_exit")
+					epochWorkers := &s.workers
 					setupCtx, stopSetup := context.WithTimeout(epCtx, cfg.SetupTimeout)
 					defer stopSetup()
 
@@ -2241,7 +2256,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 						epochWorkers.Add(2)
 						go func() {
 							defer epochWorkers.Done()
-							sendEpochAudio(epCtx, aTrack, cfg.AudioCapture, &audioBitrateBps, logLine)
+							s.audio.run(aTrack, adaptAudioCapture(cfg.AudioCapture), &audioBitrateBps, logLine)
 						}()
 						go func() {
 							defer epochWorkers.Done()
@@ -2269,9 +2284,9 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					}
 
 					// Keyframe recovery stays active even in manual mode or during startup grace.
-					rtcpDone := make(chan struct{})
+					epochWorkers.Add(1)
 					go func() {
-						defer close(rtcpDone)
+						defer epochWorkers.Done()
 						var seq, mediaSeq uint32
 						for {
 							packets, _, err := sender.ReadRTCP()
@@ -2301,7 +2316,6 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 						logf("host video epoch=%d link lost (keeping capture alive; waiting for reconnect)", s.epoch)
 					}
 					s.TearDown("link_lost")
-					<-rtcpDone
 				}(epSess, localEP, peerIP, tx)
 
 			default:
@@ -2763,7 +2777,7 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 			}
 		}
 		go playout.output.run(renderCtx, target)
-		stopClose := context.AfterFunc(ctx, playout.close)
+		stopClose := context.AfterFunc(ctx, playout.control.close)
 		defer func(negotiated bool) {
 			stopClose()
 			playout.close()
@@ -2857,7 +2871,7 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 			sink = winmedia.SinkWithControl
 		}
 		err := sink(sinkCtx, cfg.Visible, q, ctl, logLine)
-		playout.close()
+		playout.control.close()
 		// Pause the remote device before signaling teardown, even if WSS is down.
 		if vInput != nil && sinkCtx.Err() == nil {
 			_ = vInput.presented(false, winmedia.FrameTag{}, false)
@@ -2904,7 +2918,7 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 	}
 
 	sinkResult := func() error {
-		playout.close()
+		playout.control.close()
 		if ctx.Err() != nil && errors.Is(sinkExitErr, ctx.Err()) {
 			sendBye(rendezvous.ByeLocalClose)
 			return nil
@@ -3025,13 +3039,20 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 		}
 		audioToken := playout.beginEpoch(localAudioEpoch)
 		// Pre-verification exits also own a token, even for video-only peers.
+		// Fence immediately. Retire the owner binding after peer close so
+		// ReadRTP never delays transport shutdown.
 		epCancel := func() {
-			playout.revoke(audioToken)
+			playout.control.authorize(audioToken, false)
 			cancelEpoch()
 		}
+		closeTransport := closePeer
+		closePeer = sync.OnceFunc(func() {
+			closeTransport()
+			playout.revoke(audioToken)
+		})
 		epFail := make(chan error, 1)
 		failEp := func(e error) {
-			playout.revoke(audioToken)
+			playout.control.authorize(audioToken, false)
 			select {
 			case epFail <- e:
 			default:
@@ -3070,11 +3091,10 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 			baseClose := closePeer
 			closePeer = sync.OnceFunc(func() {
 				currentSharing.CompareAndSwap(share, nil)
+				share.closeWithPeer(baseClose)
 				if cfg.OnSharing != nil {
 					cfg.OnSharing(nil)
 				}
-				share.close()
-				baseClose()
 			})
 			for _, entry := range []struct {
 				label   string
@@ -3149,7 +3169,10 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 		}
 		incomingTrack := make(chan *webrtc.TrackRemote, 1)
 		pc.OnTrack(func(t *webrtc.TrackRemote, r *webrtc.RTPReceiver) {
-			if r == audioRx && strings.EqualFold(t.Codec().MimeType, webrtc.MimeTypeOpus) {
+			if r == audioRx {
+				if !strings.EqualFold(t.Codec().MimeType, webrtc.MimeTypeOpus) {
+					return
+				}
 				select {
 				case incomingAudioTrack <- t:
 				default:
@@ -3665,13 +3688,12 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 		}
 
 		tearDownEpoch := func(reason string) {
-			playout.revoke(audioToken)
+			epCancel()
+			closePeer()
 			if vInput != nil && epochVI != nil {
 				vInput.Detach(epochVI)
 			}
 			cfg.notifyTearDown(reason)
-			epCancel()
-			closePeer()
 			epWorkers.Wait()
 			if cfg.onApplied != nil {
 				cfg.onApplied(winmedia.ActiveMediaStatus{})
@@ -3689,7 +3711,7 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 		}
 
 		endSinkEpoch := func() error {
-			playout.revoke(audioToken)
+			epCancel()
 			// Deliver the classified BYE before closing the peer connection.
 			err := sinkResult()
 			reason := "viewer_window_closed"
@@ -3739,7 +3761,7 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 			case <-ctx.Done():
 				statsTick.Stop()
 				rtpWatchTick.Stop()
-				playout.revoke(audioToken)
+				epCancel()
 				sendBye(rendezvous.ByeLocalClose)
 				tearDownEpoch("local_close")
 				return nil
@@ -3777,7 +3799,7 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 			case <-watcher.Changes():
 				statsTick.Stop()
 				rtpWatchTick.Stop()
-				playout.revoke(audioToken)
+				epCancel()
 				logf("controller network changed or recovered; reconnecting video with epoch=%d", epoch+1)
 				tearDownEpoch("ip_changed")
 				goto nextEpoch
@@ -3850,7 +3872,7 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 				if reason != "" {
 					statsTick.Stop()
 					rtpWatchTick.Stop()
-					playout.revoke(audioToken)
+					epCancel()
 					logf("controller video epoch=%d reconnecting after %s", epoch, reason)
 					tearDownEpoch(reason)
 					goto nextEpoch
@@ -3873,7 +3895,7 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 				if env.Kind == rendezvous.KindBye {
 					statsTick.Stop()
 					rtpWatchTick.Stop()
-					playout.revoke(audioToken)
+					epCancel()
 					end := acceptHostBye(env)
 					if end == rendezvous.ByeReconnectTimeout {
 						tearDownEpoch("link_lost")

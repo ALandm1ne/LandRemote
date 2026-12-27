@@ -172,15 +172,20 @@ func TestPairedAudioSilenceTimestamps(t *testing.T) {
 	}
 	trace := &audioPacketTrace{Packetizer: track.packets}
 	track.packets = trace
-	sendEpochAudio(context.Background(), track, func(ctx context.Context, logf winaudio.LogFunc, emit func([]float32, bool) error) error {
-		var pcm [audio.FrameFloats]float32
-		for frame := 1; frame <= 206; frame++ {
-			if err := emit(pcm[:], frame != 205); err != nil {
-				return err
-			}
+	// Exercise packetization deterministically without simulating a
+	// four-second burst into the real-time capture queue.
+	sender := newEpochAudioSender(t.Context(), 1)
+	defer sender.revoke()
+	encoder, err := audio.NewEncoder(audio.DefaultBitrate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer := epochAudioWriter{sender: sender, track: track, encoder: encoder}
+	for frame := 1; frame <= 206; frame++ {
+		if err := writer.send(&epochAudioItem{Generation: 1, Silent: frame != 205, queuedAt: time.Now()}); err != nil {
+			t.Fatal(err)
 		}
-		return nil
-	}, nil, func(s string) { t.Error(s) })
+	}
 	want := []uint32{1, 2, 3, 4, 5, 205, 206}
 	if len(trace.packets) != len(want) {
 		t.Fatalf("sent %d packets, want %d", len(trace.packets), len(want))
