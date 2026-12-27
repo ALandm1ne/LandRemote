@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -88,6 +89,7 @@ type trayModel struct {
 	external              controllerBackend
 	runController         func(context.Context, PairedVideoControllerConfig) error // optional alternate media backend; fixed at construction
 	qtViewers             bool                                                     // desktop-bridge owns Qt; tray and standalone retain their native viewer
+	qtLaunch              *qtViewerLaunch
 	viewer                *localViewer
 	pairing               bool
 	msg                   string
@@ -661,6 +663,18 @@ func (m *trayModel) viewSession(peer, rate string, readOnly, qt bool) (string, *
 	if prefsErr == nil {
 		ui, prefsErr = loadControllerUIConfig(m.o.dir)
 	}
+	// Prefs writers may wait for a lease. Never take it under the model lock.
+	var viewport *viewportService
+	var initialViewport viewportSnapshot
+	if prefsErr == nil && qt && m.qtLaunch != nil {
+		if !m.qtLaunch.parent.live() {
+			return "identity-changed", nil
+		}
+		if m.qtLaunch.enhanced {
+			viewport = newViewportService(m.o.dir, peer)
+			initialViewport, prefsErr = viewport.readViewport()
+		}
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.maintenance {
@@ -745,6 +759,15 @@ func (m *trayModel) viewSession(peer, rate string, readOnly, qt bool) (string, *
 					rollback()
 					m.msg = "无法打开查看器管道"
 					return "viewer-unavailable", nil
+				}
+				if m.qtLaunch != nil {
+					v.qt.parent = m.qtLaunch.parent
+				}
+				if viewport != nil {
+					v.qt.viewport = viewport
+					v.qt.viewerCtx = ctx
+					v.qt.session.ServerPID = uint32(os.Getpid())
+					v.qt.session.ViewportState = qtViewportStateFor(initialViewport, nil)
 				}
 				v.qt.playback = v.playback
 				v.qt.media = makeQtMediaState(v.media, v.ui, "")
@@ -1033,7 +1056,7 @@ func (m *trayModel) setMediaPrefs(id string, c peerMediaConfig, outputPresent bo
 	if targetsOutput && v.playback != nil {
 		v.playback.suspendOutput()
 	}
-	saved, err := updateMediaPrefs(m.o.dir, id, func(old peerMediaConfig) (peerMediaConfig, error) {
+	saved, err := changeMediaPrefs(m.o.dir, id, "media-wire", nil, func(old peerMediaConfig) (peerMediaConfig, error) {
 		if !outputPresent {
 			c.AudioOutputDeviceID = old.AudioOutputDeviceID
 		}

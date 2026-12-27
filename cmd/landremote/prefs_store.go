@@ -4,11 +4,12 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 
 	"landremote/internal/prefs"
@@ -35,10 +36,11 @@ func normalizePeerPrefID(id string) (string, error) {
 // The same lease protects controller-ui.json and the initial import. Taking a
 // second lock would deadlock on platforms with a single process-wide mutex.
 type lockedPrefs struct {
-	path    string
-	store   *prefs.Store
-	config  prefs.Config
-	missing bool
+	path           string
+	store          *prefs.Store
+	config         prefs.Config
+	missing        bool
+	stagedViewport bool
 }
 
 func withLockedPrefs(path string, allowed func() bool, use func(*lockedPrefs) error) error {
@@ -58,6 +60,10 @@ func withLockedPrefs(path string, allowed func() bool, use func(*lockedPrefs) er
 	if errors.Is(err, os.ErrNotExist) {
 		s.missing = true
 		s.config = prefs.DefaultConfig()
+		if staged, ok := legacyViewports.Load(path); ok {
+			s.stagedViewport = true
+			s.config.Global.Viewport = staged.(prefs.ViewportPrefs)
+		}
 	} else if err != nil {
 		return err
 	}
@@ -105,7 +111,7 @@ func (k peerPrefsKey) readPrefs(kind string) (prefs.Config, error) {
 		if err != nil {
 			return err
 		}
-		c.Peers[k.id], err = prefs.FromLegacyPeerPrefsJSON(raw)
+		c.Peers[k.id], err = legacyPeerSection(raw, kind)
 		return err
 	})
 	return c, err
@@ -125,11 +131,7 @@ func (k peerPrefsKey) updatePrefs(required string, allowed func() bool, edit fun
 		if err := edit(&o, c.ForPeer(k.id)); err != nil {
 			return err
 		}
-		if reflect.ValueOf(o).IsZero() {
-			delete(c.Peers, k.id)
-		} else {
-			c.Peers[k.id] = o
-		}
+		c.SetPeer(k.id, o)
 		// Sharing authorization or an output request can expire even
 		// while the staged file syncs. Recheck before each rename.
 		if required != "transfer" && allowed == nil {
@@ -146,19 +148,77 @@ func (s *lockedPrefs) uiPath() string {
 	return filepath.Join(filepath.Dir(s.path), "controller-ui.json")
 }
 
-// Import sections independently. A damaged transfer file must never turn
-// into inherited permission. I/O failures abort so a retry can recover data.
+func legacyGlobal(raw []byte) (prefs.Prefs, error) {
+	var ui struct {
+		ExperimentalFeatures bool            `json:"experimentalFeatures"`
+		Volume               json.RawMessage `json:"audioVolume"`
+	}
+	if jsonv2.Unmarshal(raw, &ui) != nil || string(ui.Volume) == "null" {
+		return prefs.Prefs{}, prefs.ErrCorrupt
+	}
+	a, err := prefs.FromLegacyControllerAudioJSON(raw)
+	if err != nil {
+		return prefs.Prefs{}, err
+	}
+	g := prefs.ResolveForPeer(prefs.Defaults(), prefs.PeerOverride{Audio: a})
+	g.ExperimentalFeatures = ui.ExperimentalFeatures
+	return g, nil
+}
+
+// Some legacy media files also carry the optional codec and chroma fields
+// added after the original five-field bridge format.
+func legacyPeerSection(raw []byte, kind string) (prefs.PeerOverride, error) {
+	if !jsontext.Value(raw).IsValid() {
+		return prefs.PeerOverride{}, prefs.ErrCorrupt
+	}
+	if kind == "transfer" {
+		// Case aliases can override a previous false when decoded by v1.
+		if _, err := qtFields(raw, "clipboardSync", "fileTransfer"); err != nil {
+			return prefs.PeerOverride{}, prefs.ErrCorrupt
+		}
+	}
+	o, err := prefs.FromLegacyPeerPrefsJSON(raw)
+	if err != nil || kind != "media" {
+		return o, err
+	}
+	type video struct {
+		Codec     *string `json:"videoCodec"`
+		Chroma444 *bool   `json:"chroma444"`
+	}
+	var ext struct {
+		video
+		MediaPrefs *video `json:"mediaPrefs"`
+	}
+	if err := json.Unmarshal(raw, &ext); err != nil {
+		return o, err
+	}
+	if ext.MediaPrefs != nil {
+		ext.video = *ext.MediaPrefs
+	}
+	if ext.Codec != nil && *ext.Codec != "" {
+		if normalized, ok := rendezvous.NormalizeVideoCodec(*ext.Codec); !ok || normalized != *ext.Codec {
+			return o, prefs.ErrCorrupt
+		}
+		o.Media.Codec = ext.Codec
+	}
+	o.Media.Chroma444 = ext.Chroma444
+	return o, nil
+}
+
+// All first writers stage the same complete import under the prefs lease.
+// No legacy file is rewritten while building the candidate snapshot.
 func (s *lockedPrefs) importLegacy(id, required string) error {
 	dir := filepath.Dir(s.path)
-	if id != "" { // UI saves supply both global audio fields themselves.
-		raw, err := os.ReadFile(s.uiPath())
-		if err == nil {
-			if a, err := prefs.FromLegacyControllerAudioJSON(raw); err == nil {
-				s.config.Global.Audio = prefs.ResolveForPeer(s.config.Global, prefs.PeerOverride{Audio: a}).Audio
-			}
-		} else if !errors.Is(err, os.ErrNotExist) {
+	raw, err := os.ReadFile(s.uiPath())
+	if err == nil {
+		g, err := legacyGlobal(raw)
+		if err != nil {
 			return err
 		}
+		s.config.Global.Audio = g.Audio
+		s.config.Global.ExperimentalFeatures = g.ExperimentalFeatures
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -167,6 +227,7 @@ func (s *lockedPrefs) importLegacy(id, required string) error {
 	if err != nil {
 		return err
 	}
+	seen := make(map[string]bool)
 	for _, entry := range entries {
 		name := entry.Name()
 		stem, ok := strings.CutPrefix(name, "peer-")
@@ -174,36 +235,65 @@ func (s *lockedPrefs) importLegacy(id, required string) error {
 			continue
 		}
 		kind, key, ok := strings.Cut(strings.TrimSuffix(stem, ".json"), "-")
-		if !ok || (kind != "media" && kind != "display" && kind != "transfer") {
+		if !ok || (kind != "media" && kind != "audio" && kind != "display" && kind != "transfer") {
 			continue
 		}
 		key, err := normalizePeerPrefID(key)
 		if err != nil {
 			continue
 		}
+		if seen[kind+key] {
+			return fmt.Errorf("duplicate legacy %s preferences", kind)
+		}
+		seen[kind+key] = true
 		raw, err := os.ReadFile(filepath.Join(dir, name))
 		if err != nil {
 			return err
 		}
-		part, err := prefs.FromLegacyPeerPrefsJSON(raw)
-		if err != nil && key == id && required != "" {
-			return fmt.Errorf("legacy %s preferences: %w", kind, err)
-		}
-		if err != nil && kind != "transfer" {
-			continue
+		part, err := legacyPeerSection(raw, kind)
+		if err != nil {
+			switch {
+			case kind == "transfer" && (key != id || required != "transfer"):
+				part.Transfer = prefs.TransferOverride{ClipboardSync: new(false), FileDropEnabled: new(false)}
+			case !s.stagedViewport && required != "viewport" && (key == id && required == "" || key != id && !json.Valid(raw)):
+				// Preserve v1 repair/reset of a damaged device, and its
+				// tolerance for unrelated, unreadable legacy sections.
+				continue
+			default:
+				return fmt.Errorf("legacy %s preferences: %w", kind, err)
+			}
 		}
 		o := s.config.Peers[key]
 		switch kind {
-		case "media":
-			o.Media, o.Audio = part.Media, part.Audio
+		case "media", "audio":
+			if kind == "media" {
+				o.Media = part.Media
+			}
+			a, b := &o.Audio, part.Audio
+			if !mergeLegacyField(&a.Volume, b.Volume) || !mergeLegacyField(&a.Muted, b.Muted) ||
+				!mergeLegacyField(&a.OutputDeviceID, b.OutputDeviceID) || !mergeLegacyField(&a.JitterMode, b.JitterMode) ||
+				!mergeLegacyField(&a.OpusBitrateKbps, b.OpusBitrateKbps) {
+				return errors.New("conflicting legacy audio preferences")
+			}
 		case "display":
 			o.Display = part.Display
 		case "transfer":
 			o.Transfer = part.Transfer // closed on decode error
 		}
-		s.config.Peers[key] = o
+		s.config.SetPeer(key, o)
 	}
 	return nil
+}
+
+func mergeLegacyField[T comparable](dst **T, value *T) bool {
+	if value == nil {
+		return true
+	}
+	if *dst != nil && **dst != *value {
+		return false
+	}
+	*dst = value
+	return true
 }
 
 // Keep inherited settings sparse during partial edits.

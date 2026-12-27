@@ -14,6 +14,7 @@
 #include <QSettings>
 #include <QTimer>
 #include <functional>
+#include <optional>
 #include <imm.h>
 
 class RemoteViewerWin final : public QAbstractNativeEventFilter {
@@ -28,8 +29,16 @@ public:
     static QSettings viewerSettings();
     static QRect initialWindowBounds(QRect workAreaPx, QSize remotePx, QSize minimumLogical,
                                      qreal titleHeightLogical, qreal dpr, QRect savedPx = {});
-    void sizeToWorkArea(QSize remotePx = {});
+    static int selectWorkArea(const QVector<QRect> &areasPx, QRect savedPx,
+                              int workbench, int current, int primary);
+    bool restoreWindowBounds(HWND workbench, std::optional<QRect> savedPx);
+    QRect normalWindowBounds() const;
+    void tightenWindowBounds(QSize videoPx);
+    void clampWindowBounds();
+    void cancelTightening() { provisionalBoundsPx_ = {}; }
+    void setRememberBounds(bool remember);
     void saveWindowBounds();
+    std::function<void(QRect)> boundsChanged;
     QJsonObject monitor() const;
     bool foreground() const;
     std::function<void(unsigned,bool,int)> key;
@@ -40,6 +49,8 @@ public:
     bool audioAvailable = false;
     void syncLocks();
 private:
+    bool normalWindow() const;
+    bool placeWindow(QRect savedPx, QSize videoPx, HWND workbench = nullptr);
     HCURSOR effectiveCursor() const;
     bool insideCanvas(POINT screenPos) const;
     bool refreshCanvasCursor();
@@ -57,7 +68,9 @@ private:
     HWND hwnd_;
     QQuickWindow *window_;
     QPointer<QQuickItem> canvas_;
-    QRect provisionalBoundsPx_;
+    QRect provisionalBoundsPx_, dragStartPx_, pendingBoundsPx_;
+    QTimer saveBounds_;
+    bool rememberBounds_ = true, clampAfterDrag_ = false;
     bool captureActive_ = false;
     HIMC ime_{};
     KeyboardRoute route_;

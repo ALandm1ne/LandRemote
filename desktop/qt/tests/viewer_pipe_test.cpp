@@ -1,4 +1,5 @@
 #include "viewer_pipe_client.h"
+#include "bridge.h"
 #include "remote_viewer_controller.h"
 #include "media_prefs.h"
 #include <QLocalServer>
@@ -6,8 +7,24 @@
 #include <QtTest>
 #include <QtEndian>
 #include <limits>
+#include <iostream>
 
 using namespace viewer;
+
+static QJsonObject viewportCases()
+{
+    QFile file(VIEWPORT_PIPE_GOLDEN);
+    if (!file.open(QIODevice::ReadOnly)) return {};
+    const auto doc = QJsonDocument::fromJson(file.readAll()).object();
+    if (doc["protocolVersion"] != 2 || doc["messageIds"].toObject() !=
+        QJsonObject{{"viewportState",ViewportState},{"setViewportPrefs",SetViewportPrefs}}) return {};
+    return doc["cases"].toObject();
+}
+
+static QJsonObject viewportExample(const char *key)
+{
+    return QJsonDocument::fromJson(viewportCases()[key].toObject()["json"].toString().toUtf8()).object();
+}
 
 class ViewerPipeTest : public QObject {
     Q_OBJECT
@@ -187,6 +204,101 @@ private slots:
         QVERIFY(encodePresent3(m, true, true, id).isEmpty());
     }
 
+    void viewportFrames()
+    {
+        const auto cases = viewportCases();
+        QCOMPARE(cases.size(), 2);
+        for (const auto &value : cases) {
+            const auto entry = value.toObject();
+            const auto type = Message(entry["type"].toInt());
+            const auto direction = type == ViewportState ? Direction::FromGo : Direction::ToGo;
+            const auto bytes = QByteArray::fromHex(entry["frameHex"].toString().toLatin1());
+            const auto json = entry["json"].toString().toUtf8();
+            QCOMPARE(frame(type, json), bytes);
+            const auto parsed = parseFrame(bytes, 2, direction, false, true);
+            QVERIFY(parsed);
+            QCOMPARE(parsed->object, QJsonDocument::fromJson(json).object());
+            QVERIFY(!parseFrame(bytes, 1, direction, false, true));
+            QVERIFY(!parseFrame(bytes, 2, direction, true));
+            QVERIFY(!parseFrame(bytes, 2, direction == Direction::FromGo ? Direction::ToGo : Direction::FromGo,
+                                false, true));
+            auto bad = [&](const QByteArray &before, const QByteArray &after) {
+                auto replaced = json;
+                replaced.replace(before, after);
+                QVERIFY(replaced != json);
+                QVERIFY(!parseFrame(frame(type, replaced), 2, direction, false, true));
+            };
+            bad("9007199254740999", "01");
+            bad("9007199254740999", "1e3");
+            bad("9007199254740999", "18446744073709551616");
+            bad("9007199254740999", R"(\u0031)");
+            bad(R"("edgePanEnabled":false)", R"("edgePanEnabled":0)");
+            bad(R"("edgePanEnabled":false)", R"("edgePanEnabled":true,"edgePanEnabled":false)");
+            if (type == SetViewportPrefs) {
+                bad("peer", "global");
+                bad(R"("scope":)", R"("peerId":"other","scope":)");
+                bad("savedWindowRect", "scaleMode");
+                bad("savedWindowRect", "edgePanEnabled");
+            } else {
+                bad("actual_1to1", "strict");
+                bad("1440", "0");
+                bad("1440", "1.0");
+                bad("-1810", "-2147483649");
+            }
+        }
+        QVERIFY(!uniqueJsonKeys(R"({"a":{"x":1,"\u0078":2}})"));
+        QVERIFY(uniqueJsonKeys(R"({"a":{"x":1},"b":{"x":"a:b"}})"));
+        QVERIFY(!uniqueJsonKeys(R"({"viewerSession":{"viewportState":{"revision":"\u0031"}}})"));
+        QVERIFY(uniqueJsonKeys(R"({"viewerSession":{"viewportState":{"revision":"1"}},"other":2.5})"));
+        const QJsonObject clear{{"savedWindowRect",QJsonObject{{"x",0},{"y",0},{"width",0},{"height",0}}}};
+        QVERIFY(validViewportPatch(clear, true));
+        QVERIFY(!validViewportPatch(clear, false));
+        QVERIFY(!validViewportPatch({{"resetFields",QJsonArray{"unknown"}}}, true));
+        QVERIFY(!validViewportPatch({{"rememberWindowBounds",false},{"resetFields",QJsonArray{"savedWindowRect"}}}, true));
+        QVERIFY(validViewportPatch({{"rememberWindowBounds",false}}, false));
+        QJsonObject hello{{"version",2},{"decodeCaps",QJsonObject{{"nv12",true}}}};
+        const QJsonObject caps{{"viewportControls",true},{"frameGeometryV1",true},
+                               {"renderResizeV1",true},{"mappedFileDropV1",true}};
+        offerPipeCapabilities(hello, caps);
+        QVERIFY(!hello.contains("capabilities"));
+        offerPipeCapabilities(hello, caps, true);
+        QCOMPARE(hello["capabilities"].toObject(), QJsonObject({{"viewportControls",true}}));
+    }
+
+    void untrustedServerGetsNoHello()
+    {
+        QLocalServer server;
+        QVERIFY(server.listen("landremote-qt-viewer-" + QUuid::createUuid().toString(QUuid::WithoutBraces)));
+        QSemaphore disconnected;
+        ViewerPipeClient client([](auto){}, [](Message,auto){}, [&]{ disconnected.release(); });
+        // Even the *correct* pipe PID without the pinned Bridge cannot get a token.
+        client.bindDescriptor({{"serverPid",QCoreApplication::applicationPid()},
+                               {"capabilities",QVariantMap{{"viewportControls",true}}},
+                               {"viewportState",viewportExample("viewportState").toVariantMap()}});
+        client.start(server.fullServerName(), {{"version",2},{"token",QString(64,'a')}});
+        QTRY_VERIFY_WITH_TIMEOUT(server.hasPendingConnections(), 10000);
+        auto *peer = server.nextPendingConnection();
+        QTRY_VERIFY(disconnected.available());
+        QCOMPARE(peer->bytesAvailable(), 0);
+        QVERIFY(!client.send(SetViewportPrefs, viewportExample("setViewportPrefs")));
+    }
+
+    void verifiedBridge()
+    {
+        // Exercise the production QProcess and image-name checks without a
+        // test bypass or installing either executable.
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        for (const auto role : {"landremote-qt.exe", "landremote.exe"})
+            QVERIFY(QFile::copy(QCoreApplication::applicationFilePath(), directory.filePath(role)));
+        QProcess client;
+        client.start(directory.filePath("landremote-qt.exe"), {"--viewport-fixture"});
+        QVERIFY(client.waitForFinished(20000));
+        QCOMPARE(client.exitStatus(), QProcess::NormalExit);
+        const auto output = client.readAllStandardError() + QByteArray::number(client.exitCode());
+        QVERIFY2(client.exitCode() == 0, output.constData());
+    }
+
     void reorderedFrame()
     {
         QLocalServer server;
@@ -356,5 +468,111 @@ private slots:
     }
 };
 
-QTEST_GUILESS_MAIN(ViewerPipeTest)
+namespace {
+// The same test binary runs as each adjacent role, once per connection.
+int fixtureServer()
+{
+    const auto legacy = QJsonDocument::fromJson(qgetenv("LANDREMOTE_LEGACY_VIEWPORT")).object();
+    if (legacy.size() != 3 || legacy["scaleMode"] != "fill" || legacy["edgePanEnabled"] != false ||
+        legacy["savedWindowRect"].toObject()["x"] != -1600) return 10;
+    QLocalServer server;
+    if (!server.listen("landremote-qt-viewer-" + QUuid::createUuid().toString(QUuid::WithoutBraces))) return 11;
+    std::string line;
+    if (!std::getline(std::cin, line)) return 12;
+    auto state = viewportExample("viewportState");
+    const QJsonObject session{{"sessionId","fixture-session"},{"deviceId","fixture-device"},
+        {"pipeName",server.fullServerName()},{"token",QString(64,'a')},{"pipeVersions",QJsonArray{2}},
+        {"serverPid",QCoreApplication::applicationPid()},{"viewportState",state},
+        {"capabilities",QJsonObject{{"viewportControls",true},{"frameGeometryV1",true},
+                                     {"renderResizeV1",true},{"mappedFileDropV1",true}}}};
+    const QJsonObject row{{"deviceId","fixture-device"},{"name","Fixture"},{"phase","connected"}};
+    auto global = state;
+    global["override"] = QJsonObject{};
+    global["effective"] = state.value("global");
+    auto reply = [](const QJsonObject &o) {
+        std::cout << QJsonDocument(o).toJson(QJsonDocument::Compact).toStdString() << std::endl;
+    };
+    reply({{"v",1},{"ok",true},{"code","ok"},{"mode","resident"},{"controllerAvailable",true},
+           {"message",""},{"host",""},{"canDisconnect",false},{"closeMode","exit"},{"devices",QJsonArray{row}},
+           {"viewerSession",session},{"viewportState",global}});
+    if (!server.waitForNewConnection(5000)) return 13;
+    auto peer = server.nextPendingConnection();
+    auto read = [&](Message type) -> QJsonObject {
+        auto wait = [&](qint64 length) {
+            while (peer->bytesAvailable() < length)
+                if (!peer->waitForReadyRead(3000)) return false;
+            return true;
+        };
+        if (!wait(8)) return {};
+        const auto header = peer->read(8);
+        const auto n = qFromLittleEndian<quint32>(header.constData());
+        if (qFromLittleEndian<quint16>(header.constData()+4) != type ||
+            !viewerPipeSizeOK(type, true, n) || !wait(n)) return {};
+        return QJsonDocument::fromJson(peer->read(n)).object();
+    };
+    const auto hello = read(Hello);
+    if (hello["token"] != QString(64,'a') ||
+        hello["capabilities"].toObject() != QJsonObject{{"viewportControls",true}}) return 14;
+    const auto ack = frame(SessionState, R"({"phase":"connected","readOnly":true,"controlAuthorized":false,"audioAvailable":false,"audioMuted":false,"peerId":"","peerName":"","reason":"","hostWidth":0,"hostHeight":0})");
+    peer->write(ack + frame(ViewportState, QJsonDocument(state).toJson(QJsonDocument::Compact)));
+    peer->flush();
+    if (read(SetViewportPrefs) != viewportExample("setViewportPrefs")) return 15;
+    state["result"] = "conflict";
+    peer->write(frame(ViewportState, QJsonDocument(state).toJson(QJsonDocument::Compact)));
+    peer->flush();
+    if (!std::getline(std::cin, line)) return 16;
+    const auto edit = QJsonDocument::fromJson(QByteArray::fromStdString(line)).object();
+    if (edit.size() != 4 || edit["op"] != "viewport.update" || edit["expectedRevision"] != global["revision"] ||
+        edit["patch"].toObject() != legacy) return 17;
+    reply({{"v",1},{"ok",true},{"code","ok"},{"viewportState",global}});
+    if (!std::getline(std::cin, line)) return 18;
+    return 0;
+}
+
+int fixtureClient()
+{
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, QCoreApplication::applicationDirPath());
+    auto settings = RemoteViewerWin::viewerSettings();
+    settings.setValue("viewer/scaleMode", "fill");
+    settings.setValue("viewer/edgePanEnabled", 0);
+    settings.setValue("viewer/windowBoundsPx", QRect(-1600, 50, 1200, 800));
+    settings.setValue("viewer/localCursorOverlay", true);
+    settings.sync();
+    Bridge bridge;
+    QEventLoop loop;
+    ViewerPipeClient client([](auto){}, [&](Message kind, const QJsonObject &state) {
+        if (kind != ViewportState) return;
+        QMetaObject::invokeMethod(&bridge, [&,state] {
+            if (state["result"] == "ok") {
+                if (!client.send(SetViewportPrefs, viewportExample("setViewportPrefs"))) loop.exit(21);
+            } else if (state["result"] == "conflict") {
+                bridge.setViewportPrefs(bridge.viewportState()["revision"].toString(), bridge.legacyViewport());
+            }
+        }, Qt::QueuedConnection);
+    }, [&]{ QMetaObject::invokeMethod(&bridge, [&]{ loop.exit(22); }, Qt::QueuedConnection); });
+    QObject::connect(&bridge, &Bridge::viewerSessionStarted, [&](QVariantMap session) {
+        client.bindDescriptor(session);
+        client.start(session["pipeName"].toString(), {{"version",2},{"token",session["token"].toString()}});
+    });
+    QObject::connect(&bridge, &Bridge::preferenceFinished, [&](const QString &op, bool ok) {
+        loop.exit(op == "viewport.update" && ok ? 0 : 23);
+    });
+    bridge.open(QCoreApplication::applicationDirPath());
+    QTimer::singleShot(10000, &loop, [&]{ loop.exit(24); });
+    const auto code = loop.exec();
+    client.closeSession();
+    const bool clean = bridge.waitForShutdown(2000);
+    if (code || !clean) qWarning() << bridge.message() << code;
+    return code ? code : clean && QFileInfo::exists(settings.fileName()) ? 0 : 25;
+}
+}
+
+int main(int argc, char **argv)
+{
+    QCoreApplication app(argc, argv);
+    if (app.arguments().value(1) == "desktop-bridge") return fixtureServer();
+    if (app.arguments().value(1) == "--viewport-fixture") return fixtureClient();
+    ViewerPipeTest test;
+    return QTest::qExec(&test, argc, argv);
+}
 #include "viewer_pipe_test.moc"

@@ -36,10 +36,14 @@ func listenViewer(path, sid string) (net.Listener, error) {
 	return winio.ListenPipe(path, &winio.PipeConfig{SecurityDescriptor: "D:P(A;;GA;;;" + sid + ")", InputBufferSize: 64 << 10, OutputBufferSize: 64 << 10})
 }
 
-// The Qt child shares this logon, unlike the interactive SSH bridge. Do not
+// The Qt parent shares this logon, unlike the interactive SSH bridge. Do not
 // grant access to another session of the same Windows account.
 func qtViewerLogonSID() (string, error) {
-	groups, err := windows.GetCurrentProcessToken().GetTokenGroups()
+	return viewerLogonSID(windows.GetCurrentProcessToken())
+}
+
+func viewerLogonSID(token windows.Token) (string, error) {
+	groups, err := token.GetTokenGroups()
 	if err != nil {
 		return "", err
 	}
@@ -60,44 +64,60 @@ func checkPipeClient(c net.Conn, wantSID string) error {
 	return checkPipePeer(c, wantSID, windows.GetNamedPipeClientProcessId)
 }
 func checkPipePeer(c net.Conn, wantSID string, identity func(windows.Handle, *uint32) error) error {
-	f, ok := c.(interface{ Fd() uintptr })
-	if !ok {
-		return errors.New("IPC: unavailable pipe identity")
-	}
-	var pid uint32
-	if e := identity(windows.Handle(f.Fd()), &pid); e != nil {
-		return e
+	pid, err := viewerPipePID(c, identity)
+	if err != nil {
+		return err
 	}
 	proc, e := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
 	if e != nil {
 		return e
 	}
 	defer windows.CloseHandle(proc)
-	var token windows.Token
-	if e = windows.OpenProcessToken(proc, windows.TOKEN_QUERY, &token); e != nil {
-		return e
-	}
-	defer token.Close()
-	user, e := token.GetTokenUser()
+	user, path, e := viewerProcessUserAndPath(proc)
 	if e != nil {
 		return e
 	}
-	if user.User.Sid.String() != wantSID {
+	if user != wantSID {
 		return errors.New("IPC: different Windows user")
-	}
-	buf := make([]uint16, 32768)
-	n := uint32(len(buf))
-	if e = windows.QueryFullProcessImageName(proc, 0, &buf[0], &n); e != nil {
-		return e
 	}
 	self, e := os.Executable()
 	if e != nil {
 		return e
 	}
-	if !strings.EqualFold(filepath.Clean(self), filepath.Clean(windows.UTF16ToString(buf[:n]))) {
+	if !strings.EqualFold(filepath.Clean(self), path) {
 		return errors.New("IPC: different local executable")
 	}
 	return nil
+}
+
+func viewerPipePID(c net.Conn, identity func(windows.Handle, *uint32) error) (uint32, error) {
+	f, ok := c.(interface{ Fd() uintptr })
+	if !ok {
+		return 0, errors.New("IPC: unavailable pipe identity")
+	}
+	var pid uint32
+	if e := identity(windows.Handle(f.Fd()), &pid); e != nil {
+		return 0, e
+	}
+	return pid, nil
+}
+
+func viewerProcessUserAndPath(proc windows.Handle) (string, string, error) {
+	var token windows.Token
+	if e := windows.OpenProcessToken(proc, windows.TOKEN_QUERY, &token); e != nil {
+		return "", "", e
+	}
+	defer token.Close()
+	user, e := token.GetTokenUser()
+	if e != nil {
+		return "", "", e
+	}
+	buf := make([]uint16, 32768)
+	n := uint32(len(buf))
+	if e = windows.QueryFullProcessImageName(proc, 0, &buf[0], &n); e != nil {
+		return "", "", e
+	}
+	return user.User.Sid.String(), filepath.Clean(windows.UTF16ToString(buf[:n])), nil
 }
 func dialViewer(ctx context.Context, path, sid string) (net.Conn, error) {
 	for {

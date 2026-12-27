@@ -645,3 +645,18 @@ func TestMediaVideoPrefsSparseOverrides(t *testing.T) {
 		t.Fatal(got, err)
 	}
 }
+
+func TestMediaPrefsExplicitDefaultsStayPinned(t *testing.T) {
+	dir, peer := t.TempDir(), strings.Repeat("a", 64)
+	model := trayModel{o: residentOptions{dir: dir}}
+	cmd := defaultPeerMediaConfig()
+	cmd.VideoCodec, cmd.chroma444Present = "auto", true
+	if err := model.setMediaPrefs(peer, cmd, false); err != nil {
+		t.Fatal(err)
+	}
+	o := readSessionPrefs(t, dir).Peers[peer]
+	if !reflect.DeepEqual(o.Media.BitrateMbps, new(0)) || !reflect.DeepEqual(o.Media.FPSCap, new(0)) ||
+		!reflect.DeepEqual(o.Media.Codec, new("auto")) || !reflect.DeepEqual(o.Media.Chroma444, new(false)) {
+		t.Fatal("lost explicit choices equal to global defaults", o)
+	}
+}

@@ -47,6 +47,8 @@ type WindowRect struct {
 	Height int32 `json:"height"`
 }
 
+func (r WindowRect) valid() bool { return r.Width > 0 && r.Height > 0 }
+
 type ViewportPrefs struct {
 	ScaleMode            ScaleMode   `json:"scaleMode"`
 	DefaultWindowed      bool        `json:"defaultWindowed"`
@@ -183,7 +185,7 @@ func (p *Prefs) Normalize() {
 		*v = Defaults().Viewport
 	}
 	if r := v.SavedWindowRect; r != nil {
-		if !v.RememberWindowBounds || r.Width <= 0 || r.Height <= 0 {
+		if !v.RememberWindowBounds || !r.valid() {
 			v.SavedWindowRect = nil
 		} else {
 			rect := *r
@@ -244,6 +246,9 @@ func (s *Store) LoadExisting() (Config, error) {
 		return Config{}, err
 	}
 	c, err := decode(data)
+	if err == nil {
+		err = checkEditable(data)
+	}
 	if err != nil && !errors.Is(err, ErrVersion) {
 		return Config{}, fmt.Errorf("%w: %v", ErrCorrupt, err)
 	}

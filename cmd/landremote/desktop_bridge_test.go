@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -1340,6 +1341,49 @@ func TestDesktopBridgeHostAudioReadOnly(t *testing.T) {
 	b.readAudioOutputs(&reply, defaultControllerUIConfig())
 	if reply.HostAudio == nil || *reply.HostAudio != unavailableAudio() {
 		t.Fatal("legacy bridge claimed host policy or runtime authority", reply.HostAudio)
+	}
+}
+
+func TestDesktopBridgeViewport(t *testing.T) {
+	dir := t.TempDir()
+	b := &desktopBridge{dir: dir}
+	defer b.Close()
+	const request = `{"v":1,"op":"viewport.update","expectedRevision":"%d","patch":{"edgePanEnabled":false}}`
+	for _, extra := range []string{`"peer":"chosen"`, `"deviceId":"chosen"`, `"stateDir":"other"`,
+		`"scope":"peer"`, `"expectedRevision":"1"`, `"patch":{}`, `"legacyViewport":{}`} {
+		if _, ok := parseDesktopRequest([]byte("{" + extra + "," + fmt.Sprintf(request, 1)[1:])); ok {
+			t.Fatal("accepted", extra)
+		}
+	}
+	q, ok := parseDesktopRequest([]byte(fmt.Sprintf(request, 1)))
+	if !ok || b.handle(t.Context(), q).OK {
+		t.Fatal("unbound bridge accepted viewport edit")
+	}
+	parent := localViewerTestIdentity(t)
+	bound := &qtViewerLaunch{parent: parent, enhanced: true, legacy: `{"edgePanEnabled":true}`}
+	snap := b.handle(t.Context(), desktopRequest{Op: "snapshot", launch: bound}).ViewportState
+	if snap == nil || !snap.Global.EdgePanEnabled || snap.Revision == 0 {
+		t.Fatal("missing preview", snap)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "prefs.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("preview published preferences", err)
+	}
+	q, ok = parseDesktopRequest([]byte(fmt.Sprintf(request, snap.Revision)))
+	if !ok {
+		t.Fatal("rejected global edit")
+	}
+	reply := b.handle(t.Context(), q)
+	if !reply.OK || reply.ViewportState == nil || reply.ViewportState.Global.EdgePanEnabled ||
+		reply.ViewportState.Result != "ok" || len(readSessionPrefs(t, dir).Peers) != 0 {
+		t.Fatal(reply.Code, reply.ViewportState)
+	}
+	if got := b.handle(t.Context(), q); got.OK || got.Code != "conflict" ||
+		got.ViewportState == nil || got.ViewportState.Revision != reply.ViewportState.Revision || got.ViewportState.Result != "conflict" {
+		t.Fatal("manual import bypassed CAS", got.Code, got.ViewportState)
+	}
+	parent.close()
+	if got := b.handle(t.Context(), q); got.OK || got.Code != "identity-changed" {
+		t.Fatal("lost parent still allowed", got.Code)
 	}
 }
 

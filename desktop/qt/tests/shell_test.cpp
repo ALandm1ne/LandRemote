@@ -1159,7 +1159,7 @@ private slots:
         // Offscreen QPA has no HWND. Exercise both the hook and QML on the same
         // never-switched desktop, with no global key injection or video corpus.
         if (QGuiApplication::platformName() == "offscreen")
-            return runOnPrivateDesktop({"fullscreenWithoutPresentation"}, "software");
+            return runOnPrivateDesktop({"fullscreenWithoutPresentation","workspaceWindow"}, "software");
         QVERIFY(onReplayDesktop());
         RemoteViewerController::registerTypes();
         QLocalServer server;
@@ -1246,6 +1246,68 @@ private slots:
         client->closeSession();
         QTRY_COMPARE(wire.count(viewer::CloseSession),1);
         QCOMPARE(wire.count(viewer::Key),5);
+    }
+
+    void workspaceWindow() {
+        QVERIFY(onReplayDesktop());
+        QQuickWindow window;
+        window.setFlags(Qt::Window | Qt::FramelessWindowHint);
+        window.create();
+        Frameless::attach(&window);
+        RemoteViewerWin native(&window);
+        QVector<QRect> saves;
+        native.boundsChanged = [&](QRect r) { saves.append(r); };
+        const auto hwnd = reinterpret_cast<HWND>(window.winId());
+        const auto physical = [hwnd] {
+            RECT rect{};
+            GetWindowRect(hwnd, &rect);
+            return QRect(rect.left,rect.top,rect.right-rect.left,rect.bottom-rect.top);
+        };
+        QVERIFY(native.restoreWindowBounds(nullptr, QRect{}));
+        const auto provisional = physical();
+        QVERIFY(provisional.isValid());
+        window.showNormal();
+        QTRY_VERIFY(window.isExposed());
+        native.saveWindowBounds();
+        QVERIFY(saves.isEmpty());
+        native.tightenWindowBounds({1920,1080});
+        const auto adjusted = physical();
+        QVERIFY(adjusted.width() <= provisional.width() && adjusted.height() <= provisional.height());
+        native.tightenWindowBounds({1080,1920});
+        QCOMPARE(physical(), adjusted);
+        QVERIFY(native.restoreWindowBounds(nullptr, adjusted));
+        native.tightenWindowBounds({400,1600});
+        QCOMPARE(physical(), adjusted);
+
+        auto drag = [&](int delta) {
+            SendMessageW(hwnd, WM_ENTERSIZEMOVE, 0, 0);
+            const auto r = physical().translated(delta, 0);
+            QVERIFY(SetWindowPos(hwnd, nullptr, r.x(), r.y(), 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER));
+            SendMessageW(hwnd, WM_EXITSIZEMOVE, 0, 0);
+        };
+        QVERIFY(native.restoreWindowBounds(nullptr, QRect{}));
+        drag(6);
+        auto moved = physical();
+        native.tightenWindowBounds({480,1600});
+        QCOMPARE(physical(), moved);
+        drag(8);
+        moved = physical();
+        QVERIFY(saves.isEmpty());
+        QTRY_COMPARE(saves.size(), 1);
+        QCOMPARE(saves.last(), moved);
+        drag(-8);
+        native.setRememberBounds(false);
+        native.saveWindowBounds();
+        QCOMPARE(saves.size(), 1);
+        native.setRememberBounds(true);
+        drag(-6);
+        const auto normal = physical();
+        window.showFullScreen();
+        QTRY_COMPARE(window.visibility(), QWindow::FullScreen);
+        native.saveWindowBounds();
+        QCOMPARE(saves.size(), 2);
+        QCOMPARE(saves.last(), normal);
+        Frameless::detach(&window);
     }
 
     void viewerViewport() {

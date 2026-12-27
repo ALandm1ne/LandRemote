@@ -29,7 +29,7 @@ qt_add_resources(desktop_shell viewer_chrome
 target_include_directories(desktop_shell PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(desktop_shell PUBLIC
     LANDREMOTE_VERSION="${LANDREMOTE_VERSION}" LANDREMOTE_COMMIT="${LANDREMOTE_COMMIT}")
-target_link_libraries(desktop_shell PUBLIC Qt6::Widgets Qt6::Quick Qt6::Qml LandRemote::QtSurfaceDecoder d3d11 user32 imm32 shcore gdi32 dwmapi comctl32 advapi32 shell32)
+target_link_libraries(desktop_shell PUBLIC Qt6::Widgets Qt6::Quick Qt6::Qml LandRemote::QtSurfaceDecoder d3d11 user32 imm32 shcore gdi32 dwmapi comctl32 advapi32 wtsapi32 shell32)
 qt_add_executable(landremote-qt WIN32 app.rc main.cpp shell.qrc ui/DiagPane.qml ui/SignalPane.qml ui/FileManagerDialog.qml ui/PairDeviceDialog.qml)
 target_link_libraries(landremote-qt PRIVATE desktop_shell Qt6::QuickControls2)
 if(LANDREMOTE_BUILD_TESTS)
@@ -42,6 +42,11 @@ if(BUILD_TESTING)
     # Only test runners need the source-tree fallback. Keep checkout paths out of releases.
     target_compile_definitions(desktop_shell PRIVATE LANDREMOTE_SOURCE_FONTS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fonts")
     add_subdirectory(tests)
+    target_compile_definitions(viewer_pipe_test PRIVATE
+        VIEWPORT_PIPE_GOLDEN="${CMAKE_CURRENT_SOURCE_DIR}/../../testdata/viewer-pipe-v2-viewport-golden.json")
+    add_test(NAME qt_workspace_bounds COMMAND viewport_surface_test workspaceBounds viewportPreferences)
+    set_tests_properties(qt_workspace_bounds PROPERTIES TIMEOUT 30 ENVIRONMENT
+        "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=rhi;QT_SCALE_FACTOR=1;QT_QUICK_CONTROLS_STYLE=Basic;QML_DISABLE_DISK_CACHE=1")
     # Bridge launches the adjacent landremote.exe. Isolate the diagnostics
     # fixture from the full desktop simulator and the deployable executable.
     add_executable(diag_fixture fake_bridge.cpp)

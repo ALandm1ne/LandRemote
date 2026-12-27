@@ -9,7 +9,7 @@
 #include <QTimer>
 #include <shellscalingapi.h>
 #include <algorithm>
-#include <climits>
+#include <limits>
 #include <utility>
 
 namespace {
@@ -21,6 +21,30 @@ QRect physicalWindowBounds(HWND hwnd)
     if (!GetWindowRect(hwnd, &r)) return {};
     return {r.left, r.top, r.right - r.left, r.bottom - r.top};
 }
+
+struct WorkAreas {
+    QVector<HMONITOR> monitors;
+    QVector<QRect> rects;
+    int primary = -1;
+
+    static BOOL CALLBACK collect(HMONITOR monitor, HDC, LPRECT, LPARAM context)
+    {
+        MONITORINFO info{sizeof(info)};
+        if (GetMonitorInfoW(monitor, &info)) {
+            auto &areas = *reinterpret_cast<WorkAreas *>(context);
+            const RECT r = info.rcWork;
+            if (info.dwFlags & MONITORINFOF_PRIMARY) areas.primary = int(areas.monitors.size());
+            areas.monitors.append(monitor);
+            areas.rects.append(QRect(r.left, r.top, r.right - r.left, r.bottom - r.top));
+        }
+        return TRUE;
+    }
+
+    int index(HWND hwnd) const
+    {
+        return hwnd ? int(monitors.indexOf(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL))) : -1;
+    }
+};
 
 // Indexed by HID usage, matching internal/wininput/scancode.go. E0 is bit 8.
 constexpr unsigned scans[256] = {
@@ -94,6 +118,10 @@ RemoteViewerWin::RemoteViewerWin(QQuickWindow *w, QQuickItem *canvas)
         installHook();
     }
     lockSync_.setSingleShot(true);
+    saveBounds_.setSingleShot(true);
+    saveBounds_.setTimerType(Qt::PreciseTimer);
+    saveBounds_.setInterval(500);
+    QObject::connect(&saveBounds_, &QTimer::timeout, &saveBounds_, [this] { saveWindowBounds(); });
     QObject::connect(&lockSync_, &QTimer::timeout, &lockSync_, [this] {
         // USER may not have dequeued the key message on the first GUI turn.
         if (lockSync_.interval() == 0) lockSync_.start(16);
@@ -139,55 +167,129 @@ QRect RemoteViewerWin::initialWindowBounds(QRect workAreaPx, QSize remotePx, QSi
     return {r.x, r.y, r.width, r.height};
 }
 
-void RemoteViewerWin::sizeToWorkArea(QSize remotePx)
+int RemoteViewerWin::selectWorkArea(const QVector<QRect> &areas, QRect saved,
+                                    int workbench, int current, int primary)
 {
-    if (!hwnd_) return;
-    QRect saved;
-    auto monitor = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
-    if (remotePx.isEmpty()) {
-        saved = viewerSettings().value(windowBoundsKey).toRect();
-        if (saved.isValid()) {
-            // QRect uses inclusive right/bottom edges. Saturate stale hints
-            // before passing an exclusive rectangle to USER32.
-            const auto exclusive = [](int edge) { return edge == INT_MAX ? edge : edge + 1; };
-            const RECT hint{saved.x(), saved.y(), exclusive(saved.right()), exclusive(saved.bottom())};
-            monitor = MonitorFromRect(&hint, MONITOR_DEFAULTTONEAREST);
-        }
-    } else {
-        // First frame only. Never replace saved bounds, a user move/resize,
-        // or a transition to maximized, fullscreen or minimized.
-        const auto provisional = std::exchange(provisionalBoundsPx_, QRect{});
-        if (provisional.isEmpty() || window_->visibility() != QWindow::Windowed ||
-            IsZoomed(hwnd_) || IsIconic(hwnd_) || physicalWindowBounds(hwnd_) != provisional) return;
+    if (!saved.isValid()) {
+        for (int i : {workbench, current, primary})
+            if (i >= 0 && i < areas.size() && areas[i].isValid()) return i;
+        return -1;
     }
-    MONITORINFO info{sizeof(info)};
-    if (!GetMonitorInfoW(monitor, &info)) return;
-    const auto r = info.rcWork;
-    const QRect work(r.left, r.top, r.right - r.left, r.bottom - r.top);
+    // MonitorFromRect includes taskbars. Rank only usable work areas. Use
+    // signed 64-bit edges for monitors that no longer exist in this topology.
+    int best = -1;
+    qint64 largest = 0;
+    double nearest = std::numeric_limits<double>::infinity();
+    for (int i = 0; i < areas.size(); ++i) {
+        const QRect r = areas[i];
+        if (!r.isValid()) continue;
+        const auto dx = qint64(qMin(r.right(), saved.right())) + 1 - qMax(r.left(), saved.left());
+        const auto dy = qint64(qMin(r.bottom(), saved.bottom())) + 1 - qMax(r.top(), saved.top());
+        const auto overlap = dx > 0 && dy > 0 ? dx * dy : 0;
+        const auto distance = (dx < 0 ? double(dx) * dx : 0) + (dy < 0 ? double(dy) * dy : 0);
+        if (overlap > largest || (!largest && distance < nearest)) {
+            largest = overlap;
+            nearest = distance;
+            best = i;
+        }
+    }
+    return best;
+}
+
+bool RemoteViewerWin::placeWindow(QRect saved, QSize videoPx, HWND workbench)
+{
+    WorkAreas areas;
+    if (!EnumDisplayMonitors(nullptr, nullptr, WorkAreas::collect, reinterpret_cast<LPARAM>(&areas))) return false;
+    const int index = selectWorkArea(areas.rects, saved, areas.index(workbench), areas.index(hwnd_), areas.primary);
+    if (index < 0) return false;
+    const auto work = areas.rects[index];
     const auto *title = window_->findChild<QQuickItem *>("viewerTitleBar");
     const auto place = [&](qreal dpr) {
-        const auto bounds = initialWindowBounds(work, remotePx, window_->minimumSize(),
-                                                 title ? title->height() : 0, dpr, saved);
-        return bounds.isValid() && SetWindowPos(hwnd_, nullptr, bounds.x(), bounds.y(),
-                                                bounds.width(), bounds.height(), SWP_NOZORDER | SWP_NOACTIVATE);
+        // Qt also enforces its own minimum during SetWindowPos.
+        const QSize minimum{qMin(400, int(work.width() / dpr)), qMin(300, int(work.height() / dpr))};
+        window_->setMinimumSize(minimum);
+        auto bounds = initialWindowBounds(work, videoPx, {400, 300}, title ? title->height() : 0, dpr, saved);
+        const QRect prior = physicalWindowBounds(hwnd_);
+        if (!videoPx.isEmpty()) {
+            // Extreme aspect ratios may otherwise grow past the provisional
+            // 80% margin in an attempt to satisfy both minima.
+            bounds.setSize(bounds.size().boundedTo(prior.size()));
+            bounds.moveCenter(prior.center());
+        }
+        return bounds.isValid() && (bounds == prior || SetWindowPos(hwnd_, nullptr, bounds.x(), bounds.y(),
+                                              bounds.width(), bounds.height(), SWP_NOZORDER | SWP_NOACTIVATE));
     };
     auto dpr = window_->effectiveDevicePixelRatio();
     const auto currentDpi = GetDpiForWindow(hwnd_);
     UINT dpiX = 0, dpiY = 0;
-    if (currentDpi && SUCCEEDED(GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &dpiX, &dpiY)) && dpiX)
+    if (currentDpi && SUCCEEDED(GetDpiForMonitor(areas.monitors[index], MDT_EFFECTIVE_DPI, &dpiX, &dpiY)) && dpiX)
         dpr *= qreal(dpiX) / currentDpi;
-    if (!place(dpr)) return;
+    if (!place(dpr)) return false;
     // A cross-monitor WM_DPICHANGED can replace the requested restore rect.
-    if (currentDpi != GetDpiForWindow(hwnd_)) place(window_->effectiveDevicePixelRatio());
-    if (remotePx.isEmpty() && !saved.isValid()) provisionalBoundsPx_ = physicalWindowBounds(hwnd_);
+    return currentDpi == GetDpiForWindow(hwnd_) || place(window_->effectiveDevicePixelRatio());
+}
+
+bool RemoteViewerWin::restoreWindowBounds(HWND workbench, std::optional<QRect> savedPx)
+{
+    if (!hwnd_) return window_->geometry().isValid();
+    // Only the legacy path (no negotiated preferences) consults the INI.
+    const QRect saved = savedPx ? *savedPx : viewerSettings().value(windowBoundsKey).toRect();
+    if (!placeWindow(saved, {}, workbench)) return false;
+    const auto normal = physicalWindowBounds(hwnd_);
+    provisionalBoundsPx_ = saved.isValid() ? QRect{} : normal;
+    return normal.isValid();
+}
+
+bool RemoteViewerWin::normalWindow() const
+{
+    return hwnd_ && window_->visibility() == QWindow::Windowed && window_->windowState() == Qt::WindowNoState &&
+           !IsZoomed(hwnd_) && !IsIconic(hwnd_);
+}
+
+QRect RemoteViewerWin::normalWindowBounds() const
+{
+    return normalWindow() ? physicalWindowBounds(hwnd_) : QRect{};
+}
+
+void RemoteViewerWin::tightenWindowBounds(QSize videoPx)
+{
+    if (videoPx.isEmpty()) return;
+    // First trusted frame only. Never replace saved bounds, a user move/resize,
+    // or a transition to maximized, fullscreen or minimized.
+    const auto provisional = std::exchange(provisionalBoundsPx_, QRect{});
+    if (provisional.isEmpty() || !normalWindow() || physicalWindowBounds(hwnd_) != provisional) return;
+    placeWindow({}, videoPx);
+}
+
+void RemoteViewerWin::clampWindowBounds()
+{
+    // Do not fight USER32's move loop while crossing a DPI boundary.
+    if (dragStartPx_.isValid()) {
+        clampAfterDrag_ = true;
+        return;
+    }
+    const auto current = normalWindowBounds();
+    if (current.isValid()) placeWindow(current, {});
+}
+
+void RemoteViewerWin::setRememberBounds(bool remember)
+{
+    rememberBounds_ = remember;
+    if (!remember) {
+        saveBounds_.stop();
+        pendingBoundsPx_ = {};
+    }
 }
 
 void RemoteViewerWin::saveWindowBounds()
 {
-    if (!hwnd_ || window_->visibility() != QWindow::Windowed || IsZoomed(hwnd_) || IsIconic(hwnd_)) return;
-    const auto bounds = physicalWindowBounds(hwnd_);
-    if (bounds.isValid() && bounds != provisionalBoundsPx_)
-        viewerSettings().setValue(windowBoundsKey, bounds);
+    saveBounds_.stop();
+    // A fullscreen or minimized close may still have a pending *normal*
+    // rectangle from a completed drag. Never sample the transient geometry.
+    const auto bounds = std::exchange(pendingBoundsPx_, QRect{});
+    if (!rememberBounds_ || !bounds.isValid()) return;
+    if (boundsChanged) boundsChanged(bounds);
+    else viewerSettings().setValue(windowBoundsKey, bounds);
 }
 
 QJsonObject RemoteViewerWin::monitor() const
@@ -357,7 +459,20 @@ bool RemoteViewerWin::nativeEventFilter(const QByteArray &, void *message, qintp
 {
     const auto *msg = static_cast<MSG *>(message);
     if (!hwnd_ || msg->hwnd != hwnd_) return false;
-    if (msg->message == WM_ENTERSIZEMOVE) provisionalBoundsPx_ = {};
+    if (msg->message == WM_ENTERSIZEMOVE) {
+        cancelTightening();
+        dragStartPx_ = physicalWindowBounds(hwnd_);
+    } else if (msg->message == WM_EXITSIZEMOVE) {
+        const auto start = std::exchange(dragStartPx_, QRect{});
+        if (std::exchange(clampAfterDrag_, false)) clampWindowBounds();
+        if (rememberBounds_ && normalWindow()) {
+            const auto bounds = physicalWindowBounds(hwnd_);
+            if (start.isValid() && bounds.isValid() && bounds != start) {
+                pendingBoundsPx_ = bounds;
+                saveBounds_.start();
+            }
+        }
+    }
     if (msg->message == WM_ACTIVATE) {
         if (LOWORD(msg->wParam) == WA_INACTIVE) setCapture(false);
         else refreshHook();

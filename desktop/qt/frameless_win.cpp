@@ -125,6 +125,8 @@ struct Chrome final : QObject, Frameless::ResizeState {
     QPointer<QQuickWindow> window;
     QSize border;
     bool updatingChrome = false, lastFullscreen = false;
+    quint64 layoutGeneration = 0;
+    bool layoutPending = false;
     bool dark = false, hover = false, pressed = false, captionHover = false;
 
     void caption(bool hot) {
@@ -291,6 +293,7 @@ LRESULT CALLBACK chromeProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR 
         }
         return 0;
     case WM_NCHITTEST:
+        if (chrome.layoutPending) return HTNOWHERE;
         return hit(hwnd, chrome, lp);
     case WM_SETCURSOR:
         if (reinterpret_cast<HWND>(wp) == hwnd && windowed(hwnd, chrome)) {
@@ -391,8 +394,31 @@ LRESULT CALLBACK chromeProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR 
     case WM_SETTINGCHANGE:
     case WM_DISPLAYCHANGE:
     case WM_DWMCOMPOSITIONCHANGED: {
-        // Qt owns the suggested rect. Re-fetch state after potentially reentrant Qt processing.
+        // Suspend both non-client and viewer hit tests before Qt can dispatch
+        // reentrant input. DefSubclassProc leaves the suggested rect to Qt.
+        const bool relayout = msg == WM_DPICHANGED || msg == WM_DISPLAYCHANGE ||
+                              (msg == WM_SETTINGCHANGE && wp == SPI_SETWORKAREA);
+        QPointer<Chrome> guarded(&chrome);
+        if (relayout && chrome.window) {
+            chrome.layoutPending = true;
+            ++chrome.layoutGeneration;
+            chrome.window->setProperty("_lrWorkspacePending", true);
+        }
+        const auto generation = guarded ? guarded->layoutGeneration : 0;
         const auto result = DefSubclassProc(hwnd, msg, wp, lp);
+        if (relayout && guarded) {
+            // Wait for screen, DPR and geometry notifications from this turn.
+            // Repeated transitions invalidate earlier queued completions.
+            QMetaObject::invokeMethod(guarded, [guarded, generation] {
+                if (!guarded || generation != guarded->layoutGeneration) return;
+                guarded->refresh();
+                if (!guarded || generation != guarded->layoutGeneration || !guarded->window) return;
+                guarded->layoutPending = false;
+                guarded->window->setProperty("_lrWorkspacePending", false);
+                if (guarded && guarded->sizingHit != HTNOWHERE) guarded->restoreResizeCursorIfNeeded();
+            }, Qt::QueuedConnection);
+            return result;
+        }
         if (auto *current = frames.value(hwnd)) current->refresh();
         if (auto *current = frames.value(hwnd); current && current->sizingHit != HTNOWHERE)
             current->restoreResizeCursorIfNeeded();

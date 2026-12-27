@@ -343,15 +343,25 @@ func (m *qtDecodeCapsMsg) endpoint() (rendezvous.VideoEndpointCaps, error) {
 	return caps, nil
 }
 
+// Only viewportControls is implemented here. Decoder format support is
+// independent of trusted source geometry and cannot grant strict 1:1.
+type qtWireCapabilities struct {
+	viewerPipeCapabilities
+	ViewportControls bool `json:"viewportControls"`
+	FrameGeometryV1  bool `json:"frameGeometryV1"`
+	RenderResizeV1   bool `json:"renderResizeV1"`
+	MappedFileDropV1 bool `json:"mappedFileDropV1"`
+}
+
 type qtHelloMsg struct {
-	Capabilities        *viewerPipeCapabilities `json:"capabilities,omitempty"`
-	DecodeCaps          *qtDecodeCapsMsg        `json:"decodeCaps,omitempty"`
-	AudioOutputControls bool                    `json:"audioOutputControls,omitempty"`
-	ClipboardControls   bool                    `json:"clipboardControls,omitempty"`
-	AppliedMedia        bool                    `json:"appliedMedia,omitempty"`
-	MediaControls       bool                    `json:"mediaControls,omitempty"`
-	Version             int                     `json:"version"`
-	Token               string                  `json:"token"`
+	Capabilities        *qtWireCapabilities `json:"capabilities,omitempty"`
+	DecodeCaps          *qtDecodeCapsMsg    `json:"decodeCaps,omitempty"`
+	AudioOutputControls bool                `json:"audioOutputControls,omitempty"`
+	ClipboardControls   bool                `json:"clipboardControls,omitempty"`
+	AppliedMedia        bool                `json:"appliedMedia,omitempty"`
+	MediaControls       bool                `json:"mediaControls,omitempty"`
+	Version             int                 `json:"version"`
+	Token               string              `json:"token"`
 	controllerMonitor
 }
 
@@ -681,6 +691,11 @@ type qtVideoFrame struct {
 }
 
 type qtViewerPipe struct {
+	parent           *qtViewerIdentity
+	viewerCtx        context.Context
+	viewport         *viewportService
+	viewportControls bool
+	viewportMu       sync.Mutex // serialize peer acknowledgments and global refreshes
 	// Hello settings are immutable after ready. All video transitions use mu.
 	capabilities      viewerPipeCapabilities
 	version           int
@@ -809,7 +824,7 @@ func (p *qtViewerPipe) snapshot() qtViewerSession {
 }
 
 func (p *qtViewerPipe) enqueueControl(f qtFrame) bool {
-	if p.closing || f.kind == 0 || f.kind > qtPathStats && !p.permits(f.kind, false) {
+	if p.closing || f.kind == 0 || f.kind > qtPathStats && !p.permitsFrame(f.kind, false) {
 		return false
 	}
 	if len(p.controls) == 64 {
@@ -964,7 +979,7 @@ func validateQtHello(data []byte, h qtHelloMsg) bool {
 		return false
 	}
 	if raw := fields["capabilities"]; raw != nil {
-		if _, err := qtFields(raw, "present3"); err != nil || h.Version != 2 {
+		if _, err := qtFields(raw, "present3", "viewportControls", "frameGeometryV1", "renderResizeV1", "mappedFileDropV1"); err != nil || h.Version != 2 {
 			return false
 		}
 	}
@@ -1039,8 +1054,136 @@ func decodeQtPresent3(data []byte) (qtPresent3Msg, error) {
 	return m, nil
 }
 
+// The common registry already owns the direction and size of 50/51. Only
+// the authenticated viewport intersection can enable these two entries.
+func (p *qtViewerPipe) permitsFrame(kind qtFrameType, fromQt bool) bool {
+	if kind == qtViewportState || kind == qtSetViewportPrefs {
+		_, ok := viewerPipeLimit(byte(kind), fromQt)
+		return ok && p.version == 2 && p.viewportControls
+	}
+	return p.permits(kind, fromQt)
+}
+
+type qtViewportStateMsg struct {
+	viewportSnapshot
+	Result string `json:"result"`
+}
+
+func qtViewportStateFor(s viewportSnapshot, err error) *qtViewportStateMsg {
+	result := "ok"
+	switch {
+	case errors.Is(err, errViewportConflict):
+		result = "conflict"
+	case errors.Is(err, prefs.ErrVersion), errors.Is(err, prefs.ErrCorrupt):
+		result = "read_only"
+	case errors.Is(err, errViewportInvalid):
+		result = "invalid"
+	case err != nil:
+		result = "io_error"
+	}
+	return &qtViewportStateMsg{s, result}
+}
+
+type qtViewportEdit struct {
+	revision uint64
+	patch    viewportPatch
+}
+
+// Scope comes from the channel, never from a peer or directory supplied
+// by Qt. Match the raw revision as well as its value to reject escapes,
+// numeric JSON, leading zeros and other noncanonical encodings.
+func decodeQtViewportEdit(data []byte, scope viewportScope) (qtViewportEdit, error) {
+	var edit qtViewportEdit
+	if !qtSetViewportPrefs.sizeOK(uint32(len(data))) {
+		return edit, errViewportInvalid
+	}
+	var fields map[string]json.RawMessage
+	var err error
+	switch scope {
+	case viewportScopePeer:
+		fields, err = qtFields(data, "scope", "expectedRevision", "patch")
+		if err != nil || string(fields["scope"]) != `"peer"` {
+			return edit, errViewportInvalid
+		}
+	case viewportScopeGlobal:
+		fields, err = qtFields(data, "v", "op", "expectedRevision", "patch")
+		if err != nil || string(fields["v"]) != "1" || string(fields["op"]) != `"viewport.update"` {
+			return edit, errViewportInvalid
+		}
+	default:
+		return edit, errViewportInvalid
+	}
+	raw := fields["expectedRevision"]
+	var value string
+	if json.Unmarshal(raw, &value) != nil {
+		return edit, errViewportInvalid
+	}
+	edit.revision, err = strconv.ParseUint(value, 10, 64)
+	if err != nil || edit.revision == 0 || string(raw) != strconv.Quote(strconv.FormatUint(edit.revision, 10)) {
+		return edit, errViewportInvalid
+	}
+	edit.patch, err = decodeViewportPatch(fields["patch"])
+	return edit, err
+}
+
+func (p *qtViewerPipe) viewportAllowed() bool {
+	if p.viewerCtx == nil || p.viewerCtx.Err() != nil || !p.parent.live() {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.authed && p.viewportControls && !p.closing
+}
+
+func (p *qtViewerPipe) handleViewport(data []byte) bool {
+	edit, err := decodeQtViewportEdit(data, viewportScopePeer)
+	if err != nil || !p.viewportAllowed() {
+		return false
+	}
+	p.viewportMu.Lock()
+	defer p.viewportMu.Unlock()
+	snap, err := p.viewport.updateViewport(viewportScopePeer, edit.revision, edit.patch, p.viewportAllowed)
+	if !p.viewportAllowed() {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if snap.Revision == 0 {
+		snap = p.session.ViewportState.viewportSnapshot
+	} else {
+		p.session.ViewportState = qtViewportStateFor(snap, nil)
+	}
+	return p.enqueueControl(qtJSON(qtViewportState, qtViewportStateFor(snap, err)))
+}
+
+func (p *qtViewerPipe) refreshViewport() {
+	if p.viewport == nil {
+		return
+	}
+	p.viewportMu.Lock()
+	defer p.viewportMu.Unlock()
+	snap, err := p.viewport.readViewport()
+	if err != nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closing || p.session.ViewportState.Revision == snap.Revision {
+		return
+	}
+	p.session.ViewportState = qtViewportStateFor(snap, nil)
+	if p.viewportControls {
+		p.enqueueControl(qtJSON(qtViewportState, p.session.ViewportState))
+	}
+}
+
 func (p *qtViewerPipe) authenticate(c net.Conn) (qtHelloMsg, bool) {
 	var h qtHelloMsg
+	if p.parent != nil || p.session.ServerPID != 0 || p.viewport != nil || p.session.ViewportState != nil || p.session.Capabilities.Present3 {
+		if p.parent == nil || !p.parent.verifyClient(c) {
+			return h, false
+		}
+	}
 	if c.SetReadDeadline(time.Now().Add(qtWriteLimit)) != nil {
 		return h, false
 	}
@@ -1048,9 +1191,15 @@ func (p *qtViewerPipe) authenticate(c net.Conn) (qtHelloMsg, bool) {
 	if err != nil || decodeQtJSON(f.data, &h) != nil || !validateQtHello(f.data, h) {
 		return h, false
 	}
+	// A legacy descriptor cannot authenticate an enhanced Hello. Silently
+	// intersecting its offer down to zero would accept a token-only session.
+	if h.Capabilities != nil && *h.Capabilities != (qtWireCapabilities{}) && (p.parent == nil || p.session.ServerPID == 0) {
+		return h, false
+	}
 	token, err := hex.DecodeString(h.Token)
 	want, wantErr := hex.DecodeString(p.session.Token)
-	return h, err == nil && wantErr == nil && len(token) == 32 && subtle.ConstantTimeCompare(token, want) == 1 && c.SetReadDeadline(time.Time{}) == nil
+	return h, err == nil && wantErr == nil && len(token) == 32 && subtle.ConstantTimeCompare(token, want) == 1 &&
+		(p.parent == nil || p.parent.live()) && c.SetReadDeadline(time.Time{}) == nil
 }
 
 // The local lease starts at authentication, before signed peer negotiation.
@@ -1078,7 +1227,7 @@ func (p *qtViewerPipe) serve(cancel context.CancelFunc) {
 			p.conn = nil
 			p.mu.Unlock()
 			_ = c.Close()
-			if advertised {
+			if advertised || p.parent != nil || p.session.ServerPID != 0 {
 				_ = p.ln.Close()
 				cancel()
 				return
@@ -1086,9 +1235,17 @@ func (p *qtViewerPipe) serve(cancel context.CancelFunc) {
 			continue
 		}
 		p.version = h.Version
-		p.capabilities = p.session.Capabilities.intersect(h.Version, h.Capabilities)
+		if h.Capabilities != nil {
+			p.capabilities = p.session.Capabilities.intersect(h.Version, &h.Capabilities.viewerPipeCapabilities)
+			p.viewportControls = h.Version == 2 && h.Capabilities.ViewportControls && p.parent != nil &&
+				p.viewport != nil && p.session.ServerPID != 0 && p.session.ViewportState != nil
+		}
 		p.decodeCaps, _ = h.DecodeCaps.endpoint()
 		p.authed, p.monitor = true, h.controllerMonitor
+		if p.viewportControls {
+			// The first SessionState remains the Hello acknowledgment.
+			p.enqueueControl(qtJSON(qtViewportState, p.session.ViewportState))
+		}
 		if p.refresh != nil {
 			p.refresh(p.monitor.RefreshHz)
 		}
@@ -1122,10 +1279,16 @@ func (p *qtViewerPipe) read(c net.Conn, cancel context.CancelFunc, writerDone <-
 	defer cancel()
 	for {
 		f, err := readQtFrame(c, func(k qtFrameType) bool {
-			return p.permits(k, true)
+			return p.permitsFrame(k, true)
 		})
-		if err != nil {
+		if err != nil || p.parent != nil && !p.parent.live() {
 			return
+		}
+		if f.kind == qtSetViewportPrefs {
+			if !p.handleViewport(f.data) {
+				return
+			}
+			continue
 		}
 		if f.kind == qtConfigAck || f.kind == qtPresent2 || f.kind == qtPresent3 {
 			// A queued receipt cannot acquire a meaning it lacked on arrival.
@@ -1326,7 +1489,8 @@ func (p *qtViewerPipe) write(c net.Conn) {
 			<-p.wake
 			continue
 		}
-		if !p.permits(f.kind, false) || c.SetWriteDeadline(time.Now().Add(qtWriteLimit)) != nil || writeQtFrame(c, f) != nil {
+		if !p.permitsFrame(f.kind, false) || p.parent != nil && !p.parent.live() ||
+			c.SetWriteDeadline(time.Now().Add(qtWriteLimit)) != nil || writeQtFrame(c, f) != nil {
 			return
 		}
 		if f.kind == qtVideoConfig {

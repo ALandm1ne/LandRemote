@@ -3,10 +3,12 @@ package prefs
 import (
 	"bytes"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,6 +39,19 @@ func (c Config) ForPeer(id string) Prefs {
 	return ResolveForPeer(c.Global, c.Peers[id])
 }
 
+// SetPeer drops only a wholly inherited device. Pointers to zero and false
+// remain distinct from missing fields even when they match the global value.
+func (c *Config) SetPeer(id string, o PeerOverride) {
+	if reflect.ValueOf(o).IsZero() {
+		delete(c.Peers, id)
+		return
+	}
+	if c.Peers == nil {
+		c.Peers = make(map[string]PeerOverride)
+	}
+	c.Peers[id] = o
+}
+
 func (c Config) Validate() error {
 	if c.Version != SchemaVersion {
 		return ErrVersion
@@ -48,8 +63,60 @@ func (c Config) Validate() error {
 		if strings.TrimSpace(id) == "" || !utf8.ValidString(id) {
 			return errors.New("prefs: invalid peer ID")
 		}
+		// merge suppresses stored bounds when memory is disabled. Still
+		// validate the dormant override before it can be published.
+		if r := peer.Viewport.SavedWindowRect; r != nil && *r != (WindowRect{}) && !r.valid() {
+			return errors.New("prefs: invalid peer bounds")
+		}
 		if err := peer.merge(c.Global).Validate(); err != nil {
 			return fmt.Errorf("peer override: %w", err)
+		}
+	}
+	return nil
+}
+
+// Load accepts old partial files. An editor must also prove the source can
+// round-trip without dropping fields. Check the original object names (even
+// inside custom UnmarshalJSON types), before aliases or duplicates collapse.
+func checkEditable(data []byte) error {
+	var raw map[string]any
+	if err := jsonv2.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	return checkFields(raw, reflect.TypeFor[Config]())
+}
+
+func checkFields(object map[string]any, schema reflect.Type) error {
+	if schema == reflect.TypeFor[WindowRect]() && len(object) != 4 {
+		return ErrCorrupt
+	}
+	for key, value := range object {
+		var field reflect.Type
+		if schema.Kind() == reflect.Map {
+			field = schema.Elem()
+		} else if schema.Kind() == reflect.Struct {
+			for i := range schema.NumField() {
+				f := schema.Field(i)
+				if name, _, _ := strings.Cut(f.Tag.Get("json"), ","); name == key {
+					field = f.Type
+					break
+				}
+			}
+		}
+		if field == nil {
+			return fmt.Errorf("prefs: unsupported field %q", key)
+		}
+		// v1 used an explicit null endpoint to resume global inheritance.
+		if value == nil && !(schema == reflect.TypeFor[AudioOverride]() && key == "outputDeviceId") {
+			return ErrCorrupt
+		}
+		if nested, ok := value.(map[string]any); ok {
+			if field.Kind() == reflect.Pointer {
+				field = field.Elem()
+			}
+			if err := checkFields(nested, field); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

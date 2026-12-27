@@ -8,6 +8,7 @@
 #include <QDesktopServices>
 #include <QDir>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QGuiApplication>
 #include <algorithm>
 #include <QJsonArray>
@@ -19,9 +20,58 @@
 #include <QUuid>
 #include <utility>
 #include <windows.h>
+#include <wtsapi32.h>
 
 namespace {
 constexpr qsizetype maxLine = 1024 * 1024;
+
+QByteArray processUser(HANDLE process)
+{
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(process, TOKEN_QUERY, &token)) return {};
+    alignas(TOKEN_USER) BYTE storage[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    DWORD size = 0;
+    const auto ok = GetTokenInformation(token, TokenUser, storage, sizeof(storage), &size);
+    CloseHandle(token);
+    if (!ok) return {};
+    auto sid = reinterpret_cast<TOKEN_USER *>(storage)->User.Sid;
+    return QByteArray(static_cast<const char *>(sid), GetLengthSid(sid));
+}
+
+// Capture while QProcess still owns its original process handle. Retain a
+// separate reference for the asynchronous pipe reader, even during shutdown.
+std::shared_ptr<void> pinBridgeProcess(const QProcess &child)
+{
+    if (QFileInfo(QCoreApplication::applicationFilePath()).fileName().compare("landremote-qt.exe", Qt::CaseInsensitive) != 0 ||
+        child.arguments().value(0) != "desktop-bridge" || child.processId() <= 0) return {};
+    const auto pid = DWORD(child.processId());
+    const std::shared_ptr<void> process(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid),
+                                        [](HANDLE h) { if (h) CloseHandle(h); });
+    DWORD local = 0, remote = 0;
+    if (!process || GetProcessId(process.get()) != pid ||
+        !ProcessIdToSessionId(GetCurrentProcessId(), &local) || !local ||
+        !ProcessIdToSessionId(pid, &remote) || remote != local) return {};
+    LPWSTR state = nullptr;
+    DWORD bytes = 0;
+    if (!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, local, WTSConnectState, &state, &bytes)) return {};
+    const bool interactive = bytes == sizeof(WTS_CONNECTSTATE_CLASS)
+        && *reinterpret_cast<WTS_CONNECTSTATE_CLASS *>(state) == WTSActive;
+    WTSFreeMemory(state);
+    if (!interactive) return {};
+    const auto user = processUser(GetCurrentProcess());
+    if (user.isEmpty() || processUser(process.get()) != user) return {};
+    QString image(32768, Qt::Uninitialized);
+    DWORD length = DWORD(image.size());
+    if (!QueryFullProcessImageNameW(process.get(), 0, reinterpret_cast<wchar_t *>(image.data()), &length))
+        return {};
+    image.truncate(length);
+    const auto directory = QDir(QCoreApplication::applicationDirPath()).canonicalPath();
+    if (directory.isEmpty() || QFileInfo(image).canonicalFilePath().compare(
+            QDir(directory).filePath("landremote.exe"), Qt::CaseInsensitive) != 0 ||
+        WaitForSingleObject(process.get(), 0) != WAIT_TIMEOUT) return {};
+    return process;
+}
+
 QJsonObject request(const QString &op) { return {{"v", 1}, {"op", op}}; }
 bool validHostAudio(const QJsonObject &audio) {
     for (auto key : {"capable", "canElevate", "processAvailable", "saved", "applied", "revoked"})
@@ -258,7 +308,7 @@ bool oneOf(const QJsonValue &value, std::initializer_list<const char *> names) {
         [&value](const char *name) { return value == name; });
 }
 bool isSharedPreference(const QString &op) {
-    return op == "set-audio-output" || op == "set-theme-mode" || op == "set-close-mode" || op == "set-audio-volume"
+    return op == "viewport.update" || op == "set-audio-output" || op == "set-theme-mode" || op == "set-close-mode" || op == "set-audio-volume"
         || op == "set-experimental-features" || op == "set-hud-visible" || op == "set-host-clipboard-allowed";
 }
 bool isPreference(const QString &op) {
@@ -478,6 +528,7 @@ Bridge::Bridge(QObject *parent, int requestTimeoutMs, int shutdownTimeoutMs)
     connect(&deadline, &QTimer::timeout, this, [this] { fail(tr("本地服务响应超时。请退出并重新打开工作台。")); });
     connect(&reap, &QTimer::timeout, this, &Bridge::forceStop);
     connect(&child, &QProcess::started, this, [this] {
+        childProcess_ = pinBridgeProcess(child);
         childStarted = true;
         if (!stopping && !failed) {
             writeRequest(request("snapshot"));
@@ -505,6 +556,11 @@ void Bridge::open(const QString &stateDir, quintptr hostWindow)
     const QString program = QDir(QCoreApplication::applicationDirPath()).absoluteFilePath("landremote.exe");
     auto env = QProcessEnvironment::systemEnvironment();
     env.remove("LANDREMOTE_HOST_WINDOW"); // only our actual management window may be offered
+    workbenchHwnd_ = hostWindow;
+    // Older bridge binaries ignore this restricted DTO. A new one stages it
+    // until the first save under the state directory's writer lease.
+    env.insert("LANDREMOTE_LEGACY_VIEWPORT", QString::fromUtf8(
+        QJsonDocument(QJsonObject::fromVariantMap(legacyViewport())).toJson(QJsonDocument::Compact)));
     if (hostWindow) env.insert("LANDREMOTE_HOST_WINDOW", QString::number(hostWindow));
     child.setProcessEnvironment(env);
     QStringList args{"desktop-bridge"};
@@ -515,6 +571,40 @@ void Bridge::open(const QString &stateDir, quintptr hostWindow)
     });
     deadline.start(std::min(timeout, 8000));
     child.start(program, args, QIODevice::ReadWrite);
+}
+
+std::shared_ptr<void> Bridge::viewerServer(const QVariantMap &descriptor) const
+{
+    const auto pid = QJsonValue::fromVariant(descriptor.value("serverPid")).toInteger(-1);
+    if (!childProcess_ || child.state() != QProcess::Running || child.processId() != pid ||
+        GetProcessId(childProcess_.get()) != pid || WaitForSingleObject(childProcess_.get(), 0) != WAIT_TIMEOUT ||
+        viewerId.isEmpty() || viewerId != descriptor.value("sessionId").toString()) return {};
+    return childProcess_;
+}
+
+QVariantMap Bridge::legacyViewport() const
+{
+    auto settings = RemoteViewerWin::viewerSettings();
+    settings.setFallbacksEnabled(false);
+    QVariantMap patch;
+    const auto mode = settings.value("viewer/scaleMode").toString();
+    if (mode == "fit" || mode == "actual_1to1" || mode == "fill") patch["scaleMode"] = mode;
+    const auto pan = settings.value("viewer/edgePanEnabled").toString();
+    if (pan == "0" || pan == "1" || pan == "false" || pan == "true")
+        patch["edgePanEnabled"] = pan == "1" || pan == "true";
+    const auto bounds = settings.value("viewer/windowBoundsPx").toRect();
+    if (bounds.isValid())
+        patch["savedWindowRect"] = QVariantMap{{"x", bounds.x()}, {"y", bounds.y()},
+            {"width", bounds.width()}, {"height", bounds.height()}};
+    return patch;
+}
+
+void Bridge::setViewportPrefs(const QString &expectedRevision, const QVariantMap &patch)
+{
+    auto req = request("viewport.update");
+    req["expectedRevision"] = expectedRevision;
+    req["patch"] = QJsonObject::fromVariantMap(patch);
+    action(req);
 }
 
 bool Bridge::busy() const {
@@ -1343,6 +1433,14 @@ bool Bridge::allowed(const QJsonObject &req) const
     }
     if (isSharedPreference(op)) {
         if (!updateEnabled()) return false;
+        if (op == "viewport.update") {
+            const auto revision = req["expectedRevision"].toString();
+            bool ok = false;
+            const auto n = revision.toULongLong(&ok);
+            return childProcess_ && WaitForSingleObject(childProcess_.get(), 0) == WAIT_TIMEOUT &&
+                   !viewportState_.isEmpty() && ok && n && QString::number(n) == revision &&
+                   viewer::validViewportPatch(req["patch"].toObject(), false);
+        }
         const auto value = req.value("mode");
         if (op == "set-close-mode") return value == "hide" || value == "exit" || value == "ask";
         if (op == "set-theme-mode") return value == "light" || value == "dark";
@@ -1509,6 +1607,9 @@ void Bridge::readReply()
     if (pending.isEmpty()) { fail(tr("本地服务返回了未请求的数据。")); return; }
     const auto lf = buffer.indexOf('\n', previousSize);
     if (lf < 0) return;
+    if (!viewer::uniqueJsonKeys(buffer)) {
+        fail(tr("本地服务返回的设置字段重复或无效。")); return;
+    }
     const auto doc = QJsonDocument::fromJson(buffer);
     const auto reply = doc.object();
     const auto info = reply["update"].toObject();
@@ -1520,7 +1621,8 @@ void Bridge::readReply()
         || reply["upgradeRequired"] == true || reply["serviceStatus"] == "maintenance");
     const bool partial = managed && (!info.contains("updateSchema") || info["updateSchema"] == 0)
         && (fenced || (pending != "snapshot" && !isUpdateRequest(pending)));
-    const bool metadata = serviceRequest || maintenanceCommand(pending) || diagCommand(pending) || signalCommand(pending) || reply["code"] == "bad-request" || partial;
+    const bool metadata = serviceRequest || maintenanceCommand(pending) || pending == "viewport.update" || diagCommand(pending) || signalCommand(pending)
+        || reply["code"] == "bad-request" || partial;
     auto nextUpdate = metadata || (!reply.contains("update") && !schemaOffered) ? updateInfo
         : updateSnapshot(info, reply["appVersion"].toString(version), configSecret);
     const bool offer = !schemaOffered && pending == "snapshot" && nextUpdate.value("updateSchema") == 4;
@@ -1738,6 +1840,17 @@ void Bridge::updatePollInterval() {
 
 bool Bridge::applyReply(const QJsonObject &reply, bool committing, const QVariantMap &nextUpdate)
 {
+    if (reply.contains("viewportState")) {
+        const auto state = reply["viewportState"].toObject();
+        if (!viewer::validViewportState(state) || !state["override"].toObject().isEmpty()) return false;
+        if (pending == "viewport.update" && reply["ok"].toBool() != (state["result"] == "ok")) return false;
+        const auto next = state.toVariantMap();
+        if (next != viewportState_) {
+            viewportState_ = next;
+            emit changed();
+        }
+    }
+    if (pending == "viewport.update") return !reply["ok"].toBool() || reply.contains("viewportState");
     // stop-viewer and local mute can return before readUI, with no preference
     // observation. Do not consume their zero-value preference fields.
     const bool localAck = reply["managedMode"] == true && (pending == "set-audio-mute" || pending == "stop-viewer")
@@ -1928,7 +2041,13 @@ bool Bridge::applyReply(const QJsonObject &reply, bool committing, const QVarian
             if (!viewerId.isEmpty()) emit viewerSessionEnded();
             stopId.clear();
             viewerId = id;
-            if (!id.isEmpty()) emit viewerSessionStarted(descriptor.toVariantMap());
+            if (!id.isEmpty()) {
+                if (!reserved) return false;
+                auto session = descriptor.toVariantMap();
+                session["_viewerBridge"] = QVariant::fromValue(static_cast<QObject *>(this));
+                session["_workbenchHwnd"] = qulonglong(workbenchHwnd_);
+                emit viewerSessionStarted(session);
+            }
         }
     }
     transferInfo = nextTransfer;

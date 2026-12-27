@@ -2,8 +2,10 @@
 #include "remote_video_decoder.h"
 #include "viewer_pipe_registry.h"
 #include <QJsonObject>
+#include <QVariantMap>
 #include <chrono>
 #include <condition_variable>
+#include <memory>
 #include <optional>
 
 namespace viewer {
@@ -25,6 +27,9 @@ struct PresentationIdentity {
 };
 void offerPipeCapabilities(QJsonObject &hello, const QJsonValue &descriptorCapabilities,
                            bool identityVerified = false);
+bool uniqueJsonKeys(QByteArrayView data, bool viewportPayload = false);
+bool validViewportState(const QJsonObject &state);
+bool validViewportPatch(const QJsonObject &patch, bool peer);
 QByteArray frame(Message type, const QByteArray &payload);
 QByteArray receipt(const landremote::render::FrameMeta &meta, bool shown, bool active);
 
@@ -35,7 +40,7 @@ struct ParsedFrame {
 };
 enum class Direction { FromGo, ToGo };
 std::optional<ParsedFrame> parseFrame(QByteArray wire, int version, Direction direction = Direction::FromGo,
-                                      bool present3 = false);
+                                      bool present3 = false, bool viewportControls = false);
 std::optional<landremote::decoder::VideoStreamConfig> parseVideoConfig(const QJsonObject &object);
 QByteArray encodeConfigAck(quint32 id, quint64 epoch, bool ok, const QString &reason);
 QByteArray encodePresent2(const landremote::render::FrameMeta &meta, bool shown, bool active);
@@ -62,16 +67,18 @@ public:
     using MessageHandler = std::function<void(Message,QJsonObject)>;
     ViewerPipeClient(VideoHandler video, MessageHandler message, std::function<void()> disconnected);
     ~ViewerPipeClient();
+    void bindDescriptor(const QVariantMap &descriptor);
     void start(QString path, QJsonObject hello, Microsoft::WRL::ComPtr<ID3D11Device> device = {});
     bool sendConfigAck(quint32 id, quint64 epoch, bool ok, const QString &reason);
     bool send(Message type, const QJsonObject &object = {});
     void sendReceipt(const landremote::render::FrameMeta &meta, bool shown, bool active,
                      const PresentationIdentity &identity = {});
     void sendClearInput();
+    QJsonObject waitForViewportState();
     void closeSession();
 private:
     quint64 enqueue(Message type, QByteArray bytes, bool pointerMove = false);
-    void run(const QString &path, const QByteArray &hello);
+    void run(const QString &path, QJsonObject hello);
     void writeLoop(HANDLE pipe);
     VideoHandler video_;
     MessageHandler message_;
@@ -84,6 +91,9 @@ private:
     int version_ = 1;
     bool authenticated_ = false;
     bool present3_ = false;
+    bool enhanced_ = false, viewportControls_ = false, viewportPending_ = false;
+    QJsonObject capabilities_, viewportState_;
+    std::shared_ptr<void> server_;
     bool clipboardControls_ = false;
     bool audioOutputControls_ = false;
     bool closed_ = false, closing_ = false, closeWritten_ = false;

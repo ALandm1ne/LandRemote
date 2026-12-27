@@ -48,13 +48,15 @@ class RemoteViewerController : public QObject {
     Q_PROPERTY(bool is1To1PixelExact READ is1To1PixelExact NOTIFY viewportChanged)
     Q_PROPERTY(bool safetyVeil READ safetyVeil NOTIFY viewportChanged)
     Q_PROPERTY(QVariantMap viewportInfo READ viewportInfo NOTIFY viewportChanged)
+    Q_PROPERTY(QVariantMap viewportSettings READ viewportSettings NOTIFY viewportSettingsChanged)
+    Q_PROPERTY(qreal windowDpr READ windowDpr NOTIFY monitorChanged)
     Q_PROPERTY(QPointF scrollSize READ scrollSize NOTIFY viewportChanged)
     Q_PROPERTY(QPointF scrollPosition READ scrollPosition NOTIFY viewportChanged)
 public:
     explicit RemoteViewerController(QObject *parent = nullptr);
     ~RemoteViewerController();
     static void registerTypes();
-    Q_INVOKABLE void open(QQuickWindow *window, landremote::render::D3D11SurfaceItem *surface, QVariantMap descriptor);
+    Q_INVOKABLE bool open(QQuickWindow *window, landremote::render::D3D11SurfaceItem *surface, QVariantMap descriptor);
     Q_INVOKABLE void closeSession(bool forUpdate = false);
     Q_INVOKABLE void toggleFullscreen();
     Q_INVOKABLE void syncTheme();
@@ -68,6 +70,11 @@ public:
     Q_INVOKABLE void pointerExited() { stationaryPointer_.reset(); stopEdgePan(); }
     bool safetyVeil() const;
     QVariantMap viewportInfo() const;
+    QVariantMap viewportSettings() const;
+    qreal windowDpr() const { return window_ ? window_->effectiveDevicePixelRatio() : 1; }
+    Q_INVOKABLE void setDefaultWindowed(bool enabled);
+    Q_INVOKABLE void setRememberWindowBounds(bool enabled);
+    Q_INVOKABLE void resetViewportOverrides();
     QString scaleMode() const;
     void setScaleMode(const QString &mode);
     bool edgePanEnabled() const { return edgePanEnabled_; }
@@ -130,6 +137,7 @@ public:
 signals:
     void changed();
     void viewportChanged();
+    void viewportSettingsChanged();
     void monitorChanged();
     void localUiChanged();
     void closeRequested();
@@ -141,6 +149,18 @@ private:
     friend class ViewportSurfaceTest;
     friend class ViewerPipeTest;
     bool eventFilter(QObject *watched, QEvent *event) override;
+    void workspaceChanged(bool pending);
+    void applyScaleMode(landremote::render::ScaleMode mode);
+    void receiveViewportState(const QJsonObject &state);
+    void editViewport(const QJsonObject &fields);
+    void applyViewportSettings();
+    void sendViewportPatch();
+    bool workspacePending_ = false;
+    bool viewportControls_ = false, viewportReady_ = false;
+    bool defaultWindowed_ = true, rememberBounds_ = true;
+    std::optional<landremote::render::ScaleMode> preferredMode_;
+    QJsonObject viewportState_, sentViewportPatch_, queuedViewportPatch_;
+    QString viewportError_;
     void watchScreen(QScreen *screen);
     int decoderFrameRate() const;
     void updateDecoderFrameRate();
@@ -204,7 +224,7 @@ private:
     QJsonObject pendingPrefs_; // Latest full edit until Go echoes it or reports a failure.
     QJsonObject media_, session_, display_, telemetry_, chosenPreference_;
     QString error_;
-    QRect windowed_;
+    QRect windowed_, windowedPx_;
     bool wasMaximized_ = false;
     struct WindowedPan {
         landremote::render::FPoint pan;

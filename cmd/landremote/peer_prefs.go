@@ -104,13 +104,11 @@ func (p *peerPreferences) setIf(files, on bool, allowed func() bool) error {
 	err := p.updatePrefs("transfer", allowed, func(o *prefs.PeerOverride, current prefs.Prefs) error {
 		v = peerFeatures{Clipboard: current.Transfer.ClipboardSync, Files: current.Transfer.FileDropEnabled}
 		if files {
-			o.Transfer.FileDropEnabled = new(on)
 			v.Files = on
-		} else {
-			o.Transfer.ClipboardSync = new(on)
-			v.Clipboard = on
+			return prefs.Set(on).Apply(&o.Transfer.FileDropEnabled)
 		}
-		return nil
+		v.Clipboard = on
+		return prefs.Set(on).Apply(&o.Transfer.ClipboardSync)
 	})
 	if err == nil {
 		p.publish(v)

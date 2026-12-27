@@ -122,6 +122,9 @@ void RemoteViewerController::syncTheme()
 
 bool RemoteViewerController::eventFilter(QObject *watched, QEvent *event)
 {
+    if (watched == window_ && event->type() == QEvent::DynamicPropertyChange &&
+        static_cast<QDynamicPropertyChangeEvent *>(event)->propertyName() == "_lrWorkspacePending")
+        workspaceChanged(window_->property("_lrWorkspacePending").toBool());
     if (watched == window_ && (event->type() == QEvent::KeyPress || event->type() == QEvent::KeyRelease)
         && !localUi_ && (!win_ || !win_->capturing())) {
         auto *e = static_cast<QKeyEvent *>(event);
@@ -156,9 +159,25 @@ bool RemoteViewerController::eventFilter(QObject *watched, QEvent *event)
     return QObject::eventFilter(watched, event);
 }
 
-void RemoteViewerController::open(QQuickWindow *w, render::D3D11SurfaceItem *surface, QVariantMap descriptor)
+void RemoteViewerController::workspaceChanged(bool pending)
 {
-    if (window_ || !w || !surface) return;
+    if (closing_ || !window_) return;
+    workspacePending_ = pending;
+    if (pending) {
+        cancelDrop();
+        stopPan();
+    } else {
+        if (win_) win_->clampWindowBounds();
+        watchScreen(window_->screen());
+        emit monitorChanged(); // realign the title before sampling the canvas origin
+        refreshViewport();
+    }
+    emit viewportChanged();
+}
+
+bool RemoteViewerController::open(QQuickWindow *w, render::D3D11SurfaceItem *surface, QVariantMap descriptor)
+{
+    if (window_ || !w || !surface) return false;
     hudVisible_ = true;
     hudVisibleInitialized_ = false;
     window_ = w;
@@ -194,7 +213,32 @@ void RemoteViewerController::open(QQuickWindow *w, render::D3D11SurfaceItem *sur
     Frameless::attach(w);
     syncTheme();
     win_->setLocalCursorOverlay(localCursorOverlay_);
-    win_->sizeToWorkArea();
+    std::optional<QRect> saved;
+    viewportControls_ = QJsonValue::fromVariant(descriptor.value("capabilities")).toObject()["viewportControls"].toBool();
+    if (viewportControls_) {
+        saved.emplace(); // An absent unified rectangle must not revive a stale INI hint.
+        const auto state = QJsonValue::fromVariant(descriptor.value("viewportState")).toObject();
+        if (validViewportState(state)) viewportState_ = state;
+        applyViewportSettings();
+        if (rememberBounds_) {
+            const auto r = viewportState_["effective"].toObject()["savedWindowRect"].toObject();
+            // A stale int32 origin plus a valid width can overflow QRect's
+            // inclusive endpoints. Clip only the unrepresentable tail.
+            const auto edge = [](int origin, int extent) {
+                return int(std::min<qint64>(qint64(origin) + extent - 1, std::numeric_limits<int>::max()));
+            };
+            if (!r.isEmpty()) {
+                const int x = r["x"].toInt(), y = r["y"].toInt();
+                saved->setCoords(x, y, edge(x, r["width"].toInt()), edge(y, r["height"].toInt()));
+            }
+        }
+        win_->boundsChanged = [this](QRect r) {
+            if (rememberBounds_) editViewport({{"savedWindowRect", QJsonObject{
+                {"x",r.x()}, {"y",r.y()}, {"width",r.width()}, {"height",r.height()}}}});
+        };
+    }
+    const auto workbench = reinterpret_cast<HWND>(descriptor.value("_workbenchHwnd").toULongLong());
+    const bool placed = win_->restoreWindowBounds(workbench, saved);
     surface_->setActualSize(mode_ == ScaleMode::Actual1To1);
     refreshViewport();
     win_->key = [this](unsigned usage,bool down,int locks) {
@@ -224,6 +268,7 @@ void RemoteViewerController::open(QQuickWindow *w, render::D3D11SurfaceItem *sur
         updateInput();
     });
     connect(w,&QWindow::visibilityChanged,this,[this] {
+        if (win_ && window_->visibility() != QWindow::Windowed) win_->cancelTightening();
         if (!window_->isVisible() || window_->visibility() == QWindow::Minimized) hidden();
         else {
             if (sceneDeadline_) sceneDeadline_->setRemainingTime(sceneReplacementMs);
@@ -272,8 +317,7 @@ void RemoteViewerController::open(QQuickWindow *w, render::D3D11SurfaceItem *sur
     hello["version"] = pipeV2_ ? 2 : 1;
     hello["mediaControls"] = true;
     hello["appliedMedia"] = true;
-    // Older bridges reject unknown Hello fields.
-    if (pipeV2_) offerPipeCapabilities(hello, QJsonValue::fromVariant(descriptor.value("capabilities")));
+    pipe_->bindDescriptor(descriptor);
     if (audioOutputControls_) hello["audioOutputControls"] = true;
     if (clipboardControls_) hello["clipboardControls"] = true;
     hello["controllerRefreshHz"] = monitorRefreshHz_;
@@ -286,6 +330,7 @@ void RemoteViewerController::open(QQuickWindow *w, render::D3D11SurfaceItem *sur
     heartbeat_.start();
     emit changed();
     emit monitorChanged();
+    return placed && !defaultWindowed_;
 }
 
 void RemoteViewerController::startPipe(ComPtr<ID3D11Device> device)
@@ -388,11 +433,17 @@ void RemoteViewerController::setScaleMode(const QString &name)
 {
     const auto next = parseMode(name);
     if (!next || closing_) return;
-    RemoteViewerWin::viewerSettings().setValue(scaleModeKey, name);
-    if (*next == mode_ && !manualZoom()) return;
+    if (viewportControls_) editViewport({{"scaleMode", name}});
+    else RemoteViewerWin::viewerSettings().setValue(scaleModeKey, name);
+    applyScaleMode(*next);
+}
+
+void RemoteViewerController::applyScaleMode(ScaleMode next)
+{
+    if (next == mode_ && !manualZoom()) return;
     savedWindowedPan_.reset();
     stopPan();
-    mode_ = *next;
+    mode_ = next;
     fillPan_.reset();
     if (surface_) {
         QScopedValueRollback guard(changingViewport_, true);
@@ -404,6 +455,10 @@ void RemoteViewerController::setScaleMode(const QString &name)
 
 void RemoteViewerController::setEdgePanEnabled(bool enabled)
 {
+    if (viewportControls_) {
+        editViewport({{"edgePanEnabled", enabled}});
+        return;
+    }
     if (edgePanEnabled_ == enabled) return;
     edgePanEnabled_ = enabled;
     if (!enabled) stopEdgePan();
@@ -411,9 +466,110 @@ void RemoteViewerController::setEdgePanEnabled(bool enabled)
     emit viewportChanged();
 }
 
+QVariantMap RemoteViewerController::viewportSettings() const
+{
+    return {{"supported",viewportControls_}, {"defaultWindowed",defaultWindowed_},
+            {"rememberWindowBounds",rememberBounds_}, {"error",viewportError_},
+            {"overridden",!viewportState_["override"].toObject().isEmpty() ||
+                          !sentViewportPatch_.isEmpty() || !queuedViewportPatch_.isEmpty()}};
+}
+
+void RemoteViewerController::setDefaultWindowed(bool enabled)
+{
+    editViewport({{"defaultWindowed", enabled}});
+}
+
+void RemoteViewerController::setRememberWindowBounds(bool enabled)
+{
+    if (!enabled) queuedViewportPatch_.remove("savedWindowRect");
+    editViewport({{"rememberWindowBounds", enabled}});
+}
+
+void RemoteViewerController::resetViewportOverrides()
+{
+    if (closing_ || !viewportControls_) return;
+    if (win_) win_->setRememberBounds(false); // discard an older debounced drag
+    editViewport({{"scaleMode",QJsonValue::Null}, {"edgePanEnabled",QJsonValue::Null},
+                  {"defaultWindowed",QJsonValue::Null}, {"rememberWindowBounds",QJsonValue::Null},
+                  {"savedWindowRect",QJsonValue::Null}});
+}
+
+void RemoteViewerController::editViewport(const QJsonObject &fields)
+{
+    if (closing_ || !viewportControls_) return;
+    viewportError_.clear();
+    // Null is internal shorthand for inheritance. Only resetFields crosses
+    // the pipe. Keep explicit values even if they match the global setting.
+    for (auto it = fields.begin(); it != fields.end(); ++it) queuedViewportPatch_[it.key()] = it.value();
+    applyViewportSettings();
+    sendViewportPatch();
+}
+
+void RemoteViewerController::applyViewportSettings()
+{
+    auto effective = viewportState_["effective"].toObject();
+    const auto global = viewportState_["global"].toObject();
+    for (const auto *patch : {&sentViewportPatch_, &queuedViewportPatch_}) {
+        for (auto it = patch->begin(); it != patch->end(); ++it)
+            effective[it.key()] = it.value().isNull() ? global.value(it.key()) : it.value();
+    }
+    const auto mode = parseMode(effective["scaleMode"].toString()).value_or(ScaleMode::Fit);
+    // An acknowledgement or bounds-only update must preserve session zoom.
+    if (preferredMode_ != mode) {
+        preferredMode_ = mode;
+        applyScaleMode(mode);
+    }
+    edgePanEnabled_ = effective["edgePanEnabled"].toBool();
+    if (!edgePanEnabled_) stopEdgePan();
+    defaultWindowed_ = effective["defaultWindowed"].toBool(true);
+    rememberBounds_ = effective["rememberWindowBounds"].toBool(true);
+    if (win_) win_->setRememberBounds(rememberBounds_);
+    emit viewportSettingsChanged();
+    emit viewportChanged();
+}
+
+void RemoteViewerController::sendViewportPatch()
+{
+    if (!pipe_ || !viewportReady_ || !sentViewportPatch_.isEmpty() || queuedViewportPatch_.isEmpty()) return;
+    QJsonArray resets;
+    QJsonObject patch;
+    for (auto it = queuedViewportPatch_.constBegin(); it != queuedViewportPatch_.constEnd(); ++it) {
+        if (it.value().isNull()) resets.append(it.key());
+        else patch[it.key()] = it.value();
+    }
+    if (!resets.isEmpty()) patch["resetFields"] = resets;
+    if (pipe_->send(SetViewportPrefs, {{"scope","peer"}, {"expectedRevision",viewportState_.value("revision")},
+                                       {"patch",patch}})) {
+        sentViewportPatch_ = std::exchange(queuedViewportPatch_, {});
+    } else {
+        viewportError_ = tr("未能保存本设备的窗口设置，请重试。");
+        emit viewportSettingsChanged();
+    }
+}
+
+void RemoteViewerController::receiveViewportState(const QJsonObject &state)
+{
+    if (!viewportControls_ || !validViewportState(state)) return;
+    const auto result = state.value("result").toString();
+    // Only the peer override changes on an acknowledged viewer write. A
+    // global push may arrive while our own CAS result is still outstanding.
+    if (result != "ok") {
+        sentViewportPatch_ = {};
+        queuedViewportPatch_ = {};
+        viewportError_ = result == "conflict" ? tr("设置已更改，已加载最新值。请重新设置。")
+                                             : tr("窗口设置未保存，请检查配置后重试。");
+    } else if (state.value("global") == viewportState_.value("global")) {
+        sentViewportPatch_ = {};
+    }
+    viewportReady_ = true;
+    viewportState_ = state;
+    applyViewportSettings();
+    sendViewportPatch();
+}
+
 void RemoteViewerController::refreshViewport()
 {
-    if (closing_ || changingViewport_) return;
+    if (closing_ || changingViewport_ || workspacePending_) return;
     QScopedValueRollback guard(changingViewport_, true);
     if (!surface_) return;
     decoder::ViewportRequest next;
@@ -530,7 +686,7 @@ render::ViewportLayout RemoteViewerController::visibleLayout() const
 
 bool RemoteViewerController::safetyVeil() const
 {
-    return closing_ || transition_ || !last_.seq || !surface_ || (decoder_ && !surface_->shownCommit());
+    return closing_ || transition_ || workspacePending_ || !last_.seq || !surface_ || (decoder_ && !surface_->shownCommit());
 }
 
 bool RemoteViewerController::is1To1PixelExact() const
@@ -864,7 +1020,10 @@ void RemoteViewerController::presented(render::FrameMeta meta)
         transition_ = false;
     }
     const bool mappingChanged = identity_.geometryRevision != revision;
-    if (!last_.seq && win_) win_->sizeToWorkArea({meta.width, meta.height});
+    if (win_ && c && !workspacePending_) {
+        const auto &v = c->viewport.frame.videoRectPx;
+        win_->tightenWindowBounds({v.width, v.height});
+    }
     // Preserve AU tags verbatim. The bridge deduplicates proof by sequence.
     last_ = meta;
     identity_ = {identity_.presentId + 1, sourceRevision_, displayRevision_, revision,
@@ -962,6 +1121,9 @@ void RemoteViewerController::displayTimedOut()
 void RemoteViewerController::handle(Message type,QJsonObject o)
 {
     switch (type) {
+    case ViewportState:
+        receiveViewportState(o);
+        return;
     case SessionState:
         if (o["phase"] == "connected" && session_["phase"] != "connected") {
             if (generation_) {
@@ -1128,10 +1290,14 @@ void RemoteViewerController::handle(Message type,QJsonObject o)
 void RemoteViewerController::closeSession(bool forUpdate)
 {
     if (closing_) return;
+    if (window_ && win_) win_->saveWindowBounds();
+    // Merge a final normal-rect edit with any changes made during an earlier
+    // save, using its acknowledged revision. Never retry a conflicting edit.
+    if (!forUpdate && pipe_ && !queuedViewportPatch_.isEmpty() && !sentViewportPatch_.isEmpty())
+        receiveViewportState(pipe_->waitForViewportState());
     closing_ = true;
     displayTimeout_.stop();
     if (window_) {
-        if (win_) win_->saveWindowBounds();
         window_->removeEventFilter(this);
     }
     clipboardSave_.stop();
@@ -1205,7 +1371,8 @@ void RemoteViewerController::toggleFullscreen()
     if (!window_) return;
     if (window_->visibility() == QWindow::FullScreen) {
         window_->showNormal();
-        window_->setGeometry(windowed_);
+        if (!win_ || !windowedPx_.isValid() || !win_->restoreWindowBounds(nullptr, windowedPx_))
+            window_->setGeometry(windowed_);
         if (wasMaximized_) window_->showMaximized();
         if (savedWindowedPan_) {
             savedWindowedPan_->restoring = true;
@@ -1220,13 +1387,15 @@ void RemoteViewerController::toggleFullscreen()
         // normal mode so fullscreen does not replace Qt's saved restore bounds.
         if (wasMaximized_) Frameless::restore(window_);
         windowed_ = window_->geometry();
+        windowedPx_ = win_ ? win_->normalWindowBounds() : QRect{};
+        if (!windowed_.isValid()) return;
         window_->showFullScreen();
     }
 }
 
 std::optional<render::AppliedViewport> RemoteViewerController::inputViewport() const
 {
-    if (!surface_ || !last_.seq || closing_ || transition_ || surface_->physicalSize() != viewport_.canvas ||
+    if (!surface_ || !last_.seq || closing_ || transition_ || workspacePending_ || surface_->physicalSize() != viewport_.canvas ||
         (window_ && window_->effectiveDevicePixelRatio() != viewport_.dpr)) return {};
     if (!decoder_) { // synthetic software scene with no decoder
         auto v = surface_->canvasIdentity();

@@ -32,6 +32,101 @@ private slots:
             QQuickWindow::setGraphicsApi(QSGRendererInterface::Direct3D11);
     }
 
+    void workspaceBounds()
+    {
+        const QVector<QRect> areas{{-1920,-160,1920,1000}, {0,60,1600,840}, {1600,0,1280,720}};
+        auto pick = [&](QRect bounds, int bench = 2, int viewer = 0, int primary = 1) {
+            return RemoteViewerWin::selectWorkArea(areas, bounds, bench, viewer, primary);
+        };
+        QCOMPARE(pick({-1200,90,1560,650}), 0); // most pixels on the negative monitor
+        QCOMPARE(pick({-190,70,1050,740}), 1);
+        QCOMPARE(pick({-140,-120,410,160}), 0); // not the taskbar on monitor 1
+        QCOMPARE(pick({3400,140,800,600}), 2);
+        QCOMPARE(pick({-5000,-800,1200,400}), 0);
+        QCOMPARE(pick({}), 2);
+        QCOMPARE(pick({}, -1), 0);
+        QCOMPARE(pick({}, -1, -1), 1);
+        QCOMPARE(pick({}, 99, -1, -1), -1);
+        for (qreal dpr : {1., 1.25, 1.5, 1.75, 2.}) {
+            const auto restored = RemoteViewerWin::initialWindowBounds(
+                areas[0], {}, {400,300}, 36, dpr, {-4000,-900,4,3});
+            QCOMPARE(restored, QRect(-1920,-160,qRound(400*dpr),qRound(300*dpr)));
+            const QRect tiny(-700,-380,320,225);
+            QCOMPARE(RemoteViewerWin::initialWindowBounds(tiny, {}, {400,300}, 36, dpr), tiny);
+            QCOMPARE(RemoteViewerWin::initialWindowBounds(areas[0], {}, {400,300}, 36, dpr),
+                     QRect(-1728,-60,1536,800));
+        }
+
+        QQuickRenderControl control;
+        QQuickWindow window(&control);
+        ViewerSurface item(window.contentItem());
+        RemoteViewerController c;
+        c.window_ = &window;
+        c.surface_ = &item;
+        window.installEventFilter(&c);
+        item.setSize({640,480});
+        c.last_ = {0,0,1,false,640,480};
+        item.framePresented(c.last_);
+        c.refreshViewport();
+        QVERIFY(c.normalized({100,100}));
+        const auto prior = c.geometryRevision();
+        window.setProperty("_lrWorkspacePending", true);
+        QVERIFY(!c.normalized({100,100}) && c.safetyVeil());
+        item.setPosition({0.25,35.5});
+        window.setProperty("_lrWorkspacePending", false);
+        QCOMPARE(c.viewport_.canvasOriginPx.x, .25);
+        QCOMPARE(c.viewport_.canvasOriginPx.y, 35.5);
+        QVERIFY(c.geometryRevision() > prior);
+        QVERIFY(c.normalized({100,100}));
+    }
+
+    void viewportPreferences()
+    {
+        RemoteViewerController c;
+        c.viewportControls_ = true;
+        QJsonObject global{{"scaleMode","fit"}, {"edgePanEnabled",true},
+                           {"defaultWindowed",true}, {"rememberWindowBounds",true}};
+        QJsonObject peer{{"edgePanEnabled",false}, {"scaleMode","fill"}, {"defaultWindowed",false}};
+        auto effective = global;
+        for (auto it = peer.constBegin(); it != peer.constEnd(); ++it) effective[it.key()] = it.value();
+        QJsonObject state{{"global",global}, {"override",peer}, {"effective",effective},
+                          {"revision","9007199254740999"}, {"result","ok"}};
+        c.handle(viewer::ViewportState, state);
+        QCOMPARE(c.scaleMode(), "fill");
+        QVERIFY(!c.defaultWindowed_ && !c.edgePanEnabled() && c.rememberBounds_);
+        QVERIFY(c.viewportSettings()["overridden"].toBool());
+        c.resetViewportOverrides();
+        QCOMPARE(c.scaleMode(), "fit");
+        QVERIFY(c.defaultWindowed_ && c.edgePanEnabled());
+        QCOMPARE(c.queuedViewportPatch_.size(), 5);
+        QVERIFY(c.queuedViewportPatch_["edgePanEnabled"].isNull());
+        c.setEdgePanEnabled(false);
+        QCOMPARE(c.queuedViewportPatch_["edgePanEnabled"], QJsonValue(false));
+        c.setScaleMode("fit"); // an explicit global-equivalent choice survives
+        QCOMPARE(c.queuedViewportPatch_["scaleMode"].toString(), "fit");
+        c.setRememberWindowBounds(false);
+        QVERIFY(!c.rememberBounds_);
+
+        c.sentViewportPatch_ = std::exchange(c.queuedViewportPatch_, {});
+        c.setDefaultWindowed(false);
+        global["scaleMode"] = "actual_1to1";
+        state["global"] = global;
+        state["revision"] = "9007199254741000";
+        c.handle(viewer::ViewportState, state);
+        QVERIFY(!c.sentViewportPatch_.isEmpty() && !c.queuedViewportPatch_.isEmpty());
+        QCOMPARE(c.scaleMode(), "fit");
+        state["result"] = "conflict";
+        c.handle(viewer::ViewportState, state);
+        QVERIFY(c.sentViewportPatch_.isEmpty() && c.queuedViewportPatch_.isEmpty());
+        QVERIFY(!c.viewportError_.isEmpty() && c.rememberBounds_ && !c.defaultWindowed_);
+        QCOMPARE(c.scaleMode(), "fill");
+        c.mode_ = ScaleMode::Actual1To1;
+        c.zoom_ = 1.25;
+        c.setRememberWindowBounds(false);
+        QCOMPARE(c.scaleMode(), "actual_1to1"); // a session zoom survives a bounds edit
+        QVERIFY(c.manualZoom());
+    }
+
     void negotiatedTelemetry()
     {
         RemoteViewerController controller;
@@ -574,6 +669,20 @@ private slots:
         QVERIFY(!veil->isVisible());
         QVERIFY(QMetaObject::invokeMethod(menu, "open"));
         QTRY_VERIFY(c->localUiActive());
+        auto *remember = w->findChild<QQuickItem *>("viewerRememberBounds");
+        auto *inherit = w->findChild<QQuickItem *>("viewerInheritViewport");
+        QVERIFY(remember && inherit && !remember->isVisible() && !inherit->isVisible());
+        const QJsonObject prefs{{"scaleMode","fit"}, {"edgePanEnabled",false},
+                                {"defaultWindowed",true}, {"rememberWindowBounds",true}};
+        c->viewportControls_ = true;
+        c->handle(viewer::ViewportState, {{"global",prefs}, {"override",QJsonObject{}}, {"effective",prefs},
+                                          {"revision","1"}, {"result","ok"}});
+        QTRY_VERIFY(remember->isVisible() && remember->property("checked").toBool());
+        QVERIFY(!inherit->isEnabled());
+        QVERIFY(QMetaObject::invokeMethod(remember, "click"));
+        QTRY_VERIFY(!c->rememberBounds_ && inherit->isEnabled());
+        QVERIFY(QMetaObject::invokeMethod(inherit, "click"));
+        QTRY_VERIFY(c->rememberBounds_ && remember->property("checked").toBool());
         QTest::keyClick(w, Qt::Key_Escape);
         QTRY_VERIFY(!menu->property("visible").toBool());
         QTRY_VERIFY(item->hasActiveFocus());

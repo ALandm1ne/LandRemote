@@ -159,19 +159,25 @@ func changeMediaPrefs(dir, id, required string, allowed func() bool, edit func(p
 			return err
 		}
 		// A partial edit must not pin the current values of inherited fields.
-		replace := required == ""
+		replace := required == "" || required == "media-wire"
 		if c.VideoCodec != "" {
-			setOverride(&o.Media.Codec, p.Media.Codec, c.VideoCodec, false)
+			setOverride(&o.Media.Codec, p.Media.Codec, c.VideoCodec, replace)
 		}
 		if c.chroma444Present || c.Chroma444 {
-			setOverride(&o.Media.Chroma444, old.Chroma444, c.Chroma444, false)
+			setOverride(&o.Media.Chroma444, old.Chroma444, c.Chroma444, replace)
 		}
 		setOverride(&o.Media.BitrateMbps, int(old.BitrateMbps), int(c.BitrateMbps), replace)
 		setOverride(&o.Media.FPSCap, int(old.FPSCap), int(c.FPSCap), replace)
 		setOverride(&o.Media.EncoderMode, old.EncoderMode, c.EncoderMode, replace)
 		setOverride(&o.Audio.OpusBitrateKbps, int(old.AudioBitrateKbps), int(c.AudioBitrateKbps), replace)
 		setOverride(&o.Audio.JitterMode, old.AudioJitterMode, c.AudioJitterMode, replace)
-		o.Audio.OutputDeviceID = c.AudioOutputDeviceID
+		output := prefs.TriStatePatch[string]{Action: prefs.PatchInherit}
+		if c.AudioOutputDeviceID != nil {
+			output = prefs.Set(*c.AudioOutputDeviceID)
+		}
+		if err := output.Apply(&o.Audio.OutputDeviceID); err != nil {
+			return err
+		}
 		result = mediaConfig(prefs.ResolveForPeer(p, *o), *o)
 		return nil
 	})
@@ -196,7 +202,7 @@ func (c controllerUIConfig) shell() controllerShell {
 func (s *lockedPrefs) readUI() (controllerUIConfig, error) {
 	c := defaultControllerUIConfig()
 	shell := c.shell()
-	audio := s.config.Global.Audio
+	global := s.config.Global
 	raw, err := os.ReadFile(s.uiPath())
 	if err == nil {
 		raw = bytes.TrimSpace(raw)
@@ -207,11 +213,10 @@ func (s *lockedPrefs) readUI() (controllerUIConfig, error) {
 			return c, err
 		}
 		if s.missing {
-			a, err := prefs.FromLegacyControllerAudioJSON(raw)
+			global, err = legacyGlobal(raw)
 			if err != nil {
 				return c, err
 			}
-			audio = prefs.ResolveForPeer(s.config.Global, prefs.PeerOverride{Audio: a}).Audio
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return c, err
@@ -221,8 +226,8 @@ func (s *lockedPrefs) readUI() (controllerUIConfig, error) {
 		c.ThemeMode = "light"
 	}
 	c.HudVisible, c.HudExpanded, c.HudPosX, c.HudPosY = shell.HudVisible, shell.HudExpanded, shell.HudPosX, shell.HudPosY
-	c.ExperimentalFeatures = s.config.Global.ExperimentalFeatures
-	c.AudioVolume, c.AudioOutputDeviceID = audio.Volume, audio.OutputDeviceID
+	c.ExperimentalFeatures = global.ExperimentalFeatures
+	c.AudioVolume, c.AudioOutputDeviceID = global.Audio.Volume, global.Audio.OutputDeviceID
 	return c, validateControllerUI(c)
 }
 

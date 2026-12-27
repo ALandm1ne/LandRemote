@@ -1,13 +1,16 @@
 #include "viewer_pipe_client.h"
+#include "bridge.h"
 #include "media_prefs.h"
 #include "remote_viewer_controller.h"
 #include <QDeadlineTimer>
 #include <QJsonDocument>
 #include <QJsonArray>
+#include <QSet>
 #include <QtEndian>
 #include <chrono>
 #include <limits>
 #include <cstring>
+#include <utility>
 
 bool media::validAudioRoute(const QJsonObject &route)
 {
@@ -22,11 +25,59 @@ bool media::validAudioRoute(const QJsonObject &route)
 }
 
 namespace viewer {
+
+// QJsonDocument retains only the last value of duplicate object keys. Inspect
+// the original UTF-8 first, including escaped aliases and nested rectangles.
+// Syntax and value types are checked by QJsonDocument and the schemas below.
+bool uniqueJsonKeys(QByteArrayView data, bool viewportPayload)
+{
+    QList<QSet<QByteArray>> objects;
+    qsizetype viewportDepth = viewportPayload ? 1 : 0;
+    for (qsizetype i = 0; i < data.size(); ++i) {
+        const char ch = data[i];
+        if (ch == '{') {
+            if (objects.size() >= 64) return false;
+            objects.append(QSet<QByteArray>{});
+        } else if (ch == '}') {
+            if (objects.isEmpty()) return false;
+            if (objects.size() == viewportDepth) viewportDepth = 0;
+            objects.removeLast();
+        } else if (ch == '"') {
+            const auto start = ++i;
+            bool escaped = false;
+            for (; i < data.size() && data[i] != '"'; ++i) {
+                if (data[i] == '\\') { escaped = true; ++i; }
+            }
+            if (i >= data.size() || (viewportDepth && escaped)) return false;
+            auto end = i + 1;
+            while (end < data.size() && QByteArrayView(" \t\r\n").contains(data[end])) ++end;
+            if (end == data.size() || data[end] != ':') continue;
+            if (objects.isEmpty()) return false;
+            QByteArray key(data.data() + start, i - start);
+            if (escaped) {
+                const auto array = QJsonDocument::fromJson("[\"" + key + "\"]").array();
+                if (array.size() != 1 || !array[0].isString()) return false;
+                key = array[0].toString().toUtf8();
+            }
+            if (objects.last().contains(key)) return false;
+            // A JSONL reply may also carry the state inside a descriptor.
+            // Its revision and physical coordinates obey the same wire rules.
+            if (!viewportDepth && key == "viewportState") viewportDepth = objects.size() + 1;
+            objects.last().insert(std::move(key));
+        } else if (viewportDepth && ch >= '0' && ch <= '9') {
+            const auto next = i + 1;
+            if (next < data.size() && QByteArrayView(".Ee").contains(data[next])) return false;
+        }
+    }
+    return objects.isEmpty();
+}
+
 namespace {
 constexpr quint32 maxAU = viewerPipeLimit(VideoAU2, false) - 48;
-bool transfer(HANDLE pipe, HANDLE stop, HANDLE event, char *data, DWORD size, bool writing)
+bool transfer(HANDLE pipe, HANDLE stop, HANDLE event, char *data, DWORD size, bool writing, HANDLE server)
 {
     while (size && WaitForSingleObject(stop, 0) == WAIT_TIMEOUT) {
+        if (server && WaitForSingleObject(server, 0) != WAIT_TIMEOUT) return false;
         OVERLAPPED io{};
         ResetEvent(event);
         io.hEvent = event;
@@ -34,8 +85,10 @@ bool transfer(HANDLE pipe, HANDLE stop, HANDLE event, char *data, DWORD size, bo
         BOOL ok = writing ? WriteFile(pipe, data, size, &n, &io) : ReadFile(pipe, data, size, &n, &io);
         if (!ok) {
             if (GetLastError() != ERROR_IO_PENDING) return false;
-            HANDLE events[] = {stop,event};
-            if (WaitForMultipleObjects(2, events, FALSE, INFINITE) != WAIT_OBJECT_0+1) {
+            HANDLE events[] = {stop, server, event};
+            if (!server) events[1] = event;
+            const DWORD count = server ? 3 : 2;
+            if (WaitForMultipleObjects(count, events, FALSE, INFINITE) != WAIT_OBJECT_0 + count - 1) {
                 CancelIoEx(pipe, &io);
                 GetOverlappedResult(pipe, &io, &n, TRUE);
                 return false;
@@ -46,10 +99,10 @@ bool transfer(HANDLE pipe, HANDLE stop, HANDLE event, char *data, DWORD size, bo
         size -= n;
         data += n;
     }
-    return size == 0;
+    return size == 0 && (!server || WaitForSingleObject(server, 0) == WAIT_TIMEOUT);
 }
 
-bool validHeader(Message type, quint32 size, int version, Direction direction, bool present3 = false)
+bool validHeader(Message type, quint32 size, int version, Direction direction, bool present3, bool viewportControls)
 {
     if ((version != 1 && version != 2) || !viewerPipeSizeOK(type, direction == Direction::ToGo, size))
         return false;
@@ -58,6 +111,7 @@ bool validHeader(Message type, quint32 size, int version, Direction direction, b
     if (version != 2) return false;
     if (type == Present3) return present3;
     if (type == Present2) return !present3;
+    if (type == ViewportState || type == SetViewportPrefs) return viewportControls;
     return type <= PathStats;
 }
 struct Field { const char *key; QJsonValue::Type type; bool optional = false; };
@@ -119,9 +173,34 @@ bool validIdentity(const QJsonObject &o)
         && decimal(o["epoch"]) && o["epoch"] != "0";
 }
 
+bool viewportFields(const QJsonObject &o, bool partial, bool peer)
+{
+    if (!fields(o, {{"scaleMode", J::String, partial}, {"defaultWindowed", J::Bool, partial},
+                    {"edgePanEnabled", J::Bool, partial}, {"rememberWindowBounds", J::Bool, partial},
+                    {"savedWindowRect", J::Object, true}})) return false;
+    if (o.contains("scaleMode") && o["scaleMode"] != "fit" &&
+        o["scaleMode"] != "actual_1to1" && o["scaleMode"] != "fill") return false;
+    if (!o.contains("savedWindowRect")) return true;
+    if (!peer && o["rememberWindowBounds"] == false) return false;
+    const auto r = o["savedWindowRect"].toObject();
+    if (r.size() != 4) return false;
+    for (const auto key : {"x", "y", "width", "height"}) {
+        const auto n = r[key].toInteger(std::numeric_limits<qint64>::min());
+        if (n < std::numeric_limits<qint32>::min() || n > std::numeric_limits<qint32>::max()) return false;
+    }
+    // A peer can mask inherited bounds. Never apply that marker as a rectangle.
+    return (r["width"].toInt() > 0 && r["height"].toInt() > 0) ||
+           (peer && r["x"] == 0 && r["y"] == 0 && r["width"] == 0 && r["height"] == 0);
+}
+
 bool validMessage(Message type, const QJsonObject &o, int version)
 {
     switch (type) {
+    case ViewportState:
+        return validViewportState(o);
+    case SetViewportPrefs:
+        return o.size() == 3 && o["scope"] == "peer" && decimal(o["expectedRevision"])
+            && o["expectedRevision"] != "0" && validViewportPatch(o["patch"].toObject(), true);
     case VideoConfig:
         return parseVideoConfig(o).has_value();
     case ConfigAck:
@@ -207,6 +286,34 @@ bool validMessage(Message type, const QJsonObject &o, int version)
 
 }
 
+bool validViewportState(const QJsonObject &state)
+{
+    return fields(state, {{"result", J::String}, {"revision", J::String}, {"global", J::Object},
+                          {"override", J::Object}, {"effective", J::Object}})
+        && QStringList{"ok","conflict","read_only","invalid","io_error"}.contains(state["result"].toString())
+        && decimal(state["revision"]) && state["revision"] != "0"
+        && viewportFields(state["global"].toObject(), false, false)
+        && viewportFields(state["override"].toObject(), true, true)
+        && viewportFields(state["effective"].toObject(), false, false);
+}
+
+bool validViewportPatch(const QJsonObject &patch, bool peer)
+{
+    auto values = patch;
+    const auto resets = values.take("resetFields");
+    if (!resets.isUndefined() && !resets.isArray()) return false;
+    QSet<QString> seen;
+    for (const auto &value : resets.toArray()) {
+        const auto name = value.toString();
+        if (!QStringList{"scaleMode","defaultWindowed","edgePanEnabled","rememberWindowBounds","savedWindowRect"}.contains(name)
+            || seen.contains(name) || values.contains(name)) return false;
+        seen.insert(name);
+    }
+    if (values.value("rememberWindowBounds") == false && (seen.contains("savedWindowRect") ||
+        values.value("savedWindowRect").toObject()["width"].toInt() > 0)) return false;
+    return (!values.isEmpty() || !seen.isEmpty()) && viewportFields(values, true, peer);
+}
+
 std::optional<landremote::decoder::VideoStreamConfig> parseVideoConfig(const QJsonObject &o)
 {
     if (o.size() != 20 || !validIdentity(o)) return {};
@@ -241,13 +348,13 @@ std::optional<landremote::decoder::VideoStreamConfig> parseVideoConfig(const QJs
     return cfg;
 }
 
-std::optional<ParsedFrame> parseFrame(QByteArray wire, int version, Direction direction, bool present3)
+std::optional<ParsedFrame> parseFrame(QByteArray wire, int version, Direction direction, bool present3, bool viewportControls)
 {
     if (wire.size() < 8 || wire[6] || wire[7]) return {};
     const auto *header = wire.constData();
     const auto type = Message(qFromLittleEndian<quint16>(header + 4));
     const auto size = qFromLittleEndian<quint32>(header);
-    if (wire.size()-8 != size || !validHeader(type, size, version, direction, present3)) return {};
+    if (wire.size()-8 != size || !validHeader(type, size, version, direction, present3, viewportControls)) return {};
     ParsedFrame result{type};
     const char *p = header + 8;
     if (type != Video && type != VideoAU2) {
@@ -255,6 +362,7 @@ std::optional<ParsedFrame> parseFrame(QByteArray wire, int version, Direction di
         // Present3 is a flat object of booleans, integers and canonical
         // decimal strings. Reject duplicates before QJsonObject merges them.
         if (type == Present3 && (payload.count(':') != 18 || payload.contains('\\'))) return {};
+        if ((type == ViewportState || type == SetViewportPrefs) && !uniqueJsonKeys(payload, true)) return {};
         const auto doc = QJsonDocument::fromJson(payload);
         if (!doc.isObject() || !validMessage(type, doc.object(), version)) return {};
         result.object = doc.object();
@@ -343,25 +451,53 @@ ViewerPipeClient::~ViewerPipeClient()
 void offerPipeCapabilities(QJsonObject &hello, const QJsonValue &descriptorCapabilities, bool identityVerified)
 {
     hello.remove("capabilities");
-    if (identityVerified && hello["version"].toInt() == 2 && descriptorCapabilities.toObject()["present3"].toBool())
-        hello["capabilities"] = QJsonObject{{"present3", true}};
+    if (!identityVerified || hello["version"].toInt() != 2) return;
+    QJsonObject intersection;
+    const auto offered = descriptorCapabilities.toObject();
+    // Legacy decoder nv12 support proves neither source geometry nor native sampling.
+    for (const auto name : {"present3", "viewportControls"})
+        if (offered[name].toBool()) intersection[name] = true;
+    if (!intersection.isEmpty()) hello["capabilities"] = intersection;
+}
+
+void ViewerPipeClient::bindDescriptor(const QVariantMap &descriptor)
+{
+    const auto caps = QJsonValue::fromVariant(descriptor.value("capabilities"));
+    capabilities_ = caps.toObject();
+    enhanced_ = descriptor.contains("serverPid") || descriptor.contains("viewportState")
+        || (descriptor.contains("capabilities") && (!caps.isObject() || !capabilities_.isEmpty()));
+    if (!enhanced_ || !caps.isObject()) return;
+    for (const auto &value : std::as_const(capabilities_))
+        if (!value.isBool()) return;
+    if (capabilities_.value("viewportControls").toBool() != descriptor.contains("viewportState")) return;
+    if (descriptor.contains("viewportState") &&
+        !validViewportState(QJsonValue::fromVariant(descriptor.value("viewportState")).toObject())) return;
+    const auto bridge = qobject_cast<Bridge *>(descriptor.value("_viewerBridge").value<QObject *>());
+    if (bridge) server_ = bridge->viewerServer(descriptor);
 }
 
 void ViewerPipeClient::start(QString path, QJsonObject hello, Microsoft::WRL::ComPtr<ID3D11Device> device)
 {
     version_ = hello.value("version").toInt(1);
-    present3_ = version_ == 2 && hello.value("capabilities").toObject()["present3"].toBool();
+    enhanced_ = enhanced_ || hello.contains("capabilities");
+    present3_ = version_ == 2 && server_ && capabilities_.value("present3").toBool();
+    viewportControls_ = version_ == 2 && server_ && capabilities_.value("viewportControls").toBool();
     audioOutputControls_ = hello.value("audioOutputControls").toBool();
     clipboardControls_ = hello.value("clipboardControls").toBool();
     reader_ = std::thread([this, path, hello, device]() mutable {
         if (version_ == 2)
             hello["decodeCaps"] = QJsonObject{{"codecs", probeQuickDecodeCaps(device.Get())}};
-        run(path, frame(Hello, QJsonDocument(hello).toJson(QJsonDocument::Compact)));
+        run(path, std::move(hello));
     });
 }
 
 bool ViewerPipeClient::send(Message type, const QJsonObject &object)
 {
+    if (type == SetViewportPrefs) {
+        if (!viewportControls_ || !validMessage(type, object, version_)) return false;
+        const auto data = QJsonDocument(object).toJson(QJsonDocument::Compact);
+        return enqueue(type, frame(type, data));
+    }
     if (!((type >= Key && type <= SetHudPrefs) || type == SuperScreenSet || type == MonitorMetrics
           || type == SetClipboardSync || type == SetAudioOutput || type == ListAudioOutputs)) return false;
     if (type == SetMediaPrefs && (!media::validPrefs(object) || (object.size() != 5
@@ -452,16 +588,18 @@ quint64 ViewerPipeClient::enqueue(Message type, QByteArray bytes, bool pointerMo
     std::lock_guard lock(mutex_);
     if (closed_ || closing_ || WaitForSingleObject(stop_, 0) != WAIT_TIMEOUT) return 0;
     if (bytes.size() < 8 || bytes.size()-8 > viewerPipeLimit(type, true)
-        || !validHeader(type, quint32(bytes.size()-8), version_, Direction::ToGo, present3_)
+        || !validHeader(type, quint32(bytes.size()-8), version_, Direction::ToGo, present3_, viewportControls_)
         || (type > PathStats && !authenticated_)) return 0;
+    if (type == SetViewportPrefs && (viewportPending_ || viewportState_.isEmpty())) return 0;
     const bool replacingMove = pointerMove && outbound_.deadline().has_value();
     if (!outbound_.enqueue({type, std::move(bytes), ++queued_, pointerMove})) {
-        if (type == SetClipboardSync || type == SetAudioOutput || type == ListAudioOutputs) return 0; // A preference edit can be rejected locally.
+        if (type == SetClipboardSync || type == SetAudioOutput || type == ListAudioOutputs || type == SetViewportPrefs) return 0;
         // A stalled peer cannot safely retain the current pressed-key state.
         SetEvent(stop_);
         wake_.notify_all();
         return 0;
     }
+    if (type == SetViewportPrefs) viewportPending_ = true;
     closing_ = type == CloseSession;
     if (!replacingMove) wake_.notify_all();
     return queued_;
@@ -479,8 +617,16 @@ void ViewerPipeClient::sendClearInput()
     }
 }
 
+QJsonObject ViewerPipeClient::waitForViewportState()
+{
+    std::unique_lock lock(mutex_);
+    wake_.wait_for(lock, std::chrono::milliseconds(250), [&] { return closed_ || !viewportPending_; });
+    return viewportPending_ || closed_ ? QJsonObject{} : viewportState_;
+}
+
 void ViewerPipeClient::closeSession()
 {
+    if (viewportControls_) waitForViewportState();
     send(CloseSession);
     std::unique_lock lock(mutex_);
     wake_.wait_for(lock, std::chrono::milliseconds(250), [&] { return closed_ || closeWritten_; });
@@ -499,7 +645,7 @@ void ViewerPipeClient::writeLoop(HANDLE pipe)
             continue;
         }
         lock.unlock();
-        if (!transfer(pipe, stop_, event, write->bytes.data(), DWORD(write->bytes.size()), true)) break;
+        if (!transfer(pipe, stop_, event, write->bytes.data(), DWORD(write->bytes.size()), true, server_.get())) break;
         lock.lock();
         written_ = write->ticket;
         if (write->type == ClearInput || write->type == CloseSession) wake_.notify_all();
@@ -509,7 +655,7 @@ void ViewerPipeClient::writeLoop(HANDLE pipe)
     if (event) CloseHandle(event);
 }
 
-void ViewerPipeClient::run(const QString &path, const QByteArray &hello)
+void ViewerPipeClient::run(const QString &path, QJsonObject hello)
 {
     HANDLE pipe = INVALID_HANDLE_VALUE;
     if (path.startsWith(QStringLiteral("\\\\.\\pipe\\landremote-qt-viewer-"))
@@ -534,24 +680,29 @@ void ViewerPipeClient::run(const QString &path, const QByteArray &hello)
         }
     }
     HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    QByteArray first = hello;
-    if (pipe != INVALID_HANDLE_VALUE && event && stop_ && first.size() > 8
+    ULONG pid = 0;
+    const bool verified = pipe != INVALID_HANDLE_VALUE && version_ == 2 && server_
+        && GetNamedPipeServerProcessId(pipe, &pid) && pid && pid == GetProcessId(server_.get())
+        && WaitForSingleObject(server_.get(), 0) == WAIT_TIMEOUT;
+    offerPipeCapabilities(hello, capabilities_, verified);
+    auto first = frame(Hello, QJsonDocument(hello).toJson(QJsonDocument::Compact));
+    if ((!enhanced_ || verified) && pipe != INVALID_HANDLE_VALUE && event && stop_ && first.size() > 8
         && first.size() - 8 <= viewerPipeLimit(Hello, true) &&
-        transfer(pipe, stop_, event, first.data(), DWORD(first.size()), true)) {
+        transfer(pipe, stop_, event, first.data(), DWORD(first.size()), true, server_.get())) {
         std::thread writer;
         bool authenticated = false;
         char header[8];
-        while (transfer(pipe, stop_, event, header, sizeof(header), false)) {
+        while (transfer(pipe, stop_, event, header, sizeof(header), false, server_.get())) {
             auto type = Message(qFromLittleEndian<quint16>(header+4));
             quint32 size = qFromLittleEndian<quint32>(header);
-            if (header[6] || header[7] || !validHeader(type,size,version_,Direction::FromGo)
+            if (header[6] || header[7] || !validHeader(type,size,version_,Direction::FromGo,present3_,viewportControls_)
                 || (!authenticated && type != SessionState)) break;
             QByteArray wire(size+8, Qt::Uninitialized);
             std::memcpy(wire.data(), header, 8);
-            if (!transfer(pipe, stop_, event, wire.data()+8, size, false)) break;
+            if (!transfer(pipe, stop_, event, wire.data()+8, size, false, server_.get())) break;
             if (type == AudioOutputState && !audioOutputControls_) continue;
             if (type == ClipboardState && !clipboardControls_) continue;
-            auto parsed = parseFrame(std::move(wire), version_);
+            auto parsed = parseFrame(std::move(wire), version_, Direction::FromGo, present3_, viewportControls_);
             if (parsed && (type == Video || type == VideoAU2)) {
                 video_(std::move(parsed->video));
             } else {
@@ -567,6 +718,15 @@ void ViewerPipeClient::run(const QString &path, const QByteArray &hello)
                         { std::lock_guard lock(mutex_); authenticated_ = true; }
                         writer = std::thread(&ViewerPipeClient::writeLoop,this,pipe);
                     }
+                }
+                if (type == ViewportState) {
+                    std::lock_guard lock(mutex_);
+                    // A Bridge global edit is a push, not the acknowledgement
+                    // of an outstanding peer edit. The latter will conflict.
+                    if (parsed->object["result"] != "ok" || parsed->object["global"] == viewportState_.value("global"))
+                        viewportPending_ = false;
+                    viewportState_ = parsed->object;
+                    wake_.notify_all();
                 }
                 message_(type, parsed->object);
             }

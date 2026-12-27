@@ -50,8 +50,9 @@ Window {
     minimumWidth: 400
     minimumHeight: 300
     function start() {
-        controller.open(viewer, surface, descriptor)
-        show()
+        const startFullscreen = controller.open(viewer, surface, descriptor)
+        showNormal()
+        if (startFullscreen) controller.toggleFullscreen()
         requestActivate()
         surface.forceActiveFocus()
     }

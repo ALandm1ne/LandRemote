@@ -23,11 +23,40 @@ Views.KleinDialog {
     property bool draftMuted
     property bool draftDark
     property bool draftHostClipboard
+    property var viewportBase: ({})
+    property var draftViewport: ({})
+    readonly property var viewportPatch: {
+        const base = viewportBase.global
+        const patch = {}
+        if (!base) return patch
+        for (const key of ["scaleMode", "defaultWindowed", "edgePanEnabled", "rememberWindowBounds"]) {
+            if (draftViewport[key] !== base[key]) patch[key] = draftViewport[key]
+        }
+        // Turning memory off already clears the global hint atomically.
+        if (draftViewport.rememberWindowBounds
+                && JSON.stringify(base.savedWindowRect) !== JSON.stringify(draftViewport.savedWindowRect)) {
+            if (draftViewport.savedWindowRect) patch.savedWindowRect = draftViewport.savedWindowRect
+            else patch.resetFields = ["savedWindowRect"]
+        }
+        return patch
+    }
+    function resetViewportDraft() {
+        // Keep this dialog's revision fixed while the workbench polls.
+        const state = bridge.viewportState
+        viewportBase = state.revision ? {
+            revision: state.revision, global: Object.assign({}, state.global)
+        } : {}
+        draftViewport = Object.assign({}, viewportBase.global || {})
+    }
+    function editViewport(change) {
+        draftViewport = Object.assign({}, draftViewport, change)
+    }
     property var initial: null
     readonly property var draft: ({
         "set-close-mode": draftClose,
         "set-theme-mode": draftDark ? "dark" : "light",
         "set-host-clipboard-allowed": draftHostClipboard,
+        "viewport.update": JSON.stringify(viewportPatch),
         "set-hud-visible": draftHud,
         "set-experimental-features": draftExperimental,
         "set-audio-output": draftOutput,
@@ -134,6 +163,7 @@ Views.KleinDialog {
         draftDark = bridge.themeMode === "dark"
         draftHostClipboard = bridge.hostClipboardAllowed
         draftOutput = bridge.audioOutputDeviceId
+        resetViewportDraft()
         mediaPane.volume = bridge.audioVolume
         initial = draft
         updates.reset()
@@ -206,6 +236,7 @@ Views.KleinDialog {
             case "set-close-mode": bridge.setCloseMode(value); break
             case "set-theme-mode": bridge.setThemeMode(value); break
             case "set-host-clipboard-allowed": bridge.setHostClipboardAllowed(value); break
+            case "viewport.update": bridge.setViewportPrefs(viewportBase.revision, viewportPatch); break
             case "set-experimental-features": bridge.setExperimentalFeatures(value); break
             case "set-hud-visible": bridge.setHudVisible(value); break
             case "set-audio-output": bridge.setAudioOutput(value); break
@@ -231,6 +262,11 @@ Views.KleinDialog {
     function saved(op, ok) {
         if (pending !== op) return
         pending = ""
+        if (op === "viewport.update" && !ok && bridge.viewportState.result === "conflict") {
+            resetViewportDraft()
+            saveError = qsTr("远控窗口设置已更改，已载入最新值。请重新编辑。")
+            return
+        }
         if (!ok || (op === "set-audio-output" && bridge.audioOutputDeviceId !== draftOutput)
                 || (op === "set-experimental-features" && bridge.experimentalFeatures !== draftExperimental)
                 || (op === "set-host-clipboard-allowed" && bridge.hostClipboardAllowed !== draftHostClipboard)) {
@@ -255,6 +291,7 @@ Views.KleinDialog {
             // Submission starts UAC. A later service observation confirms the grant.
             if (op === "set-control" && bridge.managedMode && bridge.approvalPending)
                 draftPolicy = bridge.controlPolicy
+            if (op === "viewport.update") resetViewportDraft()
             const next = Object.assign({}, initial)
             next[op] = draft[op]
             initial = next

@@ -8,6 +8,8 @@ ColumnLayout {
     required property QtObject viewport
     // The shared control center can also be used without a live presentation.
     property var viewportInfo: null
+    property var settings: null
+    readonly property bool devicePrefs: !!settings?.supported
     spacing: 0
 
     function dimensions(width, height) {
@@ -86,7 +88,7 @@ ColumnLayout {
         Layout.fillWidth: true
         Layout.preferredHeight: 38
         spacing: 12
-        visible: !!controls.viewport?.pannable && controls.viewport.scaleMode !== "fit"
+        visible: controls.devicePrefs || (!!controls.viewport?.pannable && controls.viewport.scaleMode !== "fit")
         KleinSwitch {
             objectName: "edgePanSwitch"
             Layout.fillWidth: true
@@ -97,6 +99,7 @@ ColumnLayout {
         }
         ViewButton {
             objectName: "resetPanButton"
+            visible: !!controls.viewport?.pannable && controls.viewport.scaleMode !== "fit"
             variant: "quiet"
             implicitHeight: 30
             horizontalPadding: 8
@@ -104,5 +107,54 @@ ColumnLayout {
             Accessible.description: qsTr("Ctrl+Alt+方向键平移，Ctrl+Alt+Home 居中")
             onClicked: controls.viewport.resetPan()
         }
+    }
+    KleinSwitch {
+        objectName: "viewerDefaultWindowed"
+        Layout.fillWidth: true
+        Layout.preferredHeight: 38
+        visible: controls.devicePrefs
+        trailingIndicator: true
+        text: qsTr("下次以窗口模式打开")
+        checked: controls.settings?.defaultWindowed ?? true
+        onClicked: controls.viewport.setDefaultWindowed(checked)
+    }
+    KleinSwitch {
+        objectName: "viewerRememberBounds"
+        Layout.fillWidth: true
+        Layout.preferredHeight: 38
+        visible: controls.devicePrefs
+        trailingIndicator: true
+        text: qsTr("记住窗口位置和大小")
+        checked: controls.settings?.rememberWindowBounds ?? true
+        onClicked: controls.viewport.setRememberWindowBounds(checked)
+    }
+    RowLayout {
+        Layout.fillWidth: true
+        Layout.preferredHeight: 38
+        visible: controls.devicePrefs
+        PlainLabel {
+            Layout.fillWidth: true
+            font.pixelSize: Theme.caption
+            color: Theme.secondary
+            text: controls.settings?.overridden ? qsTr("已为本设备设置") : qsTr("跟随全局设置")
+        }
+        ViewButton {
+            objectName: "viewerInheritViewport"
+            variant: "quiet"
+            implicitHeight: 30
+            horizontalPadding: 8
+            text: qsTr("恢复全局设置")
+            enabled: !!controls.settings?.overridden
+            onClicked: controls.viewport.resetViewportOverrides()
+        }
+    }
+    PlainLabel {
+        Layout.fillWidth: true
+        Layout.minimumWidth: 0
+        visible: controls.devicePrefs && text.length > 0
+        color: Theme.warning
+        font.pixelSize: Theme.caption
+        wrapMode: Text.Wrap
+        text: controls.settings?.error || ""
     }
 }

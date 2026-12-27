@@ -10,6 +10,7 @@ ScrollView {
     required property var form
     readonly property var bridge: form.bridge
     readonly property var route: bridge.audioOutputState
+    readonly property var viewport: form.draftViewport
     readonly property var sharing: bridge.hostAudio
     readonly property bool canShare: !!sharing.capable && !!sharing.canElevate
         && sharing.state !== "closing" && !bridge.hostAudioPending && bridge.hostAudioWritable
@@ -215,6 +216,74 @@ ScrollView {
             }
         }
         LayoutItemProxy { target: pane.playbackGroup }
+        Views.KleinGroup {
+            objectName: "settingsViewportGroup"
+            visible: !!pane.form.viewportBase.revision
+            enabled: pane.form.editable
+            title: qsTr("画面与窗口默认设置")
+            caption: qsTr("已单独设置的设备会保留自己的选择。")
+            RowLayout {
+                Layout.fillWidth: true; Layout.preferredHeight: 42
+                Views.PlainLabel { text: qsTr("画面缩放"); Layout.fillWidth: true }
+                Views.KleinSegmented {
+                    Layout.preferredWidth: 216
+                    currentValue: pane.viewport.scaleMode || "fit"
+                    model: [
+                        {objectName: "settingsViewportFit", label: qsTr("适应"), value: "fit"},
+                        {objectName: "settingsViewportActual", label: qsTr("1:1"), value: "actual_1to1"},
+                        {objectName: "settingsViewportFill", label: qsTr("填充"), value: "fill"}
+                    ]
+                    onChosen: value => pane.form.editViewport({scaleMode: value})
+                }
+            }
+            Rule {}
+            Views.KleinSwitch {
+                objectName: "settingsDefaultWindowed"
+                text: qsTr("连接时以窗口模式打开")
+                Layout.fillWidth: true; Layout.preferredHeight: 42
+                trailingIndicator: true
+                checked: pane.viewport.defaultWindowed !== false
+                onClicked: pane.form.editViewport({defaultWindowed: checked})
+            }
+            Rule {}
+            Views.KleinSwitch {
+                objectName: "settingsEdgePan"
+                text: qsTr("边缘跟随平移")
+                Layout.fillWidth: true; Layout.preferredHeight: 42
+                trailingIndicator: true
+                checked: !!pane.viewport.edgePanEnabled
+                onClicked: pane.form.editViewport({edgePanEnabled: checked})
+            }
+            Rule {}
+            Views.KleinSwitch {
+                objectName: "settingsRememberWindowBounds"
+                text: qsTr("记住窗口位置和大小")
+                Layout.fillWidth: true; Layout.preferredHeight: 42
+                trailingIndicator: true
+                checked: pane.viewport.rememberWindowBounds !== false
+                onClicked: pane.form.editViewport({rememberWindowBounds: checked})
+            }
+            Rule {}
+            RowLayout {
+                Layout.fillWidth: true; Layout.preferredHeight: 42
+                Views.ViewButton {
+                    objectName: "settingsImportLegacyViewport"
+                    text: qsTr("导入旧版视口设置")
+                    enabled: Object.keys(pane.bridge.legacyViewport).length > 0
+                    variant: "secondary"
+                    onClicked: pane.form.editViewport(pane.bridge.legacyViewport)
+                }
+                Item { Layout.fillWidth: true }
+                Views.ViewButton {
+                    objectName: "settingsResetViewport"
+                    text: qsTr("恢复默认")
+                    variant: "quiet"
+                    onClicked: pane.form.draftViewport = {
+                        scaleMode: "fit", defaultWindowed: true, edgePanEnabled: false, rememberWindowBounds: true
+                    }
+                }
+            }
+        }
         Views.KleinGroup {
             title: qsTr("本机播放")
             caption: qsTr("在设备的「画质与音频」中可单独选择播放设备。锁定的设备断开后，声音会暂停，直到该设备重新连接。")

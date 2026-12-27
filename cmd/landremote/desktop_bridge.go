@@ -9,6 +9,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
@@ -23,7 +24,9 @@ import (
 // read-only status pipe, it is NOT a public control listener. No cache, lease or
 // new signaling connection is created for each poll.
 type desktopRequest struct {
-	ServiceAction   string                 `json:"-"`
+	ServiceAction   string `json:"-"`
+	launch          *qtViewerLaunch
+	viewportEdit    *qtViewportEdit
 	PreflightID     string                 `json:"-"`
 	UpdateRequestID string                 `json:"-"`
 	ReleaseID       string                 `json:"-"`
@@ -83,6 +86,7 @@ type desktopReply struct {
 	CacheInfo *cacheInfo      `json:"cacheInfo,omitempty"`
 	Firewall  *firewallHealth `json:"firewall,omitempty"`
 	desktopPolicyStatus
+	ViewportState     *qtViewportStateMsg       `json:"viewportState,omitempty"`
 	UpdateReceipt     *updateReceipt            `json:"updateReceipt,omitempty"`
 	PairState         *desktopPairState         `json:"pairState,omitempty"`
 	DiagPending       bool                      `json:"diagPending,omitempty"`
@@ -173,6 +177,9 @@ func parseDesktopRequest(line []byte) (desktopRequest, bool) {
 			return desktopRequest{Version: 1, Op: msg.Op, ServiceAction: msg.Action}, true
 		}
 		return q, false
+	case "viewport.update":
+		edit, err := decodeQtViewportEdit(line, viewportScopeGlobal)
+		return desktopRequest{Version: 1, Op: header.Op, viewportEdit: &edit}, err == nil
 	case "request-operator":
 		fields, err := qtFields(line, "v", "op")
 		ok := err == nil && len(fields) == 2 && decodeQtJSON(line, &q) == nil && q.Version == 1
@@ -303,6 +310,19 @@ func parseDesktopSettings(line []byte, op string) (desktopRequest, bool) {
 }
 
 func serveDesktopRequests(ctx context.Context, in io.ReadCloser, out io.Writer, handle func(desktopRequest) desktopReply) error {
+	// The opt-in travels with QProcess creation, never in a viewer request.
+	// Older shells still get the original descriptor and Hello contract.
+	var launch *qtViewerLaunch
+	if raw, enhanced := os.LookupEnv("LANDREMOTE_LEGACY_VIEWPORT"); enhanced || len(os.Args) > 1 && os.Args[1] == "desktop-bridge" {
+		parent, err := pinQtParent()
+		if err != nil && enhanced {
+			return err
+		}
+		if parent != nil {
+			defer parent.close()
+		}
+		launch = &qtViewerLaunch{parent: parent, legacy: raw, enhanced: enhanced}
+	}
 	// EOF is the GUI lifetime lease, including a crashed GUI. Cancellation also
 	// wakes a bridge blocked waiting for the next line on its owned input pipe.
 	stop := context.AfterFunc(ctx, func() { _ = in.Close() })
@@ -317,6 +337,7 @@ func serveDesktopRequests(ctx context.Context, in io.ReadCloser, out io.Writer, 
 		clear(lines.Bytes())
 		reply := idleDesktopReply("bad-request", "请求格式或协议版本不受支持")
 		if valid {
+			q.launch = launch
 			reply = handle(q)
 		}
 		frame, err := json.Marshal(reply)
@@ -419,6 +440,8 @@ func serveDesktopModelWithLock(ctx context.Context, m *trayModel, in io.ReadClos
 }
 
 type desktopBridge struct {
+	launch           *qtViewerLaunch
+	viewport         *viewportService
 	managed          *managedBackend
 	install          installControl
 	updateNegotiated bool
@@ -657,12 +680,34 @@ func (b *desktopBridge) readUI(reply *desktopReply) error {
 }
 
 func (b *desktopBridge) handle(ctx context.Context, q desktopRequest) desktopReply {
-	if b.managed != nil {
-		return b.handleManaged(ctx, q)
+	if q.launch != nil && b.launch == nil {
+		if err := b.bindQtLaunch(q.launch); err != nil {
+			return idleDesktopReply("setting-failed", "无法验证查看器启动设置")
+		}
 	}
-	reply := b.handleStandalone(ctx, q)
-	reply.desktopPolicyStatus = standalonePolicy(reply)
-	reply.RecoveryRequired = b.b2RecoveryRequired()
+	if b.launch != nil && (b.launch.enhanced || q.Op == "start") && !b.launch.parent.live() {
+		return idleDesktopReply("identity-changed", "无法验证工作台进程")
+	}
+	var reply desktopReply
+	if b.managed != nil {
+		// Reuse the managed observation and identity fence for global edits
+		// without consuming asynchronous results reserved for a real poll.
+		request := q
+		if q.viewportEdit != nil {
+			request.Op = "refresh"
+		}
+		reply = b.handleManaged(ctx, request)
+		if !reply.ControllerAvailable {
+			return reply
+		}
+	} else {
+		reply = b.handleStandalone(ctx, q)
+		reply.desktopPolicyStatus = standalonePolicy(reply)
+		reply.RecoveryRequired = b.b2RecoveryRequired()
+	}
+	if q.Op == "snapshot" || q.viewportEdit != nil {
+		b.projectViewport(ctx, q.viewportEdit, &reply)
+	}
 	return reply
 }
 
@@ -723,6 +768,9 @@ func (b *desktopBridge) handleStandalone(ctx context.Context, q desktopRequest) 
 	}
 	if !uiOp {
 		uiOp, saveErr = b.handleUIPreference(q)
+	}
+	if q.viewportEdit != nil {
+		uiOp = true
 	}
 	switch {
 	case localMute != nil:

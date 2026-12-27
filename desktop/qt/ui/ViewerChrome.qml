@@ -131,7 +131,7 @@ Item {
         visible: root.titleBarVisible
         width: parent.width
         // The canvas below must start on a physical pixel, even at 125% DPI.
-        height: Math.round(36 * Screen.devicePixelRatio) / Screen.devicePixelRatio
+        height: Math.round(36 * client.windowDpr) / client.windowDpr
         color: Views.Theme.surface
         HoverHandler { id: titleBarHover }
         Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Views.Theme.line }
@@ -388,6 +388,7 @@ Item {
                             Layout.fillWidth: true
                             viewport: client
                             viewportInfo: client.viewportInfo
+                            settings: client.viewportSettings
                         }
                     }
                     Views.KleinGroup {

@@ -7,6 +7,7 @@
 #include <QPointer>
 #include <QWindow>
 #include <functional>
+#include <memory>
 #include <optional>
 
 // Only an explicit service handoff replaces the child. No reconnect/replay on failure.
@@ -58,6 +59,8 @@ class Bridge final : public QObject {
     Q_PROPERTY(QVariantList audioOutputs READ audioOutputs NOTIFY changed)
     Q_PROPERTY(QString audioOutputError READ audioOutputError NOTIFY changed)
     Q_PROPERTY(QVariantMap audioOutputState READ audioOutputState NOTIFY changed)
+    Q_PROPERTY(QVariantMap viewportState READ viewportState NOTIFY changed)
+    Q_PROPERTY(QVariantMap legacyViewport READ legacyViewport NOTIFY changed)
     Q_PROPERTY(int audioVolume READ audioVolume NOTIFY changed)
     Q_PROPERTY(bool experimentalFeatures READ experimentalFeatures NOTIFY changed)
     Q_PROPERTY(bool hudVisible READ hudVisible NOTIFY changed)
@@ -190,6 +193,11 @@ public:
     QVariantList audioOutputs() const { return outputs_; }
     QString audioOutputError() const { return outputError_; }
     QVariantMap audioOutputState() const { return outputState_; }
+    QVariantMap viewportState() const { return viewportState_; }
+    QVariantMap legacyViewport() const;
+    Q_INVOKABLE void setViewportPrefs(const QString &expectedRevision, const QVariantMap &patch);
+    // Native only. No process handle or caller-supplied PID is passed through QML.
+    std::shared_ptr<void> viewerServer(const QVariantMap &descriptor) const;
     int audioVolume() const { return volume_; }
     bool experimentalFeatures() const { return experimentalFeatures_; }
     bool hudVisible() const { return hudVisible_; }
@@ -281,6 +289,9 @@ private:
     void forceStop();
     bool finishShutdown();
     QProcess child;
+    std::shared_ptr<void> childProcess_;
+    QVariantMap viewportState_;
+    quintptr workbenchHwnd_ = 0;
     QPointer<QWindow> dialogOwner;
     std::function<void(quint32)> grantForeground;
     QTimer poll, deadline, reap;

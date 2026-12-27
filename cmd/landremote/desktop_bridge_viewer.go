@@ -2,11 +2,82 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"time"
 
 	"landremote/internal/rendezvous"
 	"landremote/internal/transfer"
 )
+
+// Only serveDesktopRequests can supply this binding, shared by the stdio
+// connection and its one reserved viewer. It is never unmarshaled from JSON.
+type qtViewerLaunch struct {
+	parent   *qtViewerIdentity
+	enhanced bool
+	legacy   string
+}
+
+func (b *desktopBridge) bindQtLaunch(launch *qtViewerLaunch) error {
+	if launch.enhanced && b.dir != "" {
+		if !launch.parent.live() || len(launch.legacy) > 4096 {
+			return errQtIdentity
+		}
+		if err := stageLegacyViewport(b.dir, json.RawMessage(launch.legacy)); err != nil {
+			return err
+		}
+		b.viewport = newViewportService(b.dir, "")
+	}
+	b.launch = launch
+	if b.model != nil {
+		b.model.qtLaunch = launch
+	}
+	return nil
+}
+
+func (b *desktopBridge) projectViewport(ctx context.Context, edit *qtViewportEdit, reply *desktopReply) {
+	if b.viewport == nil {
+		if edit != nil {
+			reply.OK, reply.Code = false, "access-denied"
+		}
+		return
+	}
+	var snap viewportSnapshot
+	var err error
+	if edit == nil {
+		snap, err = b.viewport.readViewport()
+	} else if reply.OK {
+		snap, err = b.viewport.updateViewport(viewportScopeGlobal, edit.revision, edit.patch, func() bool {
+			return ctx.Err() == nil && b.launch.parent.live() && (b.managed == nil || b.managed.serviceMode() == ManagedClient)
+		})
+		if err == nil && b.model != nil {
+			b.model.mu.Lock()
+			v := b.model.viewer
+			var pipe *qtViewerPipe
+			if v != nil {
+				pipe = v.qt
+			}
+			b.model.mu.Unlock()
+			if pipe != nil {
+				pipe.refreshViewport()
+			}
+		}
+	} else {
+		return
+	}
+	if err != nil && edit != nil {
+		reply.OK, reply.Code, reply.Message = false, "setting-failed", "无法保存视口设置"
+		if errors.Is(err, errViewportConflict) {
+			reply.Code, reply.Message = "conflict", "视口设置已更改，请确认后重试"
+		}
+		if snap.Revision == 0 {
+			snap, _ = b.viewport.readViewport()
+		}
+	}
+	if snap.Revision != 0 {
+		reply.ViewportState = qtViewportStateFor(snap, err)
+	}
+}
 
 func (b *desktopBridge) fenceViewer() {
 	m := b.model
@@ -38,6 +109,8 @@ func (b *desktopBridge) bindViewerIdentity(s *workbenchSnapshot) bool {
 // The shell passes through extra descriptor keys. Only sessions advertised
 // through the bridge offer v2. Older viewers continue to send Hello v1.
 type qtViewerSession struct {
+	ServerPID           uint32                 `json:"serverPid,omitempty"`
+	ViewportState       *qtViewportStateMsg    `json:"viewportState,omitempty"`
 	Capabilities        viewerPipeCapabilities `json:"capabilities"`
 	PipeVersions        []int                  `json:"pipeVersions,omitempty"`
 	AudioOutputControls bool                   `json:"audioOutputControls,omitempty"`
@@ -49,6 +122,21 @@ type qtViewerSession struct {
 	Token               string                 `json:"token"`
 	ReadOnly            bool                   `json:"readOnly"`
 	State               string                 `json:"state"`
+}
+
+// The common registry owns the presentation capabilities. Keep its legacy
+// descriptor shape intact, and extend that same object for a pinned launch.
+func (s qtViewerSession) MarshalJSON() ([]byte, error) {
+	type descriptor qtViewerSession
+	if s.ServerPID == 0 {
+		return json.Marshal(descriptor(s))
+	}
+	return json.Marshal(struct {
+		descriptor
+		Capabilities qtWireCapabilities `json:"capabilities"`
+	}{descriptor(s), qtWireCapabilities{
+		viewerPipeCapabilities: s.Capabilities, ViewportControls: s.ViewportState != nil,
+	}})
 }
 
 func (b *desktopBridge) handleModel(ctx context.Context, q desktopRequest) desktopReply {

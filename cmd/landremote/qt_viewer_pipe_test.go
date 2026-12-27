@@ -1723,6 +1723,112 @@ func qtHEVC444() rendezvous.VideoFormat {
 	return rendezvous.BuildControllerVideoOffer(hevcTestCaps(true), "hevc", true, true).Formats[0]
 }
 
+func TestViewerPipeViewportGolden(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "testdata", "viewer-pipe-v2-viewport-golden.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture struct {
+		ProtocolVersion int
+		MessageIDs      map[string]qtFrameType
+		Cases           map[string]struct {
+			Type           qtFrameType
+			JSON, FrameHex string
+		}
+	}
+	ids := map[string]qtFrameType{"viewportState": qtViewportState, "setViewportPrefs": qtSetViewportPrefs}
+	if json.Unmarshal(raw, &fixture) != nil || fixture.ProtocolVersion != 2 ||
+		!reflect.DeepEqual(fixture.MessageIDs, ids) || len(fixture.Cases) != len(ids) {
+		t.Fatal("viewport fixture schema")
+	}
+	const revision = 9007199254740999
+	for name, kind := range ids {
+		c := fixture.Cases[name]
+		wire, err := hex.DecodeString(c.FrameHex)
+		if err != nil || c.Type != kind {
+			t.Fatalf("%s: %v", name, err)
+		}
+		buf := bytes.NewReader(wire)
+		f, err := readQtFrame(buf, func(k qtFrameType) bool { return k == kind })
+		if err != nil || buf.Len() != 0 || string(f.data) != c.JSON {
+			t.Fatal("viewport framing", err)
+		}
+		if kind == qtViewportState {
+			var msg qtViewportStateMsg
+			if decodeQtJSON(f.data, &msg) != nil || msg.Revision != revision ||
+				msg.Result != "ok" || !msg.Global.EdgePanEnabled || msg.Effective.EdgePanEnabled ||
+				msg.Override.EdgePanEnabled == nil || msg.Effective.SavedWindowRect == nil ||
+				msg.Effective.SavedWindowRect.X != -1810 {
+				t.Fatalf("invalid snapshot %s", f.data)
+			}
+			f = qtJSON(kind, msg)
+		} else {
+			edit, err := decodeQtViewportEdit(f.data, viewportScopePeer)
+			if err != nil || edit.revision != revision || edit.patch.EdgePanEnabled == nil ||
+				*edit.patch.EdgePanEnabled || !reflect.DeepEqual(edit.patch.ResetFields, []string{"scaleMode", "savedWindowRect"}) {
+				t.Fatal("invalid patch", err)
+			}
+		}
+		var out bytes.Buffer
+		if err := writeQtFrame(&out, f); err != nil || !bytes.Equal(out.Bytes(), wire) {
+			t.Fatalf("viewport encoding %s: %v", name, err)
+		}
+	}
+}
+
+func TestViewerPipeLegacyDescriptorRejectsEnhancedHello(t *testing.T) {
+	token := strings.Repeat("ab", 32)
+	for _, cap := range []string{"", "viewportControls", "frameGeometryV1", "renderResizeV1", "mappedFileDropV1", "present3"} {
+		t.Run(cap, func(t *testing.T) {
+			p := newQtViewerPipe(nil, qtViewerSession{Token: token})
+			server, client := net.Pipe()
+			defer server.Close()
+			defer client.Close()
+			hello := map[string]any{"version": 2, "token": token}
+			if cap != "" {
+				hello["capabilities"] = map[string]bool{cap: true}
+			}
+			sent := make(chan error, 1)
+			go func() { sent <- writeQtFrame(client, qtJSON(qtHello, hello)) }()
+			_, ok := p.authenticate(server)
+			if err := <-sent; err != nil || ok != (cap == "") {
+				t.Fatalf("capability %q authenticated=%t, write=%v", cap, ok, err)
+			}
+		})
+	}
+}
+
+func TestViewerPipeViewportEnvelopes(t *testing.T) {
+	const valid = `{"scope":"peer","expectedRevision":"1","patch":{"defaultWindowed":true}}`
+	for _, bad := range []string{
+		`"0"`, `"01"`, `"-1"`, `1`, `1.0`, `"1e0"`, `"18446744073709551616"`,
+		`"\u0031"`, `null`, `"1","expectedRevision":"2"`,
+	} {
+		if _, err := decodeQtViewportEdit([]byte(strings.Replace(valid, `"1"`, bad, 1)), viewportScopePeer); err == nil {
+			t.Fatalf("revision %s accepted", bad)
+		}
+	}
+	for _, bad := range []string{
+		`"global"`, `"peer","peer":"chosen"`, `"peer","deviceId":"chosen"`, `"peer","stateDir":"chosen"`,
+		`"peer","legacyViewport":{}`, `"peer","scope":"peer"`, `"peer","patch":{}`,
+	} {
+		if _, err := decodeQtViewportEdit([]byte(strings.Replace(valid, `"peer"`, bad, 1)), viewportScopePeer); err == nil {
+			t.Fatalf("unexpected scope %s", bad)
+		}
+	}
+	if _, err := decodeQtViewportEdit([]byte(valid), viewportScopeGlobal); err == nil {
+		t.Fatal("peer patch accepted by global entry point")
+	}
+	for _, invalid := range []string{`{"viewportControls":null}`, `{"viewportControls":1}`,
+		`{"viewportControls":true,"viewportControls":false}`, `{"unknown":true}`} {
+		data := []byte(`{"version":2,"capabilities":` + invalid + `}`)
+		var h qtHelloMsg
+		if decodeQtJSON(data, &h) == nil && validateQtHello(data, h) {
+			t.Fatal("bad capability accepted", invalid)
+		}
+	}
+}
+
 func TestViewerPipeV2Golden(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("..", "..", "testdata", "viewer-pipe-v2-golden.json"))
 	if err != nil {
