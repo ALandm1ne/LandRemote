@@ -202,9 +202,14 @@ func extractVerifiedLANPeer(sdp string, localIP netip.Addr, allowLoopback bool) 
 	return peerIP, nil
 }
 
+func localAppVersion() rendezvous.AppVersion {
+	return rendezvous.AppVersion(strings.TrimPrefix(currentAppVersion(), "v"))
+}
+
 // p0Link runs a verified UDP P0 data channel (bidirectional 4 KiB
 // SHA-256 verification followed by periodic keepalive heartbeats).
 type p0Link struct {
+	peerVersion rendezvous.AppVersion
 	proof       chan rendezvous.PathPayload
 	pc          *webrtc.PeerConnection
 	closePeer   func()
@@ -217,6 +222,7 @@ type p0Link struct {
 
 func (l *p0Link) TearDown(reason string) {
 	l.tearDownOne.Do(func() {
+		l.peerVersion = ""
 		if l.onTearDown != nil {
 			l.onTearDown(reason)
 		}
@@ -230,6 +236,7 @@ func (l *p0Link) Wait() error {
 }
 
 type p0LinkConfig struct {
+	peerVersion       rendezvous.AppVersion
 	sendProof         func(rendezvous.PathPayload) error
 	proof             <-chan rendezvous.PathPayload
 	Controller        bool
@@ -294,12 +301,13 @@ func startP0Link(parent context.Context, pc *webrtc.PeerConnection, closePeer fu
 	}
 	ctx, cancel := context.WithCancel(parent)
 	link := &p0Link{
-		pc:         pc,
-		closePeer:  closePeer,
-		cancel:     cancel,
-		done:       make(chan error, 1),
-		verifiedCh: make(chan result, 1),
-		onTearDown: cfg.OnTearDown,
+		peerVersion: cfg.peerVersion,
+		pc:          pc,
+		closePeer:   closePeer,
+		cancel:      cancel,
+		done:        make(chan error, 1),
+		verifiedCh:  make(chan result, 1),
+		onTearDown:  cfg.OnTearDown,
 	}
 
 	link.proof = make(chan rendezvous.PathPayload, 1)
@@ -688,6 +696,7 @@ func RunPairedHost(ctx context.Context, cfg PairedHostConfig) error {
 					continue
 				}
 				link := startP0Link(ctx, pc, closePeer, nil, p0LinkConfig{
+					peerVersion:       payload.AppVersion,
 					sendProof:         sendP0Proof(cfg.Client, cfg.Identity, msg.From, env.SessionID, env.Epoch, cfg.Now),
 					Controller:        false,
 					LocalEP:           localEP,
@@ -722,7 +731,7 @@ func RunPairedHost(ctx context.Context, cfg PairedHostConfig) error {
 					link.TearDown("bad_local_candidate")
 					continue
 				}
-				ansEnv, err := rendezvous.SignEnvelope(cfg.Identity, msg.From, rendezvous.KindAnswer, env.SessionID, env.Epoch, env.Attempt, rendezvous.SDPPayload{SDP: full.SDP}, cfg.Now())
+				ansEnv, err := rendezvous.SignEnvelope(cfg.Identity, msg.From, rendezvous.KindAnswer, env.SessionID, env.Epoch, env.Attempt, rendezvous.SDPPayload{AppVersion: localAppVersion(), SDP: full.SDP}, cfg.Now())
 				if err != nil {
 					link.TearDown("sign_answer")
 					continue
@@ -886,7 +895,7 @@ func RunPairedController(ctx context.Context, cfg PairedControllerConfig) error 
 			continue
 		}
 
-		offerEnv, err := rendezvous.SignEnvelope(cfg.Identity, rec.DeviceID, rendezvous.KindOffer, sessionID, epoch, 1, rendezvous.SDPPayload{SDP: offerSDP}, cfg.Now())
+		offerEnv, err := rendezvous.SignEnvelope(cfg.Identity, rec.DeviceID, rendezvous.KindOffer, sessionID, epoch, 1, rendezvous.SDPPayload{AppVersion: localAppVersion(), SDP: offerSDP}, cfg.Now())
 		if err != nil {
 			closePeer()
 			return err
@@ -903,6 +912,7 @@ func RunPairedController(ctx context.Context, cfg PairedControllerConfig) error 
 		// Wait for matching ANSWER, STALE, or terminal BYE.
 		ansTimer := time.NewTimer(cfg.OfferTimeout)
 		var answerSDP string
+		var peerVersion rendezvous.AppVersion
 		var terminalErr error
 		var retryReason string
 		for answerSDP == "" && terminalErr == nil && retryReason == "" {
@@ -951,7 +961,7 @@ func RunPairedController(ctx context.Context, cfg PairedControllerConfig) error 
 					if json.Unmarshal(env.Payload, &sp) != nil || sp.SDP == "" {
 						continue
 					}
-					answerSDP = sp.SDP
+					answerSDP, peerVersion = sp.SDP, sp.AppVersion
 				}
 			}
 		}
@@ -983,6 +993,7 @@ func RunPairedController(ctx context.Context, cfg PairedControllerConfig) error 
 			continue
 		}
 		link := startP0Link(ctx, pc, closePeer, dc, p0LinkConfig{
+			peerVersion:       peerVersion,
 			sendProof:         sendP0Proof(cfg.Client, cfg.Identity, rec.DeviceID, sessionID, epoch, cfg.Now),
 			Controller:        true,
 			LocalEP:           localEP,

@@ -49,6 +49,8 @@ func run(args []string, stdout io.Writer) error {
 		_, err = fmt.Fprintln(stdout, releasesig.FormatPublicKey(priv.Public().(ed25519.PublicKey)))
 		return err
 	case "sign":
+		format := flags.String("format", "v1", "signature format (v1 or v2)")
+		critical := flags.Bool("security-critical", false, "mark V2 release security critical")
 		key := flags.String("key", "", "private key PEM path")
 		version := flags.String("version", "", "release version")
 		sums := flags.String("sums", "", "checksum manifest path")
@@ -56,7 +58,19 @@ func run(args []string, stdout io.Writer) error {
 		if err := parseFlags(flags, args, "key", "version", "sums", "out"); err != nil {
 			return err
 		}
-		return sign(*key, *version, *sums, *out)
+		specified := false
+		flags.Visit(func(f *flag.Flag) {
+			if f.Name == "security-critical" {
+				specified = true
+			}
+		})
+		if *format != "v1" && *format != "v2" {
+			return errors.New("expected -format v1 or v2")
+		}
+		if *format == "v1" && specified {
+			return errors.New("-security-critical requires -format v2")
+		}
+		return sign(*key, *version, *sums, *out, *format, *critical)
 	case "verify":
 		pub := flags.String("pub", "", "base64 public key or comma-separated key list")
 		version := flags.String("version", "", "release version")
@@ -128,7 +142,7 @@ func readPrivateKey(path string) (ed25519.PrivateKey, error) {
 	return releasesig.ParsePrivateKeyPEM(data)
 }
 
-func sign(keyPath, version, sumsPath, sigPath string) error {
+func sign(keyPath, version, sumsPath, sigPath, format string, critical bool) error {
 	priv, err := readPrivateKey(keyPath)
 	if err != nil {
 		return err
@@ -137,7 +151,12 @@ func sign(keyPath, version, sumsPath, sigPath string) error {
 	if err != nil {
 		return fmt.Errorf("read checksum manifest: %w", err)
 	}
-	signature, _, err := releasesig.SignSums(priv, version, sums, time.Now())
+	var signature []byte
+	if format == "v2" {
+		signature, err = releasesig.SignManifestV2(priv, version, time.Now(), sums, critical)
+	} else {
+		signature, _, err = releasesig.SignSums(priv, version, sums, time.Now())
+	}
 	if err != nil {
 		return err
 	}
@@ -162,10 +181,10 @@ func verify(publicKeys, version, sumsPath, sigPath string, stdout io.Writer) err
 	if err != nil {
 		return fmt.Errorf("read signature: %w", err)
 	}
-	envelope, err := releasesig.VerifySums(pubs, version, sums, signature)
+	envelope, err := releasesig.VerifyManifest(pubs, version, sums, signature)
 	if err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(stdout, "verified key_id=%s version=%s\n", envelope.KeyID, envelope.Version)
+	_, err = fmt.Fprintf(stdout, "verified key_id=%s version=%s format=%s security_critical=%t\n", envelope.KeyID, envelope.Version, envelope.Format, envelope.SecurityCritical)
 	return err
 }

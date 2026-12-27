@@ -71,6 +71,7 @@ type Envelope struct {
 // SDPPayload carries the full gathered SDP (including UDP4 host candidates and
 // DTLS certificate fingerprint) inside the signed envelope.
 type SDPPayload struct {
+	AppVersion  AppVersion      `json:"app_version,omitempty"`
 	SDP         string          `json:"sdp"`
 	ControlMode string          `json:"control_mode,omitempty"`
 	Caps        map[string]bool `json:"caps,omitempty"`

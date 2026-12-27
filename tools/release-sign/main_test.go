@@ -44,7 +44,7 @@ func TestReleaseSignRoundTrip(t *testing.T) {
 	oldKey := ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))
 	oldPub := releasesig.FormatPublicKey(oldKey.Public().(ed25519.PublicKey))
 	if got, want := runReleaseSign(t, "verify", "-pub", oldPub+","+pubText, "-version", "0.1.16", "-sums", sums, "-sig", sig),
-		"verified key_id="+keyID+" version=0.1.16\n"; got != want {
+		"verified key_id="+keyID+" version=0.1.16 format=landremote-release-sig-v1 security_critical=false\n"; got != want {
 		t.Fatalf("verify output = %q, want %q", got, want)
 	}
 	if err := run([]string{"verify", "-pub", oldPub, "-version", "0.1.16", "-sums", sums, "-sig", sig}, io.Discard); err == nil {
@@ -52,6 +52,15 @@ func TestReleaseSignRoundTrip(t *testing.T) {
 	}
 	if err := run([]string{"verify", "-pub", pubText, "-version", "0.1.17", "-sums", sums, "-sig", sig}, io.Discard); err == nil {
 		t.Fatal("verify accepted the wrong release version")
+	}
+	for _, format := range []string{"v1", "bad"} {
+		if err := run([]string{"sign", "-format", format, "-security-critical", "-key", key, "-version", "0.1.16", "-sums", sums, "-out", sig}, io.Discard); err == nil {
+			t.Fatal("accepted incompatible format", format)
+		}
+	}
+	runReleaseSign(t, "sign", "-format", "v2", "-security-critical", "-key", key, "-version", "0.1.16", "-sums", sums, "-out", sig)
+	if got := runReleaseSign(t, "verify", "-pub", pubText, "-version", "0.1.16", "-sums", sums, "-sig", sig); got != "verified key_id="+keyID+" version=0.1.16 format=landremote-release-sig-v2 security_critical=true\n" {
+		t.Fatal(got)
 	}
 	writeTestFile(t, sums, "0123  LandRemote.exe\n")
 	if err := run([]string{"verify", "-pub", pubText, "-version", "0.1.16", "-sums", sums, "-sig", sig}, io.Discard); err == nil {

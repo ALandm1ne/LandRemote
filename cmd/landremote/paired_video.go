@@ -818,6 +818,7 @@ func verifyVideoSDP(ready *rendezvous.VideoReadyV2, payload rendezvous.SDPPayloa
 }
 
 type activeVideoHostEpoch struct {
+	peerVersion rendezvous.AppVersion
 	verified    atomic.Bool
 	peerID      string
 	sessionID   string
@@ -839,6 +840,7 @@ type activeVideoHostEpoch struct {
 
 func (e *activeVideoHostEpoch) TearDown(reason string) {
 	e.tearOnce.Do(func() {
+		e.peerVersion = ""
 		if e.inputBound != nil {
 			e.inputBound.Store(false)
 		}
@@ -1149,6 +1151,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 	var sessionEpoch uint64
 	// HELLOs can interleave before the first offer reserves the host.
 	type helloCapabilities struct {
+		peerVersion rendezvous.AppVersion
 		session     string
 		pair        rendezvous.PeerRecord
 		ready       rendezvous.VideoReady
@@ -1605,6 +1608,8 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 						continue
 					}
 					hp = agreedVideoCapabilities(hp, previous.ready)
+					// Retries retain the original signed session metadata.
+					hp.AppVersion = previous.peerVersion
 				}
 				if hp.ReadOnly {
 					mode = ""
@@ -1615,7 +1620,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					features = peerFeatures{hp.Clipboard, hp.FileTransfer}
 				}
 				version := cfg.Sharing.clipboardVersion(features.Clipboard && hp.ClipboardVersion == clipboardwire.Version2)
-				ready := rendezvous.VideoReady{VideoReadyPayload: rendezvous.VideoReadyPayload{Display: displayOn, ControlMode: mode, Audio: audioOn, Clipboard: features.Clipboard, ClipboardVersion: version, FileTransfer: features.Files, FileTransferVersion: cfg.Sharing.fileTransferVersion(features.Files && hp.FileTransferVersion == fileTransferVersionV2)},
+				ready := rendezvous.VideoReady{AppVersion: localAppVersion(), VideoReadyPayload: rendezvous.VideoReadyPayload{Display: displayOn, ControlMode: mode, Audio: audioOn, Clipboard: features.Clipboard, ClipboardVersion: version, FileTransfer: features.Files, FileTransferVersion: cfg.Sharing.fileTransferVersion(features.Files && hp.FileTransferVersion == fileTransferVersionV2)},
 					ClipboardLazyFiles: hp.ClipboardLazyFiles && version == clipboardwire.Version2 && features.Files,
 				}
 				var baseline *rendezvous.VideoReadyV2
@@ -1636,7 +1641,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 						}
 					}
 				}
-				hellos[msg.From] = helloCapabilities{session: env.SessionID, pair: rec, ready: ready, baseline: baseline, helloDigest: digest}
+				hellos[msg.From] = helloCapabilities{peerVersion: hp.AppVersion, session: env.SessionID, pair: rec, ready: ready, baseline: baseline, helloDigest: digest}
 				readyEnv, err := rendezvous.SignEnvelope(
 					cfg.Identity, msg.From, rendezvous.KindReady, env.SessionID, env.Epoch, 0, ready, cfg.Now(),
 				)
@@ -2057,6 +2062,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 				}
 
 				epSess := &activeVideoHostEpoch{
+					peerVersion: hello.peerVersion,
 					peerID:      msg.From,
 					sessionID:   env.SessionID,
 					epoch:       env.Epoch,
@@ -2610,7 +2616,7 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 	var originalHello rendezvous.VideoHello
 	var originalReady rendezvous.VideoReady
 	forceBaseline := false
-	hello := rendezvous.VideoHello{VideoHelloPayload: rendezvous.VideoHelloPayload{
+	hello := rendezvous.VideoHello{AppVersion: localAppVersion(), VideoHelloPayload: rendezvous.VideoHelloPayload{
 		Video: true, ReadOnly: cfg.ReadOnly, Display: !cfg.ReadOnly, Audio: requestAudio,
 		Clipboard: sharing, ClipboardVersion: cfg.Sharing.clipboardVersion(sharing), FileTransfer: sharing, FileTransferVersion: cfg.Sharing.fileTransferVersion(sharing),
 	}}
@@ -2622,6 +2628,7 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 				return err
 			}
 			sessionID = id
+			originalReady = rendezvous.VideoReady{}
 			// With a bound editor the current gated preference supersedes
 			// the pipe snapshot, including when the user has turned it off.
 			offer := pref.videoOffer(decodeCaps, cfg.VideoCodec, cfg.BindMedia == nil && cfg.Chroma444, !hello.ReadOnly)
@@ -3636,11 +3643,11 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 					return fmt.Errorf("video: baseline negotiation: %w", err)
 				}
 				next := ready.VideoV2
-				ready.VideoV2 = originalReady.VideoV2
-				if ready != originalReady || next == nil || next.Format.Codec != "h264" || next.Format.Chroma != rendezvous.Chroma420 {
+				if !ready.SameBaselineSessionScope(originalReady) || next == nil || next.Format.Codec != "h264" || next.Format.Chroma != rendezvous.Chroma420 {
 					sendBye(byeRenderError)
 					return errors.New("video: invalid baseline renegotiation")
 				}
+				originalReady.AppVersion = ready.AppVersion
 				selection = next
 				forceBaseline = true
 				goto nextEpoch

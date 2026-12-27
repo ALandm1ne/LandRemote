@@ -4,7 +4,6 @@ package releasesig
 import (
 	"crypto/ed25519"
 	"crypto/sha256"
-	"crypto/subtle"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
@@ -12,7 +11,6 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"io"
 	"strings"
 	"time"
 )
@@ -107,7 +105,7 @@ func SignSums(priv ed25519.PrivateKey, version string, sumsBytes []byte, now tim
 		return nil, Envelope{}, errors.New("invalid Ed25519 private key length")
 	}
 	ver := CanonicalVersion(version)
-	if ver == "" || len(sumsBytes) == 0 {
+	if !validVersion(ver) || len(sumsBytes) == 0 {
 		return nil, Envelope{}, errors.New("release version and checksum manifest must be non-empty")
 	}
 	env := Envelope{
@@ -128,54 +126,14 @@ func SignSums(priv ed25519.PrivateKey, version string, sumsBytes []byte, now tim
 }
 
 func VerifySums(pubs []ed25519.PublicKey, expectedTag string, sumsBytes, sigBytes []byte) (Envelope, error) {
-	if len(pubs) == 0 {
-		return Envelope{}, errors.New("no trusted release public keys")
-	}
-	if len(sumsBytes) == 0 {
-		return Envelope{}, errors.New("empty release checksum manifest")
-	}
-	if len(sigBytes) == 0 || len(sigBytes) > MaxSignatureFileSize {
-		return Envelope{}, errors.New("invalid release signature file size")
-	}
-
-	var env Envelope
-	decoder := json.NewDecoder(strings.NewReader(string(sigBytes)))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&env); err != nil {
-		return Envelope{}, fmt.Errorf("decode release signature: %w", err)
-	}
-	if _, err := decoder.Token(); err != io.EOF {
-		return Envelope{}, errors.New("unexpected data after release signature envelope")
-	}
-	if env.Format != FormatV1 || env.Algorithm != AlgorithmEd25519 {
-		return Envelope{}, errors.New("unsupported release signature format or algorithm")
-	}
-	if version := CanonicalVersion(expectedTag); version == "" || env.Version != version {
-		return Envelope{}, errors.New("release signature version mismatch")
-	}
-	signedAt, err := time.Parse(time.RFC3339, env.SignedAt)
-	if err != nil || signedAt.UTC().Format(time.RFC3339) != env.SignedAt {
-		return Envelope{}, errors.New("invalid release signature timestamp")
-	}
-	if _, err := hex.DecodeString(env.KeyID); err != nil || len(env.KeyID) != 16 || env.KeyID != strings.ToLower(env.KeyID) {
-		return Envelope{}, errors.New("invalid release signing key ID")
-	}
-
-	actualSumsHex := sumsHash(sumsBytes)
-	if subtle.ConstantTimeCompare([]byte(env.SumsSHA256), []byte(actualSumsHex)) != 1 {
-		return Envelope{}, errors.New("release checksum manifest SHA-256 mismatch")
-	}
-	sig, err := decodeBase64(env.Signature, ed25519.SignatureSize)
+	env, err := verifyManifest(pubs, expectedTag, sumsBytes, sigBytes)
 	if err != nil {
-		return Envelope{}, fmt.Errorf("invalid release signature encoding: %w", err)
+		return Envelope{}, err
 	}
-	payload := SigningPayload(env.Version, env.SignedAt, actualSumsHex)
-	for _, pub := range pubs {
-		if len(pub) == ed25519.PublicKeySize && KeyID(pub) == env.KeyID && ed25519.Verify(pub, payload, sig) {
-			return env, nil
-		}
+	if env.Format != FormatV1 {
+		return Envelope{}, errors.New("expected V1 release signature")
 	}
-	return Envelope{}, errors.New("release signature does not match any trusted public key")
+	return Envelope{Format: env.Format, Algorithm: env.Algorithm, Version: env.Version, KeyID: env.KeyID, SignedAt: env.SignedAt, SumsSHA256: env.SumsSHA256, Signature: env.Signature}, nil
 }
 
 func sumsHash(sumsBytes []byte) string {
