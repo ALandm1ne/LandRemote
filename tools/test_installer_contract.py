@@ -11,7 +11,7 @@ import unittest
 TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parent
 POWERSHELL = shutil.which('powershell.exe') or shutil.which('pwsh')
-VERSION = '0.2.3'
+VERSION = '0.2.4'
 ISS = (TOOLS / 'installer/LandRemote.iss').read_text(encoding='utf-8-sig')
 CODE = ISS.split('[Code]', 1)[1]
 
