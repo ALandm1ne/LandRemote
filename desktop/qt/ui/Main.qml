@@ -17,7 +17,7 @@ ApplicationWindow {
     flags: Qt.Window | Qt.FramelessWindowHint | Qt.WindowMinMaxButtonsHint | Qt.WindowSystemMenuHint
     readonly property real captionHeight: bar.height
     readonly property bool conflictingModal: closePrompt.visible || deviceMedia.visible || sendDialog.visible || endInbound.visible
-        || fileManagerDialog.visible || pairDialog.visible || settings.conflictingModal
+        || unpairDialog.visible || fileManagerDialog.visible || pairDialog.visible || settings.conflictingModal
     readonly property bool updateConfirmVisible: updateConfirmDialog.visible
     readonly property bool otherModal: conflictingModal || updateConfirmVisible
     readonly property bool hasModal: settings.visible || otherModal
@@ -272,6 +272,8 @@ ApplicationWindow {
         }
         function onDevicesChanged() {
             if (!root.bridge.devices.some(row => row.deviceId === root.selectedId)) root.selectedId = ""
+            if (unpairDialog.visible && !root.bridge.devices.some(row => row.deviceId === unpairDialog.peerId))
+                unpairDialog.close()
         }
     }
     Connections {
@@ -297,6 +299,7 @@ ApplicationWindow {
         if (sendDialog.visible) { sendDialog.close(); return }
         if (fileManagerDialog.visible) { fileManagerDialog.close(); return }
         if (pairDialog.visible) { pairDialog.close(); return }
+        if (unpairDialog.visible) { unpairDialog.close(); return }
         if (endInbound.visible) { endInbound.close(); return }
         clearUpdateIntent()
         if (shell.trayAvailable && !bridge.closeModeConfigured) closePrompt.open()
@@ -304,7 +307,13 @@ ApplicationWindow {
     }
     ClosePromptDialog { id: closePrompt; bridge: root.bridge; shell: root.shell }
     FileManagerDialog { id: fileManagerDialog; bridge: root.bridge }
-    PairDeviceDialog { id: pairDialog; bridge: root.bridge }
+    PairDeviceDialog {
+        id: pairDialog; bridge: root.bridge
+        onOpenSettingsRequested: pageIndex => {
+            pairDialog.close()
+            settings.showPage(pageIndex)
+        }
+    }
     ThemeRevealOverlay {
         id: reveal
         objectName: "themeRevealOverlay"
@@ -583,6 +592,11 @@ ApplicationWindow {
             deviceMedia.open()
         }
         onFileManagerRequested: root.openFileManager(root.selectedId, workspace.device ? workspace.device.name : "")
+        onUnpairRequested: (id, name) => {
+            unpairDialog.peerId = id
+            unpairDialog.peerName = name
+            unpairDialog.open()
+        }
         onSendFilesRequested: {
             sendDialog.peer = root.selectedId
             destDir.clear()
@@ -743,6 +757,50 @@ ApplicationWindow {
                         sendDialog.close()
                         const paths = root.bridge.pickFiles()
                         if (paths.length) root.bridge.sendFiles(peer, paths, dir)
+                    }
+                }
+            }
+        }
+    }
+    Views.KleinDialog {
+        id: unpairDialog; objectName: "unpairDeviceDialog"
+        property string peerId: ""
+        property string peerName: ""
+        width: Math.min(430, root.width - 40)
+        title: qsTr("解除配对？")
+        contentItem: ColumnLayout {
+            spacing: 14
+            RowLayout {
+                Layout.fillWidth: true; spacing: 8
+                Views.PlainLabel {
+                    Layout.fillWidth: true; Layout.minimumWidth: 0
+                    wrapMode: Text.Wrap
+                    font.weight: Font.DemiBold
+                    text: unpairDialog.peerName || qsTr("未命名设备")
+                }
+                Views.PlainLabel {
+                    font.family: Views.Theme.monoFontFamily
+                    font.pixelSize: Views.Theme.caption
+                    color: Views.Theme.secondary
+                    text: unpairDialog.peerId.slice(0, 12)
+                }
+            }
+            Views.PlainLabel {
+                Layout.fillWidth: true; wrapMode: Text.Wrap
+                color: Views.Theme.secondary
+                text: qsTr("将立即断开与该设备的连接、移除本机信任及专属偏好。如需再次使用，需要重新配对。")
+            }
+            RowLayout {
+                Layout.fillWidth: true; spacing: 8
+                Item { Layout.fillWidth: true }
+                Views.ViewButton { objectName: "cancelUnpairButton"; text: qsTr("取消"); onClicked: unpairDialog.close() }
+                Views.ViewButton {
+                    objectName: "confirmUnpairButton"; text: qsTr("解除配对"); variant: "danger"
+                    enabled: root.bridge.controllerAvailable && !root.bridge.busy && !!unpairDialog.peerId
+                    onClicked: {
+                        const target = unpairDialog.peerId
+                        unpairDialog.close()
+                        root.bridge.unpairDevice(target)
                     }
                 }
             }

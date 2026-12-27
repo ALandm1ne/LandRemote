@@ -41,6 +41,10 @@ bool pairCommand(const QString &op) {
     return op == "start-pair" || op == "cancel-pair" || op == "reset-pair";
 }
 
+bool peerManageCommand(const QString &op) {
+    return op == "unpair-device" || op == "clear-all-peers" || op == "reset-local-identity";
+}
+
 bool validPairState(const QJsonObject &s) {
     if (s.size() != 15 || !s["directEndpoints"].isArray()) return false;
     for (const auto key : {"active", "canPairServer", "canPairDirect", "serviceManaged"})
@@ -827,6 +831,13 @@ void Bridge::cancelPair() {
     action(request("cancel-pair"));
 }
 void Bridge::resetPair() { action(request("reset-pair")); }
+void Bridge::unpairDevice(const QString &deviceId) {
+    auto req = request("unpair-device");
+    req["deviceId"] = deviceId;
+    action(std::move(req));
+}
+void Bridge::clearAllPeers() { action(request("clear-all-peers")); }
+void Bridge::resetLocalIdentity() { action(request("reset-local-identity")); }
 void Bridge::disconnectSession() { action(request("disconnect")); }
 void Bridge::startDevice(const QString &id, bool readOnly) {
     auto req = request("start");
@@ -1068,6 +1079,15 @@ bool Bridge::allowed(const QJsonObject &req) const
 {
     const QString op = req.value("op").toString();
     if (pairCommand(op)) return updateEnabled() && !pairInfo.isEmpty();
+    if (op == "unpair-device") {
+        if (!controllerAvailable()) return false;
+        const auto id = req.value("deviceId").toString();
+        return std::any_of(rows.cbegin(), rows.cend(), [&id](const QVariant &row) {
+            return row.toMap().value("deviceId").toString() == id;
+        });
+    }
+    if (op == "clear-all-peers") return controllerAvailable();
+    if (op == "reset-local-identity") return updateEnabled() && backendMode == "resident" && !running;
     if (diagCommand(op) || signalCommand(op) || op == "manage-service" || op == "list-audio-outputs" || isUpdateRequest(op)) return updateEnabled();
     if (op == "file-manager-list-local") return updateEnabled();
     if (isFileManagerRequest(op)) {
@@ -1115,12 +1135,16 @@ void Bridge::action(QJsonObject req, bool requireInbound)
     const QString op = req.value("op").toString();
     if (flushing || !allowed(req) || (requireInbound && !canDisconnect())) {
         if (isPreference(op)) emit preferenceFinished(op, false);
+        else if (peerManageCommand(op)) emit peerActionFinished(op, false,
+            op == "reset-local-identity" && running ? tr("请先停止 LandRemoteService 后再重置本机设备身份。")
+                                                    : tr("当前无法执行该操作，请稍后重试。"));
         return;
     }
     if (busy() && (!isPreference(op) || !queued.isEmpty() || op == "set-close-mode")) {
         // Closing is possible even while a device action or settings save is underway.
         if (op == "set-close-mode") deferredClose = std::move(req);
         else if (isPreference(op)) emit preferenceFinished(op, false);
+        else if (peerManageCommand(op)) emit peerActionFinished(op, false, tr("工作台正忙，请稍后重试。"));
         return;
     }
     if (grantForeground && viewerId.isEmpty() && req.value("op") == "reveal"
@@ -1286,6 +1310,21 @@ void Bridge::readReply()
         emit changed();
         if (restart || stopping || failed) return;
     }
+    if (finished == "set-signal-config" && reply["ok"].toBool() && reply["restartBridge"].toBool()) {
+        if (!flushing) emit preferenceFinished(finished, true);
+        recycleBridge();
+        emit changed();
+        return;
+    }
+    if (peerManageCommand(finished)) {
+        const bool restart = reply["restartBridge"].toBool();
+        if (restart) recycleBridge();
+        emit peerActionFinished(finished, reply["ok"].toBool(), reply["message"].toString());
+        if (restart || stopping || failed) {
+            emit changed();
+            return;
+        }
+    }
     if (recycle == Recycle::Starting && finished == "snapshot") {
         recycle = Recycle::None;
         emit changed();
@@ -1413,6 +1452,7 @@ void Bridge::updatePollInterval() {
 bool Bridge::applyReply(const QJsonObject &reply, bool committing, const QVariantMap &nextUpdate)
 {
     if (!validPreferences(reply) || !validFileManagerReply(reply)) return false;
+    if (reply.contains("restartBridge") && !reply["restartBridge"].isBool()) return false;
     if (pending == "manage-service") {
         if (!reply["message"].isString() || (reply.contains("restartBridge") && !reply["restartBridge"].isBool()))
             return false;
@@ -1527,7 +1567,7 @@ bool Bridge::applyReply(const QJsonObject &reply, bool committing, const QVarian
         && descriptor["pipeName"].toString().startsWith(QStringLiteral("\\\\.\\pipe\\landremote-qt-viewer-"))
         && descriptor["token"].toString().size() == 64;
     if (pending == "stop-viewer") stopId.clear();
-    const bool syncViewer = pending == "snapshot" || pending == "stop-viewer";
+    const bool syncViewer = pending == "snapshot" || pending == "stop-viewer" || peerManageCommand(pending);
     const bool warningWithState = reply["code"] == "setting-failed" && (reserved || (syncViewer && descriptor.isEmpty()));
     // The shell owns the final viewer teardown. Do not start or synchronously
     // close a viewer while consuming the committed snapshot.
@@ -1575,6 +1615,7 @@ void Bridge::fail(const QString &message)
     if (!rows.isEmpty()) { rows.clear(); emit devicesChanged(); }
     emit changed();
     if (managing) emit serviceActionFinished(false, message);
+    if (peerManageCommand(op)) emit peerActionFinished(op, false, message);
     if (isPreference(op)) emit preferenceFinished(op, false);
     if (closeWaiting) emit preferenceFinished("set-close-mode", false);
     child.closeReadChannel(QProcess::StandardOutput);

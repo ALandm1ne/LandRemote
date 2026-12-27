@@ -77,6 +77,9 @@ public:
     Q_INVOKABLE void startPair(const QVariantMap &params);
     Q_INVOKABLE void cancelPair();
     Q_INVOKABLE void resetPair();
+    Q_INVOKABLE void unpairDevice(const QString &deviceId);
+    Q_INVOKABLE void clearAllPeers();
+    Q_INVOKABLE void resetLocalIdentity();
     QVariantMap signalProbe() const { return probeInfo; }
     QVariantMap diagConfig() const { return diagInfo; }
     QVariantMap diagState() const;
@@ -190,6 +193,7 @@ public:
     Q_INVOKABLE void setHostClipboardAllowed(bool enabled);
 signals:
     void serviceActionFinished(bool ok, const QString &message);
+    void peerActionFinished(const QString &op, bool ok, const QString &message);
     void bridgeRestarted();
     void viewerSessionStarted(QVariantMap descriptor);
     void viewerSessionEnded();

@@ -237,3 +237,79 @@ func writePreferenceJSONIf(path, pattern string, c any, allowed func() bool) err
 	}
 	return err
 }
+
+func removeAllPeerPrefs(dir, id string) error {
+	k, err := peerPrefsFor(dir, id)
+	if err != nil {
+		return err
+	}
+	err = withLockedPrefs(k.path, nil, func(s *lockedPrefs) error {
+		if !s.missing {
+			if _, ok := s.config.Peers[k.id]; ok {
+				delete(s.config.Peers, k.id)
+				if saveErr := s.store.Save(s.config); saveErr != nil {
+					return saveErr
+				}
+			}
+		}
+		for _, kind := range []string{"media", "display", "transfer"} {
+			if rmErr := os.Remove(k.legacyPath(kind)); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				return rmErr
+			}
+		}
+		return nil
+	})
+	preferencesByPath.Delete(k)
+	return err
+}
+
+func clearAllPeerPrefs(dir string) error {
+	path, err := prefsStorePath(dir)
+	if err != nil {
+		return err
+	}
+	err = withLockedPrefs(path, nil, func(s *lockedPrefs) error {
+		if !s.missing && len(s.config.Peers) > 0 {
+			s.config.Peers = make(map[string]prefs.PeerOverride)
+			if saveErr := s.store.Save(s.config); saveErr != nil {
+				return saveErr
+			}
+		}
+		storeDir := filepath.Dir(path)
+		entries, readErr := os.ReadDir(storeDir)
+		if errors.Is(readErr, os.ErrNotExist) {
+			return nil
+		}
+		if readErr != nil {
+			return readErr
+		}
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			name := entry.Name()
+			stem, ok := strings.CutPrefix(name, "peer-")
+			if !ok || !strings.HasSuffix(stem, ".json") {
+				continue
+			}
+			kind, key, ok := strings.Cut(strings.TrimSuffix(stem, ".json"), "-")
+			if !ok || (kind != "media" && kind != "display" && kind != "transfer") {
+				continue
+			}
+			if _, err := normalizePeerPrefID(key); err != nil {
+				continue
+			}
+			if rmErr := os.Remove(filepath.Join(storeDir, name)); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				return rmErr
+			}
+		}
+		return nil
+	})
+	preferencesByPath.Range(func(key, _ any) bool {
+		if k, ok := key.(peerPrefsKey); ok && k.path == path {
+			preferencesByPath.Delete(key)
+		}
+		return true
+	})
+	return err
+}

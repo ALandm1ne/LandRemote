@@ -123,6 +123,30 @@ func LoadOrCreateIdentity(stateDir string) (*Identity, error) {
 	return id, nil
 }
 
+// ReplaceIdentity atomically generates and persists a fresh Ed25519 identity.
+func ReplaceIdentity(stateDir string) (*Identity, error) {
+	if stateDir == "" {
+		stateDir = DefaultStateDir
+	}
+	path := filepath.Join(stateDir, "device-key.json")
+	id, err := NewEphemeralIdentity()
+	if err != nil {
+		return nil, err
+	}
+	raw, err := json.MarshalIndent(storedIdentity{
+		Version:  1,
+		DeviceID: id.DeviceID,
+		Seed:     base64.StdEncoding.EncodeToString(id.Private.Seed()),
+	}, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	if err := writeFileAtomic(path, append(raw, '\n'), 0600); err != nil {
+		return nil, fmt.Errorf("identity: replace key: %w", err)
+	}
+	return id, nil
+}
+
 // PeerRecord is a locally pinned paired device record.
 type PeerRecord struct {
 	DeviceID     string `json:"device_id"`

@@ -4367,6 +4367,97 @@ private:
     }
 
 private slots:
+    void signalHotReload() {
+        Workbench ui("v4-signal-hot-reload");
+        auto *w = ui.window;
+        QVERIFY(w);
+        auto &b = ui.bridge;
+        QTRY_VERIFY(b.preferencesAvailable());
+        QSignalSpy restarted(&b, &Bridge::bridgeRestarted);
+        auto *settings = w->findChild<QObject *>("settingsDialog");
+        auto *pane = w->findChild<QQuickItem *>("signalPane");
+        QVERIFY(settings && pane);
+        QVERIFY(click(w, "openSettings"));
+        QVERIFY(click(w, "signalTab"));
+        QTRY_VERIFY(!b.busy() && pane->property("editable").toBool());
+        auto *url = w->findChild<QQuickItem *>("signalUrl");
+        QVERIFY(url && url->setProperty("text", "wss://reloaded.invalid/v1/ws")
+            && QMetaObject::invokeMethod(url, "textEdited"));
+        QVERIFY(click(w, "settingsSaveButton"));
+        QTRY_COMPARE(restarted.count(), 1);
+        QTRY_VERIFY(!b.busy() && b.available() && b.update()["updateNegotiated"].toBool());
+        QCOMPARE(ui.fixture.trace().count("opened"), 2);
+        QCOMPARE(ui.fixture.trace().count("closed"), 1);
+        QVERIFY(w->isVisible() && ui.visible("settingsDialog"));
+        ui.shell.exitApp();
+        QTRY_COMPARE(ui.stopped.count(), 1);
+    }
+    void peerManagement() {
+        // 1. Service-managed mode: pair dialog button jumps to General; Reset Identity disabled.
+        {
+            Workbench ui("service-controller");
+            auto *w = ui.window;
+            QVERIFY(w);
+            auto &b = ui.bridge;
+            QTRY_VERIFY(b.controllerAvailable());
+            QVERIFY(click(w, "addDeviceButton"));
+            QTRY_VERIFY(ui.visible("pairDeviceDialog"));
+            QVERIFY(ui.visible("pairManageServiceButton"));
+            saveFixtureImage(w, "pair-service-guidance.png");
+            QVERIFY(click(w, "pairManageServiceButton"));
+            QTRY_VERIFY(!ui.visible("pairDeviceDialog") && ui.visible("settingsDialog"));
+            QVERIFY(w->findChild<QQuickItem *>("generalTab")->property("checked").toBool());
+            auto *resetBtn = w->findChild<QQuickItem *>("resetIdentityButton");
+            QVERIFY(resetBtn && !resetBtn->isEnabled());
+            QVERIFY(w->findChild<QQuickItem *>("peerManageHint")->property("text").toString().contains("LandRemoteService"));
+            saveFixtureImage(w, "settings-peers-service.png");
+            ui.shell.exitApp();
+            QTRY_COMPARE(ui.stopped.count(), 1);
+        }
+        // 2. Resident mode: detail unpair dialog, clear all peers, and reset identity (with recycle).
+        {
+            Workbench ui("v4-workbench");
+            auto *w = ui.window;
+            QVERIFY(w);
+            auto &b = ui.bridge;
+            QTRY_VERIFY(b.controllerAvailable());
+            QTRY_COMPARE(b.devices().size(), 1);
+            w->setProperty("selectedId", "synthetic-id");
+            QTRY_VERIFY(ui.visible("unpairDeviceButton"));
+            saveFixtureImage(w, "device-detail-unpair.png");
+            QVERIFY(click(w, "unpairDeviceButton"));
+            QTRY_VERIFY(ui.visible("unpairDeviceDialog"));
+            saveFixtureImage(w, "unpair-confirm-dialog.png");
+            QVERIFY(click(w, "confirmUnpairButton"));
+            QTRY_VERIFY(b.devices().isEmpty());
+            QCOMPARE(ui.fixture.operations().count("unpair-device"), 1);
+            saveFixtureImage(w, "empty-state-guidance.png");
+
+            // Clear all peers from Settings.
+            QVERIFY(click(w, "openSettings"));
+            QTRY_VERIFY(ui.visible("clearAllPeersButton"));
+            saveFixtureImage(w, "settings-peers-light.png");
+            QVERIFY(click(w, "clearAllPeersButton"));
+            QTRY_VERIFY(ui.visible("peerConfirmDialog"));
+            QVERIFY(click(w, "peerConfirmButton"));
+            QTRY_VERIFY(!b.busy());
+            QCOMPARE(ui.fixture.operations().count("clear-all-peers"), 1);
+
+            // Reset local identity recycles bridge cleanly.
+            QSignalSpy restarted(&b, &Bridge::bridgeRestarted);
+            auto *resetBtn = w->findChild<QQuickItem *>("resetIdentityButton");
+            QVERIFY(resetBtn && resetBtn->isEnabled());
+            QVERIFY(click(w, "resetIdentityButton"));
+            QTRY_VERIFY(ui.visible("peerConfirmDialog"));
+            QVERIFY(click(w, "peerConfirmButton"));
+            QTRY_COMPARE(restarted.count(), 1);
+            QTRY_VERIFY(!b.busy() && b.available());
+            QCOMPARE(ui.fixture.operations().count("reset-local-identity"), 1);
+            QVERIFY(w->isVisible() && ui.visible("settingsDialog"));
+            ui.shell.exitApp();
+            QTRY_COMPARE(ui.stopped.count(), 1);
+        }
+    }
     void signalDiagnostics_data() {
         QTest::addColumn<QByteArray>("scenario");
         QTest::newRow("dark") << QByteArray("dark");

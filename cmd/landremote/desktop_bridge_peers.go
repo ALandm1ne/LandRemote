@@ -1,0 +1,249 @@
+package main
+
+import (
+	"context"
+	"encoding/hex"
+	"errors"
+	"strings"
+	"time"
+
+	"landremote/internal/rendezvous"
+)
+
+func parsePeerManageRequest(line []byte, op string) (desktopRequest, bool) {
+	switch op {
+	case "unpair-device":
+		var msg struct {
+			Version  int    `json:"v"`
+			Op       string `json:"op"`
+			DeviceID string `json:"deviceId"`
+		}
+		fields, err := qtFields(line, "v", "op", "deviceId")
+		if err != nil || len(fields) != 3 || decodeQtJSON(line, &msg) != nil || msg.Version != 1 {
+			return desktopRequest{}, false
+		}
+		_, e := hex.DecodeString(msg.DeviceID)
+		if len(msg.DeviceID) != 64 || e != nil || strings.ToLower(msg.DeviceID) != msg.DeviceID {
+			return desktopRequest{}, false
+		}
+		return desktopRequest{Version: 1, Op: op, DeviceID: msg.DeviceID}, true
+	case "clear-all-peers", "reset-local-identity":
+		var msg struct {
+			Version int    `json:"v"`
+			Op      string `json:"op"`
+		}
+		fields, err := qtFields(line, "v", "op")
+		if err != nil || len(fields) != 2 || decodeQtJSON(line, &msg) != nil || msg.Version != 1 {
+			return desktopRequest{}, false
+		}
+		return desktopRequest{Version: 1, Op: op}, true
+	default:
+		return desktopRequest{}, false
+	}
+}
+
+func (b *desktopBridge) peerManageBusy() bool {
+	if b.model == nil {
+		return false
+	}
+	b.model.mu.Lock()
+	busy := b.model.maintenance || b.model.pairing
+	b.model.mu.Unlock()
+	return busy || (b.updater != nil && b.updater.Active())
+}
+
+func (b *desktopBridge) refreshAfterPeerChange(ctx context.Context) {
+	if b.worker != nil {
+		_ = b.pollWorker(ctx, "refresh")
+		return
+	}
+	if b.model == nil {
+		return
+	}
+	b.model.mu.Lock()
+	r := b.model.r
+	b.model.mu.Unlock()
+	if r != nil && r.tracker != nil {
+		waitCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		_ = r.tracker.refreshNow(waitCtx)
+		cancel()
+	}
+}
+
+func (b *desktopBridge) handlePeerManage(ctx context.Context, q desktopRequest) desktopReply {
+	if b.model == nil {
+		return idleDesktopReply("resident-in-use", "请在正在管理本机的 LandRemote 实例中执行此操作。")
+	}
+	switch q.Op {
+	case "unpair-device":
+		return b.handleUnpairDevice(ctx, q.DeviceID)
+	case "clear-all-peers":
+		return b.handleClearAllPeers(ctx)
+	case "reset-local-identity":
+		return b.handleResetLocalIdentity()
+	default:
+		return idleDesktopReply("bad-request", "未知操作")
+	}
+}
+
+func (b *desktopBridge) handleUnpairDevice(ctx context.Context, id string) desktopReply {
+	if b.peerManageBusy() {
+		return b.modelReply(false, nil, "busy", "正在进行配对或更新，请稍后再解除配对。")
+	}
+	store := openPeerStore(b.dir)
+	rec, err := store.Get(id)
+	if errors.Is(err, rendezvous.ErrPeerUnknown) {
+		return b.modelReply(false, nil, "unknown-peer", "未找到已配对设备。")
+	}
+	if err != nil {
+		return b.modelReply(false, nil, "store-error", "无法读取已配对设备列表。")
+	}
+	b.model.mu.Lock()
+	outboundMatch := b.model.viewer != nil && b.model.viewer.peer == id
+	b.model.mu.Unlock()
+	if outboundMatch {
+		waitCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		stopErr := b.model.StopOutbound(waitCtx)
+		cancel()
+		if stopErr != nil {
+			return b.modelReply(false, nil, "busy", "无法关闭当前远控窗口，请先关闭窗口后再试。")
+		}
+	}
+	// Revocation barrier before disconnecting or deleting the record.
+	if _, revErr := store.SetRevoked(id, true, 0); revErr != nil && !errors.Is(revErr, errPeerEpochExhausted) {
+		return b.modelReply(false, nil, "store-error", "无法撤销设备信任状态，请重试。")
+	}
+	b.disconnectMatchingInbound(ctx, id, rec.Role)
+	if _, rmErr := store.Remove(id); rmErr != nil && !errors.Is(rmErr, rendezvous.ErrPeerUnknown) {
+		return b.modelReply(false, nil, "store-error", "无法移除已配对设备记录，请重试。")
+	}
+	_ = removeAllPeerPrefs(b.dir, id)
+	_ = removeSignalPeerPolicies(b.dir, id)
+	b.refreshAfterPeerChange(ctx)
+	return b.modelReply(false, nil, "ok", "已解除配对。")
+}
+
+func (b *desktopBridge) disconnectMatchingInbound(ctx context.Context, id, role string) {
+	waitCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if b.worker != nil {
+		if role == rendezvous.RoleController && b.worker.latest != nil && b.worker.latest.Busy {
+			_ = b.worker.command(waitCtx, workbenchRequest{Op: "disconnect"})
+		}
+		return
+	}
+	b.model.mu.Lock()
+	r := b.model.r
+	b.model.mu.Unlock()
+	if r != nil && r.host != nil && r.host.ActivePeerID() == id {
+		_ = r.host.DisconnectSession(waitCtx)
+	}
+}
+
+func (b *desktopBridge) handleClearAllPeers(ctx context.Context) desktopReply {
+	if b.peerManageBusy() {
+		return b.modelReply(false, nil, "busy", "正在进行配对或更新，请稍后再清空设备。")
+	}
+	b.model.mu.Lock()
+	hasViewer := b.model.viewer != nil
+	b.model.mu.Unlock()
+	if hasViewer {
+		waitCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		stopErr := b.model.StopOutbound(waitCtx)
+		cancel()
+		if stopErr != nil {
+			return b.modelReply(false, nil, "busy", "无法关闭当前远控窗口，请先关闭窗口后再试。")
+		}
+	}
+	store := openPeerStore(b.dir)
+	peers, err := store.List()
+	if err != nil {
+		return b.modelReply(false, nil, "store-error", "无法读取已配对设备列表。")
+	}
+	for _, p := range peers {
+		if _, revErr := store.SetRevoked(p.DeviceID, true, 0); revErr != nil && !errors.Is(revErr, errPeerEpochExhausted) {
+			return b.modelReply(false, nil, "store-error", "无法撤销全部设备信任状态，请重试。")
+		}
+	}
+	b.disconnectAnyInbound(ctx)
+	for _, p := range peers {
+		if _, rmErr := store.Remove(p.DeviceID); rmErr != nil && !errors.Is(rmErr, rendezvous.ErrPeerUnknown) {
+			return b.modelReply(false, nil, "store-error", "无法移除已配对设备记录，请重试。")
+		}
+	}
+	_ = clearAllPeerPrefs(b.dir)
+	_ = clearAllSignalPeerPolicies(b.dir)
+	b.refreshAfterPeerChange(ctx)
+	return b.modelReply(false, nil, "ok", "已清空全部配对设备。")
+}
+
+func (b *desktopBridge) disconnectAnyInbound(ctx context.Context) {
+	waitCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if b.worker != nil {
+		if b.worker.latest != nil && b.worker.latest.Busy {
+			_ = b.worker.command(waitCtx, workbenchRequest{Op: "disconnect"})
+		}
+		return
+	}
+	b.model.mu.Lock()
+	r := b.model.r
+	b.model.mu.Unlock()
+	if r != nil && r.host != nil && r.host.Snapshot().Busy {
+		_ = r.host.DisconnectSession(waitCtx)
+	}
+}
+
+func (b *desktopBridge) handleResetLocalIdentity() desktopReply {
+	b.refreshServiceStatus()
+	if b.worker != nil || b.running || desktopWorker(b.dir) != nil {
+		return b.modelReply(false, nil, "service-running", "请先停止 LandRemoteService 后再重置本机设备身份。")
+	}
+	if b.activeSessionForServiceChange() || (b.updater != nil && b.updater.Active()) {
+		return b.modelReply(false, nil, "busy", "请先结束当前远控会话或等待更新完成后再重置本机设备身份。")
+	}
+	admit, err := acquireSessionAdmission(b.dir)
+	if err != nil {
+		return b.modelReply(false, nil, "busy", "请先结束当前远控会话或等待更新完成后再重置本机设备身份。")
+	}
+	defer admit()
+	release, err := acquireExclusiveSessionGuard(b.dir)
+	if err != nil {
+		return b.modelReply(false, nil, "busy", "请先结束当前远控会话或等待更新完成后再重置本机设备身份。")
+	}
+	defer release()
+	b.model.mu.Lock()
+	r := b.model.r
+	b.model.r = nil
+	b.model.mu.Unlock()
+	if r != nil {
+		r.close()
+	}
+	store := openPeerStore(b.dir)
+	peers, err := store.List()
+	if err != nil {
+		return b.modelReply(false, nil, "store-error", "无法读取已配对设备列表。")
+	}
+	for _, p := range peers {
+		if _, revErr := store.SetRevoked(p.DeviceID, true, 0); revErr != nil && !errors.Is(revErr, errPeerEpochExhausted) {
+			return b.modelReply(false, nil, "store-error", "无法撤销全部设备信任状态，请重试。")
+		}
+	}
+	for _, p := range peers {
+		if _, rmErr := store.Remove(p.DeviceID); rmErr != nil && !errors.Is(rmErr, rendezvous.ErrPeerUnknown) {
+			return b.modelReply(false, nil, "store-error", "无法移除已配对设备记录，请重试。")
+		}
+	}
+	_ = clearAllPeerPrefs(b.dir)
+	_ = clearAllSignalPeerPolicies(b.dir)
+	newID, err := rendezvous.ReplaceIdentity(b.dir)
+	if err != nil {
+		return b.modelReply(false, nil, "identity-error", "无法重置本机设备身份，请检查目录写入权限。")
+	}
+	b.model.mu.Lock()
+	b.model.id = newID
+	b.model.mu.Unlock()
+	reply := b.modelReply(false, nil, "ok", "已重置本机设备身份，正在重新上线…")
+	reply.RestartBridge = true
+	return reply
+}

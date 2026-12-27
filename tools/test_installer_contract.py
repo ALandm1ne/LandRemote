@@ -245,6 +245,49 @@ class InstallerContract(unittest.TestCase):
         source = (ROOT / 'cmd/landremote/update_source.go').read_text(encoding='utf-8')
         self.assertIn('var defaultUpdateRepoPublic = updateRepoPublicCapability == "true"', source)
 
+    def test_default_signal_settings_are_forwarded_to_go(self):
+        build = (TOOLS / 'build-installer.ps1').read_text(encoding='utf-8-sig')
+        package = (TOOLS / 'package-qt-windows.ps1').read_text(encoding='utf-8-sig')
+        for name in ('DefaultSignalURL', 'DefaultSignalCertPin', 'DefaultSignalTokenFile'):
+            for script in (build, package):
+                self.assertIn(f"[string]${name} = ''", script)
+            self.assert_order(build, '$package = @{', f'{name} = ${name}', 'package-qt-windows.ps1" @package')
+        self.assert_order(package,
+                          'if ($DefaultSignalURL) { $link += " -X main.defaultSignalURL=$DefaultSignalURL" }',
+                          'if ($DefaultSignalCertPin) { $link += " -X main.defaultSignalCertPin=$DefaultSignalCertPin" }',
+                          'if ($defaultSignalToken) { $link += " -X main.defaultSignalToken=$defaultSignalToken" }',
+                          "'-ldflags',$link", "'./cmd/landremote'")
+
+    @unittest.skipUnless(POWERSHELL, 'PowerShell is required to exercise default signal validation')
+    def test_package_validates_default_signal_settings(self):
+        import tempfile
+        pin = 'sha256:' + 'aB' * 32
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tok_ok = tmp_path / 'token.txt'
+            tok_ok.write_text('  valid-beta-token-1234  \n', encoding='utf-8')
+            tok_empty = tmp_path / 'empty.txt'
+            tok_empty.write_text('   \n', encoding='utf-8')
+            tok_bad = tmp_path / 'bad.txt'
+            tok_bad.write_text('bad token with space', encoding='utf-8')
+            cases = [
+                ({'DefaultSignalCertPin': pin}, 'require -DefaultSignalURL'),
+                ({'DefaultSignalTokenFile': str(tok_ok)}, 'require -DefaultSignalURL'),
+                ({'DefaultSignalURL': 'ws://signal.example:8443/v1/ws'}, 'Invalid default signal URL'),
+                ({'DefaultSignalURL': 'https://signal.example:8443/v1/ws'}, 'Invalid default signal URL'),
+                ({'DefaultSignalURL': 'wss://user:pass@signal.example/v1/ws'}, 'Invalid default signal URL'),
+                ({'DefaultSignalURL': 'wss://signal.example/v1/ws?tok=1'}, 'Invalid default signal URL'),
+                ({'DefaultSignalURL': 'wss://signal.example:8443/v1/ws', 'DefaultSignalCertPin': 'bad-pin'}, 'Invalid default signal cert pin'),
+                ({'DefaultSignalURL': 'wss://signal.example:8443/v1/ws', 'DefaultSignalTokenFile': str(tmp_path / 'missing.txt')}, 'not found'),
+                ({'DefaultSignalURL': 'wss://signal.example:8443/v1/ws', 'DefaultSignalTokenFile': str(tok_empty)}, 'Invalid default signal token'),
+                ({'DefaultSignalURL': 'wss://signal.example:8443/v1/ws', 'DefaultSignalTokenFile': str(tok_bad)}, 'Invalid default signal token'),
+                ({'DefaultSignalURL': 'wss://signal.example:8443/v1/ws', 'DefaultSignalCertPin': pin, 'DefaultSignalTokenFile': str(tok_ok)}, 'Provide -QtRoot'),
+            ]
+            messages = self.validation_messages('package-qt-windows.ps1', [args for args, _ in cases])
+            for (args, expected), actual in zip(cases, messages, strict=True):
+                with self.subTest(args=args):
+                    self.assertIn(expected, actual)
+
     def test_release_signing_key_derivation_and_self_verification(self):
         build = (TOOLS / 'build-installer.ps1').read_text(encoding='utf-8-sig')
         self.assertIn("[string]$ReleaseSigningKey = ''", build)

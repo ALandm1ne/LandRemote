@@ -102,6 +102,7 @@ type HostDaemon struct {
 	recoveryID        string
 	sessionActivityClock
 	inboundState      string
+	activePeerID      string
 	superScreenActive bool
 }
 
@@ -387,6 +388,12 @@ func (d *HostDaemon) SetControlAllowed(ctx context.Context, allow bool) error {
 	return d.command(ctx, hostSetPolicy, allow)
 }
 
+func (d *HostDaemon) ActivePeerID() string {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.activePeerID
+}
+
 func (d *HostDaemon) DisconnectSession(ctx context.Context) error {
 	return d.command(ctx, hostDisconnect, false)
 }
@@ -421,6 +428,7 @@ func (d *HostDaemon) report(state, peer, mode string, desktopReady, superActive 
 	d.status.SessionState = state
 	d.status.LANIP = d.lanIP
 	d.status.Busy = peer != ""
+	d.activePeerID = peer
 	d.status.ActivePeer = rendezvous.ShortID(peer)
 	if old.Busy != d.status.Busy || old.ActivePeer != d.status.ActivePeer || d.superScreenActive != superActive {
 		d.activityChangedLocked(peer != "" && old.ActivePeer != d.status.ActivePeer)

@@ -45,7 +45,7 @@ foreach(group IN ITEMS protocol lifecycle viewer updater update_controls signal 
     elseif(group STREQUAL file_manager)
         set(cases fileManager)
     elseif(group STREQUAL signal)
-        set(cases signalDraft signalICE signalDiagnostics pairWizard)
+        set(cases signalDraft signalICE signalDiagnostics pairWizard signalHotReload peerManagement)
     elseif(group STREQUAL updater)
         set(cases updateDefaults updateWorkflow settingsDraft hostClipboardFailure updateDraft qmlViews)
     elseif(group STREQUAL update_controls)

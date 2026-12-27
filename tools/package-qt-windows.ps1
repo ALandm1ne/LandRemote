@@ -13,6 +13,9 @@ param(
     [ValidatePattern('\A(?:[A-Za-z0-9._-]{1,100}/[A-Za-z0-9._-]{1,100})?\z')][string]$DefaultUpdateRepo = '',
     [string]$DefaultUpdateMirror = '',
     [string]$DefaultUpdatePublicKey = '',
+    [string]$DefaultSignalURL = '',
+    [string]$DefaultSignalCertPin = '',
+    [string]$DefaultSignalTokenFile = '',
     [switch]$OfficialRelease,
     [switch]$DefaultUpdateRepoPublic
 )
@@ -63,6 +66,34 @@ if ($DefaultUpdatePublicKey) {
         }
     }
 }
+if (($DefaultSignalCertPin -or $DefaultSignalTokenFile) -and [string]::IsNullOrWhiteSpace($DefaultSignalURL)) {
+    throw 'DefaultSignalCertPin and DefaultSignalTokenFile require -DefaultSignalURL.'
+}
+if ($DefaultSignalURL) {
+    $sigUri = $null
+    if ([Text.Encoding]::UTF8.GetByteCount($DefaultSignalURL) -gt 512 -or
+        $DefaultSignalURL -cnotmatch '\Awss://[^/\s"''?#@\\]+(?:/[^\s"''?#\\]*)?\z' -or
+        ![Uri]::TryCreate($DefaultSignalURL, [UriKind]::Absolute, [ref]$sigUri) -or
+        $sigUri.Scheme -cne 'wss' -or !$sigUri.Host -or !$sigUri.IsWellFormedOriginalString()) {
+        throw 'Invalid default signal URL.'
+    }
+}
+if ($DefaultSignalCertPin) {
+    if ($DefaultSignalCertPin -cnotmatch '\Asha256:[0-9a-fA-F]{64}\z') {
+        throw 'Invalid default signal cert pin.'
+    }
+    $DefaultSignalCertPin = $DefaultSignalCertPin.ToLowerInvariant()
+}
+$defaultSignalToken = ''
+if ($DefaultSignalTokenFile) {
+    if (!(Test-Path -LiteralPath $DefaultSignalTokenFile -PathType Leaf)) {
+        throw 'DefaultSignalTokenFile not found.'
+    }
+    $defaultSignalToken = [IO.File]::ReadAllText((Resolve-Path -LiteralPath $DefaultSignalTokenFile).Path, [Text.Encoding]::UTF8).Trim()
+    if (!$defaultSignalToken -or $defaultSignalToken.Length -gt 4096 -or $defaultSignalToken -match '[\x00-\x1F\x7F\s"''\\`]') {
+        throw 'Invalid default signal token.'
+    }
+}
 if ($ValidateOnly) { return }
 if (!$Commit -and (Get-Command git.exe -ErrorAction SilentlyContinue)) {
     try {
@@ -101,6 +132,9 @@ try {
     # Always build the real CGO backend from this tree. Never copy an exe from CTest or bin/.
     $link = "-X main.appVersion=$Version -X main.appCommit=$Commit -X main.defaultUpdateRepo=$DefaultUpdateRepo -X main.defaultUpdateMirror=$DefaultUpdateMirror -X main.defaultUpdatePublicKey=$DefaultUpdatePublicKey"
     if ($DefaultUpdateRepoPublic) { $link += ' -X main.updateRepoPublicCapability=true' }
+    if ($DefaultSignalURL) { $link += " -X main.defaultSignalURL=$DefaultSignalURL" }
+    if ($DefaultSignalCertPin) { $link += " -X main.defaultSignalCertPin=$DefaultSignalCertPin" }
+    if ($defaultSignalToken) { $link += " -X main.defaultSignalToken=$defaultSignalToken" }
     Invoke-Step "$PSScriptRoot\media-go.ps1" @('build','-trimpath','-ldflags',$link,'-o',"$stage\landremote.exe",'./cmd/landremote')
     # media-go forces CGO on. Build the detached helper with the same Go and module cache,
     # without any runtime dependency on the application files Setup replaces.

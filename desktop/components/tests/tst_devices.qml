@@ -31,13 +31,14 @@ Item {
     SignalSpy { id: superScreen; target: page; signalName: "superScreenRequested" }
     SignalSpy { id: media; target: page; signalName: "mediaRequested" }
     SignalSpy { id: send; target: page; signalName: "sendFilesRequested" }
+    SignalSpy { id: unpair; target: page; signalName: "unpairRequested" }
     TestCase {
         name: "DeviceWorkspace"; when: windowShown
         function init() {
             page.devices = []; page.selectedId = ""; page.settingsEnabled = true
             refreshRequests.clear()
             start.clear(); watch.clear(); reveal.clear(); selection.clear()
-            clipboard.clear(); transfer.clear(); superScreen.clear(); media.clear(); send.clear()
+            clipboard.clear(); transfer.clear(); superScreen.clear(); media.clear(); send.clear(); unpair.clear()
         }
         function cleanup() {
             Views.Theme.darkMode = false
@@ -292,6 +293,12 @@ Item {
             waitForRendering(page)
             mouseClick(sendBtn); compare(send.count, 1)
             mouseClick(mediaBtn); compare(media.count, 1)
+            const unpairBtn = findChild(page, "unpairDeviceButton")
+            verify(unpairBtn && unpairBtn.visible && unpairBtn.enabled)
+            mouseClick(unpairBtn)
+            compare(unpair.count, 1)
+            compare(unpair.signalArguments[0][0], "peer")
+            compare(unpair.signalArguments[0][1], "工作站")
             mouseClick(clipboardSwitch); compare(clipboard.signalArguments[0][0], false)
             mouseClick(fileSwitch); compare(transfer.signalArguments[0][0], false)
             mouseClick(screenSwitch); compare(superScreen.signalArguments[0][0], true)

@@ -38,10 +38,15 @@ Views.KleinDialog {
     readonly property bool dirty: visible && (changes.length > 0 || updates.dirty || signalPane.dirty || diagPane.dirty)
     readonly property bool onUpdatePage: visible && tabs.currentIndex === 1
     readonly property bool serviceModal: bridge.serviceBusy || serviceConfirmDialog.visible
+    readonly property bool peerModal: peerConfirmDialog.visible
     readonly property bool canManageService: editable && !bridge.busy && !dirty
+    readonly property bool canManagePeers: editable && !bridge.busy && !dirty && bridge.controllerAvailable
+    readonly property bool canResetIdentity: editable && !bridge.busy && !dirty && bridge.mode === "resident" && !bridge.serviceRunning
     property string serviceMessage: ""
     property bool serviceError: false
-    readonly property bool conflictingModal: unsaved.visible || signalPane.confirming || settingsOutput.popupOpen || serviceModal
+    property string peerMessage: ""
+    property bool peerError: false
+    readonly property bool conflictingModal: unsaved.visible || signalPane.confirming || settingsOutput.popupOpen || serviceModal || peerModal
     readonly property bool confirmingUpdate: updateController.updateConfirmVisible
     readonly property bool probeOnEntry: onUpdatePage && updates.canProbe
     onProbeOnEntryChanged: if (probeOnEntry) Qt.callLater(settings.probeSources)
@@ -65,7 +70,7 @@ Views.KleinDialog {
     width: Math.min(680, parent.width - 32)
     height: Math.min(560, parent.height - 32)
     padding: 1; topPadding: 2
-    closePolicy: dirty || saving || confirmingUpdate || signalPane.confirming || serviceModal ? Popup.NoAutoClose : Popup.CloseOnEscape | Popup.CloseOnPressOutside
+    closePolicy: dirty || saving || confirmingUpdate || signalPane.confirming || serviceModal || peerModal ? Popup.NoAutoClose : Popup.CloseOnEscape | Popup.CloseOnPressOutside
     Overlay.modal: Rectangle {
         color: Views.Theme.scrim
         // Qt 6.8 filters presses on the dimmer before its children receive them.
@@ -132,17 +137,19 @@ Views.KleinDialog {
         initial = null
         saveError = ""
         serviceMessage = ""
+        peerMessage = ""
+        peerError = false
         updates.reset()
         if (previousFocus && previousFocus.visible) previousFocus.forceActiveFocus()
         previousFocus = null
     }
     function cancel() {
-        if (saving || confirmingUpdate || serviceModal) return
+        if (saving || confirmingUpdate || serviceModal || peerModal) return
         if (unsaved.visible) unsaved.close()
         close()
     }
     function done() {
-        if (saving || confirmingUpdate || serviceModal) return
+        if (saving || confirmingUpdate || serviceModal || peerModal) return
         if (signalPane.confirming) { signalPane.dismiss(); return }
         if (unsaved.visible) { unsaved.close(); return }
         if (dirty) unsaved.open()
@@ -167,20 +174,13 @@ Views.KleinDialog {
         if (updates.dirty) {
             pending = "set-update-config"
             updates.save()
-        } else if (signalPane.dirty && !checkAfterSave) {
-            pending = "set-signal-config"
-            const payload = signalPane.savePayload()
-            signalPane.clearSecret()
-            bridge.setSignalConfig(payload)
         } else if (diagPane.dirty && !checkAfterSave) {
             pending = "set-diag-config"
             diagPane.save()
         } else if (checkAfterSave) {
             checkAfterSave = false
             checkUpdate()
-        } else if (!changes.length) {
-            if (closeAfterSave) close()
-        } else {
+        } else if (changes.length) {
             pending = changes[0]
             const value = draft[pending]
             switch (pending) {
@@ -198,6 +198,14 @@ Views.KleinDialog {
                 else bridge.setDefaultControlPolicy(value)
                 break
             }
+        } else if (signalPane.dirty) {
+            // Save signaling last so an automatic idle hot-reconnect never drops pending edits.
+            pending = "set-signal-config"
+            const payload = signalPane.savePayload()
+            signalPane.clearSecret()
+            bridge.setSignalConfig(payload)
+        } else {
+            if (closeAfterSave) close()
         }
     }
     function saved(op, ok) {
@@ -239,6 +247,10 @@ Views.KleinDialog {
         function onServiceActionFinished(ok, message) {
             settings.serviceError = !ok
             settings.serviceMessage = message
+        }
+        function onPeerActionFinished(op, ok, message) {
+            settings.peerError = !ok
+            settings.peerMessage = message
         }
         function onBridgeRestarted() {
             if (settings.visible) settings.bridge.getSignalConfig()
@@ -543,6 +555,53 @@ Views.KleinDialog {
                             }
                         }
                     }
+                    Views.KleinGroup {
+                        spacing: 4
+                        title: qsTr("配对与身份")
+                        SettingRow {
+                            Views.PlainLabel { Layout.fillWidth: true; text: qsTr("清空全部配对设备") }
+                            Views.ViewButton {
+                                objectName: "clearAllPeersButton"
+                                text: qsTr("清空全部")
+                                variant: "danger"
+                                implicitHeight: 28
+                                enabled: settings.canManagePeers && !peerConfirmDialog.visible
+                                onClicked: {
+                                    peerConfirmDialog.action = "clear-all-peers"
+                                    peerConfirmDialog.title = qsTr("清空全部配对设备？")
+                                    peerConfirmDialog.open()
+                                }
+                            }
+                        }
+                        SettingHint {
+                            text: qsTr("撤销并移除所有已配对设备与专属偏好，保留本机设备身份和信令配置。")
+                        }
+                        Rule { Layout.topMargin: 4 }
+                        SettingRow {
+                            Views.PlainLabel { Layout.fillWidth: true; text: qsTr("重置本机设备身份") }
+                            Views.ViewButton {
+                                objectName: "resetIdentityButton"
+                                text: qsTr("重置身份")
+                                variant: "danger"
+                                implicitHeight: 28
+                                enabled: settings.canResetIdentity && !peerConfirmDialog.visible
+                                onClicked: {
+                                    peerConfirmDialog.action = "reset-local-identity"
+                                    peerConfirmDialog.title = qsTr("重置本机设备身份？")
+                                    peerConfirmDialog.open()
+                                }
+                            }
+                        }
+                        SettingHint {
+                            objectName: "peerManageHint"
+                            Layout.bottomMargin: 4
+                            color: !settings.dirty && settings.peerMessage && settings.peerError
+                                ? Views.Theme.danger : Views.Theme.secondary
+                            text: settings.dirty ? qsTr("请先应用或取消未保存的更改后再管理配对与身份。")
+                                : settings.bridge.serviceRunning ? qsTr("请先停止 LandRemoteService 后再重置本机设备身份。")
+                                : settings.peerMessage || qsTr("生成全新的设备密钥并清空全部配对设备（保留信令配置）。重置后所有设备需重新配对。")
+                        }
+                    }
                 }
             }
             UpdatePane {
@@ -650,6 +709,42 @@ Views.KleinDialog {
                 Views.ViewButton {
                     objectName: "serviceCancelButton"; text: qsTr("取消")
                     onClicked: serviceConfirmDialog.close()
+                }
+            }
+        }
+    }
+    Views.KleinDialog {
+        id: peerConfirmDialog
+        objectName: "peerConfirmDialog"
+        property string action: ""
+        width: Math.min(430, settings.width - 32)
+        contentItem: ColumnLayout {
+            spacing: 12
+            Views.PlainLabel {
+                Layout.fillWidth: true; wrapMode: Text.Wrap; elide: Text.ElideNone
+                text: peerConfirmDialog.action === "reset-local-identity"
+                    ? qsTr("此操作将永久替换本机设备密钥、清空全部已配对设备并自动重启工作台。保留当前信令配置。其他设备需重新配对才能连接。")
+                    : qsTr("此操作将立即断开当前远控会话，撤销并移除所有已配对设备及专属偏好。保留本机设备身份和信令配置。")
+            }
+            RowLayout {
+                Layout.fillWidth: true; spacing: 8
+                Item { Layout.fillWidth: true }
+                Views.ViewButton {
+                    objectName: "peerCancelButton"; text: qsTr("取消")
+                    onClicked: peerConfirmDialog.close()
+                }
+                Views.ViewButton {
+                    objectName: "peerConfirmButton"
+                    text: peerConfirmDialog.action === "reset-local-identity" ? qsTr("确认重置") : qsTr("确认清空")
+                    variant: "danger"
+                    enabled: peerConfirmDialog.action === "reset-local-identity"
+                        ? settings.canResetIdentity : settings.canManagePeers
+                    onClicked: {
+                        const op = peerConfirmDialog.action
+                        peerConfirmDialog.close()
+                        if (op === "reset-local-identity") settings.bridge.resetLocalIdentity()
+                        else if (op === "clear-all-peers") settings.bridge.clearAllPeers()
+                    }
                 }
             }
         }

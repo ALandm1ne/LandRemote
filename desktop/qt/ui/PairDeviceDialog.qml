@@ -27,6 +27,7 @@ Views.KleinDialog {
                         && Number(address.text.split(":").pop()) <= 65535))
 
     title: qsTr("配对新设备")
+    signal openSettingsRequested(int pageIndex)
     width: Math.min(480, parent.width - 32)
     onAboutToShow: {
         host = false
@@ -104,6 +105,25 @@ Views.KleinDialog {
                 onChosen: direct => dialog.direct = direct
             }
             Hint { visible: !!text; text: dialog.info.notice || "" }
+            RowLayout {
+                Layout.fillWidth: true
+                visible: !!dialog.info.serviceManaged || !dialog.info.canPairServer
+                Views.ViewButton {
+                    objectName: "pairManageServiceButton"
+                    visible: !!dialog.info.serviceManaged
+                    text: qsTr("前往设置管理服务")
+                    implicitHeight: 28
+                    onClicked: dialog.openSettingsRequested(0)
+                }
+                Views.ViewButton {
+                    objectName: "pairConfigureSignalButton"
+                    visible: !dialog.info.serviceManaged && !dialog.info.canPairServer
+                    text: qsTr("前往配置信令")
+                    implicitHeight: 28
+                    onClicked: dialog.openSettingsRequested(2)
+                }
+                Item { Layout.fillWidth: true }
+            }
             Hint {
                 visible: dialog.host
                 text: dialog.direct ? qsTr("临时监听所有网络接口。使用端口转发时，请填写映射的本机端口。")

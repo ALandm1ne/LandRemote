@@ -322,11 +322,14 @@ Item {
     }
     Rectangle {
         id: noticeBar
+        readonly property bool isInfo: pane.bridge.signalConfig.source === "builtin"
+            && pane.bridge.signalConfig.scope === "user"
+            && !pane.bridge.signalConfig.restartRequired
         width: parent.width
         visible: !!notice.text
         implicitHeight: noticeRow.implicitHeight + 12
         radius: Views.Theme.radius
-        color: Views.Theme.warningBg
+        color: isInfo ? Views.Theme.accentSoft : Views.Theme.warningBg
         RowLayout {
             id: noticeRow
             anchors.fill: parent
@@ -337,7 +340,7 @@ Item {
                 objectName: "signalNotice"
                 Layout.leftMargin: 4
                 text: pane.bridge.signalConfig.notice || pane.base.notice || ""
-                color: Views.Theme.warningText
+                color: noticeBar.isInfo ? Views.Theme.accentText : Views.Theme.warningText
                 elide: Text.ElideNone
             }
             Views.ViewButton {
@@ -372,7 +375,7 @@ Item {
         Hint {
             visible: !pane.current.id && pane.editable
             topPadding: 8
-            text: qsTr("新建连接配置，或导入已有配置包。若已有旧版配置，清空列表后将重新使用它。")
+            text: qsTr("新建连接配置，或导入已有配置包。清空列表后将回退到内置默认信令或旧版配置。")
         }
         Row {
             Layout.topMargin: 6

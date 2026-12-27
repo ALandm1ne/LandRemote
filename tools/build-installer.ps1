@@ -11,6 +11,9 @@ param(
     [Parameter(Mandatory)][string]$OutputDir,
     [switch]$Archive,
     [string]$DefaultUpdatePublicKey = '',
+    [string]$DefaultSignalURL = '',
+    [string]$DefaultSignalCertPin = '',
+    [string]$DefaultSignalTokenFile = '',
     [string]$ReleaseSigningKey = '',
     [switch]$OfficialRelease,
     [switch]$DefaultUpdateRepoPublic
@@ -25,6 +28,9 @@ $package = @{
     DefaultUpdateRepoPublic = $DefaultUpdateRepoPublic
     DefaultUpdateMirror = $DefaultUpdateMirror
     DefaultUpdatePublicKey = $DefaultUpdatePublicKey
+    DefaultSignalURL = $DefaultSignalURL
+    DefaultSignalCertPin = $DefaultSignalCertPin
+    DefaultSignalTokenFile = $DefaultSignalTokenFile
 }
 & "$PSScriptRoot\package-qt-windows.ps1" @package -ValidateOnly
 $Version = $Version -creplace '^v', ''

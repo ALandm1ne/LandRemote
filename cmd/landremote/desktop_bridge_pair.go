@@ -17,7 +17,7 @@ import (
 )
 
 const pairLifetime = 2 * time.Minute
-const servicePairNotice = "系统服务正在管理信令连接。请在两端选择直连地址配对，无需停止服务。"
+const servicePairNotice = "后台服务正在占用信令连接：可选择直连配对，或先在「设置 → 常规与权限」停止服务后使用信令服务器配对。"
 
 type desktopPairRequest struct {
 	Role       string `json:"role"`
@@ -116,7 +116,8 @@ func (b *desktopBridge) pairSnapshotLocked() *desktopPairState {
 	if raw == "" && settings.source == "none" {
 		raw = strings.TrimSpace(os.Getenv("LANDREMOTE_SIGNAL_URL"))
 	}
-	if raw == "" && p.Mode == rendezvous.ModeSignalServer && (!p.TokenRequired || p.TokenRef != "" || settings.legacyFile != "" || m.o.tokenFile != "") {
+	_, hasBuiltin := builtinTokenFor(p)
+	if raw == "" && p.Mode == rendezvous.ModeSignalServer && (!p.TokenRequired || p.TokenRef != "" || settings.legacyFile != "" || m.o.tokenFile != "" || (settings.source == "builtin" && settings.builtinToken != "") || hasBuiltin) {
 		raw = p.URL
 	}
 	u, e := url.Parse(raw)

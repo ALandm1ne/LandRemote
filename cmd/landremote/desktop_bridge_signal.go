@@ -240,6 +240,9 @@ func (b *desktopBridge) signalSummary(s signalSettings) (signalSummary, string) 
 			notice = "信令配置已保存。请在会话结束后重启工作台以应用更改。"
 		}
 	}
+	if s.revision != "" && scope == "user" && !restart && s.source == "builtin" && notice == "" {
+		notice = "当前使用内置默认信令（内测），可随时新增或导入自建信令覆盖。"
+	}
 	// Do not allow a manually authored path to inflate every poll.
 	if len(p.URL) > 4096 {
 		p.URL = ""
@@ -254,7 +257,8 @@ func (b *desktopBridge) signalSummary(s signalSettings) (signalSummary, string) 
 func publicSignalProfiles(s signalSettings, summary signalSummary, notice string) *signalPublicConfig {
 	cfg := &signalPublicConfig{signalSummary: summary, Notice: notice, Profiles: []desktopSignalProfile{}, Policies: s.cfg.PeerPolicies, Missing: []string{}}
 	for _, p := range s.cfg.Profiles {
-		has := p.TokenRef != "" || s.legacyFile != ""
+		_, hasBuiltin := builtinTokenFor(p)
+		has := p.TokenRef != "" || s.legacyFile != "" || (s.source == "builtin" && s.builtinToken != "") || hasBuiltin
 		p.TokenRef = ""
 		row := desktopSignalProfile{SignalProfile: p, HasToken: has, Legacy: s.source == "legacy"}
 		row.SignalProfile.ICEServers = nil
@@ -298,12 +302,17 @@ func (b *desktopBridge) handleSignal(ctx context.Context, a signalRequest) deskt
 		if a.Op == "set-signal-config" {
 			s, err = b.saveSignal(a)
 			summary, notice = b.signalSummary(s)
+			if err == nil && summary.Restart && summary.Scope == "user" && b.model != nil && b.worker == nil && !b.activeSessionForServiceChange() && (b.updater == nil || !b.updater.Active()) {
+				reply.RestartBridge = true
+				notice = "信令配置已保存，正在自动重连…"
+			}
+			reply.Signal = &summary
 		}
 		reply.SignalConfig = publicSignalProfiles(s, summary, notice)
 	case "export-signal-config":
 		if err == nil {
 			var data []byte
-			if s.source == "legacy" {
+			if s.source == "legacy" || s.source == "builtin" {
 				data, err = json.MarshalIndent(s.cfg, "", "  ")
 			} else {
 				data, err = rendezvous.NewProfileStore(b.dir).ExportRedacted()

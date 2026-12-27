@@ -190,7 +190,17 @@ func resolveProfileSettings(cfg rendezvous.ProfileConfig, dir, flagURL, flagPin,
 			token = ""
 		}
 		if url == "" {
-			return "", "", "", errMissingSignal
+			if bp, btok, ok := builtinDefaultSignalProfile(); ok {
+				url = bp.URL
+				if pin == "" {
+					pin = bp.CertPinSHA256
+				}
+				if file == "" && token == "" && pin == bp.CertPinSHA256 {
+					token = btok
+				}
+			} else {
+				return "", "", "", errMissingSignal
+			}
 		}
 	} else {
 		p := findSignal(cfg, cfg.DefaultProfileID)
@@ -204,8 +214,12 @@ func resolveProfileSettings(cfg rendezvous.ProfileConfig, dir, flagURL, flagPin,
 			if pin == "" {
 				pin = p.CertPinSHA256
 			}
-			if file == "" && pin == p.CertPinSHA256 && p.TokenRef != "" {
-				token, err = readSignalToken(dir, p)
+			if file == "" && pin == p.CertPinSHA256 {
+				if p.TokenRef != "" {
+					token, err = readSignalToken(dir, p)
+				} else if btok, ok := builtinTokenFor(p); ok {
+					token = btok
+				}
 			}
 			if file == "" && p.TokenRequired && token == "" {
 				return "", "", "", errSignalSecret
@@ -225,6 +239,7 @@ type signalSettings struct {
 	cfg              rendezvous.ProfileConfig
 	source, revision string
 	legacyFile       string
+	builtinToken     string
 }
 
 func loadSignalSettings(dir string) (signalSettings, error) {
@@ -253,13 +268,20 @@ func loadSignalSettings(dir string) (signalSettings, error) {
 			}
 			s.source = "legacy"
 			s.legacyFile = legacy.TokenFile
+		} else if bp, btok, ok := builtinDefaultSignalProfile(); ok {
+			s.cfg.DefaultProfileID = bp.ID
+			s.cfg.Profiles = []rendezvous.SignalProfile{bp}
+			s.source = "builtin"
+			s.builtinToken = btok
 		}
 	}
 	// Include local references in the opaque revision, never in public JSON.
 	h := sha256.New()
 	enc := json.NewEncoder(h)
 	_ = enc.Encode(s.cfg)
+	_ = enc.Encode(s.source)
 	_ = enc.Encode(s.legacyFile)
+	_ = enc.Encode(s.builtinToken != "")
 	for _, p := range cfg.Profiles {
 		_ = enc.Encode(p.TokenRef)
 		for _, s := range p.ICEServers {
@@ -274,8 +296,16 @@ func (s signalSettings) token(dir string, p rendezvous.SignalProfile) (string, e
 	if s.source == "legacy" && s.legacyFile != "" {
 		return readEnrollmentFile(s.legacyFile)
 	}
+	if s.source == "builtin" && s.builtinToken != "" {
+		if bp, btok, ok := builtinDefaultSignalProfile(); ok && sameSignalDestination(bp, p) {
+			return btok, nil
+		}
+	}
 	if p.TokenRef != "" {
 		return readSignalToken(dir, p)
+	}
+	if btok, ok := builtinTokenFor(p); ok {
+		return btok, nil
 	}
 	return "", nil
 }
@@ -379,10 +409,18 @@ func (b *desktopBridge) saveSignal(req signalRequest) (signalSettings, error) {
 		}
 		e := req.Tokens[p.ID]
 		if e.Clear || p.Mode != rendezvous.ModeSignalServer {
+			if e.Clear && p.ID == builtinSignalProfileID {
+				cfg.Profiles[i].TokenRequired = false
+			}
 			continue
 		}
 		if e.Token == "" && sameSignalDestination(prev, p) {
 			cfg.Profiles[i].TokenRef = prev.TokenRef
+			if old.source == "builtin" {
+				// Keep the built-in token out of user-scoped DPAPI so LocalSystem stays online.
+				cfg.Profiles[i].TokenRequired = prev.TokenRequired
+				continue
+			}
 			if old.legacyFile != "" {
 				e.Token, err = old.token(b.dir, prev)
 				if err != nil {
@@ -426,4 +464,44 @@ func (b *desktopBridge) saveSignal(req signalRequest) (signalSettings, error) {
 		}
 	}
 	return loadSignalSettings(b.dir)
+}
+
+func removeSignalPeerPolicies(dir string, ids ...string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	signalSaveMu.Lock()
+	defer signalSaveMu.Unlock()
+	store := rendezvous.NewProfileStore(dir)
+	cfg, err := store.Load()
+	if err != nil || len(cfg.PeerPolicies) == 0 {
+		return err
+	}
+	changed := false
+	for _, id := range ids {
+		key := strings.ToLower(strings.TrimSpace(id))
+		if _, ok := cfg.PeerPolicies[key]; ok {
+			delete(cfg.PeerPolicies, key)
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	if len(cfg.PeerPolicies) == 0 {
+		cfg.PeerPolicies = nil
+	}
+	return store.Save(cfg)
+}
+
+func clearAllSignalPeerPolicies(dir string) error {
+	signalSaveMu.Lock()
+	defer signalSaveMu.Unlock()
+	store := rendezvous.NewProfileStore(dir)
+	cfg, err := store.Load()
+	if err != nil || len(cfg.PeerPolicies) == 0 {
+		return err
+	}
+	cfg.PeerPolicies = nil
+	return store.Save(cfg)
 }

@@ -510,9 +510,10 @@ int main(int argc, char **argv)
         {"code",""},{"directEndpoints",QJsonArray{}},{"expiresInSec",0},{"sas",""},{"peerId",""},
         {"peerName",""},{"error",""},{"canPairServer",!service && scenario != "empty"},
         {"canPairDirect",true},{"serviceManaged",service},
-        {"notice",service ? "系统服务正在管理信令连接。请在两端选择直连地址配对，无需停止服务。"
+        {"notice",service ? "后台服务正在占用信令连接：可选择直连配对，或先在「设置 → 常规与权限」停止服务后使用信令服务器配对。"
             : scenario == "empty" ? "可直接配对。使用服务器配对前，请在设置中配置默认信令服务器。" : ""}};
     auto pairing = idlePair;
+    QSet<QString> removedPeers;
     std::string line;
     while (std::getline(std::cin, line)) {
         auto req = QJsonDocument::fromJson(QByteArray::fromStdString(line)).object();
@@ -774,11 +775,48 @@ int main(int argc, char **argv)
                 reply["message"] = "系统服务操作已完成。";
             }
         }
+        if (op == "unpair-device") {
+            const auto target = req["deviceId"].toString();
+            if (req.size() != 3 || target.isEmpty()) return 7;
+            removedPeers.insert(target);
+        } else if (op == "clear-all-peers") {
+            if (req.size() != 2) return 7;
+            removedPeers.insert("synthetic-id");
+            removedPeers.insert("living");
+            removedPeers.insert("dev");
+            removedPeers.insert("travel");
+        } else if (op == "reset-local-identity") {
+            if (req.size() != 2) return 7;
+            if (service) {
+                reply["ok"] = false;
+                reply["code"] = "service-running";
+                reply["message"] = "请先停止 LandRemoteService 后再重置本机设备身份。";
+            } else {
+                removedPeers.insert("synthetic-id");
+                reply["ok"] = true;
+                reply["code"] = "ok";
+                reply["message"] = "已重置本机设备身份，正在重新上线…";
+                reply["restartBridge"] = true;
+            }
+        }
+        if (op == "unpair-device" || op == "clear-all-peers") {
+            reply["ok"] = true;
+            reply["code"] = "ok";
+            reply["message"] = op == "unpair-device" ? "已解除配对。" : "已清空全部配对设备。";
+        }
+        if (op == "unpair-device" || op == "clear-all-peers" || (op == "reset-local-identity" && reply.value("ok").toBool()) || !removedPeers.isEmpty()) {
+            QJsonArray filtered;
+            for (const auto &entry : reply["devices"].toArray()) {
+                if (!removedPeers.contains(entry.toObject()["deviceId"].toString())) filtered.append(entry);
+            }
+            reply["devices"] = filtered;
+        }
         if (signaling) {
             const bool managed = service || resident;
             reply["ok"] = true;
             if (op == "set-signal-config") {
                 if (managed || req["revision"].toString() != QString::number(revision)) return 8;
+                if (scenario == "signal-hot-reload") reply["restartBridge"] = true;
                 const auto config = req["bundle"].toObject();
                 profiles = config["profiles"].toArray();
                 defaultId = config["default_profile_id"].toString();
@@ -807,7 +845,8 @@ int main(int argc, char **argv)
                 reply["signalConfig"] = QJsonObject{{"revision",QString::number(revision)},{"editable",!managed},
                     {"scope",managed ? "service-managed" : "user"},{"source","profiles"},{"profiles",profiles},
                     {"defaultProfileId",defaultId},{"token","unexpected-secret"},
-                    {"notice",managed ? "当前信令由 LandRemoteService 管理。仍可自检与导出。" : ""}};
+                    {"notice",managed ? "当前信令由 LandRemoteService 管理。仍可自检与导出。"
+                        : reply.value("restartBridge").toBool() ? "信令配置已保存，正在自动重连…" : ""}};
             } else if (op == "probe-signal") {
                 polls = 0;
                 const auto draft = req["draft"].toObject();

@@ -31,6 +31,7 @@ Pane {
     signal mediaRequested()
     signal sendFilesRequested()
     signal fileManagerRequested()
+    signal unpairRequested(string deviceId, string deviceName)
 
     readonly property int selectedIndex: selectedId && devices
         ? devices.findIndex(row => row && row.deviceId === selectedId) : -1
@@ -248,8 +249,9 @@ Pane {
             }
             PlainLabel {
                 visible: !page.horizontalList && !list.count
-                x: 16; y: 48; color: Theme.secondary; font.pixelSize: Theme.compact
-                text: page.managedContent ? qsTr("设备由系统服务管理") : qsTr("暂无已配对设备")
+                x: 16; y: 48; width: sidebar.width - 32; wrapMode: Text.Wrap
+                color: Theme.secondary; font.pixelSize: Theme.compact
+                text: page.managedContent ? qsTr("设备由系统服务管理") : qsTr("暂无设备 · 点击 + 配对")
             }
             Loader {
                 id: toolbar
@@ -319,6 +321,46 @@ Pane {
                         }
                     }
                     onClicked: page.selectionRequested(modelData.deviceId)
+                    TapHandler {
+                        acceptedButtons: Qt.RightButton
+                        onTapped: {
+                            deviceContextMenu.targetId = row.modelData.deviceId
+                            deviceContextMenu.targetName = row.text
+                            deviceContextMenu.popup(row)
+                        }
+                    }
+                }
+            }
+            Menu {
+                id: deviceContextMenu
+                objectName: "deviceContextMenu"
+                property string targetId: ""
+                property string targetName: ""
+                padding: 4
+                background: Rectangle {
+                    implicitWidth: 132
+                    color: Theme.surface
+                    border.color: Theme.lineStrong
+                    radius: Theme.radius
+                }
+                MenuItem {
+                    id: contextUnpair
+                    objectName: "contextUnpairAction"
+                    text: qsTr("解除配对")
+                    enabled: page.actionsEnabled && !!deviceContextMenu.targetId
+                    contentItem: PlainLabel {
+                        leftPadding: 8; rightPadding: 8
+                        text: contextUnpair.text
+                        font.pixelSize: Theme.compact
+                        color: contextUnpair.enabled ? Theme.danger : Theme.muted
+                        verticalAlignment: Text.AlignVCenter
+                    }
+                    background: Rectangle {
+                        implicitHeight: 30
+                        radius: Theme.smallRadius
+                        color: contextUnpair.down ? Theme.dangerBg : contextUnpair.highlighted ? Theme.hoverSurface : "transparent"
+                    }
+                    onTriggered: page.unpairRequested(deviceContextMenu.targetId, deviceContextMenu.targetName)
                 }
             }
             Rectangle {
@@ -535,6 +577,28 @@ Pane {
                             Icons.UtilityIcon { glyph: "chevronRight"; ink: Theme.secondary; implicitWidth: 16; implicitHeight: 16 }
                             }
                             onClicked: page.mediaRequested()
+                        }
+                    }
+                    Hairline { Layout.topMargin: 16 }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Layout.topMargin: 12
+                        Layout.bottomMargin: 20
+                        spacing: 12
+                        PlainLabel {
+                            Layout.fillWidth: true; Layout.minimumWidth: 0
+                            wrapMode: Text.Wrap
+                            font.pixelSize: Theme.caption
+                            color: Theme.secondary
+                            text: qsTr("解除配对将断开连接并移除本机信任")
+                        }
+                        ViewButton {
+                            objectName: "unpairDeviceButton"
+                            text: qsTr("解除配对")
+                            variant: "danger"
+                            implicitHeight: 30
+                            enabled: page.actionsEnabled && !!page.device
+                            onClicked: page.unpairRequested(page.device.deviceId, page.device.name || qsTr("未命名设备"))
                         }
                     }
                 }

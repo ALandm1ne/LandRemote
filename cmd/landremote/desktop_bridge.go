@@ -206,6 +206,8 @@ func parseDesktopRequest(line []byte) (desktopRequest, bool) {
 		return q, false
 	case "start-pair", "cancel-pair", "reset-pair":
 		return parseDesktopPair(line, header.Op)
+	case "unpair-device", "clear-all-peers", "reset-local-identity":
+		return parsePeerManageRequest(line, header.Op)
 	case "get-diag-config", "set-diag-config", "export-diag", "upload-diag", "reveal-path":
 		return parseDiagRequest(line)
 	case "file-manager-list-local", "file-manager-list-remote", "file-manager-mkdir",
@@ -1042,7 +1044,7 @@ func (b *desktopBridge) handle(ctx context.Context, q desktopRequest) desktopRep
 	// Preflight and apply already queried maintenance. A presentation-only
 	// poll here can also starve pending automation controls during shutdown.
 	if b.worker != nil && q.FileManager == nil && q.Op != "quit" && q.Op != "prepare-update" && q.Op != "apply-update" &&
-		q.Op != "set-update-automation" && q.Op != "cancel-update" && q.Op != "cancel-pair" && q.Op != "reset-pair" {
+		q.Op != "set-update-automation" && q.Op != "cancel-update" && q.Op != "cancel-pair" && q.Op != "reset-pair" && q.Op != "reset-local-identity" {
 		workerCode = b.pollWorker(ctx, q.Op)
 	}
 	refresh := q.Op == "list-audio-outputs"
@@ -1063,6 +1065,8 @@ func (b *desktopBridge) handle(ctx context.Context, q desktopRequest) desktopRep
 		reply = b.handleModel(ctx, q)
 	case q.Pair != nil && b.model != nil:
 		reply = b.handlePair(q)
+	case q.Op == "unpair-device" || q.Op == "clear-all-peers" || q.Op == "reset-local-identity":
+		reply = b.handlePeerManage(ctx, q)
 	case workerCode != "ok":
 		if workerCode == "refresh-failed" {
 			reply = b.modelReply(false, nil, workerCode, "设备刷新失败")

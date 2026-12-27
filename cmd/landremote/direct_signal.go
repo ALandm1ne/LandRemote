@@ -520,6 +520,8 @@ func (r runtimeSignal) start(ctx context.Context, store *localPeerStore, inbound
 			var err error
 			if p.TokenRef != "" {
 				cfg.Token, err = readSignalToken(r.dir, p)
+			} else if btok, ok := builtinTokenFor(p); ok {
+				cfg.Token = btok
 			}
 			if err != nil || p.TokenRequired && cfg.Token == "" {
 				// Missing optional credentials cannot disable a working direct route.
