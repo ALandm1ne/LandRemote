@@ -145,6 +145,56 @@ func installService(connect connectSCM, spec ServiceSpec, startNow bool) error {
 	return nil
 }
 
+func withService(connect connectSCM, name string, access uint32, action func(scmService) error) error {
+	if strings.TrimSpace(name) == "" {
+		return errors.New("service name must not be empty")
+	}
+	scm, err := connect(windows.SC_MANAGER_CONNECT)
+	if err != nil {
+		return err
+	}
+	defer scm.close()
+	service, err := scm.open(name, access)
+	if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+		return fmt.Errorf("service %q is not installed: %w", name, err)
+	}
+	if err != nil {
+		return fmt.Errorf("open service %q: %w", name, err)
+	}
+	defer service.Close()
+	return action(service)
+}
+
+func StartService(name string, timeout time.Duration) error {
+	return startService(openWindowsSCM, name, timeout)
+}
+
+func startService(connect connectSCM, name string, timeout time.Duration) error {
+	const access = windows.SERVICE_QUERY_STATUS | windows.SERVICE_QUERY_CONFIG | windows.SERVICE_START
+	return withService(connect, name, access, func(service scmService) error {
+		cfg, err := service.Config()
+		if err != nil {
+			return fmt.Errorf("read service %q configuration: %w", name, err)
+		}
+		if cfg.StartType == mgr.StartDisabled {
+			return fmt.Errorf("service %q is disabled: %w", name, windows.ERROR_SERVICE_DISABLED)
+		}
+		status, err := service.Query()
+		if err != nil {
+			return fmt.Errorf("query service %q status: %w", name, err)
+		}
+		if status.State == svc.Running {
+			return nil
+		}
+		if status.State != svc.StartPending {
+			if err := service.Start(); err != nil && !errors.Is(err, windows.ERROR_SERVICE_ALREADY_RUNNING) {
+				return fmt.Errorf("start service %q: %w", name, err)
+			}
+		}
+		return waitForRunning(service, timeout)
+	})
+}
+
 func waitForRunning(service scmService, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	for {
@@ -162,6 +212,16 @@ func waitForRunning(service scmService, timeout time.Duration) error {
 			return err
 		}
 	}
+}
+
+func StopService(name string, timeout time.Duration) error {
+	return stopServiceByName(openWindowsSCM, name, timeout)
+}
+
+func stopServiceByName(connect connectSCM, name string, timeout time.Duration) error {
+	return withService(connect, name, windows.SERVICE_QUERY_STATUS|windows.SERVICE_STOP, func(service scmService) error {
+		return stopService(service, timeout)
+	})
 }
 
 func UninstallService(name string, stopTimeout time.Duration) error {

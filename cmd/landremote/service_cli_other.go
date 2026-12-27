@@ -16,6 +16,14 @@ func serviceInstallCommand([]string) error {
 	return errors.New("service-install is supported on Windows only")
 }
 
+func serviceStartCommand([]string) error {
+	return errors.New("service-start is supported on Windows only")
+}
+
+func serviceStopCommand([]string) error {
+	return errors.New("service-stop is supported on Windows only")
+}
+
 func serviceUninstallCommand([]string, io.Writer) error {
 	return errors.New("service-uninstall is supported on Windows only")
 }

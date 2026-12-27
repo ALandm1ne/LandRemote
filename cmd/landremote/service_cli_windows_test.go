@@ -189,6 +189,65 @@ func TestServiceInstallUsesSCMSpec(t *testing.T) {
 	}
 }
 
+func TestServiceActionArguments(t *testing.T) {
+	const dir = `C:\A & B\状态 目录\`
+	for action, want := range map[string][]string{
+		"install":   {"service-install", "--state-dir", dir, "--allow-temp-sas", "--start-type", "auto", "--start"},
+		"start":     {"service-start"},
+		"stop":      {"service-stop"},
+		"uninstall": {"service-uninstall", "--state-dir", dir},
+	} {
+		got, err := windows.DecomposeCommandLine(windows.ComposeCommandLine(serviceActionArgs(action, dir)))
+		if err != nil || !slices.Equal(got, want) {
+			t.Fatal(action, got, err)
+		}
+	}
+	if serviceActionArgs("stop --service-name Other", dir) != nil {
+		t.Fatal("accepted extra arguments")
+	}
+}
+
+func TestServiceActionStateDirectory(t *testing.T) {
+	dir := t.TempDir()
+	cmd := windows.ComposeCommandLine([]string{"landremote.exe", "service-run", "--state-dir", dir})
+	if !serviceUsesStateDir(cmd, dir) || serviceUsesStateDir(cmd, t.TempDir()) ||
+		serviceUsesStateDir("landremote.exe service-run", dir) {
+		t.Fatal("service action must use the guarded state directory")
+	}
+}
+
+func TestServiceStartAndStopCommands(t *testing.T) {
+	for _, command := range []string{"service-start", "service-stop"} {
+		t.Run(command, func(t *testing.T) {
+			for _, tc := range []struct {
+				args []string
+				want string
+			}{
+				{nil, defaultServiceName},
+				{[]string{"--service-name", " Custom "}, "Custom"},
+			} {
+				err := serviceControlWith(command, tc.args, func(name string, timeout time.Duration) error {
+					if name != tc.want || timeout != 15*time.Second {
+						t.Fatalf("control = %q, %v", name, timeout)
+					}
+					return windows.ERROR_ACCESS_DENIED
+				})
+				if !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+					t.Fatal(err)
+				}
+			}
+			for _, args := range [][]string{{"--service-name", " "}, {"--state-dir", "dir"}, {"unexpected"}} {
+				if err := serviceControlWith(command, args, nil); err == nil {
+					t.Fatal("accepted invalid arguments", args)
+				}
+			}
+			if err := cli(t.Context(), []string{command, "unexpected"}); err == nil || err.Error() != command+" accepts flags only" {
+				t.Fatal("wrong command dispatch", err)
+			}
+		})
+	}
+}
+
 func TestServiceUninstallReconcilesExistingJournal(t *testing.T) {
 	dir := t.TempDir()
 	journal := filepath.Join(dir, "sas-policy-journal.json")

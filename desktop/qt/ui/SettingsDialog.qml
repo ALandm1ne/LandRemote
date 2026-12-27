@@ -12,7 +12,7 @@ Views.KleinDialog {
     required property var updateController
     required property string serviceStatus
     required property string serviceTone
-    readonly property bool editable: initial !== null && bridge.preferencesAvailable && !saving && !updates.installing
+    readonly property bool editable: initial !== null && bridge.preferencesAvailable && !saving && !updates.installing && !bridge.serviceBusy
     readonly property bool canSave: editable && !bridge.busy && !(updates.dirty && updates.active) && (!signalPane.dirty || signalPane.valid) && (!diagPane.dirty || diagPane.valid)
     property string draftClose
     property string draftPolicy
@@ -37,7 +37,11 @@ Views.KleinDialog {
     readonly property var changes: initial ? Object.keys(draft).filter(op => draft[op] !== initial[op]) : []
     readonly property bool dirty: visible && (changes.length > 0 || updates.dirty || signalPane.dirty || diagPane.dirty)
     readonly property bool onUpdatePage: visible && tabs.currentIndex === 1
-    readonly property bool conflictingModal: unsaved.visible || signalPane.confirming || settingsOutput.popupOpen
+    readonly property bool serviceModal: bridge.serviceBusy || serviceConfirmDialog.visible
+    readonly property bool canManageService: editable && !bridge.busy && !dirty
+    property string serviceMessage: ""
+    property bool serviceError: false
+    readonly property bool conflictingModal: unsaved.visible || signalPane.confirming || settingsOutput.popupOpen || serviceModal
     readonly property bool confirmingUpdate: updateController.updateConfirmVisible
     readonly property bool probeOnEntry: onUpdatePage && updates.canProbe
     onProbeOnEntryChanged: if (probeOnEntry) Qt.callLater(settings.probeSources)
@@ -61,7 +65,7 @@ Views.KleinDialog {
     width: Math.min(680, parent.width - 32)
     height: Math.min(560, parent.height - 32)
     padding: 1; topPadding: 2
-    closePolicy: dirty || saving || confirmingUpdate || signalPane.confirming ? Popup.NoAutoClose : Popup.CloseOnEscape | Popup.CloseOnPressOutside
+    closePolicy: dirty || saving || confirmingUpdate || signalPane.confirming || serviceModal ? Popup.NoAutoClose : Popup.CloseOnEscape | Popup.CloseOnPressOutside
     Overlay.modal: Rectangle {
         color: Views.Theme.scrim
         // Qt 6.8 filters presses on the dimmer before its children receive them.
@@ -127,17 +131,18 @@ Views.KleinDialog {
         diagPane.reset()
         initial = null
         saveError = ""
+        serviceMessage = ""
         updates.reset()
         if (previousFocus && previousFocus.visible) previousFocus.forceActiveFocus()
         previousFocus = null
     }
     function cancel() {
-        if (saving || confirmingUpdate) return
+        if (saving || confirmingUpdate || serviceModal) return
         if (unsaved.visible) unsaved.close()
         close()
     }
     function done() {
-        if (saving || confirmingUpdate) return
+        if (saving || confirmingUpdate || serviceModal) return
         if (signalPane.confirming) { signalPane.dismiss(); return }
         if (unsaved.visible) { unsaved.close(); return }
         if (dirty) unsaved.open()
@@ -231,8 +236,26 @@ Views.KleinDialog {
             if (settings.visible && !settings.initial) settings.loadDraft()
         }
         function onPreferenceFinished(op, ok) { settings.saved(op, ok) }
+        function onServiceActionFinished(ok, message) {
+            settings.serviceError = !ok
+            settings.serviceMessage = message
+        }
+        function onBridgeRestarted() {
+            if (settings.visible) settings.bridge.getSignalConfig()
+        }
     }
 
+    component ServiceButton: Views.ViewButton {
+        required property string serviceAction
+        enabled: settings.canManageService && !serviceConfirmDialog.visible
+        horizontalPadding: 6
+        implicitHeight: 28
+        onClicked: {
+            serviceConfirmDialog.action = serviceAction
+            serviceConfirmDialog.title = qsTr("确认%1？").arg(text)
+            serviceConfirmDialog.open()
+        }
+    }
     component SettingsTab: Views.ViewButton {
         id: tab
         required property int pageIndex
@@ -297,6 +320,7 @@ Views.KleinDialog {
             }
             GridLayout {
                 id: tabs
+                enabled: !settings.bridge.serviceBusy
                 property int currentIndex: 0
                 x: 10; y: settings.compact ? 10 : 56
                 width: parent.width - 20
@@ -337,20 +361,48 @@ Views.KleinDialog {
                     width: Math.max(0, generalScroll.availableWidth - (generalScroll.effectiveScrollBarWidth > 0 ? generalScroll.effectiveScrollBarWidth + 8 : 0))
                     spacing: 8
                     Views.KleinGroup {
-                        RowLayout {
-                            Layout.fillWidth: true; Layout.preferredHeight: 48
-                            spacing: 12
-                            ColumnLayout {
-                                Layout.fillWidth: true; Layout.minimumWidth: 0
-                                spacing: 2
-                                Views.PlainLabel { text: "LandRemoteService"; font.weight: Font.DemiBold }
-                                SettingHint {
-                                    text: settings.bridge.serviceRunning ? qsTr("可在「检查更新」中更新系统服务。")
-                                        : settings.bridge.serviceInstalled ? qsTr("Windows 服务已安装，当前未运行。")
-                                        : qsTr("未安装 Windows 服务。退出应用后，本机将停止驻留。")
-                                }
+                        SettingRow {
+                            Views.PlainLabel {
+                                Layout.minimumWidth: 0
+                                text: "LandRemoteService"; font.weight: Font.DemiBold
                             }
-                            Views.StatusBadge { text: settings.serviceStatus; tone: settings.serviceTone }
+                            Views.StatusBadge {
+                                objectName: "serviceStatusBadge"
+                                text: settings.bridge.serviceRunning ? qsTr("运行中")
+                                    : settings.bridge.serviceInstalled ? qsTr("已停止") : qsTr("未安装")
+                                tone: settings.serviceTone
+                            }
+                            Item { Layout.fillWidth: true }
+                            ServiceButton {
+                                objectName: "serviceInstallButton"
+                                visible: !settings.bridge.serviceInstalled
+                                serviceAction: "install"; text: qsTr("安装并启用")
+                            }
+                            ServiceButton {
+                                objectName: "serviceStartButton"
+                                visible: settings.bridge.serviceInstalled && !settings.bridge.serviceRunning
+                                serviceAction: "start"; text: qsTr("启动服务")
+                            }
+                            ServiceButton {
+                                objectName: "serviceStopButton"
+                                visible: settings.bridge.serviceRunning
+                                serviceAction: "stop"; text: qsTr("停止服务")
+                            }
+                            ServiceButton {
+                                objectName: "serviceUninstallButton"
+                                visible: settings.bridge.serviceInstalled
+                                serviceAction: "uninstall"; text: qsTr("卸载"); variant: "danger"
+                            }
+                        }
+                        SettingHint {
+                            objectName: "serviceHint"
+                            Layout.bottomMargin: 4
+                            color: !settings.bridge.serviceBusy && !settings.dirty && settings.serviceMessage && settings.serviceError
+                                ? Views.Theme.danger : Views.Theme.secondary
+                            text: settings.bridge.serviceBusy ? qsTr("正在执行系统服务操作，请在系统弹窗中确认管理员权限…")
+                                : settings.dirty ? qsTr("请先应用或取消未保存的更改后再管理系统服务。")
+                                : settings.serviceMessage || (settings.bridge.serviceRunning ? qsTr("服务在后台驻留，支持锁屏和 UAC 远控。")
+                                    : qsTr("退出应用后，本机将停止驻留。"))
                         }
                     }
                     Views.KleinGroup {
@@ -507,6 +559,10 @@ Views.KleinDialog {
                 enabled: !unsaved.visible
                 bridge: settings.bridge
                 saving: settings.saving || updates.installing
+                onManageServiceRequested: {
+                    tabs.currentIndex = 0
+                    generalScroll.contentItem.contentY = 0
+                }
             }
             DiagPane {
                 id: diagPane
@@ -534,7 +590,7 @@ Views.KleinDialog {
                     : tabs.currentIndex !== 1 || updates.saveFirst ? "primary" : "secondary"
                 Layout.preferredWidth: 80
                 horizontalPadding: 6
-                enabled: !settings.saving && !unsaved.visible && !updates.installing && (!settings.dirty || settings.canSave)
+                enabled: !settings.serviceModal && !settings.saving && !unsaved.visible && !updates.installing && (!settings.dirty || settings.canSave)
                 onClicked: {
                     if (settings.saving || unsaved.visible || settings.confirmingUpdate) return
                     if (settings.dirty) settings.save(false, true)
@@ -545,7 +601,7 @@ Views.KleinDialog {
                 objectName: "settingsDoneButton"; text: qsTr("取消")
                 variant: "secondary"
                 Layout.preferredWidth: 80
-                enabled: !settings.saving
+                enabled: !settings.saving && !settings.serviceModal
                 onClicked: settings.cancel()
             }
             Views.ViewButton {
@@ -556,6 +612,45 @@ Views.KleinDialog {
                 horizontalPadding: 6
                 enabled: settings.canSave && settings.dirty && !unsaved.visible
                 onClicked: settings.save(false, false)
+            }
+        }
+    }
+    Views.KleinDialog {
+        id: serviceConfirmDialog
+        objectName: "serviceConfirmDialog"
+        property string action: ""
+        width: Math.min(422, settings.width - 32)
+        contentItem: ColumnLayout {
+            spacing: 12
+            Views.PlainLabel {
+                Layout.fillWidth: true; wrapMode: Text.Wrap; elide: Text.ElideNone
+                text: {
+                    switch (serviceConfirmDialog.action) {
+                    case "install": return qsTr("仅适用于个人单用户的受信任电脑。启用后支持锁屏和 UAC 远控，界面中的信令配置将变为只读。如需导入信令，请先完成配置。")
+                    case "start": return qsTr("启动后台服务后，信令配置将由服务托管，界面中的配置将变为只读。")
+                    case "stop": return qsTr("停止后台服务后，可在界面直接导入或修改信令配置。退出应用后，本机将不再后台驻留。")
+                    case "uninstall": return qsTr("将停止并卸载 LandRemoteService，不会删除已配对设备与配置文件。")
+                    default: return ""
+                    }
+                }
+            }
+            SettingHint { text: qsTr("点击「确认」后，系统将请求管理员授权。") }
+            RowLayout {
+                Layout.fillWidth: true; spacing: 8
+                Item { Layout.fillWidth: true }
+                Views.ViewButton {
+                    objectName: "serviceConfirmButton"; text: qsTr("确认")
+                    variant: serviceConfirmDialog.action === "uninstall" ? "danger" : "primary"
+                    enabled: settings.canManageService
+                    onClicked: {
+                        serviceConfirmDialog.close()
+                        settings.bridge.manageService(serviceConfirmDialog.action)
+                    }
+                }
+                Views.ViewButton {
+                    objectName: "serviceCancelButton"; text: qsTr("取消")
+                    onClicked: serviceConfirmDialog.close()
+                }
             }
         }
     }

@@ -428,7 +428,7 @@ Bridge::Bridge(QObject *parent, int requestTimeoutMs, int shutdownTimeoutMs)
     });
     connect(&child, &QProcess::readyReadStandardOutput, this, &Bridge::readReply);
     connect(&child, &QProcess::errorOccurred, this, [this](QProcess::ProcessError e) {
-        if (!stopping && !failed) {
+        if (!stopping && !failed && recycle != Recycle::Closing) {
             if (e == QProcess::FailedToStart) fail(tr("无法启动同目录的 landremote.exe。请检查安装文件。"));
             else if (e != QProcess::Crashed) fail(tr("与本地服务的通信中断。"));
         }
@@ -459,7 +459,7 @@ void Bridge::open(const QString &stateDir, quintptr hostWindow)
 
 bool Bridge::busy() const {
     const bool backgroundProbe = pending == "probe-update-sources" && !activeUpdate.value("manual").toBool();
-    return !queued.isEmpty() || !automationSlot.isEmpty() || !cancelSlot.isEmpty() || checkPending
+    return recycle != Recycle::None || !queued.isEmpty() || !automationSlot.isEmpty() || !cancelSlot.isEmpty() || checkPending
         || probeSlot.value("manual").toBool() || (!pending.isEmpty() && !backgroundRequest(pending) && !backgroundProbe);
 }
 bool Bridge::refreshing() const { return pending == "refresh" || queued.value("op").toString() == "refresh"; }
@@ -588,8 +588,20 @@ bool Bridge::finishDiagUpload(const QJsonObject &reply) {
     return true;
 }
 
+void Bridge::manageService(const QString &actionName) {
+    if (actionName != "install" && actionName != "start" && actionName != "stop" && actionName != "uninstall") return;
+    if (busy() || flushing || !updateEnabled() || diagUploading) {
+        emit serviceActionFinished(false, tr("工作台正忙，请稍后重试。"));
+        return;
+    }
+    auto req = request("manage-service");
+    req["action"] = actionName;
+    action(std::move(req));
+}
+
 void Bridge::getSignalConfig() {
     if (busy()) { getSignalPending = true; return; }
+    getSignalPending = false;
     action(request("get-signal-config"));
 }
 void Bridge::setSignalConfig(const QVariantMap &payload) {
@@ -640,7 +652,8 @@ void Bridge::applySignal(const QJsonObject &reply) {
     }
     if (pending == "snapshot" && !signalInfo.isEmpty()) {
         const auto summary = reply["signal"].toObject();
-        if (summary["scope"].isString() && summary["scope"].toString() != signalInfo.value("scope").toString())
+        if ((summary["scope"].isString() && summary["scope"].toString() != signalInfo.value("scope").toString())
+            || (summary["editable"].isBool() && summary["editable"].toBool() != signalInfo.value("editable").toBool()))
             getSignalPending = true;
     }
     if (!signalCommand(pending)) return;
@@ -1055,7 +1068,7 @@ bool Bridge::allowed(const QJsonObject &req) const
 {
     const QString op = req.value("op").toString();
     if (pairCommand(op)) return updateEnabled() && !pairInfo.isEmpty();
-    if (diagCommand(op) || signalCommand(op) || op == "list-audio-outputs" || isUpdateRequest(op)) return updateEnabled();
+    if (diagCommand(op) || signalCommand(op) || op == "manage-service" || op == "list-audio-outputs" || isUpdateRequest(op)) return updateEnabled();
     if (op == "file-manager-list-local") return updateEnabled();
     if (isFileManagerRequest(op)) {
         const auto id = req["deviceId"].toString();
@@ -1129,7 +1142,7 @@ void Bridge::dispatchNext()
         bool requireInbound = false;
         if (!stopId.isEmpty() && stopId == viewerId) {
             const auto op = queued.value("op").toString();
-            if (!isPreference(op) && !signalCommand(op) && !diagCommand(op))
+            if (!isPreference(op) && !signalCommand(op) && !diagCommand(op) && op != "manage-service")
                 rejectUpdate(std::exchange(queued, {}), "cancelled");
             writeRequest(request("stop-viewer"));
             return;
@@ -1206,13 +1219,13 @@ void Bridge::writeRequest(QJsonObject req)
     const auto sent = child.write(line);
     if (diagCommand(pending) || signalCommand(pending) || pairCommand(pending) || pending == "set-update-config") line.fill(0);
     if (sent != line.size()) { fail(tr("无法向本地服务发送请求。")); return; }
-    deadline.start(pending == "snapshot" ? std::min(timeout, 8000) : timeout);
+    deadline.start(pending == "manage-service" ? 90000 : pending == "snapshot" ? std::min(timeout, 8000) : timeout);
     if (pending != "snapshot" && pending != "signal-probe-status") emit changed();
 }
 
 void Bridge::readReply()
 {
-    if (failed || stopping) {
+    if (failed || stopping || recycle == Recycle::Closing) {
         if (child.bytesAvailable() > maxLine) child.closeReadChannel(QProcess::StandardOutput);
         else child.readAllStandardOutput();
         return;
@@ -1226,7 +1239,8 @@ void Bridge::readReply()
     const auto doc = QJsonDocument::fromJson(buffer);
     const auto reply = doc.object();
     const auto info = reply["update"].toObject();
-    const bool metadata = diagCommand(pending) || signalCommand(pending) || reply["code"] == "bad-request";
+    const bool serviceRequest = pending == "manage-service";
+    const bool metadata = serviceRequest || diagCommand(pending) || signalCommand(pending) || reply["code"] == "bad-request";
     const auto nextUpdate = metadata || (!reply.contains("update") && !schemaOffered) ? updateInfo
         : updateSnapshot(info, reply["appVersion"].toString(version), configSecret);
     if (lf != buffer.size() - 1 || !doc.isObject() || reply["v"] != 1 || !reply["ok"].isBool()
@@ -1255,7 +1269,7 @@ void Bridge::readReply()
         }
     }
     configSecret.clear();
-    const bool committing = commitsUpdate(reply, pending)
+    const bool committing = !serviceRequest && commitsUpdate(reply, pending)
         && (pending != "apply-update" || receipt.value("status") == "accepted");
     if (!applyReply(reply, committing, nextUpdate)) {
         fail(tr("本地服务协议不兼容。请检查前后端版本。")); return;
@@ -1265,6 +1279,18 @@ void Bridge::readReply()
     deadline.stop();
     const QString finished = std::exchange(pending, {});
     const auto submitted = std::exchange(activeUpdate, {});
+    if (serviceRequest) {
+        const bool restart = reply["restartBridge"].toBool();
+        if (restart) recycleBridge();
+        emit serviceActionFinished(reply["ok"].toBool(), reply["message"].toString());
+        emit changed();
+        if (restart || stopping || failed) return;
+    }
+    if (recycle == Recycle::Starting && finished == "snapshot") {
+        recycle = Recycle::None;
+        emit changed();
+        emit bridgeRestarted();
+    }
     // A viewer stop may have cancelled this request while its reply was in flight.
     if (!submitted.isEmpty()) emit updateOperationReceipt(receipt);
     if (committing && !handoffCommitted) {
@@ -1387,6 +1413,13 @@ void Bridge::updatePollInterval() {
 bool Bridge::applyReply(const QJsonObject &reply, bool committing, const QVariantMap &nextUpdate)
 {
     if (!validPreferences(reply) || !validFileManagerReply(reply)) return false;
+    if (pending == "manage-service") {
+        if (!reply["message"].isString() || (reply.contains("restartBridge") && !reply["restartBridge"].isBool()))
+            return false;
+        installed = reply["serviceInstalled"].toBool(installed);
+        running = reply["serviceRunning"].toBool(running);
+        return true;
+    }
     if (diagCommand(pending)) return applyDiag(reply);
     if (pending == "snapshot" && diagUploading && (reply.contains("diagUpload") || reply.contains("diagUploadError"))) {
         if (!finishDiagUpload(reply)) return false;
@@ -1528,6 +1561,8 @@ void Bridge::fail(const QString &message)
 {
     pairInfo.clear();
     if (failed || stopping) return;
+    const bool managing = serviceBusy();
+    recycle = Recycle::None;
     failed = true; valid = false;
     diagUploading = false;
     configSecret.clear();
@@ -1539,11 +1574,25 @@ void Bridge::fail(const QString &message)
     transferInfo.clear(); fileManagerInfo.clear(); fileManagerQueue.clear(); hostText.clear(); statusText = message;
     if (!rows.isEmpty()) { rows.clear(); emit devicesChanged(); }
     emit changed();
+    if (managing) emit serviceActionFinished(false, message);
     if (isPreference(op)) emit preferenceFinished(op, false);
     if (closeWaiting) emit preferenceFinished("set-close-mode", false);
     child.closeReadChannel(QProcess::StandardOutput);
     child.closeWriteChannel();
     if (child.state() != QProcess::NotRunning && !reap.isActive()) reap.start();
+}
+
+void Bridge::recycleBridge()
+{
+    recycle = Recycle::Closing;
+    poll.stop();
+    probePoll.stop();
+    deadline.stop();
+    resetUpdateSession("cancelled");
+    // EOF ends the old child's lifetime lease. Wait for it to relinquish
+    // the resident mutex before the new process chooses its mode.
+    child.closeWriteChannel();
+    if (child.state() != QProcess::NotRunning) reap.start();
 }
 
 void Bridge::ended()
@@ -1552,6 +1601,13 @@ void Bridge::ended()
     if (!failed && !stopping && child.bytesAvailable()) readReply();
     reap.stop();
     if (stopping) finishShutdown();
+    else if (recycle == Recycle::Closing) {
+        recycle = Recycle::Starting;
+        forced = false;
+        epoch = newUpdateId();
+        deadline.start(std::min(timeout, 8000));
+        child.start(QIODevice::ReadWrite); // same executable, arguments and host HWND
+    }
     else if (!failed) fail(tr("本地服务已退出。请重新打开工作台。"));
 }
 
@@ -1592,7 +1648,7 @@ void Bridge::shutdown()
     if (child.state() == QProcess::NotRunning) { finishShutdown(); return; }
     // Flush a first-close choice behind any in-flight request before EOF. No
     // device actions are replayed, and no further replies are consumed as state.
-    if (!failed && child.state() == QProcess::Running) {
+    if (!failed && recycle != Recycle::Closing && child.state() == QProcess::Running) {
         if (!deferredClose.isEmpty()) child.write(QJsonDocument(deferredClose).toJson(QJsonDocument::Compact) + '\n');
         else if (wasIdle) child.write(QJsonDocument(request("quit")).toJson(QJsonDocument::Compact) + '\n');
     }

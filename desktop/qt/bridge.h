@@ -8,7 +8,7 @@
 #include <QWindow>
 #include <functional>
 
-// One child for the lifetime of the shell. No reconnect/replay on failure.
+// Only an explicit service handoff replaces the child. No reconnect/replay on failure.
 class Bridge final : public QObject {
     Q_OBJECT
     Q_PROPERTY(QVariantList devices READ devices NOTIFY devicesChanged)
@@ -19,6 +19,7 @@ class Bridge final : public QObject {
     Q_PROPERTY(QString appCommit READ appCommit NOTIFY changed)
     Q_PROPERTY(bool serviceInstalled READ serviceInstalled NOTIFY changed)
     Q_PROPERTY(bool serviceRunning READ serviceRunning NOTIFY changed)
+    Q_PROPERTY(bool serviceBusy READ serviceBusy NOTIFY changed)
     Q_PROPERTY(QVariantMap diagConfig READ diagConfig NOTIFY changed)
     Q_PROPERTY(QVariantMap diagState READ diagState NOTIFY changed)
     Q_PROPERTY(QVariantMap signalConfig READ signalConfig NOTIFY changed)
@@ -69,6 +70,8 @@ public:
     QString appCommit() const { return commit; }
     bool serviceInstalled() const { return installed; }
     bool serviceRunning() const { return running; }
+    bool serviceBusy() const { return pending == "manage-service" || queued.value("op") == "manage-service"; }
+    Q_INVOKABLE void manageService(const QString &action);
     QVariantMap signalConfig() const { return signalInfo; }
     QVariantMap pairState() const { return pairInfo; }
     Q_INVOKABLE void startPair(const QVariantMap &params);
@@ -91,7 +94,7 @@ public:
     Q_INVOKABLE void cancelSignalProbe();
     QVariantMap update() const { return updateInfo; }
     QString bridgeEpoch() const { return epoch; }
-    bool updateEnabled() const { return !failed && !stopping && child.state() == QProcess::Running; }
+    bool updateEnabled() const { return !failed && !stopping && recycle == Recycle::None && child.state() == QProcess::Running; }
     bool updateHandoffCommitted() const { return handoffCommitted; }
     Q_INVOKABLE void setUpdateConfig(const QString &repo, const QString &token, bool clearToken);
     Q_INVOKABLE void setUpdateConfig(const QVariant &source, const QVariant &mirrorUrl,
@@ -186,6 +189,8 @@ public:
     Q_INVOKABLE void setThemeMode(const QString &value);
     Q_INVOKABLE void setHostClipboardAllowed(bool enabled);
 signals:
+    void serviceActionFinished(bool ok, const QString &message);
+    void bridgeRestarted();
     void viewerSessionStarted(QVariantMap descriptor);
     void viewerSessionEnded();
     void changed();
@@ -220,6 +225,7 @@ private:
     bool applyReply(const QJsonObject &reply, bool committing, const QVariantMap &nextUpdate);
     bool applyAppInfo(const QJsonObject &reply, const QVariantMap &nextUpdate);
     void fail(const QString &message);
+    void recycleBridge();
     void ended();
     void forceStop();
     void finishShutdown();
@@ -227,6 +233,8 @@ private:
     QPointer<QWindow> dialogOwner;
     std::function<void(quint32)> grantForeground;
     QTimer poll, deadline, reap;
+    enum class Recycle { None, Closing, Starting };
+    Recycle recycle = Recycle::None;
     bool forced = false;
     QByteArray buffer;
     QString pending, viewerId, stopId;

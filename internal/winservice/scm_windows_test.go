@@ -179,6 +179,62 @@ func TestSCMUpgradePreservesStartupPolicy(t *testing.T) {
 	}
 }
 
+func TestSCMStartAndStop(t *testing.T) {
+	const startAccess = windows.SERVICE_QUERY_STATUS | windows.SERVICE_QUERY_CONFIG | windows.SERVICE_START
+	const stopAccess = windows.SERVICE_QUERY_STATUS | windows.SERVICE_STOP
+	for _, tc := range []struct {
+		name    string
+		control func(connectSCM, string, time.Duration) error
+		access  uint32
+		states  []svc.State
+		calls   []string
+	}{
+		{"start", startService, startAccess, []svc.State{svc.Stopped, svc.StartPending, svc.Running},
+			[]string{"connect", "open", "config", "query", "start", "query", "query", "close-service", "close-manager"}},
+		{"already running", startService, startAccess, []svc.State{svc.Running},
+			[]string{"connect", "open", "config", "query", "close-service", "close-manager"}},
+		{"already starting", startService, startAccess, []svc.State{svc.StartPending, svc.Running},
+			[]string{"connect", "open", "config", "query", "query", "close-service", "close-manager"}},
+		{"stop", stopServiceByName, stopAccess, []svc.State{svc.Running, svc.StopPending, svc.Stopped},
+			[]string{"connect", "open", "query", "stop", "query", "query", "close-service", "close-manager"}},
+		{"already stopped", stopServiceByName, stopAccess, []svc.State{svc.Stopped},
+			[]string{"connect", "open", "query", "close-service", "close-manager"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := fakeSCM{service: fakeSCMService{states: tc.states, config: mgr.Config{StartType: mgr.StartManual}}}
+			if err := tc.control(m.connect, "Custom", time.Second); err != nil {
+				t.Fatal(err)
+			}
+			if m.name != "Custom" || m.managerAccess != windows.SC_MANAGER_CONNECT ||
+				m.serviceAccess != tc.access || !slices.Equal(m.calls, tc.calls) {
+				t.Fatalf("SCM control = %+v", m)
+			}
+		})
+	}
+}
+
+func TestSCMStartRefusesDisabled(t *testing.T) {
+	m := fakeSCM{service: fakeSCMService{config: mgr.Config{StartType: mgr.StartDisabled}}}
+	err := startService(m.connect, "Custom", time.Second)
+	if !errors.Is(err, windows.ERROR_SERVICE_DISABLED) || !strings.Contains(err.Error(), "disabled") ||
+		!slices.Equal(m.calls, []string{"connect", "open", "config", "close-service", "close-manager"}) {
+		t.Fatal(err, m.calls)
+	}
+}
+
+func TestSCMStartAndStopMissing(t *testing.T) {
+	for _, control := range []func(connectSCM, string, time.Duration) error{startService, stopServiceByName} {
+		if err := control(nil, " ", time.Second); err == nil {
+			t.Fatal("accepted empty service name")
+		}
+		m := fakeSCM{openErr: windows.ERROR_SERVICE_DOES_NOT_EXIST}
+		if err := control(m.connect, "Missing", time.Second); !errors.Is(err, m.openErr) ||
+			!slices.Equal(m.calls, []string{"connect", "open", "close-manager"}) {
+			t.Fatal(err, m.calls)
+		}
+	}
+}
+
 func TestSCMUninstall(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

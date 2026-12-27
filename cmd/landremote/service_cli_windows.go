@@ -280,6 +280,23 @@ func parseWindowsInstallOptions(args []string) (serviceInstallOptions, bool, err
 	return o, false, err
 }
 
+func serviceStartCommand(args []string) error {
+	return serviceControlWith("service-start", args, winservice.StartService)
+}
+
+func serviceStopCommand(args []string) error {
+	return serviceControlWith("service-stop", args, winservice.StopService)
+}
+
+func serviceControlWith(command string, args []string, control func(string, time.Duration) error) error {
+	f := flag.NewFlagSet(command, flag.ContinueOnError)
+	name := f.String("service-name", defaultServiceName, "Windows SCM service name")
+	if err := parseServiceManagementFlags(f, args, name); err != nil {
+		return err
+	}
+	return control(*name, 15*time.Second)
+}
+
 func serviceUninstallCommand(args []string, out io.Writer) error {
 	return serviceUninstallWith(args, winservice.UninstallService, func(path string) error {
 		ctl := newServiceSASController(path, false, func(ev string) {
@@ -344,10 +361,11 @@ func serviceStatusWith(args []string, out io.Writer, query func(string) (winserv
 }
 
 func matchingWorker(s winservice.ServiceStatusInfo, dir string) bool {
-	if !s.Installed || (s.State != "running" && s.State != "start-pending") {
-		return false
-	}
-	argv, err := windows.DecomposeCommandLine(s.BinaryPath)
+	return s.Installed && (s.State == "running" || s.State == "start-pending") && serviceUsesStateDir(s.BinaryPath, dir)
+}
+
+func serviceUsesStateDir(binaryPath, dir string) bool {
+	argv, err := windows.DecomposeCommandLine(binaryPath)
 	if err != nil || len(argv) < 3 || argv[1] != "service-run" {
 		return false
 	}

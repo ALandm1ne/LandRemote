@@ -455,7 +455,13 @@ int main(int argc, char **argv)
     const auto hostWindow = qgetenv("LANDREMOTE_HOST_WINDOW");
     if (!hostWindow.isEmpty()) record("host-window:" + hostWindow);
     std::cerr << "PRIVATE-STDERR" << std::endl;
-    const bool service = scenario == "service-controller" || scenario == "restart" || scenario == "unconfigured";
+    // Only a new child observes a mode change. The test's state directory is private.
+    QFile serviceState(dir.filePath("synthetic.service"));
+    const auto state = serviceState.open(QIODevice::ReadOnly) ? serviceState.readAll() : QByteArray{};
+    serviceState.close();
+    const bool service = state.isEmpty()
+        ? scenario == "service-controller" || scenario == "restart" || scenario == "unconfigured"
+        : state == "running";
     const bool managedMirror = scenario == "managed-mirror";
     const bool resident = scenario == "resident" || scenario == "managed" || managedMirror || scenario == "resident-denied-clipboard";
     bool rejectClipboard = scenario.endsWith("denied-clipboard");
@@ -491,7 +497,7 @@ int main(int argc, char **argv)
         || scenario == "release-missing") setRelease(update, false);
     if (!protocol.v4 && scenario == "release-missing")
         update["releaseUrl"] = "https://github.com/test/desktop/releases/tag/1.3.0";
-    bool inbound = scenario != "empty" && !showcase && !readyUpdate; // independent of the outbound viewer
+    bool inbound = scenario != "empty" && !showcase && !readyUpdate && !scenario.startsWith("service-action");
     if (scenario == "matrix-inbound") inbound = true;
     QJsonObject home{{"id","home"},{"name","家庭"},{"mode","signal_server"},{"url","wss://home.invalid/v1/ws"},
         {"tls_policy","system_ca"},{"token_required",true},{"hasToken",true},{"tokenRef","unexpected-secret"}};
@@ -658,7 +664,7 @@ int main(int argc, char **argv)
             reply["message"] = resident ? "系统服务正在运行" : "本机已就绪";
         }
         if (scenario != "legacy") {
-            reply["serviceInstalled"] = resident || service || workbench || scenario == "ok";
+            reply["serviceInstalled"] = state.isEmpty() ? resident || service || workbench || scenario == "ok" : state != "absent";
             reply["serviceRunning"] = resident || service;
             if (service || scenario == "managed" || managedMirror) {
                 const bool ready = service && scenario != "unconfigured" && !(scenario == "restart" && count == 2);
@@ -742,6 +748,32 @@ int main(int argc, char **argv)
         if (scenario == "bad-hud") reply["hudVisible"] = 1;
         if (scenario == "bad-host-clipboard") reply["hostClipboardAllowed"] = "false";
         if (scenario == "duplicate-id") reply["devices"] = QJsonArray{row, row};
+        if (op == "manage-service") {
+            const auto action = req.value("action").toString();
+            const bool installed = reply["serviceInstalled"].toBool();
+            const bool running = reply["serviceRunning"].toBool();
+            if (req.size() != 3 || !((action == "install" && !installed)
+                || (action == "start" && installed && !running) || (action == "stop" && running)
+                || (action == "uninstall" && installed))) return 7;
+            if (scenario == "service-action-busy") {
+                reply["ok"] = false;
+                reply["code"] = "busy";
+                reply["message"] = "请先结束当前远控会话或等待更新完成后再操作后台服务。";
+            } else if (scenario == "service-action-cancelled") {
+                reply["ok"] = false;
+                reply["code"] = "cancelled";
+                reply["message"] = "已取消管理员授权。";
+                reply["restartBridge"] = action == "install" || action == "start";
+            } else {
+                const QByteArray next = action == "uninstall" ? "absent" : action == "stop" ? "stopped" : "running";
+                if (!serviceState.open(QIODevice::WriteOnly) || serviceState.write(next) != next.size()) return 7;
+                serviceState.close();
+                reply["serviceInstalled"] = next != "absent";
+                reply["serviceRunning"] = next == "running";
+                reply["restartBridge"] = true;
+                reply["message"] = "系统服务操作已完成。";
+            }
+        }
         if (signaling) {
             const bool managed = service || resident;
             reply["ok"] = true;
@@ -810,6 +842,7 @@ int main(int argc, char **argv)
         std::cout << bytes.left(6).toStdString() << std::flush;
         QThread::msleep(15);
         std::cout << bytes.mid(6).toStdString() << '\n' << std::flush;
+        if (reply["restartBridge"].toBool()) break;
         if (op == "quit") {
             if (scenario == "wait-for-eof") {
                 if (std::getline(std::cin, line) || !std::cin.eof()) return 8;

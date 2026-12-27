@@ -66,7 +66,7 @@ func cliWithPolicy(ctx context.Context, args []string, policy pairPolicy) error 
 		return residentCommand(ctx, "app", args, policy, os.Stdout)
 	}
 	if len(args) == 0 {
-		return errors.New("usage: landremote selftest [--retry-on-disconnect] | preview [--duration 5s] | picker-check | stream [--source desktop|picker|pattern] [--control | --control-sim] [--peer-ip IP] [--local-ip IP] [--redact] | view | peer-policy [--status | [--allow | --revoke] [--allow-login | --revoke-login]] | signal-config | pair | peers | paired-host | paired-connect | host | watch | resident | paired-stream | paired-view | paired-display-config | host-daemon | paired-status | display-observe | diag export | diag upload | desktop-bridge | service-run | service-install | service-uninstall | service-status | service-wait-ready | app")
+		return errors.New("usage: landremote selftest [--retry-on-disconnect] | preview [--duration 5s] | picker-check | stream [--source desktop|picker|pattern] [--control | --control-sim] [--peer-ip IP] [--local-ip IP] [--redact] | view | peer-policy [--status | [--allow | --revoke] [--allow-login | --revoke-login]] | signal-config | pair | peers | paired-host | paired-connect | host | watch | resident | paired-stream | paired-view | paired-display-config | host-daemon | paired-status | display-observe | diag export | diag upload | desktop-bridge | service-run | service-install | service-start | service-stop | service-uninstall | service-status | service-wait-ready | app")
 	}
 	f := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	switch args[0] {
@@ -90,6 +90,10 @@ func cliWithPolicy(ctx context.Context, args []string, policy pairPolicy) error 
 		return serviceRunCommand(ctx, args[1:], os.Stdout)
 	case "service-install":
 		return serviceInstallCommand(args[1:])
+	case "service-start":
+		return serviceStartCommand(args[1:])
+	case "service-stop":
+		return serviceStopCommand(args[1:])
 	case "service-uninstall":
 		return serviceUninstallCommand(args[1:], os.Stdout)
 	case "service-wait-ready":

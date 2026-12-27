@@ -4,11 +4,18 @@ import QtQuick.Controls.Basic
 import QtQuick.Layouts
 import "../components" as Views
 
-ScrollView {
+Item {
     id: pane
     objectName: "signalPane"
     required property var bridge
     required property bool saving
+    signal manageServiceRequested()
+    property alias contentItem: scroll.contentItem
+    property alias contentWidth: scroll.contentWidth
+    property alias contentHeight: scroll.contentHeight
+    property alias availableWidth: scroll.availableWidth
+    property alias availableHeight: scroll.availableHeight
+    property alias effectiveScrollBarWidth: scroll.effectiveScrollBarWidth
     property var base: ({})
     property var profiles: []
     property var policies: ({})
@@ -54,10 +61,6 @@ ScrollView {
         auth_rejected: qsTr("服务器拒绝鉴权"), auth_failed: qsTr("鉴权交换失败"),
         missing_token: qsTr("缺少可用令牌，无法完成鉴权"), timeout: qsTr("检测超时"), canceled: qsTr("已取消检测")
     })
-    clip: true
-    contentWidth: availableWidth
-    ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
-    ScrollBar.vertical.policy: contentHeight > availableHeight ? ScrollBar.AlwaysOn : ScrollBar.AsNeeded
     onContentHeightChanged: {
         if (revealIcePending) Qt.callLater(pane.revealIce)
         else if (showReport && visible) Qt.callLater(pane.revealReport)
@@ -266,7 +269,8 @@ ScrollView {
             if (pane.result.running) pane.probeRequested = false
             const next = pane.bridge.signalConfig
             if (!pane.saving && !pane.dirty && (next.revision !== pane.base.revision
-                    || next.scope !== pane.base.scope || next.notice !== pane.base.notice)) pane.reset()
+                    || next.scope !== pane.base.scope || next.editable !== pane.base.editable
+                    || next.notice !== pane.base.notice)) pane.reset()
         }
         function onSignalOperationFailed(error) {
             pane.probeRequested = false
@@ -316,16 +320,49 @@ ScrollView {
         Layout.minimumWidth: 0
         selectByMouse: true
     }
-    ColumnLayout {
-        width: Math.max(0, pane.availableWidth - (pane.effectiveScrollBarWidth > 0 ? pane.effectiveScrollBarWidth + 8 : 0))
-        spacing: 0
-        Hint {
-            visible: !!text
-            text: pane.bridge.signalConfig.notice || pane.base.notice || ""
-            color: Views.Theme.warningText
-            topPadding: 8
-            bottomPadding: 4
+    Rectangle {
+        id: noticeBar
+        width: parent.width
+        visible: !!notice.text
+        implicitHeight: noticeRow.implicitHeight + 12
+        radius: Views.Theme.radius
+        color: Views.Theme.warningBg
+        RowLayout {
+            id: noticeRow
+            anchors.fill: parent
+            anchors.margins: 6
+            spacing: 8
+            Hint {
+                id: notice
+                objectName: "signalNotice"
+                Layout.leftMargin: 4
+                text: pane.bridge.signalConfig.notice || pane.base.notice || ""
+                color: Views.Theme.warningText
+                elide: Text.ElideNone
+            }
+            Views.ViewButton {
+                objectName: "signalManageService"
+                visible: pane.bridge.signalConfig.scope === "service-managed"
+                text: qsTr("管理服务")
+                horizontalPadding: 8; implicitHeight: 28
+                onClicked: pane.manageServiceRequested()
+            }
         }
+    }
+    ScrollView {
+        id: scroll
+        objectName: "signalScroll"
+        anchors.fill: parent
+        anchors.topMargin: noticeBar.visible ? noticeBar.height + 6 : 0
+        clip: true
+        contentWidth: availableWidth
+        ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+        ScrollBar.vertical.policy: contentHeight > availableHeight ? ScrollBar.AlwaysOn : ScrollBar.AsNeeded
+        contentChildren: [pane.form]
+    }
+    readonly property Item form: ColumnLayout {
+        width: Math.max(0, scroll.availableWidth - (scroll.effectiveScrollBarWidth > 0 ? scroll.effectiveScrollBarWidth + 8 : 0))
+        spacing: 0
         Hint {
             visible: !!text
             text: pane.errorText

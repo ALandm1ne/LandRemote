@@ -44,6 +44,7 @@ type updateReceipt struct {
 }
 
 type desktopRequest struct {
+	ServiceAction   string                 `json:"-"`
 	PreflightID     string                 `json:"-"`
 	UpdateRequestID string                 `json:"-"`
 	ReleaseID       string                 `json:"-"`
@@ -143,6 +144,7 @@ type desktopReply struct {
 	AppCommit             string                  `json:"appCommit"`
 	ServiceInstalled      bool                    `json:"serviceInstalled"`
 	ServiceRunning        bool                    `json:"serviceRunning"`
+	RestartBridge         bool                    `json:"restartBridge,omitempty"`
 	Update                desktopUpdateStatus     `json:"update"`
 	UpdatePreflight       *desktopUpdatePreflight `json:"updatePreflight,omitempty"`
 	AudioVolume           int                     `json:"audioVolume"`
@@ -188,6 +190,20 @@ func parseDesktopRequest(line []byte) (desktopRequest, bool) {
 		return q, false
 	}
 	switch header.Op {
+	case "manage-service":
+		var msg struct {
+			Version int    `json:"v"`
+			Op      string `json:"op"`
+			Action  string `json:"action"`
+		}
+		if _, err := qtFields(line, "v", "op", "action"); err != nil || decodeQtJSON(line, &msg) != nil || msg.Version != 1 {
+			return q, false
+		}
+		switch msg.Action {
+		case "install", "start", "stop", "uninstall":
+			return desktopRequest{Version: 1, Op: msg.Op, ServiceAction: msg.Action}, true
+		}
+		return q, false
 	case "start-pair", "cancel-pair", "reset-pair":
 		return parseDesktopPair(line, header.Op)
 	case "get-diag-config", "set-diag-config", "export-diag", "upload-diag", "reveal-path":
@@ -484,7 +500,7 @@ func serveDesktopRequests(ctx context.Context, in io.ReadCloser, out io.Writer, 
 		if err := enc.Encode(reply); err != nil {
 			return errors.New("desktop UI disconnected")
 		}
-		if valid && q.Op == "quit" {
+		if reply.RestartBridge || valid && q.Op == "quit" {
 			return nil
 		}
 	}
@@ -518,6 +534,7 @@ func runDesktopBridge(ctx context.Context, o residentOptions, in io.ReadCloser, 
 		defer b.Close()
 		return serveDesktopRequests(ctx, in, out, func(q desktopRequest) desktopReply { return b.handle(ctx, q) })
 	}
+	release = sync.OnceFunc(release)
 	defer release()
 	// Endpoints must not appear in UI diagnostics.
 	o.redact = true
@@ -527,11 +544,15 @@ func runDesktopBridge(ctx context.Context, o residentOptions, in io.ReadCloser, 
 		return err
 	}
 	m.qtViewers = true
-	return serveDesktopModel(ctx, m, in, out)
+	return serveDesktopModelWithLock(ctx, m, in, out, release)
 }
 
-// This part owns the model and its read-only query endpoint until quit or EOF.
 func serveDesktopModel(ctx context.Context, m *trayModel, in io.ReadCloser, out io.Writer) error {
+	return serveDesktopModelWithLock(ctx, m, in, out, func() {})
+}
+
+// Release all three resident resources before a service can claim this identity.
+func serveDesktopModelWithLock(ctx context.Context, m *trayModel, in io.ReadCloser, out io.Writer, unlock func()) error {
 	o := m.o
 	stopStatus, err := serveResidentStatus(ctx, o.dir, m.tracker)
 	if err != nil {
@@ -539,11 +560,16 @@ func serveDesktopModel(ctx context.Context, m *trayModel, in io.ReadCloser, out 
 		return err
 	}
 	b := desktopBridge{dir: o.dir, model: m, updater: newAppUpdater(ctx, o.dir)}
-	closeResident := sync.OnceFunc(func() { b.Close(); m.close(); stopStatus() })
-	defer closeResident()
+	b.releaseResident = sync.OnceFunc(func() {
+		b.Close()
+		m.close()
+		stopStatus()
+		unlock()
+	})
+	defer b.releaseResident()
 	return serveDesktopRequests(ctx, in, out, func(q desktopRequest) desktopReply {
 		if q.Op == "quit" {
-			closeResident()
+			b.releaseResident()
 		}
 		return b.handle(ctx, q)
 	})
@@ -615,6 +641,7 @@ type desktopBridge struct {
 	updater            *appUpdater
 	supervisor         updateSupervisor
 	residentActive     func() sessionActivity
+	releaseResident    func()
 	releaseUpdate      func()
 	guard              func(string) (func(), sessionActivity)
 	serviceStatus      func() (bool, bool)
@@ -625,6 +652,105 @@ type desktopBridge struct {
 // The bridge processes JSONL serially. Update workers publish snapshots independently.
 var desktopServiceStatus = func() (bool, bool) { return false, false }
 var queryResidentActive = func(context.Context, string) sessionActivity { return sessionUnknown }
+
+var errServiceCancelled = errors.New("service elevation cancelled")
+var runElevatedServiceAction = elevateServiceAction
+
+func (b *desktopBridge) refreshServiceStatus() {
+	status := b.serviceStatus
+	if status == nil {
+		status = desktopServiceStatus
+	}
+	b.installed, b.running = status()
+	b.serviceChecked = time.Now()
+}
+
+func (u *appUpdater) Active() bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.busyLocked() || u.automationAdmitting || u.probes.cancel != nil || u.pending || u.stopping != [2]int{}
+}
+
+func (b *desktopBridge) activeSessionForServiceChange() bool {
+	if m := b.model; m != nil {
+		m.mu.Lock()
+		busy := m.viewer != nil || m.pairing || m.maintenance
+		if backend := m.backendLocked(); !busy && backend != nil {
+			s := backend.observation()
+			busy = s != nil && (s.Busy || s.SessionBusy || s.ActiveSessions > 0)
+		}
+		m.mu.Unlock()
+		if busy {
+			return true
+		}
+	}
+	return b.residentActive != nil && b.residentActive() == sessionActive
+}
+
+func serviceActionAllowed(action string, installed, running bool) bool {
+	switch action {
+	case "install":
+		return !installed
+	case "start":
+		return installed && !running
+	case "stop":
+		return installed && running
+	case "uninstall":
+		return installed
+	}
+	return false
+}
+
+// As with signal commands, this reply only updates metadata. In particular,
+// a busy refusal must not replace an open viewer's snapshot.
+func (b *desktopBridge) manageService(ctx context.Context, action string) desktopReply {
+	b.refreshServiceStatus()
+	reply := idleDesktopReply("busy", "请先结束当前远控会话或等待更新完成后再操作后台服务。")
+	reply.ServiceInstalled, reply.ServiceRunning = b.installed, b.running
+	if b.activeSessionForServiceChange() || b.updater.Active() {
+		return reply
+	}
+	if !serviceActionAllowed(action, b.installed, b.running) {
+		reply.Code, reply.Message = "service-state", "系统服务状态已变化，请确认后重试。"
+		return reply
+	}
+	starting := action == "install" || action == "start"
+	if starting && b.model == nil && b.worker == nil && b.residentActive != nil {
+		// This read-only window cannot release another resident's mutex.
+		reply.Message = "请先退出正在驻留的另一个 LandRemote 实例。"
+		return reply
+	}
+	// Keep maintenance and new sessions out while the UAC prompt is open.
+	admit, err := acquireSessionAdmission(b.dir)
+	if err != nil {
+		return reply
+	}
+	defer admit()
+	release, err := acquireExclusiveSessionGuard(b.dir)
+	if err != nil {
+		return reply
+	}
+	defer release()
+	if starting && b.worker == nil && b.releaseResident != nil {
+		b.releaseResident()
+		reply.RestartBridge = true
+	}
+	err = runElevatedServiceAction(ctx, action, b.dir)
+	b.refreshServiceStatus()
+	reply.ServiceInstalled, reply.ServiceRunning = b.installed, b.running
+	if !starting && b.worker != nil && !b.running {
+		reply.RestartBridge = true
+	}
+	switch {
+	case errors.Is(err, errServiceCancelled):
+		reply.Code, reply.Message = "cancelled", "已取消管理员授权。"
+	case err != nil:
+		reply.Code, reply.Message = "service-error", "系统服务操作未完成，请确认管理员权限且服务未被系统禁用。"
+	default:
+		reply.OK, reply.Code, reply.Message = true, "ok", "系统服务操作已完成。"
+	}
+	return reply
+}
 
 func (b *desktopBridge) Close() {
 	if b.diagJob != nil {
@@ -822,14 +948,12 @@ func (b *desktopBridge) handle(ctx context.Context, q desktopRequest) desktopRep
 	if b.updater == nil {
 		b.updater = newAppUpdater(ctx, b.dir)
 	}
+	if q.Op == "manage-service" {
+		return b.manageService(ctx, q.ServiceAction)
+	}
 	b.reconcileInstall(ctx, q.Op == "check-update" || q.Op == "prepare-update")
 	if time.Since(b.serviceChecked) >= 2*time.Second {
-		status := b.serviceStatus
-		if status == nil {
-			status = desktopServiceStatus
-		}
-		b.installed, b.running = status()
-		b.serviceChecked = time.Now()
+		b.refreshServiceStatus()
 	}
 	var reply desktopReply
 	var initial desktopUpdateStatus
