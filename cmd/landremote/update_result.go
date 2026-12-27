@@ -30,6 +30,13 @@ func installNotice(outcome string) string {
 
 func resultNotice(r winupdate.ResultRecord, outcome string, boot time.Time) string {
 	notice := installNotice(outcome)
+	if outcome == "setup_failed" && r.SetupExitCode != nil && r.ServiceRequired {
+		if !r.ServiceRestored {
+			notice += "上次更新后未能确认主机服务已恢复，请检查本机服务。"
+		} else if !r.WorkerReady {
+			notice += "上次服务已启动，但未能确认工作进程就绪，请检查远程连接。"
+		}
+	}
 	if outcome == "recovery_failed" && r.RebootRequired && !boot.After(r.CompletedAt) {
 		notice += installNotice("reboot_required")
 	}

@@ -28,6 +28,43 @@ func resultFixture(t *testing.T) TransactionRequest {
 	return req
 }
 
+func TestRecoveryEvidenceRoundTrip(t *testing.T) {
+	failed, reboot, ok := uint32(5), uint32(3010), uint32(0)
+	for _, tc := range []struct {
+		name   string
+		result InstallResult
+	}{
+		{"service", InstallResult{Outcome: "setup_failed", ExitCode: &failed, ServiceRequired: true}},
+		{"worker", InstallResult{Outcome: "setup_failed", ExitCode: &failed, ServiceRequired: true, ServiceRestored: true}},
+		{"recovered", InstallResult{Outcome: "setup_failed", ExitCode: &failed, ServiceRequired: true, ServiceRestored: true, WorkerReady: true}},
+		{"not required", InstallResult{Outcome: "setup_failed", ExitCode: &failed}},
+		{"before setup", InstallResult{Outcome: "setup_failed", ServiceRequired: true}},
+		{"pending reboot", InstallResult{Outcome: "recovery_failed", ExitCode: &reboot, RebootRequired: true, ServiceRequired: true}},
+		{"installed", InstallResult{Outcome: "installed", ExitCode: &ok, ServiceRequired: true, ServiceRestored: true, WorkerReady: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, want := resultFixture(t), tc.result
+			if err := persistResult(req, "install_done", want); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				records, err := ReadResults()
+				if err != nil || len(records) != 1 {
+					t.Fatal(records, err)
+				}
+				got := records[0]
+				if got.Phase != "install_done" || got.Outcome != want.Outcome ||
+					(got.SetupExitCode == nil) != (want.ExitCode == nil) ||
+					want.ExitCode != nil && *got.SetupExitCode != *want.ExitCode ||
+					got.ServiceRequired != want.ServiceRequired || got.ServiceRestored != want.ServiceRestored ||
+					got.WorkerReady != want.WorkerReady || got.RebootRequired != want.RebootRequired {
+					t.Fatalf("lost recovery evidence: got %+v want %+v", got, want)
+				}
+			}
+		})
+	}
+}
+
 func TestResultDPAPIAndStrictSchema(t *testing.T) {
 	req := resultFixture(t)
 	if records, err := ReadResults(); err != nil || len(records) != 0 {

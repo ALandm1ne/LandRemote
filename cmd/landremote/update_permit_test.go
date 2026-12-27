@@ -422,6 +422,43 @@ func TestUpdateResultRecoveryFailureAlsoRequiresReboot(t *testing.T) {
 	}
 }
 
+func TestSetupFailureRecoveryNotice(t *testing.T) {
+	failed, reboot, ok := uint32(5), uint32(3010), uint32(0)
+	const service = "上次更新后未能确认主机服务已恢复，请检查本机服务。"
+	const worker = "上次服务已启动，但未能确认工作进程就绪，请检查远程连接。"
+	for _, tc := range []struct {
+		name                      string
+		code                      *uint32
+		required, restored, ready bool
+		outcome, extra            string
+	}{
+		{"service", &failed, true, false, false, "setup_failed", service},
+		{"worker", &failed, true, true, false, "setup_failed", worker},
+		{"recovered", &failed, true, true, true, "setup_failed", ""},
+		{"not required", &failed, false, false, false, "setup_failed", ""},
+		{"before setup", nil, true, false, false, "setup_failed", ""},
+		{"pending reboot", &reboot, true, false, false, "recovery_failed", installNotice("reboot_required")},
+		{"installed", &ok, true, true, true, "installed", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now().UTC()
+			rec := winupdate.ResultRecord{Phase: "install_done", TargetVersion: "1.2.3", CompletedAt: now,
+				Outcome: tc.outcome, SetupExitCode: tc.code, RebootRequired: tc.code != nil && *tc.code == 3010,
+				ServiceRequired: tc.required, ServiceRestored: tc.restored, WorkerReady: tc.ready}
+			for _, boot := range []time.Time{now.Add(-time.Hour), now.Add(-time.Hour), now.Add(time.Hour)} {
+				outcome := reconcileOutcome(rec, rec.TargetVersion, boot, tc.ready)
+				want := installNotice(tc.outcome)
+				if !rec.RebootRequired || !boot.After(now) {
+					want += tc.extra
+				}
+				if notice := resultNotice(rec, outcome, boot); outcome != tc.outcome || notice != want {
+					t.Fatalf("outcome %q notice %q, want %q %q", outcome, notice, tc.outcome, want)
+				}
+			}
+		})
+	}
+}
+
 func TestUpdateResultPrecedenceAnd3010(t *testing.T) {
 	now := time.Now()
 	code := uint32(3010)

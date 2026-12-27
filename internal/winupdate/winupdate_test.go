@@ -398,12 +398,19 @@ func TestRunStagedSyntheticProcess(t *testing.T) {
 
 func TestApplyLifecycle(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		code      uint32
-		launchErr error
+		name        string
+		code        uint32
+		launchErr   error
+		recoveryErr error
 	}{
-		{"success", 0, nil}, {"reboot", 3010, nil}, {"failed", 42, nil}, {"launch failure", 0, windows.ERROR_ACCESS_DENIED},
-		{"abort", 0, nil}, {"disconnect", 0, nil},
+		{name: "success"},
+		{name: "reboot", code: 3010},
+		{name: "failed", code: 42},
+		{name: "launch failure", launchErr: windows.ERROR_ACCESS_DENIED},
+		{name: "abort"},
+		{name: "disconnect"},
+		{name: "setup and service failed", code: 5, recoveryErr: windows.ERROR_SERVICE_NOT_ACTIVE},
+		{name: "setup and worker failed", code: 5, recoveryErr: errWorkerNotReady},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req, sd := stageFixture(t)
@@ -448,7 +455,7 @@ func TestApplyLifecycle(t *testing.T) {
 						t.Error("admission still blocked", err)
 						return err
 					}
-					return locks.close()
+					return errors.Join(locks.close(), tc.recoveryErr)
 				},
 			}
 			a, b := net.Pipe()
@@ -461,6 +468,7 @@ func TestApplyLifecycle(t *testing.T) {
 				t.Fatal(ready, err)
 			}
 			committed := tc.name != "abort" && tc.name != "disconnect"
+			setupFailed := tc.launchErr != nil || tc.code != 0 && tc.code != 3010
 			switch tc.name {
 			case "disconnect":
 				a.Close()
@@ -480,18 +488,20 @@ func TestApplyLifecycle(t *testing.T) {
 				}
 				m, err := receive(a)
 				if err != nil || m.Kind != "install_done" || m.RebootRequired != (tc.code == 3010) ||
-					m.Success != (tc.launchErr == nil && tc.code != 42) || (!m.Success && m.Detail == "") {
+					m.Success != (!setupFailed && tc.recoveryErr == nil) || (!m.Success && m.Detail == "") {
 					t.Fatal(m, err)
 				}
 				if tc.launchErr == nil && (m.ExitCode == nil || *m.ExitCode != tc.code) {
 					t.Fatal("exit code lost")
 				}
-				if !m.ServiceRequired || !m.WorkerReady || !m.ServiceRestored || tc.code == 3010 && m.Outcome != "reboot_required" {
+				if !m.ServiceRequired || m.WorkerReady != (tc.recoveryErr == nil) ||
+					m.ServiceRestored != (tc.recoveryErr == nil || tc.recoveryErr == errWorkerNotReady) ||
+					setupFailed && m.Outcome != "setup_failed" || tc.code == 3010 && m.Outcome != "reboot_required" {
 					t.Fatal("recovery result lost", m)
 				}
 			}
 			err = <-done
-			if (err != nil) != (tc.name == "disconnect" || tc.launchErr != nil || tc.code == 42) {
+			if (err != nil) != (tc.name == "disconnect" || setupFailed || tc.recoveryErr != nil) {
 				t.Fatal(err)
 			}
 			if ran != committed || recovered != committed {
