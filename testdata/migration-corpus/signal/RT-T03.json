@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "default_profile_id": "primary",
+  "profiles": [
+    {
+      "id": "primary",
+      "name": "Primary",
+      "mode": "signal_server",
+      "url": "wss://192.0.2.1",
+      "tls_policy": "system_ca"
+    }
+  ],
+  "peer_policies": {
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
+      "bound_profile_id": "deleted",
+      "allow_fallback": true
+    }
+  }
+}

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -27,18 +28,57 @@ func signalConfigCommand(args []string, out io.Writer) error {
 	wsURL := f.String("url", "", "rendezvous WSS URL (e.g. wss://<host>:8443/v1/ws)")
 	certPin := f.String("cert-pin", "", "server TLS leaf certificate SHA-256 pin (sha256:...)")
 	tokenFile := f.String("token-file", "", "path to file containing signaling enrollment token")
+	migrate := f.Bool("migrate-v2", false, "preview profile migration, or apply with --if-revision")
+	restore := f.Bool("restore-v1", false, "preview the current revision, or restore the original V1 with --if-revision")
+	revision := f.String("if-revision", "", "reviewed signaling revision")
+	signalOverride := f.String("signal", "", "effective V1 signaling URL for migration")
+	listenOverride := f.String("direct-listen", "", "effective V1 listener for migration")
+	directTLS := f.Bool("direct-tls", false, "V1 listener uses an explicit certificate and key")
+	outboundOnly := f.Bool("outbound-only", false, "V1 runtime has no inbound role")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
 	if f.NArg() != 0 {
 		return errors.New("usage: landremote signal-config [--url wss://...] [--cert-pin sha256:...] [--token-file path]")
 	}
-	cfg, err := rendezvous.LoadSignalConfig(*stateDir)
+	if !standaloneSignalOwner() {
+		return errManagedUnavailable
+	}
+	if !*migrate && (*signalOverride != "" || *listenOverride != "" || *directTLS || *outboundOnly) {
+		return errSignalDraft
+	}
+	if *migrate || *restore {
+		if *migrate == *restore || *wsURL != "" || *restore && (*certPin != "" || *tokenFile != "") {
+			return errSignalDraft
+		}
+		options := MigrationOptions{SignalURL: *signalOverride, CertPin: *certPin, DirectListen: *listenOverride, DirectTLS: *directTLS, OutboundOnly: *outboundOnly, TokenFile: *tokenFile != ""}
+		return signalMigrationCommand(*stateDir, *revision, *restore, options, *tokenFile, out)
+	}
+	if *revision != "" {
+		return errSignalDraft
+	}
+	files, _, err := standaloneSignalStore(*stateDir).lock(context.Background())
 	if err != nil {
-		return err
+		return errSignalConfig
+	}
+	defer files.Close()
+	if j, e := readSignalJournal(files); e != nil || j != nil {
+		return errSignalRecovery
+	}
+	current, err := readSignalDisk(files, signalCurrent, "")
+	if err != nil || current.V2.Version == 2 {
+		return errSignalConfig
+	}
+	var cfg rendezvous.SignalConfig
+	raw, err := files.Read("signal-config.json", signalMaxBytes)
+	if !errors.Is(err, os.ErrNotExist) && (err != nil || json.Unmarshal(raw, &cfg) != nil) {
+		return errSignalConfig
 	}
 	changed := false
 	if *wsURL != "" {
+		if cfg.URL != strings.TrimSpace(*wsURL) {
+			cfg.CertPin, cfg.TokenFile = "", ""
+		}
 		cfg.URL = strings.TrimSpace(*wsURL)
 		changed = true
 	}
@@ -57,8 +97,9 @@ func signalConfigCommand(args []string, out io.Writer) error {
 		changed = true
 	}
 	if changed {
-		if err := rendezvous.SaveSignalConfig(*stateDir, cfg); err != nil {
-			return err
+		data, e := json.MarshalIndent(cfg, "", "  ")
+		if e != nil || !standaloneSignalOwner() || files.Publish("signal-config.json", append(data, '\n'), true) != nil {
+			return errSignalConfig
 		}
 	}
 	id, err := rendezvous.LoadOrCreateIdentity(*stateDir)
@@ -70,6 +111,79 @@ func signalConfigCommand(args []string, out io.Writer) error {
 	fmt.Fprintf(out, "cert-pin-set: %v\n", cfg.CertPin != "")
 	fmt.Fprintf(out, "token-file-set: %v\n", cfg.TokenFile != "")
 	return nil
+}
+
+// Migration is explicitly opt-in. Preview is read-only and reports only
+// warning codes and public IDs. The CLI cannot approve authority changes.
+func signalMigrationCommand(dir, revision string, restore bool, options MigrationOptions, tokenFile string, out io.Writer) error {
+	if dir == "" {
+		dir = rendezvous.DefaultStateDir
+	}
+	raw, err := readStandaloneSignalFile(dir, signalCurrent, signalMaxBytes)
+	if err != nil {
+		return errSignalConfig
+	}
+	store := standaloneSignalStore(dir)
+	ctx := context.Background()
+	if restore {
+		if _, err = rendezvous.DecodeLocalProfileV2(raw); err != nil {
+			return errSignalConfig
+		}
+		if revision == "" {
+			_, err = fmt.Fprintln(out, signalDigest(raw))
+			return err
+		}
+		return store.restoreV1(ctx, revision)
+	}
+	peers := rendezvous.NewPeerStore(dir)
+	if revision != "" {
+		// Hold the peer writer lease until publication, including the
+		// final projection check. A revoked pairing cannot be restored.
+		release, e := openPeerStore(dir).lock()
+		if e != nil {
+			return errSignalConfig
+		}
+		defer release()
+	}
+	projection, err := peers.List()
+	if err != nil {
+		return errSignalConfig
+	}
+	m, err := MigrateSignalV1(raw, projection, options)
+	if err != nil {
+		return errSignalConfig
+	}
+	review, err := json.Marshal([]any{projection, options, tokenFile})
+	if err != nil {
+		return errSignalConfig
+	}
+	expected := signalDigest([]byte(signalDigest(raw) + signalDigest(review)))
+	if revision == "" {
+		return json.NewEncoder(out).Encode(struct {
+			Revision              string
+			Warnings, Differences []MigrationWarning
+		}{expected, m.Warnings, m.Differences})
+	}
+	if revision != expected {
+		return errSignalConflict
+	}
+	if len(m.Differences) != 0 {
+		return errSignalMigration
+	}
+	req := signalCommit{Revision: signalDigest(raw), Config: m.Local.ProfileConfigV2, Peers: projection, Options: options}
+	if options.TokenFile {
+		token, e := readEnrollmentFile(tokenFile)
+		if e != nil || token == "" {
+			return errSignalSecret
+		}
+		req.Tokens = map[string]signalTokenEdit{req.Config.DefaultProfileID: {Token: token}}
+	}
+	next, err := store.saveV2(ctx, req)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(out, next.revision)
+	return err
 }
 
 func pairCommand(ctx context.Context, args []string, out io.Writer) error {
@@ -267,6 +381,51 @@ func pairedLocalAddress(raw string, opts residentOptions) (netip.Addr, error) {
 
 // Keep the transport alive until the session flushes its signed BYE.
 func startPairedSignal(o residentOptions, id *rendezvous.Identity, store *localPeerStore, peer string, want netip.Addr) (signalClient, error) {
+	snap, err := rendezvous.NewProfileStore(o.dir).LoadSnapshot()
+	if err != nil {
+		return nil, errSignalConfig
+	}
+	if snap.State == rendezvous.ConfigStateDisabled {
+		return nil, errMissingSignal
+	}
+	if snap.V2.Version == 2 {
+		// The Wave 1 adapter only supports an exact outbound WSS target.
+		// It must not turn a peer rule into an unrestricted default client.
+		if peer == "" || o.direct != (directOptions{}) || want.IsValid() && !privateIPv4(want) {
+			return nil, errSignalConfig
+		}
+		ctx := context.Background()
+		active, e := standaloneSignalStore(o.dir).startRuntime(ctx)
+		if e != nil {
+			return nil, errSignalConfig
+		}
+		cfg, e := overrideSignalV2(active.V2.ProfileConfigV2, o.signal, o.pin, o.tokenFile != "")
+		if e != nil {
+			active.release()
+			return nil, errSignalConfig
+		}
+		p, ok := singleSignalRoute(cfg, peer)
+		if !ok {
+			active.release()
+			return nil, errMissingSignal
+		}
+		var token string
+		if o.tokenFile != "" && p.ID == cfg.DefaultProfileID {
+			token, e = readEnrollmentFile(o.tokenFile)
+		} else {
+			token, e = active.token(ctx, p)
+		}
+		if e != nil {
+			active.release()
+			return nil, errSignalSecret
+		}
+		client, e := rendezvous.StartClient(ctx, rendezvous.ClientConfig{URL: p.URL, CertPin: p.CertPinSHA256, Token: token, Identity: id})
+		if e != nil {
+			active.release()
+			return nil, e
+		}
+		return &pairedWSSClient{Client: client, peer: peer, release: active.release}, nil
+	}
 	plan, err := o.resolveRuntime(id)
 	if err != nil {
 		return nil, err
@@ -275,6 +434,20 @@ func startPairedSignal(o residentOptions, id *rendezvous.Identity, store *localP
 		return nil, errors.New("candidate: expected a private IPv4 address")
 	}
 	return plan.start(context.Background(), store, peer == "")
+}
+
+type pairedWSSClient struct {
+	*rendezvous.Client
+	peer    string
+	release func()
+}
+
+func (c *pairedWSSClient) Close() { c.Client.Close(); c.release() }
+func (c *pairedWSSClient) SendRelay(peer string, e rendezvous.Envelope) error {
+	if peer != c.peer {
+		return rendezvous.ErrPeerUnknown
+	}
+	return c.Client.SendRelay(peer, e)
 }
 
 func pairedHostCommand(ctx context.Context, args []string, out io.Writer) error {

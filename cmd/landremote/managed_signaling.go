@@ -185,6 +185,7 @@ type trustedViewSignaling struct {
 	route, host               string
 	readOnly, blockSharing    bool
 	profile                   rendezvous.SignalProfile
+	releaseSignal             func()
 	guard                     *rendezvous.ReplayGuard
 	check, reconnect          func() error
 	wss                       *rendezvous.Client
@@ -208,10 +209,53 @@ type viewExchange struct {
 	done     chan struct{}
 }
 
-func (s *trustedViewSignaling) open(ctx context.Context) error {
+func (s *trustedViewSignaling) open(ctx context.Context) (result error) {
+	if s.check() != nil {
+		return manageipc.ErrAccessDenied
+	}
+	active, err := managedWorkerSignal(ctx)
+	if err != nil {
+		return manageipc.ErrAccessDenied
+	}
+	var token string
+	if active != nil {
+		defer func() {
+			if result != nil {
+				active.release()
+			} else {
+				s.releaseSignal = active.release
+			}
+		}()
+		if active.V1.Version == 1 {
+			p := peerProfile(active.V1, s.host)
+			if builtin, ok := builtinTokenFor(p); ok {
+				token = builtin
+			} else {
+				token, err = active.readToken(ctx, p.TokenRef, p.TokenRequired, signalBinding(p))
+			}
+			if err != nil {
+				return manageipc.ErrAccessDenied
+			}
+			// Only the verified machine store can satisfy a V1 reference.
+			p.TokenRef, p.TokenRequired = "", false
+			s.profile = p
+		} else {
+			p, ok := singleSignalRoute(active.V2.ProfileConfigV2, s.host)
+			if !ok {
+				return manageipc.ErrAccessDenied
+			}
+			token, err = active.token(ctx, p)
+			if err != nil {
+				return manageipc.ErrAccessDenied
+			}
+			s.profile = rendezvous.SignalProfile{ID: p.ID, Mode: p.Mode, URL: p.URL, TLSPolicy: p.TLSPolicy, CertPinSHA256: p.CertPinSHA256}
+		}
+	}
 	p := s.profile
-	token, builtin := builtinTokenFor(p)
-	if p.ID == "" || p.TokenRequired && !builtin || p.TokenRef != "" || s.check() != nil {
+	if active == nil {
+		token, _ = builtinTokenFor(p)
+	}
+	if p.ID == "" || p.TokenRequired && token == "" || p.TokenRef != "" || s.check() != nil {
 		return manageipc.ErrAccessDenied
 	}
 	switch {
@@ -298,6 +342,9 @@ func (s *trustedViewSignaling) close() {
 	}
 	if s.done != nil {
 		<-s.done
+	}
+	if s.releaseSignal != nil {
+		s.releaseSignal()
 	}
 }
 

@@ -1,9 +1,23 @@
 package main
 
 import (
-	"golang.org/x/sys/windows"
+	"runtime"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
+
+func signalProcessSID() (*windows.SID, error) {
+	process, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return nil, errSignalSecret
+	}
+	user, err := windows.GetCurrentThreadEffectiveToken().GetTokenUser()
+	if err != nil || !user.User.Sid.Equals(process.User.Sid) {
+		return nil, errSignalSecret
+	}
+	return process.User.Sid, nil
+}
 
 // No LOCAL_MACHINE or UI flags. Only the current Windows user may decrypt.
 func protectSignalSecret(raw []byte, decrypt bool) ([]byte, error) {
@@ -19,6 +33,13 @@ func protectMachineSignalSecret(raw []byte) ([]byte, error) {
 func protectDPAPI(raw []byte, decrypt bool, flags uint32) ([]byte, error) {
 	if len(raw) == 0 {
 		return nil, errSignalSecret
+	}
+	// DPAPI consults the thread token. Never encrypt for an impersonated
+	// caller or migrate to a different thread between verification and use.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if _, err := signalProcessSID(); err != nil {
+		return nil, err
 	}
 	in := windows.DataBlob{Size: uint32(len(raw)), Data: &raw[0]}
 	var out windows.DataBlob

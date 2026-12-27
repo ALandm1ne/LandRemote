@@ -2,16 +2,20 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
-	"sync"
 
 	"landremote/internal/rendezvous"
 )
@@ -22,7 +26,6 @@ var (
 	errSignalConfig       = errors.New("信令配置无效或无法读取，请检查配置文件")
 	errSignalDraft        = errors.New("请检查配置名称、地址、证书指纹及网络规则")
 	errBuiltinDestination = errors.New("内置默认信令的地址和证书随版本更新。请为自定义地址输入新令牌，或新增自建信令配置。")
-	signalSaveMu          sync.Mutex
 )
 
 func bindSignalAliases(f *flag.FlagSet, url, pin, file *string) {
@@ -72,52 +75,39 @@ func iceBinding(id string, s rendezvous.ICEServerSpec) [32]byte {
 }
 
 func storeBoundSecret(dir string, binding [32]byte, token string) (string, error) {
-	ref, err := rendezvous.RandomHex(32)
-	if err != nil || strings.TrimSpace(token) == "" {
-		return "", errSignalSecret
-	}
-	path, err := signalSecretPath(dir, ref)
-	if err != nil || os.MkdirAll(filepath.Dir(path), 0700) != nil {
-		return "", errSignalSecret
-	}
-	raw := append(binding[:], token...)
-	defer clear(raw)
-	data, err := protectMachineSignalSecret(raw)
+	f, _, err := standaloneSignalStore(dir).lock(context.Background())
 	if err != nil {
 		return "", errSignalSecret
 	}
-	defer clear(data)
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err != nil {
+	defer f.Close()
+	if strings.TrimSpace(token) == "" {
 		return "", errSignalSecret
 	}
-	_, err = f.Write(data)
-	if err == nil {
-		err = f.Sync()
-	}
-	if closeErr := f.Close(); err != nil || closeErr != nil {
-		_ = os.Remove(path)
-		return "", errSignalSecret
-	}
-	return ref, nil
+	return createV1Credential(f, binding, token)
 }
 
-func removeSignalToken(dir, ref string) {
-	if path, err := signalSecretPath(dir, ref); err == nil {
-		_ = os.Remove(path)
-	}
+func retiredSignalRef(ref string) string {
+	return signalDigest([]byte("LandRemote/signaling/retired-v1/" + ref))
 }
 
 func readSignalToken(dir string, p rendezvous.SignalProfile) (string, error) {
-	return readBoundSecret(dir, p.TokenRef, signalBinding(p))
+	return readV1Secret(dir, p.TokenRef, signalBinding(p), false)
 }
 
 func readBoundSecret(dir, ref string, binding [32]byte) (string, error) {
+	// A running V1 TURN candidate set can outlive the editor revision.
+	return readV1Secret(dir, ref, binding, true)
+}
+
+func readV1Secret(dir, ref string, binding [32]byte, allowRetired bool) (string, error) {
 	path, err := signalSecretPath(dir, ref)
 	if err != nil {
 		return "", errSignalSecret
 	}
-	data, err := os.ReadFile(path)
+	data, err := readStandaloneSignalFile(filepath.Dir(path), ref, signalSecretMax)
+	if allowRetired && errors.Is(err, os.ErrNotExist) {
+		data, err = readStandaloneSignalFile(filepath.Dir(path), retiredSignalRef(ref), signalSecretMax)
+	}
 	if err != nil {
 		return "", errSignalSecret
 	}
@@ -162,11 +152,66 @@ func loadEffectiveProfiles(dir string) (rendezvous.ProfileConfig, error) {
 }
 
 func resolveSignalSettings(dir, flagURL, flagPin, flagFile string) (string, string, string, error) {
-	cfg, err := loadEffectiveProfiles(dir)
+	snap, err := rendezvous.NewProfileStore(dir).LoadSnapshot()
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", errSignalConfig
 	}
-	return resolveProfileSettings(cfg, dir, flagURL, flagPin, flagFile)
+	switch snap.State {
+	case rendezvous.ConfigStateAbsent:
+		return resolveProfileSettings(rendezvous.ProfileConfig{}, dir, flagURL, flagPin, flagFile)
+	case rendezvous.ConfigStateDisabled:
+		return "", "", "", errMissingSignal
+	case rendezvous.ConfigStateConfigured:
+		if snap.V1.Version == 1 {
+			return resolveProfileSettings(reconcileBuiltinProfile(snap.V1), dir, flagURL, flagPin, flagFile)
+		}
+	default:
+		return "", "", "", errSignalConfig
+	}
+	ctx := context.Background()
+	active, err := standaloneSignalStore(dir).startRuntime(ctx)
+	if err != nil {
+		return "", "", "", errSignalConfig
+	}
+	defer active.release()
+	cfg, err := overrideSignalV2(active.V2.ProfileConfigV2, flagURL, flagPin, strings.TrimSpace(flagFile) != "")
+	if err != nil {
+		return "", "", "", errSignalConfig
+	}
+	p, ok := simpleSignalServer(cfg, cfg.DefaultProfileID)
+	if !ok {
+		return "", "", "", errMissingSignal
+	}
+	var token string
+	if path := strings.TrimSpace(flagFile); path != "" {
+		token, err = readEnrollmentFile(path)
+	} else {
+		token, err = active.token(ctx, p)
+	}
+	if err != nil {
+		return "", "", "", errSignalSecret
+	}
+	return p.URL, p.CertPinSHA256, token, nil
+}
+
+// The existing single-server transport cannot enforce adapter filters,
+// TURN policy or multi-route budgets. Reject any unsupported plan.
+func singleSignalRoute(cfg rendezvous.ProfileConfigV2, peer string) (rendezvous.SignalProfileV2, bool) {
+	plan, err := rendezvous.ResolveRoutePlan(cfg, peer)
+	if err != nil || len(plan.Routes) != 1 || plan.Routes[0].Kind != rendezvous.PathSignalServer || plan.Routes[0].DialTimeoutMS != 0 || plan.TotalTimeoutMS != 6000 {
+		return rendezvous.SignalProfileV2{}, false
+	}
+	return simpleSignalServer(cfg, plan.Routes[0].ProfileID)
+}
+
+func simpleSignalServer(cfg rendezvous.ProfileConfigV2, id string) (rendezvous.SignalProfileV2, bool) {
+	physical := rendezvous.EgressPolicyV2{Class: rendezvous.EgressPhysical}
+	for _, p := range cfg.Profiles {
+		if p.ID == id && p.Mode == rendezvous.ModeSignalServer && reflect.DeepEqual(p.SignalEgress, physical) && reflect.DeepEqual(p.MediaEgress, physical) && len(p.ICEServers) == 0 && len(p.MediaPublish) == 0 {
+			return p, true
+		}
+	}
+	return rendezvous.SignalProfileV2{}, false
 }
 
 func resolveProfileSettings(cfg rendezvous.ProfileConfig, dir, flagURL, flagPin, flagFile string) (string, string, string, error) {
@@ -178,24 +223,28 @@ func resolveProfileSettings(cfg rendezvous.ProfileConfig, dir, flagURL, flagPin,
 		if e != nil {
 			return "", "", "", errSignalConfig
 		}
-		if url == "" {
-			url = strings.TrimSpace(legacy.URL)
+		baseline := strings.TrimSpace(legacy.URL)
+		if baseline == "" {
+			baseline = strings.TrimSpace(os.Getenv("LANDREMOTE_SIGNAL_URL"))
 		}
 		if url == "" {
-			url = strings.TrimSpace(os.Getenv("LANDREMOTE_SIGNAL_URL"))
+			url = baseline
 		}
-		if pin == "" {
+		// With no stored or environment URL, the explicit URL is the
+		// original V1 target for the process's enrollment environment.
+		changedTarget := baseline != "" && strings.TrimSpace(flagURL) != "" && url != baseline
+		if pin == "" && !changedTarget {
 			pin = strings.TrimSpace(legacy.CertPin)
 		}
-		if pin == "" {
+		if pin == "" && (!changedTarget || legacy.URL != "") {
 			pin = strings.TrimSpace(os.Getenv("LANDREMOTE_SIGNAL_PIN"))
 		}
-		if file == "" && (strings.TrimSpace(legacy.URL) == "" || url == strings.TrimSpace(legacy.URL)) {
+		if file == "" && !changedTarget {
 			file = strings.TrimSpace(legacy.TokenFile)
 		}
 		token = strings.TrimSpace(os.Getenv("LANDREMOTE_SIGNAL_TOKEN"))
 		// An explicit destination override must not forward a saved file.
-		if flagURL != "" && legacy.URL != "" && url != strings.TrimSpace(legacy.URL) && file == "" {
+		if changedTarget && file == "" {
 			token = ""
 		}
 		if url == "" {
@@ -252,12 +301,26 @@ type signalSettings struct {
 }
 
 func loadSignalSettings(dir string) (signalSettings, error) {
-	cfg, err := loadEffectiveProfiles(dir)
+	snap, err := rendezvous.NewProfileStore(dir).LoadSnapshot()
 	if err != nil {
-		return signalSettings{}, err
+		return signalSettings{}, errSignalConfig
+	}
+	if snap.V2.Version == 2 {
+		// The V1 desktop editor cannot represent V2 permissions. Omit its
+		// write revision while allowing a strictly redacted bundle export.
+		v := snap.V2
+		owner, e := standaloneSignalStore(dir).subject()
+		if e != nil || !signalOwnerMatches(v, owner) {
+			return signalSettings{}, errSignalConfig
+		}
+		return signalSettings{source: "profiles-v2"}, nil
+	}
+	cfg := reconcileBuiltinProfile(snap.V1)
+	if snap.State == rendezvous.ConfigStateAbsent {
+		cfg = rendezvous.ProfileConfig{Version: 1, Profiles: []rendezvous.SignalProfile{}}
 	}
 	s := signalSettings{cfg: cfg, source: "profiles"}
-	if len(cfg.Profiles) == 0 {
+	if snap.State == rendezvous.ConfigStateAbsent {
 		s.source = "none"
 		legacy, err := rendezvous.LoadSignalConfig(dir)
 		if err != nil {
@@ -320,6 +383,9 @@ func (s signalSettings) token(dir string, p rendezvous.SignalProfile) (string, e
 }
 
 func (b *desktopBridge) signalOwnership() (string, string) {
+	if !standaloneSignalOwner() {
+		return "service-managed", "当前信令由 LandRemoteService 管理。请通过服务管理界面修改。"
+	}
 	// desktopWorker uses matchingWorker, including canonical state directory
 	// comparison. A running service for a different directory has no authority.
 	if b.worker != nil || desktopWorker(b.dir) != nil {
@@ -344,16 +410,22 @@ type signalTokenEdit struct {
 // Write new immutable secrets first, publish references with one atomic
 // replacement, then retire only credentials that are no longer referenced.
 func (b *desktopBridge) saveSignal(req signalRequest) (signalSettings, error) {
-	signalSaveMu.Lock()
-	defer signalSaveMu.Unlock()
+	files, _, err := standaloneSignalStore(b.dir).lock(context.Background())
+	if err != nil {
+		return signalSettings{}, errSignalConfig
+	}
+	defer files.Close()
+	if j, e := readSignalJournal(files); e != nil || j != nil {
+		return signalSettings{}, errSignalRecovery
+	}
 	old, err := loadSignalSettings(b.dir)
 	if err != nil {
 		return old, err
 	}
-	if scope, notice := b.signalOwnership(); scope != "user" && scope != "service-managed" {
+	if _, notice := b.signalOwnership(); notice != "" {
 		return old, errors.New(notice)
 	}
-	if req.Revision != old.revision {
+	if old.revision == "" || req.Revision != old.revision {
 		return old, errors.New("配置已更改，请重新打开设置后再保存")
 	}
 	cfg, _, err := rendezvous.DecodeBundle(req.Bundle)
@@ -384,8 +456,13 @@ func (b *desktopBridge) saveSignal(req signalRequest) (signalSettings, error) {
 	}
 	var created []string
 	defer func() {
-		for _, ref := range created {
-			removeSignalToken(b.dir, ref)
+		if len(created) == 0 {
+			return
+		}
+		if _, err := files.Secrets(); err == nil {
+			for _, ref := range created {
+				_ = files.RemoveSecret(ref)
+			}
 		}
 	}()
 	keep := map[string]bool{}
@@ -402,7 +479,7 @@ func (b *desktopBridge) saveSignal(req signalRequest) (signalSettings, error) {
 			case edit.Clear:
 				server.CredentialRequired = false
 			case edit.Credential != "":
-				ref, err := storeBoundSecret(b.dir, binding, edit.Credential)
+				ref, err := createV1Credential(files, binding, edit.Credential)
 				if err != nil {
 					return old, errors.New("无法保存 TURN 密码，请重新输入")
 				}
@@ -441,7 +518,7 @@ func (b *desktopBridge) saveSignal(req signalRequest) (signalSettings, error) {
 			}
 		}
 		if e.Token != "" {
-			ref, err := storeSignalToken(b.dir, p, e.Token)
+			ref, err := createV1Credential(files, signalBinding(p), strings.TrimSpace(e.Token))
 			if err != nil {
 				return old, err
 			}
@@ -465,22 +542,33 @@ func (b *desktopBridge) saveSignal(req signalRequest) (signalSettings, error) {
 	if current.revision != old.revision {
 		return old, errors.New("配置已更改，请重新打开设置后再保存")
 	}
-	if scope, notice := b.signalOwnership(); scope != "user" && scope != "service-managed" {
+	if _, notice := b.signalOwnership(); notice != "" {
 		return old, errors.New(notice)
 	}
-	if err := rendezvous.NewProfileStore(b.dir).Save(cfg); err != nil {
+	data, err := rendezvous.EncodeProfileV1(cfg)
+	if err != nil {
+		return old, errSignalDraft
+	}
+	// Publish may fail readback after the rename. Leave uncertain refs to GC.
+	created = nil
+	if files.Publish(signalCurrent, data, true) != nil {
 		return old, errors.New("无法保存信令配置，请检查写入权限")
 	}
-	created = nil
 	clearWorkerStartupError(b.dir)
+
+	// The original V1 editor revokes removed references. After a V2 hop,
+	// the rollback set and live leases take precedence even on downgrade.
+	if _, e := files.Read(signalDowngrade, signalMaxBytes); !errors.Is(e, os.ErrNotExist) || !files.NoRuntime() {
+		return loadSignalSettings(b.dir)
+	}
 	for _, p := range old.cfg.Profiles {
 		for _, server := range p.ICEServers {
 			if ref := server.CredentialRef; ref != "" && !keep[ref] {
-				removeSignalToken(b.dir, ref)
+				_ = files.RetireSecret(ref, retiredSignalRef(ref))
 			}
 		}
 		if p.TokenRef != "" && !keep[p.TokenRef] {
-			removeSignalToken(b.dir, p.TokenRef)
+			_ = files.RetireSecret(p.TokenRef, retiredSignalRef(p.TokenRef))
 		}
 	}
 	return loadSignalSettings(b.dir)
@@ -490,38 +578,251 @@ func removeSignalPeerPolicies(dir string, ids ...string) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	signalSaveMu.Lock()
-	defer signalSaveMu.Unlock()
-	store := rendezvous.NewProfileStore(dir)
-	cfg, err := store.Load()
-	if err != nil || len(cfg.PeerPolicies) == 0 {
-		return err
-	}
-	changed := false
-	for _, id := range ids {
-		key := strings.ToLower(strings.TrimSpace(id))
-		if _, ok := cfg.PeerPolicies[key]; ok {
-			delete(cfg.PeerPolicies, key)
-			changed = true
-		}
-	}
-	if !changed {
-		return nil
-	}
-	if len(cfg.PeerPolicies) == 0 {
-		cfg.PeerPolicies = nil
-	}
-	return store.Save(cfg)
+	return pruneSignalPeerPolicies(dir, ids)
 }
 
 func clearAllSignalPeerPolicies(dir string) error {
-	signalSaveMu.Lock()
-	defer signalSaveMu.Unlock()
-	store := rendezvous.NewProfileStore(dir)
-	cfg, err := store.Load()
-	if err != nil || len(cfg.PeerPolicies) == 0 {
+	return pruneSignalPeerPolicies(dir, nil)
+}
+
+func pruneSignalPeerPolicies(dir string, ids []string) error {
+	ctx := context.Background()
+	store := standaloneSignalStore(dir)
+	files, owner, err := store.lock(ctx)
+	if err != nil {
 		return err
 	}
-	cfg.PeerPolicies = nil
-	return store.Save(cfg)
+	defer files.Close()
+	if j, e := readSignalJournal(files); e != nil || j != nil {
+		return errSignalRecovery
+	}
+	disk, err := readSignalDisk(files, signalCurrent, owner)
+	if err != nil || disk.State != rendezvous.ConfigStateConfigured {
+		return err
+	}
+	var data []byte
+	if disk.V2.Version == 2 {
+		if !prunePeerPolicies(disk.V2.PeerPolicies, ids) {
+			return nil
+		}
+		data, err = rendezvous.EncodeLocalProfileV2(disk.V2)
+		if err != nil {
+			return err
+		}
+		_, err = store.publish(ctx, files, owner, disk, data, nil)
+		return err
+	}
+	if !prunePeerPolicies(disk.V1.PeerPolicies, ids) {
+		return nil
+	}
+	data, err = rendezvous.EncodeProfileV1(disk.V1)
+	if err != nil {
+		return err
+	}
+	return files.Publish(signalCurrent, data, true)
+}
+
+func prunePeerPolicies[T any](policies map[string]T, ids []string) bool {
+	before := len(policies)
+	if ids == nil {
+		clear(policies)
+	}
+	for _, id := range ids {
+		delete(policies, strings.ToLower(strings.TrimSpace(id)))
+	}
+	return len(policies) != before
+}
+
+// DPAPI is scoped to the effective principal. In addition to that envelope,
+// bind each new secret to the deployment, target and purpose.
+func canonicalSignalURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	u.Host = strings.ToLower(u.Host)
+	if u.Port() == "443" {
+		u.Host = strings.TrimSuffix(u.Host, ":443")
+	}
+	if u.Path == "" {
+		u.Path = "/"
+	}
+	return u.String()
+}
+
+func canonicalTURN(s rendezvous.ICEServerSpec) []string {
+	urls := slices.Clone(s.URLs)
+	for i, raw := range urls {
+		scheme, rest, _ := strings.Cut(raw, ":")
+		authority, q, _ := strings.Cut(rest, "?")
+		host, port, err := net.SplitHostPort(authority)
+		if err != nil {
+			host = strings.Trim(authority, "[]")
+			port = "3478"
+			if scheme == "turns" {
+				port = "5349"
+			}
+		}
+		if q == "" {
+			q = "transport=udp"
+			if scheme == "turns" {
+				q = "transport=tcp"
+			}
+		}
+		urls[i] = scheme + ":" + net.JoinHostPort(strings.ToLower(host), port) + "?" + q
+	}
+	slices.Sort(urls)
+	return urls
+}
+
+func canonicalSignalBinding(owner string, p rendezvous.SignalProfileV2, turn *rendezvous.ICEServerSpec) [32]byte {
+	pin, _ := rendezvous.NormalizePin(p.CertPinSHA256)
+	fields := []string{rendezvous.BindingVersionV2Canonical, owner, p.ID, p.Mode, canonicalSignalURL(p.URL), p.TLSPolicy, hex.EncodeToString(pin[:])}
+	if turn == nil {
+		fields = append(fields, "wss")
+	} else {
+		fields = append(fields, "turn", turn.Username)
+		fields = append(fields, canonicalTURN(*turn)...)
+	}
+	data, _ := json.Marshal(fields)
+	return sha256.Sum256(data)
+}
+
+func signalBindingV2(owner string, p rendezvous.SignalProfileV2) [32]byte {
+	if p.TokenBindingVer == rendezvous.BindingVersionV1Raw {
+		return signalBinding(rendezvous.SignalProfile{ID: p.ID, Mode: p.Mode, URL: p.URL, TLSPolicy: p.TLSPolicy, CertPinSHA256: p.CertPinSHA256})
+	}
+	return canonicalSignalBinding(owner, p, nil)
+}
+
+func iceBindingV2(owner string, p rendezvous.SignalProfileV2, s rendezvous.ICEServerSpec) [32]byte {
+	if s.CredentialBindingVer == rendezvous.BindingVersionV1Raw {
+		return iceBinding(p.ID, s)
+	}
+	return canonicalSignalBinding(owner, p, &s)
+}
+
+// Only the shared V1 editor serves both the interactive user and the
+// pre-B2 LocalSystem service. V2 keeps principal-scoped protection.
+func createV1Credential(f signalFiles, binding [32]byte, value string) (string, error) {
+	return writeSignalCredential(f, binding, value, protectMachineSignalSecret)
+}
+
+func createSignalCredential(f signalFiles, binding [32]byte, value string) (string, error) {
+	return writeSignalCredential(f, binding, value, func(raw []byte) ([]byte, error) {
+		return protectSignalSecret(raw, false)
+	})
+}
+
+func writeSignalCredential(f signalFiles, binding [32]byte, value string, protect func([]byte) ([]byte, error)) (string, error) {
+	if len(value) == 0 || len(value) > 4096 {
+		return "", errSignalSecret
+	}
+	ref, err := rendezvous.RandomHex(32)
+	if err != nil {
+		return "", errSignalSecret
+	}
+	raw := append(binding[:], value...)
+	defer clear(raw)
+	data, err := protect(raw)
+	defer clear(data)
+	if err != nil || f.CreateSecret(ref, data) != nil {
+		return "", errSignalSecret
+	}
+	return ref, nil
+}
+
+func decryptSignalCredential(f signalFiles, ref string, binding [32]byte) ([]byte, error) {
+	data, err := f.ReadSecret(ref, signalSecretMax)
+	if err != nil {
+		return nil, errSignalSecret
+	}
+	defer clear(data)
+	raw, err := protectSignalSecret(data, true)
+	if err != nil || len(raw) <= len(binding) || !bytes.HasPrefix(raw, binding[:]) {
+		clear(raw)
+		return nil, errSignalSecret
+	}
+	return raw[len(binding):], nil
+}
+
+// Reuse comes exclusively from the current protected snapshot. For a raw
+// binding preserve the exact old spelling and ordering on equivalent edits.
+func prepareSignalCredentials(f signalFiles, owner string, prior rendezvous.LocalProfileV2, next *rendezvous.LocalProfileV2, req signalCommit) ([]string, error) {
+	profiles := make(map[string]rendezvous.SignalProfileV2)
+	for _, p := range next.Profiles {
+		profiles[p.ID] = p
+	}
+	for id, e := range req.Tokens {
+		if profiles[id].Mode != rendezvous.ModeSignalServer || e.Clear && e.Token != "" || len(e.Token) > 4096 {
+			return nil, errSignalDraft
+		}
+	}
+	for id, edits := range req.ICECredentials {
+		p, ok := profiles[id]
+		if !ok {
+			return nil, errSignalDraft
+		}
+		for j, e := range edits {
+			if j < 0 || j >= len(p.ICEServers) || !p.ICEServers[j].TURN() || e.Clear && e.Credential != "" || !e.Clear && (e.Credential == "" || len(e.Credential) > 4096 || p.ICEServers[j].Username == "") {
+				return nil, errSignalDraft
+			}
+		}
+	}
+	previous := make(map[string]rendezvous.SignalProfileV2)
+	for _, p := range prior.Profiles {
+		previous[p.ID] = p
+	}
+	var created []string
+	for i := range next.Profiles {
+		p := &next.Profiles[i]
+		old := previous[p.ID]
+		e := req.Tokens[p.ID]
+		switch {
+		case e.Clear:
+			p.TokenRequired = false
+		case e.Token != "":
+			ref, err := createSignalCredential(f, canonicalSignalBinding(owner, *p, nil), strings.TrimSpace(e.Token))
+			if err != nil {
+				return nil, err
+			}
+			p.TokenRef, p.TokenBindingVer, p.TokenRequired = ref, rendezvous.BindingVersionV2Canonical, true
+			created = append(created, ref)
+		case old.TokenRef != "" && canonicalSignalBinding(owner, old, nil) == canonicalSignalBinding(owner, *p, nil):
+			p.TokenRef, p.TokenBindingVer = old.TokenRef, old.TokenBindingVer
+			if p.TokenBindingVer == rendezvous.BindingVersionV1Raw {
+				p.URL, p.CertPinSHA256 = old.URL, old.CertPinSHA256
+			}
+		}
+		for j := range p.ICEServers {
+			server := &p.ICEServers[j]
+			edit := req.ICECredentials[p.ID][j]
+			if !server.TURN() {
+				continue
+			}
+			switch {
+			case edit.Clear:
+				server.CredentialRequired = false
+			case edit.Credential != "":
+				ref, err := createSignalCredential(f, canonicalSignalBinding(owner, *p, server), edit.Credential)
+				if err != nil {
+					return nil, err
+				}
+				server.CredentialRef, server.CredentialBindingVer, server.CredentialRequired = ref, rendezvous.BindingVersionV2Canonical, true
+				created = append(created, ref)
+			default:
+				for _, saved := range old.ICEServers {
+					if saved.CredentialRef == "" || canonicalSignalBinding(owner, old, &saved) != canonicalSignalBinding(owner, *p, server) {
+						continue
+					}
+					server.CredentialRef, server.CredentialBindingVer = saved.CredentialRef, saved.CredentialBindingVer
+					if server.CredentialBindingVer == rendezvous.BindingVersionV1Raw {
+						server.URLs = slices.Clone(saved.URLs)
+					}
+					break
+				}
+			}
+		}
+	}
+	return created, nil
 }

@@ -1,0 +1,31 @@
+{
+  "version": 2,
+  "default_profile_id": "primary",
+  "profiles": [
+    {
+      "id": "primary",
+      "name": "Primary",
+      "mode": "signal_server",
+      "url": "wss://192.0.2.1",
+      "tls_policy": "system_ca",
+      "signal_egress": {
+        "class": "physical"
+      },
+      "media_egress": {
+        "class": "physical",
+        "local_cidrs": [
+          "192.0.2.0/24"
+        ],
+        "remote_cidrs": [
+          "203.0.113.0/24"
+        ]
+      }
+    }
+  ],
+  "peer_policies": {
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
+      "routes": [],
+      "allow_fallback": false
+    }
+  }
+}

@@ -26,6 +26,15 @@ type AudioSnapshot struct {
 	Mode       string  `json:"mode"`
 }
 
+// Signaling uses the B2 operator query and approved admin upload channels.
+const (
+	SignalGet           = "signal.get"
+	SignalExport        = "signal.export"
+	SignalProbe         = "signal.probe"
+	SignalSet           = "signal.set"
+	SignalCredentialSet = "signal.credential.set"
+)
+
 const (
 	CallerC0     CallerClass = "C0"
 	CallerO      CallerClass = "O"
@@ -180,7 +189,7 @@ func registry() map[ruleKey]Rule {
 				r.RequestLimit = ViewerLimit
 			case c == Worker && op == "state.snapshot":
 				r.RequestLimit = SnapshotLimit
-			case c == Admin && (op == "signal.set" || op == "signal.credential.set"):
+			case c == Admin && (op == SignalSet || op == SignalCredentialSet):
 				r.RequestLimit = ConfigLimit
 			}
 			if op == "approval.prepare" {
@@ -201,7 +210,7 @@ func registry() map[ruleKey]Rule {
 	add(Control, ToServer, CallerC0, Ready, Machine, Query, decode[Empty], "identity.public", "policy.get", "sharing.get", "state.refresh")
 	add(Control, ToServer, CallerC0, Ready|Draining, Machine, Query, decode[Page], "state.snapshot", "inbound.list")
 	add(Control, ToServer, CallerO, Ready, Machine, Query, decode[Page], "peers.list")
-	add(Control, ToServer, CallerO, Ready, Machine, Query, decode[Empty], "signal.get", "signal.export", "signal.probe")
+	add(Control, ToServer, CallerO, Ready, Machine, Query, decode[Empty], SignalGet, SignalExport, SignalProbe)
 	add(Control, ToServer, CallerO, Ready, Machine, Intent, decode[Empty], "pair.begin", "firewall.repair")
 	add(Control, ToServer, CallerO, Ready, ExactPeer, Intent, decode[ViewerTarget], "viewer.open")
 	add(Control, ToServer, CallerC0, allStates, ExactOperation, Query, decode[Reference], "pair.status", "operation.status")
@@ -222,7 +231,7 @@ func registry() map[ruleKey]Rule {
 		"approval.commit", "policy.allow", "policy.login.allow", "policy.change", "operators.set", "sharing.expand")
 	add(Admin, ToServer, CallerAdmin, Ready, ExactPeer, ApprovedWrite, decode[Approval], "peers.allow", "peers.remove", "pair.confirm")
 	add(Admin, ToServer, CallerAdmin, allStates, ExactPeer, Restrict, decode[PeerTarget], "peers.revoke")
-	add(Admin, ToServer, CallerAdmin, Ready, ExactApproval, ApprovedWrite, decode[Upload], "signal.set", "signal.credential.set")
+	add(Admin, ToServer, CallerAdmin, Ready, ExactApproval, ApprovedWrite, decode[Upload], SignalSet, SignalCredentialSet)
 
 	add(Worker, ToServer, CallerWorker, Ready|Draining, ExactWorker, Report, decode[Lease], "worker.heartbeat")
 	add(Worker, ToServer, CallerWorker, allStates, ExactWorker, Report, decode[Acknowledgment], "worker.ack")

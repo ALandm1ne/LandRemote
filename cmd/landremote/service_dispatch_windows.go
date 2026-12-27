@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"strconv"
@@ -9,7 +10,9 @@ import (
 
 	"landremote/internal/managedstate"
 	"landremote/internal/manageipc"
+	"landremote/internal/rendezvous"
 	"landremote/internal/winmanage"
+	"landremote/internal/winsecurestore"
 )
 
 // Only the typed subset owned by this supervisor is reachable from Session 0.
@@ -65,6 +68,19 @@ func (h serviceDispatch) Authorize(ctx context.Context, c winmanage.Caller, cmd 
 		}
 		a.TargetVerified = v.Worker == w.worker.WorkerEpoch
 		a.Approved = s.Session == "" && s.Scope == 0 && s.State == executionDisabled && a.TargetVerified
+	case manageipc.SignalExport:
+		if cmd.Rule.Channel != manageipc.Control || w.writer == nil {
+			return a, denied
+		}
+		store, ok := w.writer.store.(*winsecurestore.Store)
+		if !ok {
+			return a, denied
+		}
+		authority := workbenchAuthority{serviceDispatch: h, store: store}
+		if authority.load() != nil || !authority.operator(c.UserSID) {
+			return a, denied
+		}
+		a.Caller = manageipc.CallerO
 	case "service.status", "maintenance.status", "policy.get", "state.snapshot", "identity.public":
 		if cmd.Rule.Channel != manageipc.Control {
 			return a, denied
@@ -99,6 +115,39 @@ func (h serviceDispatch) Execute(ctx context.Context, c winmanage.Caller, cmd ma
 	switch cmd.Request.Operation {
 	case "audio.status", "audio.apply", "audio.stop":
 		return w.dispatchAudio(ctx, cmd)
+	case manageipc.SignalExport:
+		store, ok := w.writer.store.(*winsecurestore.Store)
+		if !ok {
+			return manageipc.Reply{Code: "access-denied"}
+		}
+		// Local refs and owner identities stay inside the verified B2 root.
+		// This query grants no write authority and never reads a secret.
+		s := managedSignalStore(store)
+		files, owner, e := s.lock(ctx)
+		if e != nil {
+			return manageipc.Reply{Code: "access-denied"}
+		}
+		defer files.Close()
+		if j, e := readSignalJournal(files); e != nil || j != nil {
+			return manageipc.Reply{Code: "unavailable"}
+		}
+		disk, e := readSignalDisk(files, signalCurrent, owner)
+		if e != nil || disk.V2.OwnerSubject != owner {
+			return manageipc.Reply{Code: "unavailable"}
+		}
+		public, e := rendezvous.EncodeBundleV2(disk.V2.ProfileConfigV2)
+		if e != nil {
+			return manageipc.Reply{Code: "unavailable"}
+		}
+		reply.Body.Page = []manageipc.Projection{{ID: "signal", Status: string(public), Revision: latest.Floor}}
+		encoded, e := json.Marshal(reply)
+		if e != nil || len(encoded) > manageipc.StatusLimit-1024 {
+			return manageipc.Reply{Code: "unavailable"}
+		}
+		if _, e = h.Authorize(ctx, c, cmd); e != nil || w.writer.latest.Load() != latest {
+			return manageipc.Reply{Code: "access-denied"}
+		}
+		return reply
 	case "service.status", "maintenance.status":
 		return reply
 	case "state.snapshot", "policy.get", "identity.public":

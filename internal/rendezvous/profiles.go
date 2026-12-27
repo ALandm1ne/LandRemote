@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode"
 	"unicode/utf8"
 )
@@ -28,7 +29,7 @@ const (
 	TransportTCPTLS = "tcp-tls"
 	TransportTCP    = "tcp"
 
-	profileVersion  = 1
+	profileVersion  = ProfileVersionV1
 	maxProfileBytes = 1 << 20
 )
 
@@ -64,10 +65,11 @@ type SignalProfile struct {
 // ICEServerSpec groups URLs sharing a single authentication policy.
 // Only the local profile file may refer to a protected TURN password.
 type ICEServerSpec struct {
-	URLs               []string `json:"urls"`
-	Username           string   `json:"username,omitempty"`
-	CredentialRef      string   `json:"-"`
-	CredentialRequired bool     `json:"credential_required,omitempty"`
+	URLs                 []string `json:"urls"`
+	Username             string   `json:"username,omitempty"`
+	CredentialRef        string   `json:"-"`
+	CredentialBindingVer string   `json:"-"`
+	CredentialRequired   bool     `json:"credential_required,omitempty"`
 }
 
 func (s ICEServerSpec) TURN() bool {
@@ -171,22 +173,83 @@ func (s *ProfileStore) path() string {
 }
 
 func (s *ProfileStore) Load() (ProfileConfig, error) {
+	snapshot, err := s.LoadSnapshot()
+	if err != nil {
+		return ProfileConfig{}, err
+	}
+	if snapshot.State == ConfigStateAbsent {
+		return ProfileConfig{Version: profileVersion, Profiles: []SignalProfile{}}, nil
+	}
+	// The old runtime cannot express V2 permissions. Never project these
+	// into an empty V1 config, which would silently re-enable legacy fallback.
+	if snapshot.State == ConfigStateDisabled {
+		return ProfileConfig{}, ErrNoSignalProfile
+	}
+	if snapshot.V1.Version != ProfileVersionV1 {
+		return ProfileConfig{}, errors.New("profiles: requires V2 runtime")
+	}
+	return snapshot.V1, nil
+}
+
+type profileReader func(dir, name string, limit int) ([]byte, error)
+
+var processProfileReader atomic.Pointer[profileReader]
+
+// RegisterProfileReader installs the process's protected-store reader at
+// startup. Only a missing file may return os.ErrNotExist. An unreadable or
+// untrusted object must fail closed, including for older Load callers.
+func RegisterProfileReader(read func(dir, name string, limit int) ([]byte, error)) {
+	r := profileReader(read)
+	if read == nil || !processProfileReader.CompareAndSwap(nil, &r) {
+		panic("profiles: invalid or duplicate reader registration")
+	}
+}
+
+func (s *ProfileStore) readProfiles() ([]byte, error) {
+	if read := processProfileReader.Load(); read != nil {
+		return (*read)(s.stateDir, filepath.Base(s.path()), maxProfileBytes)
+	}
+	info, err := os.Lstat(s.path())
+	if err != nil {
+		return nil, err
+	}
+	invalid := errors.New("profiles: invalid or changed file object")
+	if !info.Mode().IsRegular() {
+		return nil, invalid
+	}
+	f, err := os.Open(s.path())
+	if err != nil {
+		return nil, invalid
+	}
+	defer f.Close()
+	if opened, err := f.Stat(); err != nil || !os.SameFile(info, opened) {
+		return nil, invalid
+	}
+	return io.ReadAll(io.LimitReader(f, maxProfileBytes+1))
+}
+
+func (s *ProfileStore) LoadSnapshot() (ProfileSnapshot, error) {
 	// Keep a concurrent Save from replacing a file while Windows has an
 	// open handle to it. Separate processes still see whole snapshots.
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	f, err := os.Open(s.path())
+	data, err := s.readProfiles()
 	if errors.Is(err, os.ErrNotExist) {
-		return ProfileConfig{Version: profileVersion, Profiles: []SignalProfile{}}, nil
+		return ProfileSnapshot{State: ConfigStateAbsent}, nil
 	}
 	if err != nil {
-		return ProfileConfig{}, err
+		return ProfileSnapshot{State: ConfigStateInvalid}, err
 	}
-	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, maxProfileBytes+1))
-	if err != nil {
-		return ProfileConfig{}, err
-	}
+	return s.decodeSnapshot(data)
+}
+
+// DecodeProfileV1 decodes a complete local V1 file, preserving raw credential
+// bindings. This does not perform legacy resolution or modify the file.
+func DecodeProfileV1(data []byte) (ProfileConfig, error) {
+	return new(ProfileStore).decodeV1(data)
+}
+
+func (s *ProfileStore) decodeV1(data []byte) (ProfileConfig, error) {
 	var local profileFile
 	if err := decodeProfiles(data, &local); err != nil {
 		return ProfileConfig{}, err
@@ -226,6 +289,32 @@ func (s *ProfileStore) Load() (ProfileConfig, error) {
 }
 
 func (s *ProfileStore) Save(cfg ProfileConfig) error {
+	data, err := s.encodeV1(cfg)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prior, err := s.readProfiles()
+	if errors.Is(err, os.ErrNotExist) {
+		// The zero-value V1 initializer historically requested legacy settings.
+		// Keep a missing store absent instead of creating a disabled file.
+		if cfg.Version == 0 && cfg.Profiles == nil {
+			return nil
+		}
+	} else if err != nil {
+		return err
+	} else if _, err := s.decodeV1(prior); err != nil {
+		return errors.New("profiles: V1 writer cannot replace V2 or invalid settings")
+	}
+	return writeFileAtomic(s.path(), data, 0600)
+}
+
+func EncodeProfileV1(cfg ProfileConfig) ([]byte, error) {
+	return new(ProfileStore).encodeV1(cfg)
+}
+
+func (s *ProfileStore) encodeV1(cfg ProfileConfig) ([]byte, error) {
 	if cfg.Version == 0 {
 		cfg.Version = profileVersion
 	}
@@ -233,7 +322,7 @@ func (s *ProfileStore) Save(cfg ProfileConfig) error {
 		cfg.Profiles = []SignalProfile{}
 	}
 	if err := s.validate(cfg); err != nil {
-		return err
+		return nil, err
 	}
 	local := profileFile{ProfileConfig: cfg, ICECredentialRefs: make(map[string]map[string]string), TokenRefs: make(map[string]string)}
 	for _, p := range cfg.Profiles {
@@ -249,21 +338,22 @@ func (s *ProfileStore) Save(cfg ProfileConfig) error {
 			}
 		}
 	}
-	data, err := encodeProfiles(local)
-	if err != nil {
-		return err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return writeFileAtomic(s.path(), data, 0600)
+	return encodeProfiles(local)
 }
 
 // ExportRedacted never reads the referenced secrets. The public schema has
 // no token, token reference, identity, or private key fields.
 func (s *ProfileStore) ExportRedacted() ([]byte, error) {
-	cfg, err := s.Load()
+	snapshot, err := s.LoadSnapshot()
 	if err != nil {
 		return nil, err
+	}
+	if snapshot.V2.Version == ProfileVersionV2 {
+		return EncodeBundleV2(snapshot.V2.ProfileConfigV2)
+	}
+	cfg := snapshot.V1
+	if snapshot.State == ConfigStateAbsent {
+		cfg = ProfileConfig{Version: profileVersion, Profiles: []SignalProfile{}}
 	}
 	for i, p := range cfg.Profiles {
 		if p.TokenRef != "" {
@@ -548,7 +638,7 @@ func decodeProfiles(data []byte, dst any) error {
 
 func validProfileJSON(d *json.Decoder, depth int) bool {
 	token, err := d.Token()
-	if err != nil || token == nil || depth > 8 {
+	if err != nil || token == nil || depth > 10 {
 		return false
 	}
 	switch token {

@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "default_profile_id": "primary",
+  "profiles": [
+    {
+      "id": "primary",
+      "name": "Revision race",
+      "mode": "signal_server",
+      "url": "wss://192.0.2.1",
+      "tls_policy": "system_ca"
+    }
+  ]
+}

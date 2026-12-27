@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "default_profile_id": "primary",
+  "profiles": [
+    {
+      "id": "primary",
+      "name": "Primary",
+      "mode": "signal_server",
+      "url": "wss://192.0.2.1",
+      "tls_policy": "system_ca"
+    },
+    {
+      "id": "implicit",
+      "name": "implicit",
+      "mode": "direct_endpoint",
+      "endpoints": [
+        {
+          "host": "2001:db8::1",
+          "port": 4443,
+          "transport": "tcp-tls"
+        }
+      ]
+    }
+  ],
+  "peer_policies": {
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
+      "bound_profile_id": "implicit",
+      "allow_fallback": false
+    }
+  }
+}
