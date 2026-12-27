@@ -1,12 +1,19 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
+	"time"
 
 	"golang.org/x/sys/windows"
+	"landremote/internal/manageipc"
+	"landremote/internal/winmanage"
+	"landremote/internal/winservice"
 )
 
 var errUpdateMaintenanceActive = errors.New("正在安装更新，暂时无法建立远程会话")
@@ -16,33 +23,130 @@ const (
 	sessionAdmissionByte = 1 // shared during admission, exclusive during maintenance
 )
 
-// Denying FILE_SHARE_DELETE prevents replacing the file under a live lease.
-func lockSessionActivity(dir string, offset uint32, exclusive bool) (func(), error) {
+// This is the legacy, private backend. Both discovery failures and a positive
+// managed installation fence every legacy open, including read-only probes.
+// Keep the directory chain pinned while resolving and holding the lock so a
+// reparse point or parent swap cannot send OPEN_ALWAYS into a machine store.
+func standaloneActivityFile(dir string) (*os.File, func(), error) {
+	if !standaloneDomain() {
+		return nil, nil, errManagedUnavailable
+	}
 	if dir == "" {
-		return nil, windows.ERROR_PATH_NOT_FOUND
+		return nil, nil, windows.ERROR_PATH_NOT_FOUND
 	}
-	name, err := windows.UTF16PtrFromString(filepath.Join(dir, "session-activity.lock"))
+	// canonicalStorePath uses GetFinalPathNameByHandle. Accept its extended
+	// local drive syntax only after validating every ordinary component.
+	dir, err := filepath.Abs(strings.TrimPrefix(dir, `\\?\`))
+	if err != nil || !validCachePath(dir) {
+		return nil, nil, windows.ERROR_ACCESS_DENIED
+	}
+	machine, err := windows.KnownFolderPath(windows.FOLDERID_ProgramData, windows.KF_FLAG_DONT_VERIFY)
+	if err != nil || machine == "" || inProgramData(machine, dir) {
+		return nil, nil, windows.ERROR_ACCESS_DENIED
+	}
+	if filepath.Dir(dir) == dir {
+		return nil, nil, windows.ERROR_ACCESS_DENIED
+	}
+	var parents []string
+	for p := dir; ; p = filepath.Dir(p) {
+		parents = append(parents, p)
+		if p == filepath.Dir(p) {
+			break
+		}
+	}
+	var pins []*os.File
+	unpin := func() {
+		for i := len(pins) - 1; i >= 0; i-- {
+			pins[i].Close()
+		}
+	}
+	var parent *os.File
+	for i := len(parents) - 1; i >= 0; i-- {
+		if i == 0 {
+			parent, err = cacheDirectory(dir, false)
+		} else {
+			parent, err = openUpdateParent(parent, parents[i])
+		}
+		if err != nil {
+			unpin()
+			return nil, nil, err
+		}
+		pins = append(pins, parent)
+	}
+	f, err := cacheHandle(filepath.Join(dir, "session-activity.lock"), windows.GENERIC_READ|windows.GENERIC_WRITE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, windows.OPEN_ALWAYS, false, false)
+	if err != nil {
+		unpin()
+		return nil, nil, err
+	}
+	return f, func() { f.Close(); unpin() }, nil
+}
+
+func lockSessionActivity(dir string, offset uint32, exclusive bool) (func(), error) {
+	f, closeFile, err := standaloneActivityFile(dir)
 	if err != nil {
 		return nil, err
 	}
-	h, err := windows.CreateFile(name, windows.GENERIC_READ|windows.GENERIC_WRITE,
-		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_ALWAYS, windows.FILE_ATTRIBUTE_NORMAL, 0)
-	if err != nil {
-		return nil, err
-	}
+	h := windows.Handle(f.Fd())
 	flags := uint32(windows.LOCKFILE_FAIL_IMMEDIATELY)
 	if exclusive {
 		flags |= windows.LOCKFILE_EXCLUSIVE_LOCK
 	}
 	ov := windows.Overlapped{Offset: offset}
 	if err = windows.LockFileEx(h, flags, 0, 1, 0, &ov); err != nil {
-		windows.CloseHandle(h)
+		closeFile()
 		return nil, err
 	}
 	return sync.OnceFunc(func() {
 		windows.UnlockFileEx(h, 0, 1, 0, &ov)
-		windows.CloseHandle(h)
+		closeFile()
 	}), nil
+}
+
+// The authenticated manager supplies a single launch record. winmanage
+// independently pins the worker, verifies its parent, image and creation
+// time, and only then discloses the one-use route credential.
+func dialManagedView(ctx context.Context, loc installationLocator, reply manageipc.Reply) (managedViewConnection, error) {
+	if reply.Code != "ok" || len(reply.Body.Page) != 1 || !manageipc.ValidID(reply.Body.RouteID) ||
+		!manageipc.ValidNonce(reply.Body.RouteToken) || !manageipc.ValidID(reply.ServiceEpoch) {
+		return nil, winmanage.ErrIdentity
+	}
+	worker := reply.Body.Page[0]
+	pid, err := strconv.ParseUint(worker.Status, 10, 32)
+	if err != nil || pid == 0 || worker.Revision == 0 || !manageipc.ValidID(worker.ID) {
+		return nil, winmanage.ErrIdentity
+	}
+	manager, err := managerBinding(loc)
+	if err != nil {
+		return nil, err
+	}
+	user, err := winservice.CurrentConsoleUser()
+	if err != nil {
+		return nil, err
+	}
+	var console winmanage.Console
+	console.Update(user)
+	cfg := winmanage.ClientConfig{
+		Endpoint: winmanage.Endpoint{Channel: manageipc.View, InstallationID: loc.ID, InstanceID: reply.Body.RouteID},
+		Server: winmanage.Binding{Class: winmanage.WorkerProcess, InstallationID: loc.ID, PID: uint32(pid),
+			ParentPID: manager.PID, ProcessCreated: worker.Revision, SessionID: user.SessionID, Image: loc.Worker},
+		Console: &console, ServiceEpoch: reply.ServiceEpoch, WorkerEpoch: worker.ID, RouteToken: reply.Body.RouteToken, Persistent: true,
+	}
+	// A new Worker can return the ticket just before creating the listener.
+	// Retry only a missing pipe. Once HELLO is sent the token is spent.
+	ctx, cancel := context.WithTimeout(ctx, workbenchTimeout)
+	defer cancel()
+	for {
+		conn, err := winmanage.Dial(ctx, cfg)
+		if !errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
+			return conn, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
 }
 
 func acquireSessionAdmission(dir string) (func(), error) {

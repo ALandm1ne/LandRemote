@@ -27,6 +27,29 @@ func isolatedUpdateCache(t *testing.T) *updateCache {
 	return cache
 }
 
+func TestB2CacheRevalidatesReleaseDescriptor(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("DPAPI required")
+	}
+	_, v, p := signedB2Fixture(t)
+	f := signedCacheFixture{cache: isolatedUpdateCache(t)}
+	cached := f.publish(t, v, setupBody)
+	cached.Close()
+	again, err := f.cache.verifyCachedRelease(t.Context(), p, v.ReleaseID)
+	if err != nil || string(again.Release.Descriptor) != string(v.Descriptor) {
+		t.Fatal("descriptor lost on restore", err)
+	}
+	again.Close()
+	path := filepath.Join(filepath.Dir(cached.Path), releasesig.B2DescriptorName(v.Tag))
+	if err := os.WriteFile(path, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if lease, err := f.cache.verifyCachedRelease(t.Context(), p, v.ReleaseID); err == nil {
+		lease.Close()
+		t.Fatal("damaged B2 descriptor survived cache revalidation")
+	}
+}
+
 type signedCacheFixture struct {
 	cache          *updateCache
 	key            ed25519.PrivateKey

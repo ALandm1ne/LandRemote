@@ -197,13 +197,13 @@ func (u *appUpdater) download(op *updateOperation, cfg updateConfig, p sourcePol
 	// A signed check binds both transfers to immutable evidence, even if the
 	// server changes latest.json before the user presses Download.
 	if p.RequireSignature {
-		verified, err := verifyReleaseEvidence(p, r.Tag, r.Installer, r.Sums, r.Signature)
+		verified, err := verifyReleaseBundle(p, r.Tag, r.Installer, r.Sums, r.Signature, r.Descriptor)
 		if err != nil || verified.ReleaseID != r.ReleaseID || verified.Expected != r.Expected {
 			return stableUpdate{}, errUpdateSignature
 		}
 	} else {
 		var err error
-		r, err = u.fetchReleaseEvidence(ctx, cfg, p, r.Tag, r.Installer, r.SumsAsset, r.SigAsset)
+		r, err = u.fetchReleaseEvidence(ctx, cfg, p, r.Tag, r.Installer, r.SumsAsset, r.SigAsset, releaseAsset{})
 		if err != nil {
 			return stableUpdate{}, err
 		}

@@ -12,6 +12,7 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+	"landremote/internal/releasesig"
 )
 
 // Set the owner as well as the DACL. A filtered token for the initiating
@@ -38,6 +39,17 @@ func stageInstallerAt(req TransactionRequest, opID, root, security string) (_ *s
 	// LandRemote directory, even if it appears to have the expected permissions.
 	dir := "LandRemote-update-" + opID
 	name := "LandRemote-Setup-" + strings.TrimPrefix(req.TargetVersion, "v") + "-x64.exe"
+	var release releasesig.B2Release
+	if req.B2Evidence != nil || req.Managed != nil {
+		release, err = req.B2Evidence.verify(req.TargetVersion)
+		if err != nil {
+			return nil, err
+		}
+		if release.SHA256 != req.ExpectedSHA256 || filepath.Base(req.InstallerPath) != release.Installer {
+			return nil, errors.New("B2 evidence does not authorize this installer")
+		}
+		name = release.Installer
+	}
 	sd, err := windows.SecurityDescriptorFromString(security)
 	if err != nil {
 		return nil, err
@@ -86,6 +98,12 @@ func stageInstallerAt(req TransactionRequest, opID, root, security string) (_ *s
 		return nil, fmt.Errorf("lock staged installer: %w", err)
 	}
 	s.file = os.NewFile(uintptr(locked), s.path)
+	if req.B2Evidence != nil {
+		if err := verifyB2Handle(s.file, release); err != nil {
+			return nil, err
+		}
+		return s, nil
+	}
 	sum := sha256.New()
 	if _, err := io.Copy(sum, s.file); err != nil {
 		return nil, fmt.Errorf("hash staged installer: %w", err)
@@ -145,6 +163,34 @@ func (p stagePins) close() {
 	}
 }
 
+// OpenDirectoryPin adds one no-delete, no-reparse, attribute-only pin.
+// The caller keeps the parent chain alive through the entire operation.
+func OpenDirectoryPin(parent *os.File, name string) (*os.File, error) {
+	var root windows.Handle
+	path := name
+	if parent == nil {
+		if len(name) != 3 || name[1:] != `:\` || !filepath.IsAbs(name) {
+			return nil, windows.ERROR_INVALID_NAME
+		}
+		p, err := windows.UTF16PtrFromString(name)
+		if err != nil || windows.GetDriveType(p) != windows.DRIVE_FIXED {
+			return nil, windows.ERROR_INVALID_DRIVE
+		}
+		name = `\??\` + name
+	} else {
+		root = windows.Handle(parent.Fd())
+		if root == 0 || root == windows.InvalidHandle {
+			return nil, windows.ERROR_INVALID_HANDLE
+		}
+		path = filepath.Join(parent.Name(), name)
+	}
+	h, err := stageOpen(root, name, windows.FILE_DIRECTORY_FILE, windows.FILE_READ_ATTRIBUTES, nil)
+	if err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(h), path), nil
+}
+
 // Walk from a local volume root, pinning every opened directory against
 // rename. A path check followed by an absolute open would allow junction swaps.
 func stagePinDirectory(path string) (stagePins, error) {
@@ -161,11 +207,11 @@ func stagePinDirectory(path string) (stagePins, error) {
 	}
 	var pins stagePins
 	var parent windows.Handle
-	for _, name := range names {
+	for i, name := range names {
 		h, err := stageOpen(parent, name, windows.FILE_DIRECTORY_FILE, windows.FILE_READ_ATTRIBUTES, nil)
 		if err != nil {
 			pins.close()
-			return nil, err
+			return nil, fmt.Errorf("pin update directory component %d: %w", i, err)
 		}
 		pins = append(pins, h)
 		parent = h
@@ -207,8 +253,15 @@ func stageOpen(parent windows.Handle, name string, kind, access uint32, sd *wind
 	}
 	var h windows.Handle
 	var iosb windows.IO_STATUS_BLOCK
-	err = windows.NtCreateFile(&h, access|windows.SYNCHRONIZE, &a, &iosb, nil, windows.FILE_ATTRIBUTE_NORMAL,
-		share, disposition, kind|windows.FILE_OPEN_REPARSE_POINT|windows.FILE_SYNCHRONOUS_IO_NONALERT, 0, 0)
+	options := kind | windows.FILE_OPEN_REPARSE_POINT
+	// Parent pins only require attribute queries. No I/O wait is issued on
+	// a directory handle, and an ancestor may deny SYNCHRONIZE.
+	if kind != windows.FILE_DIRECTORY_FILE || sd != nil {
+		access |= windows.SYNCHRONIZE
+		options |= windows.FILE_SYNCHRONOUS_IO_NONALERT
+	}
+	err = windows.NtCreateFile(&h, access, &a, &iosb, nil, windows.FILE_ATTRIBUTE_NORMAL,
+		share, disposition, options, 0, 0)
 	if err != nil {
 		return 0, err
 	}

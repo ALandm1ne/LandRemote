@@ -53,13 +53,17 @@ func outsideInstall(install string, parents stagePins) error {
 }
 
 func privateHelper(req TransactionRequest, sid string) (string, error) {
+	return privateCopy(req.InstallDir, sid, req.HelperSourcePath, helperName)
+}
+
+func privateCopy(install, sid, source, leaf string) (string, error) {
 	root := filepath.Clean(os.TempDir())
 	pins, err := stagePinDirectory(root)
 	if err != nil {
 		return "", err
 	}
 	defer pins.close()
-	if err := outsideInstall(req.InstallDir, pins); err != nil {
+	if err := outsideInstall(install, pins); err != nil {
 		return "", err
 	}
 	sd, err := windows.SecurityDescriptorFromString("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + sid + ")")
@@ -72,8 +76,8 @@ func privateHelper(req TransactionRequest, sid string) (string, error) {
 		return "", err
 	}
 	dir := filepath.Join(root, name)
-	exe := filepath.Join(dir, helperName)
-	err = copyPrivate(req.HelperSourcePath, exe)
+	exe := filepath.Join(dir, leaf)
+	err = copyPrivate(source, exe)
 	windows.CloseHandle(h)
 	if err != nil {
 		os.Remove(exe)
@@ -100,18 +104,22 @@ func copyPrivate(src, dst string) error {
 	return errors.Join(err, out.Close())
 }
 
-func startKind(version uint32) string {
-	if version == ProtocolVersionV2 {
-		// A legacy helper ignores unknown JSON fields. A distinct operation
-		// prevents it from continuing with an unbound request.
-		return "start_v2"
-	}
-	return "start"
-}
-
 // CheckHelperV2 probes the installed helper without elevating or starting
 // maintenance. The copied watcher also requires a v2-specific start frame.
 func CheckHelperV2(ctx context.Context, path string) error {
+	return checkHelper(ctx, path, "--protocol-version", fmt.Sprint(ProtocolVersionV2))
+}
+
+func CheckManagedHelper(ctx context.Context, path string) error {
+	guard, err := pinB2Helper(path)
+	if err != nil {
+		return err
+	}
+	defer guard.close()
+	return checkHelper(ctx, path, "--managed-protocol-version", fmt.Sprint(ManagedProtocolVersion))
+}
+
+func checkHelper(ctx context.Context, path, flag, expected string) error {
 	if !filepath.IsAbs(path) || !strings.EqualFold(filepath.Base(path), helperName) {
 		return errors.New("invalid update helper path")
 	}
@@ -122,25 +130,39 @@ func CheckHelperV2(ctx context.Context, path string) error {
 	defer image.Close()
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, path, "--protocol-version")
+	cmd := exec.CommandContext(ctx, path, flag)
 	cmd.Dir = filepath.Dir(path)
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
 	output, err := cmd.Output()
-	if err != nil || strings.TrimSpace(string(output)) != fmt.Sprint(ProtocolVersionV2) {
+	if err != nil || strings.TrimSpace(string(output)) != expected {
 		return errors.New("incompatible update helper")
 	}
 	return nil
 }
 
 func launchWatcher(ctx context.Context, req TransactionRequest, sid string) (net.Conn, error) {
-	ln, t, err := listenUpdate(randomHex(16), sid)
+	opID := randomHex(16)
+	if req.B2Evidence != nil {
+		opID = req.TransactionID
+	}
+	ln, t, err := listenUpdate(opID, sid)
 	if err != nil {
 		return nil, err
 	}
 	defer ln.Close()
-	exe, err := privateHelper(req, sid)
-	if err != nil {
-		return nil, err
+	exe, mode := req.HelperSourcePath, "user-watch"
+	if req.B2Evidence != nil {
+		guard, e := pinB2Helper(exe)
+		if e != nil {
+			return nil, e
+		}
+		defer guard.close()
+		mode = "user-watch-b2"
+	} else {
+		exe, err = privateHelper(req, sid)
+		if err != nil {
+			return nil, err
+		}
 	}
 	data, err := json.Marshal(t)
 	if err != nil {
@@ -148,13 +170,15 @@ func launchWatcher(ctx context.Context, req TransactionRequest, sid string) (net
 	}
 	// Only the bootstrap ticket crosses the anonymous stdin pipe. No
 	// inherited bridge stdout, service pipe, app working directory or token.
-	cmd := exec.Command(exe, "user-watch")
+	cmd := exec.Command(exe, mode)
 	cmd.Dir = filepath.Dir(exe)
 	cmd.Stdin = bytes.NewReader(data)
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: detached}
 	if err = cmd.Start(); err != nil {
-		os.Remove(exe)
-		os.Remove(cmd.Dir)
+		if req.B2Evidence == nil {
+			os.Remove(exe)
+			os.Remove(cmd.Dir)
+		}
 		return nil, err
 	}
 	exited := make(chan struct{})
@@ -163,7 +187,7 @@ func launchWatcher(ctx context.Context, req TransactionRequest, sid string) (net
 	if err != nil {
 		return nil, err
 	}
-	if err = send(c, message{Kind: startKind(req.ProtocolVersion), Request: &req}); err != nil {
+	if err = send(c, message{Kind: req.startKind(), Request: &req}); err != nil {
 		c.Close()
 		return nil, err
 	}
@@ -185,7 +209,7 @@ type shellExecuteInfo struct {
 
 var shellExecuteEx = windows.NewLazySystemDLL("shell32.dll").NewProc("ShellExecuteExW")
 
-func runAs(exe, pipe string) (windows.Handle, error) {
+func runAs(exe, pipe, mode string) (windows.Handle, error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	// S_FALSE means COM was already initialized with the requested model.
@@ -199,7 +223,7 @@ func runAs(exe, pipe string) (windows.Handle, error) {
 	si.Verb, _ = windows.UTF16PtrFromString("runas")
 	si.File, _ = windows.UTF16PtrFromString(exe)
 	si.Directory, _ = windows.UTF16PtrFromString(filepath.Dir(exe))
-	si.Parameters, _ = windows.UTF16PtrFromString("elevated-apply --pipe " + pipe)
+	si.Parameters, _ = windows.UTF16PtrFromString(mode + " --pipe " + pipe)
 	ok, _, err := shellExecuteEx.Call(uintptr(unsafe.Pointer(&si)))
 	if ok == 0 {
 		if errors.Is(err, windows.ERROR_CANCELLED) {
@@ -227,23 +251,29 @@ func launchElevated(exe, sid, opID string, req TransactionRequest) (net.Conn, er
 	// A standard user's download directory can deny a different UAC
 	// administrator access. Give that account a private readable copy only,
 	// without modifying ACLs on the original download or its parent.
-	if linked, err := windows.GetCurrentProcessToken().GetLinkedToken(); err == nil {
-		linked.Close()
+	b2 := req.B2Evidence != nil
+	mode := "elevated-apply"
+	if b2 {
+		mode = "elevated-b2"
 	} else {
-		path := filepath.Join(filepath.Dir(exe), downloadName)
-		if err := copyPrivate(req.InstallerPath, path); err != nil {
+		if linked, err := windows.GetCurrentProcessToken().GetLinkedToken(); err == nil {
+			linked.Close()
+		} else {
+			path := filepath.Join(filepath.Dir(exe), downloadName)
+			if err := copyPrivate(req.InstallerPath, path); err != nil {
+				return nil, err
+			}
+			req.InstallerPath = path
+		}
+		name := filepath.Join(filepath.Dir(exe), ticketName)
+		f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+		if err != nil {
 			return nil, err
 		}
-		req.InstallerPath = path
-	}
-	name := filepath.Join(filepath.Dir(exe), ticketName)
-	f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
-		return nil, err
-	}
-	defer os.Remove(name)
-	if err = errors.Join(json.NewEncoder(f).Encode(t), f.Close()); err != nil {
-		return nil, err
+		defer os.Remove(name)
+		if err = errors.Join(json.NewEncoder(f).Encode(t), f.Close()); err != nil {
+			return nil, err
+		}
 	}
 	// Pin the detached image across the UAC prompt.
 	image, err := stageOpenSource(exe)
@@ -251,7 +281,7 @@ func launchElevated(exe, sid, opID string, req TransactionRequest) (net.Conn, er
 		return nil, err
 	}
 	defer image.Close()
-	process, err := runAs(exe, t.Pipe)
+	process, err := runAs(exe, t.Pipe, mode)
 	if err != nil {
 		return nil, err
 	}
@@ -262,15 +292,17 @@ func launchElevated(exe, sid, opID string, req TransactionRequest) (net.Conn, er
 	}
 	exited := make(chan struct{})
 	go func() {
-		windows.WaitForSingleObject(process, windows.INFINITE)
+		event, err := windows.WaitForSingleObject(process, windows.INFINITE)
 		windows.CloseHandle(process)
-		close(exited)
+		if err == nil && event == windows.WAIT_OBJECT_0 {
+			close(exited)
+		}
 	}()
-	c, err := acceptChild(context.Background(), ln, t, pid, exited)
+	c, err := acceptChild(context.Background(), ln, t, pid, exited, b2)
 	if err != nil {
 		return nil, err
 	}
-	if err = send(c, message{Kind: startKind(req.ProtocolVersion), Request: &req}); err != nil {
+	if err = send(c, message{Kind: req.startKind(), Request: &req}); err != nil {
 		c.Close()
 		return nil, err
 	}

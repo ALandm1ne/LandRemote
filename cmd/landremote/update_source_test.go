@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -20,6 +21,172 @@ import (
 
 	"landremote/internal/releasesig"
 )
+
+func signedB2Fixture(t *testing.T) (githubRelease, *verifiedRelease, sourcePolicy) {
+	t.Helper()
+	channel, version := updateReleaseChannel, appVersion
+	repo, mirror, key := defaultUpdateRepo, defaultUpdateMirror, defaultUpdatePublicKey
+	t.Cleanup(func() {
+		updateReleaseChannel, appVersion = channel, version
+		defaultUpdateRepo, defaultUpdateMirror, defaultUpdatePublicKey = repo, mirror, key
+	})
+	updateReleaseChannel, appVersion = "b2", "0.2.2"
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defaultUpdateRepo, defaultUpdateMirror, defaultUpdatePublicKey = "official/b2", "https://updates.example.invalid/b2/latest.json", releasesig.FormatPublicKey(pub)
+	p, err := policyFor(updateConfig{Source: "auto"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const tag = "v1.2.3"
+	d, err := releasesig.DescribeB2(tag, strings.NewReader(setupBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	descriptor, err := json.Marshal(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	desc := releasesig.B2DescriptorName(tag)
+	sums := fmt.Appendf(nil, "%s  %s\n%x  %s\n", d.SHA256, d.Installer, sha256.Sum256(descriptor), desc)
+	sig, _, err := releasesig.SignSums(priv, tag, sums, time.Unix(1, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := githubRelease{Tag: tag}
+	for _, a := range []releaseAsset{
+		{Name: d.Installer, Size: d.Size},
+		{Name: "SHA256SUMS.txt", Size: int64(len(sums))},
+		{Name: "SHA256SUMS.txt.sig", Size: int64(len(sig))},
+		{Name: desc, Size: int64(len(descriptor))},
+	} {
+		a.BrowserURL = "https://updates.example.invalid/releases/b2/" + a.Name
+		r.Assets = append(r.Assets, a)
+	}
+	v, err := verifyReleaseBundle(p, tag, r.Assets[0], sums, sig, descriptor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r, v, p
+}
+
+func TestB2ReleaseVerificationIsolation(t *testing.T) {
+	r, v, p := signedB2Fixture(t)
+	for _, old := range []string{"0.2.0", "0.2.1"} {
+		appVersion = old
+		if _, err := policyFor(updateConfig{Source: "auto"}); err == nil {
+			t.Fatal("legacy version enabled B2 discovery")
+		}
+		if _, _, _, err := describeRelease(&desktopUpdateStatus{CurrentVersion: old}, r, true); err == nil {
+			t.Fatal("legacy version accepted B2")
+		}
+	}
+	appVersion = "0.2.2"
+	updateReleaseChannel = ""
+	if _, _, _, err := describeRelease(&desktopUpdateStatus{CurrentVersion: appVersion}, r, true); err == nil {
+		t.Fatal("A-line accepted B2")
+	}
+	aPolicy, err := policyFor(updateConfig{Source: "auto"})
+	if err != nil || aPolicy.TrustID == p.TrustID || publicAssetURL(r.Tag, v.Installer.Name) != "" {
+		t.Fatal("channels share approval or public asset capability", err)
+	}
+	updateReleaseChannel = "b2"
+	if _, err := policyFor(updateConfig{Source: "github", Repo: "private/other"}); err == nil {
+		t.Fatal("custom channel bypassed official B2 authority")
+	}
+	for _, assets := range [][]releaseAsset{
+		r.Assets[:3],
+		append(slices.Clone(r.Assets), r.Assets[3]),
+		append(slices.Clone(r.Assets), releaseAsset{Name: setupName, Size: 1}),
+		append(slices.Clone(r.Assets[:3]), releaseAsset{Name: strings.ToLower(r.Assets[3].Name), Size: 1}),
+	} {
+		candidate := githubRelease{Tag: r.Tag, Assets: assets}
+		if _, _, _, err := describeRelease(&desktopUpdateStatus{CurrentVersion: appVersion}, candidate, true); err == nil {
+			t.Fatal("missing, duplicate, noncanonical or mixed-channel B2 asset")
+		}
+	}
+	for _, bad := range []struct{ sums, sig, descriptor []byte }{
+		{v.Sums, v.Signature, nil},
+		{v.Sums, v.Signature, append(slices.Clone(v.Descriptor), ' ')},
+		{v.Sums[1:], v.Signature, v.Descriptor},
+		{v.Sums, v.Signature[1:], v.Descriptor},
+		{make([]byte, maxSumsBytes+1), v.Signature, v.Descriptor},
+		{v.Sums, make([]byte, releasesig.MaxSignatureFileSize+1), v.Descriptor},
+	} {
+		if _, err := verifyReleaseBundle(p, r.Tag, v.Installer, bad.sums, bad.sig, bad.descriptor); err == nil {
+			t.Fatal("invalid signed B2 evidence accepted")
+		}
+	}
+	u := testUpdater(t)
+	public := true
+	r.RepoPublic = &public
+	var fallback atomic.Int32
+	transport := updateRoundTrip(func(req *http.Request) (*http.Response, error) {
+		if req.Header.Get("Authorization") != "" {
+			t.Error("credential sent to B2 public asset route")
+		}
+		switch req.URL.String() {
+		case defaultUpdateMirror:
+			data, err := json.Marshal(r)
+			return rangeResponse(200, string(data)), err
+		case r.Assets[1].BrowserURL:
+			return rangeResponse(200, string(v.Sums)), nil
+		case r.Assets[2].BrowserURL:
+			return rangeResponse(200, string(v.Signature)), nil
+		case r.Assets[3].BrowserURL:
+			return rangeResponse(200, string(v.Descriptor)), nil
+		case r.Assets[0].BrowserURL:
+			return rangeResponse(404, ""), nil
+		case "https://github.com/official/b2/releases/download/v1.2.3/" + v.Installer.Name:
+			fallback.Add(1)
+			return rangeResponse(200, setupBody), nil
+		}
+		return nil, errors.New("unexpected discovery request")
+	})
+	u.client.Transport, u.mirrorClient.Transport = transport, transport
+	s := initialUpdateStatus(updateConfig{Source: "auto"})
+	got, err := u.discover(t.Context(), updateConfig{Source: "auto"}, &s)
+	if err != nil || got.ReleaseID != v.ReleaseID || !s.SignatureVerified || got.Installer.Name != v.Installer.Name {
+		t.Fatal("B2 discovery", err)
+	}
+	if runtime.GOOS == "windows" {
+		u.resetLocked(updateConfig{Source: "auto", Token: rangeToken})
+		if err := checkUpdate(t, u); err != nil {
+			t.Fatal(err)
+		}
+		final := runRangeDownload(t, u)
+		if final.State != "ready" || final.ReleaseID != v.ReleaseID || !final.SignatureVerified ||
+			final.DownloadSource != "github" || final.ResolvedSource != "mirror" || fallback.Load() != 1 ||
+			u.stable.Cache == nil || string(u.stable.Cache.Release.Descriptor) != string(v.Descriptor) {
+			t.Fatal("B2 fallback lost signed release identity", final)
+		}
+	}
+	stage := (signedCacheFixture{cache: u.cache}).stage(t, v, setupBody)
+	pin, err := stage.openVerified(t.Context(), got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pin.Close()
+	path := pin.Name()
+	if runtime.GOOS == "windows" {
+		if f, err := os.OpenFile(path, os.O_WRONLY, 0); err == nil {
+			f.Close()
+			t.Fatal("verified installer is writable")
+		}
+		if os.Rename(path, path+".moved") == nil {
+			t.Fatal("verified installer is replaceable")
+		}
+	}
+	pin.Close()
+	if err := os.WriteFile(path, []byte(strings.Repeat("x", len(setupBody))), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := stage.verifyInstaller(t.Context(), got); !errors.Is(err, errInstallerHash) {
+		t.Fatal("altered installer passed re-verification", err)
+	}
+}
 
 func signedSourceFixture(t *testing.T) (githubRelease, []byte, []byte) {
 	t.Helper()

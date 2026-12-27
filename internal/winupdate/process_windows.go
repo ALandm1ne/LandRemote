@@ -86,6 +86,29 @@ func setupEnvironment(dir string) ([]uint16, error) {
 	return append(append(block, value...), 0), nil
 }
 
+// Setup may unpack a second executable. The outer process exiting alone is
+// insufficient to release the pinned installer or begin service recovery.
+func waitSetupJob(job windows.Handle, deadline time.Time) error {
+	// JOBOBJECT_BASIC_ACCOUNTING_INFORMATION (not exported by x/sys).
+	var accounting struct {
+		UserTime, KernelTime, PeriodUserTime, PeriodKernelTime int64
+		Faults, Total, Active, Terminated                      uint32
+	}
+	for {
+		if err := windows.QueryInformationJobObject(job, windows.JobObjectBasicAccountingInformation, uintptr(unsafe.Pointer(&accounting)), uint32(unsafe.Sizeof(accounting)), nil); err != nil {
+			return err
+		}
+		if accounting.Active == 0 {
+			return nil
+		}
+		left := time.Until(deadline)
+		if left <= 0 {
+			return context.DeadlineExceeded
+		}
+		time.Sleep(min(25*time.Millisecond, left))
+	}
+}
+
 // Start suspended so Inno's unpacked child also belongs to the job. A
 // timeout must not leave a second Setup running during service recovery.
 func runSetup(path, stateDir string, args []string, timeout time.Duration) (uint32, error) {
@@ -125,20 +148,30 @@ func runSetup(path, stateDir string, args []string, timeout time.Duration) (uint
 	defer windows.CloseHandle(pi.Process)
 	defer windows.CloseHandle(pi.Thread)
 	if err = windows.AssignProcessToJobObject(job, pi.Process); err != nil {
-		windows.TerminateProcess(pi.Process, 1)
-		return 0, err
+		stopErr := windows.TerminateProcess(pi.Process, 1)
+		event, waitErr := windows.WaitForSingleObject(pi.Process, 5000)
+		if waitErr == nil && event != windows.WAIT_OBJECT_0 {
+			waitErr = context.DeadlineExceeded
+		}
+		return 0, errors.Join(err, stopErr, waitErr)
 	}
+	stopJob := func(cause error) (uint32, error) {
+		stopErr := windows.TerminateJobObject(job, 1)
+		return 0, errors.Join(cause, stopErr, waitSetupJob(job, time.Now().Add(5*time.Second)))
+	}
+	deadline := time.Now().Add(timeout)
 	if _, err = windows.ResumeThread(pi.Thread); err != nil {
-		return 0, err
+		return stopJob(err)
 	}
 	event, err := windows.WaitForSingleObject(pi.Process, uint32(timeout.Milliseconds()))
 	if err != nil {
-		return 0, err
+		return stopJob(err)
 	}
 	if event != windows.WAIT_OBJECT_0 {
-		windows.TerminateJobObject(job, 1)
-		windows.WaitForSingleObject(pi.Process, 5000)
-		return 0, fmt.Errorf("Setup timeout: %w", context.DeadlineExceeded)
+		return stopJob(fmt.Errorf("Setup timeout: %w", context.DeadlineExceeded))
+	}
+	if err := waitSetupJob(job, deadline); err != nil {
+		return stopJob(err)
 	}
 	var code uint32
 	err = windows.GetExitCodeProcess(pi.Process, &code)

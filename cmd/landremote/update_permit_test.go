@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -13,9 +14,275 @@ import (
 	"testing"
 	"time"
 
+	"landremote/internal/manageipc"
 	"landremote/internal/windisplay"
 	"landremote/internal/winupdate"
 )
+
+type b2TestSupervisor struct {
+	request         winupdate.TransactionRequest
+	afterUAC        func()
+	commits, aborts int
+	commitErr       error
+	readyErr        error
+}
+
+func (h *b2TestSupervisor) Begin(_ context.Context, req winupdate.TransactionRequest) (updateTransaction, error) {
+	h.request = req
+	return h, nil
+}
+func (h *b2TestSupervisor) WaitElevationReady(context.Context) error {
+	if h.afterUAC != nil {
+		h.afterUAC()
+	}
+	return h.readyErr
+}
+func (h *b2TestSupervisor) Commit(context.Context, []uint32) error {
+	h.commits++
+	return h.commitErr
+}
+func (h *b2TestSupervisor) Abort(context.Context) error {
+	h.aborts++
+	return nil
+}
+
+func managedUpdateFixture(t *testing.T) (*desktopBridge, *manageipc.Reply) {
+	t.Helper()
+	oldSession, oldQuery := queryManagedSession, queryInstallEnvironment
+	t.Cleanup(func() { queryManagedSession, queryInstallEnvironment = oldSession, oldQuery })
+	queryManagedSession = func() (uint32, error) { return 2, nil }
+	queryInstallEnvironment = func(string) (installEnvironment, error) { panic("managed install discovered a legacy directory") }
+	id := manageipc.NewID()
+	status := &manageipc.Reply{
+		Code: "ok", ServiceEpoch: manageipc.NewID(), Generation: 4, Revision: 2,
+		RuntimeReady: true, Phase: "management-ready",
+		Body: manageipc.ReplyBody{Page: []manageipc.Projection{{ID: id, Status: "idle", Revision: 8}}},
+	}
+	m := &managedBackend{mode: ManagedClient, installationID: id}
+	m.exchange = func(_ context.Context, ch manageipc.Channel, q manageipc.Request) (manageipc.Reply, error) {
+		if ch != manageipc.Control || q.Operation != "maintenance.status" {
+			return manageipc.Reply{}, errManagedUnavailable
+		}
+		return *status, nil
+	}
+	return &desktopBridge{managed: m, updateNegotiated: true, updater: testUpdater(t),
+		guard: func(string) (func(), sessionActivity) { panic("managed install probed legacy lock") }}, status
+}
+
+func TestManagedUpdateAdmission(t *testing.T) {
+	_, _, _ = signedB2Fixture(t)
+	b, status := managedUpdateFixture(t)
+	p, scope := b.inspectInstall(t.Context(), false)
+	if p.Blocked || !p.ServiceManaged || len(scope.StateDirs) != 0 || len(scope.Domains) != 0 {
+		t.Fatal("managed status was not obtained exclusively via management IPC", p)
+	}
+	status.Body.Page[0].Revision++
+	p, next := b.inspectInstall(t.Context(), true)
+	if p.Blocked || scope.permits(next) {
+		t.Fatal("transient admission during elevation accepted")
+	}
+	status.RuntimeReady = false
+	if p, _ := b.inspectInstall(t.Context(), true); !p.Blocked {
+		t.Fatal("non-idle service accepted")
+	}
+	defaultUpdatePublicKey = ""
+	if _, err := b.startUpdate(desktopRequest{}); err == nil || !b.managed.recovery.Load() {
+		t.Fatal("missing B2 trust anchor did not require recovery")
+	}
+	if err := b.launchDevelopmentUpdate(desktopRequest{}, nil); err == nil {
+		t.Fatal("managed development launch accepted")
+	}
+}
+
+func TestManagedUpdatePermit(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("DPAPI required")
+	}
+	for _, scenario := range []string{"ok", "generation", "admission", "service", "source", "epoch", "expired", "tampered", "lost-ack", "no-helper", "incompatible"} {
+		t.Run(scenario, func(t *testing.T) {
+			_, v, _ := signedB2Fixture(t)
+			b, status := managedUpdateFixture(t)
+			mockInstallJournal(t)
+			u := b.updater
+			u.resetLocked(updateConfig{Source: "auto"})
+			lease := (signedCacheFixture{cache: u.cache}).publish(t, v, setupBody)
+			u.stable.Release = v
+			u.status.LatestVersion = v.Tag
+			u.readyLocked(lease)
+			h := &b2TestSupervisor{}
+			b.supervisor = h
+			h.afterUAC = func() {
+				switch scenario {
+				case "generation":
+					status.Generation++
+				case "admission":
+					status.Body.Page[0].Revision++
+				case "service":
+					status.ServiceEpoch = manageipc.NewID()
+				case "epoch":
+					b.install.mu.Lock()
+					b.install.epoch = operationID()
+					b.install.mu.Unlock()
+				case "expired":
+					b.install.mu.Lock()
+					b.install.permit.ExpiresAt = time.Now()
+					b.install.mu.Unlock()
+				case "incompatible":
+					h.readyErr = winupdate.ErrUnsupported
+				case "source":
+					u.mu.Lock()
+					u.sourceRev++
+					u.mu.Unlock()
+				case "tampered":
+					if err := os.WriteFile(filepath.Join(filepath.Dir(lease.Path), "SHA256SUMS.txt"), []byte("corrupted"), 0600); err != nil {
+						t.Error(err)
+					}
+				case "lost-ack":
+					h.commitErr = winupdate.ErrCommitUnknown
+				}
+			}
+			send := func(q desktopRequest) desktopReply {
+				op, project := b.beginDesktopUpdate(t.Context(), q)
+				var reply desktopReply
+				project(&reply)
+				if !op || reply.UpdateReceipt == nil || reply.UpdateReceipt.RequestID != q.UpdateRequestID ||
+					reply.UpdateReceipt.Operation != q.Op || reply.UpdateReceipt.ReleaseID != q.ReleaseID {
+					t.Fatal("managed receipt is unbound", reply.UpdateReceipt)
+				}
+				return reply
+			}
+			q := desktopRequest{Op: "prepare-update", UpdateRequestID: "pre", ReleaseID: v.ReleaseID}
+			status.RuntimeReady = false
+			reply := send(q)
+			if reply.UpdateReceipt.Status != "rejected" || reply.UpdatePreflight == nil || !reply.UpdatePreflight.Blocked ||
+				reply.UpdateReceipt.PreflightID != "" || b.install.permit != nil {
+				t.Fatal("busy managed session issued a permit", reply.UpdateReceipt)
+			}
+			status.RuntimeReady = true
+			reply = send(q)
+			p := reply.UpdatePreflight
+			if !reply.OK || p == nil || p.Blocked || !cacheHex(p.PreflightID, 32) ||
+				reply.UpdateReceipt.Status != "applied" || reply.UpdateReceipt.PreflightID != p.PreflightID {
+				t.Fatal("managed prepare", p, reply.UpdateReceipt)
+			}
+			q.Op, q.UpdateRequestID, q.PreflightID, q.ClientPID = "apply-update", "apply", p.PreflightID, 123
+			if scenario == "no-helper" {
+				b.supervisor = nil
+				if reply := send(q); reply.OK || reply.UpdateReceipt.Status != "rejected" || !b.managed.recovery.Load() {
+					t.Fatal("helper missing without recovery")
+				}
+				return
+			}
+			if reply := send(q); !reply.OK || reply.UpdateReceipt.Status != "accepted" || reply.UpdateReceipt.PreflightID != p.PreflightID {
+				t.Fatal("managed apply", reply.UpdateReceipt)
+			}
+			u.workers.Wait()
+			req := h.request
+			if req.Managed == nil || req.B2Evidence == nil || req.Managed.InstallationID != b.managed.installationID ||
+				req.Managed.OperationID != req.TransactionID || req.Managed.ReleaseBundleID != v.SumsSHA256 ||
+				req.Managed.TargetVersion != v.Tag || req.StateDir != "" || len(req.StateDirs) != 0 ||
+				len(req.Managed.WatchPIDs) != 1 || req.Managed.WatchPIDs[0] != q.ClientPID ||
+				string(req.B2Evidence.Descriptor) != string(v.Descriptor) {
+				t.Fatal("wrong managed helper binding")
+			}
+			switch scenario {
+			case "ok":
+				if h.commits != 1 || h.aborts != 0 || !u.Snapshot().HandoffCommitted {
+					t.Fatal("managed commit failed")
+				}
+			case "lost-ack":
+				if h.commits != 1 || h.aborts != 0 || u.Snapshot().InstallOutcome != "unknown" || b.install.pending == nil {
+					t.Fatal("managed commit compensated")
+				}
+				code := uint32(3010)
+				record := winupdate.ResultRecord{TransactionID: req.TransactionID, ReleaseID: v.ReleaseID, TargetVersion: v.Tag,
+					Phase: "install_done", Outcome: "reboot_required", RebootRequired: true, SetupExitCode: &code, CompletedAt: time.Now(),
+					ServiceRequired: true, ServiceRestored: true, WorkerReady: true}
+				mockInstallJournal(t, record)
+				b.reconcileInstall(t.Context(), true)
+				if u.Snapshot().InstallOutcome != "reboot_required" || b.install.pending == nil {
+					t.Fatal("managed 3010 not retained")
+				}
+				appVersion = v.Version
+				record.CompletedAt = lastSystemBoot().Add(-time.Hour)
+				status.RuntimeReady = false
+				mockInstallJournal(t, record)
+				b.reconcileInstall(t.Context(), true)
+				if u.Snapshot().InstallOutcome != "reboot_required" || b.install.pending == nil {
+					t.Fatal("managed 3010 cleared without independent readiness")
+				}
+				status.RuntimeReady = true
+				b.reconcileInstall(t.Context(), true)
+				if u.Snapshot().InstallOutcome != "installed" || b.install.pending != nil || h.aborts != 0 {
+					t.Fatal("managed 3010 unresolved after confirmed restart")
+				}
+			default:
+				if h.commits != 0 || h.aborts != 1 || u.Snapshot().HandoffCommitted {
+					t.Fatal("unsafe managed commit", scenario)
+				}
+				if scenario == "incompatible" && !b.managed.recovery.Load() {
+					t.Fatal("incompatible helper did not require repair")
+				}
+			}
+			if _, err := b.startUpdate(q); err == nil {
+				t.Fatal("replayed permit accepted")
+			}
+		})
+	}
+}
+
+func TestB2FirstHopPermit(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("DPAPI required")
+	}
+	for _, missing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("missing-helper-%v", missing), func(t *testing.T) {
+			_, v, _ := signedB2Fixture(t)
+			u := testUpdater(t)
+			dir := filepath.Dir(u.path)
+			model := initTrayModel(t.Context(), residentOptions{dir: dir}, nil, &bridgeUpdateBackend{})
+			t.Cleanup(model.close)
+			b := &desktopBridge{dir: dir, model: model, updater: u, updateNegotiated: true}
+			u.resetLocked(updateConfig{Source: "auto"})
+			u.stable.Release = v
+			u.status.LatestVersion = v.Tag
+			u.readyLocked((signedCacheFixture{cache: u.cache}).publish(t, v, setupBody))
+			h := &bridgeUpdateHelper{prompt: make(chan struct{}), decision: make(chan error, 1)}
+			if !missing {
+				b.supervisor = h
+				h.decision <- nil
+				t.Cleanup(func() {
+					if h.release != nil {
+						h.release()
+					}
+				})
+			}
+			q := desktopRequest{UpdateRequestID: "prepare", ReleaseID: v.ReleaseID}
+			p, err := b.prepareUpdate(t.Context(), q)
+			if err != nil || p.Blocked || p.ServiceManaged {
+				t.Fatal("standalone B2 preflight", p, err)
+			}
+			q.UpdateRequestID, q.PreflightID, q.ClientPID = "start", p.PreflightID, 1234
+			_, err = b.startUpdate(q)
+			if missing {
+				if err == nil || !b.b2RecoveryRequired() || u.Snapshot().HandoffCommitted {
+					t.Fatal("B2 first hop accepted a missing helper")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			u.workers.Wait()
+			req := h.req
+			if req.Managed != nil || req.B2Evidence == nil || string(req.B2Evidence.Descriptor) != string(v.Descriptor) ||
+				req.StateDir != b.dir || len(req.StateDirs) != 1 || req.StateDirs[0] != b.dir ||
+				h.commits != 1 || h.aborts != 0 || !u.Snapshot().HandoffCommitted || b.b2RecoveryRequired() {
+				t.Fatal("first hop required an existing service or lost evidence", u.Snapshot())
+			}
+		})
+	}
+}
 
 func boundFixture(t *testing.T) (*desktopBridge, *bridgeUpdateBackend, *bridgeUpdateHelper) {
 	t.Helper()
@@ -457,6 +724,53 @@ func TestSetupFailureRecoveryNotice(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestManagedUpdateBlockedInstallHint(t *testing.T) {
+	read, resolve, domains := readInstallResults, resolveInstallResult, resultMaintenanceDirs
+	t.Cleanup(func() { readInstallResults, resolveInstallResult, resultMaintenanceDirs = read, resolve, domains })
+	resolveInstallResult = func(winupdate.ResultRecord, bool) (winupdate.ResultRecord, error) {
+		panic("blocked desktop modified the watcher journal")
+	}
+	resultMaintenanceDirs = func(string) ([]string, error) { panic("blocked desktop discovered lock domains") }
+	code := uint32(3010)
+	r := winupdate.ResultRecord{Phase: "install_done", Outcome: "reboot_required", SetupExitCode: &code, RebootRequired: true,
+		ReleaseID: strings.Repeat("a", 64), TargetVersion: currentAppVersion(), CompletedAt: time.Now().UTC(),
+		ServiceRequired: true, ServiceRestored: true, WorkerReady: true}
+	var readErr error
+	readInstallResults = func() ([]winupdate.ResultRecord, error) { return []winupdate.ResultRecord{r}, readErr }
+	check := func(outcome, notice string) {
+		t.Helper()
+		s := blockedInstallHint()
+		if s.InstallOutcome != outcome || s.InstallNotice != notice || s.HandoffCommitted || s.SignatureVerified ||
+			s.ReleaseID != "" || s.State != "" || s.BoundInstallSupported || s.AutomationSupported || s.ConfigValid {
+			t.Fatal("unexpected maintenance hint", s)
+		}
+	}
+	check("reboot_required", installNotice("reboot_required"))
+	b := blockedBridge(Maintenance)
+	b.installed = true
+	defer b.Close()
+	snapshot := func() desktopReply {
+		return b.handle(t.Context(), desktopRequest{Version: 1, Op: "snapshot", UpdateSchema: 4})
+	}
+	if s := snapshot(); s.ServiceStatus != "maintenance" || s.MaintenancePhase != "reboot_required" || s.Update.InstallNotice != installNotice("reboot_required") || s.ControllerAvailable || s.OK || b.updater != nil {
+		t.Fatal("fenced desktop lost the reboot notice or granted access", s)
+	}
+	r.Outcome, r.WorkerReady = "recovery_failed", false
+	check("recovery_failed", installNotice("recovery_failed")+installNotice("reboot_required"))
+	if s := snapshot(); !s.RecoveryRequired || s.MaintenancePhase != "recovery_failed" || s.Update.InstallNotice != installNotice("recovery_failed")+installNotice("reboot_required") {
+		t.Fatal("fenced desktop lost recovery or reboot notice", s)
+	}
+	r.CompletedAt, r.Outcome, r.WorkerReady = lastSystemBoot().Add(-time.Hour), "reboot_required", true
+	check("reboot_required", installNotice("reboot_required"))
+	r.Outcome, r.RebootRequired, code = "installed", false, 0
+	check("unknown", installNotice("unknown"))
+	r.Outcome = "setup_failed"
+	readErr = errors.New("partial journal")
+	check("unknown", installNotice("unknown"))
+	readInstallResults = func() ([]winupdate.ResultRecord, error) { return nil, nil }
+	check("", "")
 }
 
 func TestUpdateResultPrecedenceAnd3010(t *testing.T) {

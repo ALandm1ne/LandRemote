@@ -8,9 +8,11 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"time"
 )
@@ -19,7 +21,91 @@ const (
 	FormatV1             = "landremote-release-sig-v1"
 	AlgorithmEd25519     = "ed25519"
 	MaxSignatureFileSize = 4 << 10
+	MaxB2DescriptorSize  = 16 << 10
+	MaxB2SumsSize        = 256 << 10
+	MaxB2InstallerSize   = 2 << 30
 )
+
+// B2Release describes the one executable authorized by a B2 release. Both
+// the raw descriptor and the executable are covered by the same signed SUMS.
+type B2Release struct {
+	Schema        int    `json:"schema"`
+	Product       string `json:"product"`
+	Channel       string `json:"channel"`
+	Version       string `json:"version"`
+	Platform      string `json:"platform"`
+	Layout        int    `json:"layout"`
+	MinimumReader int    `json:"minimum_reader"`
+	Installer     string `json:"installer"`
+	Size          int64  `json:"size"`
+	SHA256        string `json:"sha256"`
+}
+
+func B2InstallerName(tag string) string {
+	return "LandRemote-B2-Setup-" + CanonicalVersion(tag) + "-x64.exe"
+}
+
+func B2DescriptorName(tag string) string {
+	return "LandRemote-B2-Release-" + CanonicalVersion(tag) + "-x64.json"
+}
+
+func b2Release(version string, size int64, digest string) B2Release {
+	return B2Release{Schema: 1, Product: "LandRemote", Channel: "official", Version: version,
+		Platform: "windows/amd64", Layout: 2, MinimumReader: 2, Installer: B2InstallerName(version),
+		Size: size, SHA256: digest}
+}
+
+func DescribeB2(tag string, installer io.Reader) (B2Release, error) {
+	version := CanonicalVersion(tag)
+	if !validVersion(version) || installer == nil {
+		return B2Release{}, errors.New("invalid B2 release input")
+	}
+	hash := sha256.New()
+	n, err := io.Copy(hash, io.LimitReader(installer, MaxB2InstallerSize+1))
+	if err != nil {
+		return B2Release{}, err
+	}
+	if n <= 0 || n > MaxB2InstallerSize {
+		return B2Release{}, errors.New("invalid B2 installer length")
+	}
+	return b2Release(version, n, hex.EncodeToString(hash.Sum(nil))), nil
+}
+
+// VerifyB2Release validates the raw signed bytes before interpreting either
+// document. An A-line installer, mixed channel, or even a second spelling of
+// an approved asset is never a valid first-hop bundle.
+func VerifyB2Release(pubs []ed25519.PublicKey, tag string, sums, signature, descriptor []byte) (B2Release, error) {
+	bad := errors.New("invalid B2 release bundle")
+	if len(sums) > MaxB2SumsSize || len(descriptor) == 0 || len(descriptor) > MaxB2DescriptorSize {
+		return B2Release{}, bad
+	}
+	manifest, err := VerifyManifest(pubs, tag, sums, signature)
+	if err != nil {
+		return B2Release{}, err
+	}
+	var d B2Release
+	if jsonv2.Unmarshal(descriptor, &d, jsonv2.RejectUnknownMembers(true)) != nil ||
+		d.Size <= 0 || d.Size > MaxB2InstallerSize ||
+		d != b2Release(manifest.Version, d.Size, d.SHA256) {
+		return B2Release{}, bad
+	}
+	want := map[string]string{d.Installer: d.SHA256, B2DescriptorName(d.Version): sumsHash(descriptor)}
+	for line := range strings.Lines(string(sums)) {
+		line = strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
+		if len(line) <= 66 || (line[64:66] != "  " && line[64:66] != " *") {
+			return B2Release{}, bad
+		}
+		digest, err := hex.DecodeString(line[:64])
+		if err != nil || hex.EncodeToString(digest) != want[line[66:]] {
+			return B2Release{}, bad
+		}
+		delete(want, line[66:])
+	}
+	if len(want) != 0 {
+		return B2Release{}, bad
+	}
+	return d, nil
+}
 
 type Envelope struct {
 	Format     string `json:"format"`

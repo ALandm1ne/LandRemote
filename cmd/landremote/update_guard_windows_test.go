@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -11,16 +13,326 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"golang.org/x/sys/windows"
 
+	"landremote/internal/manageipc"
 	"landremote/internal/rendezvous"
 	"landremote/internal/winmedia"
 	"landremote/internal/winupdate"
 )
+
+func TestManagedAdmissionNeverOpensLegacyDomain(t *testing.T) {
+	probe := processProbe
+	defer func() { processProbe = probe }()
+	for _, p := range []ModeProbe{
+		{},
+		{Role: clientRole, Anchor: present, Service: absent},
+		{Role: clientRole, Anchor: absent, Service: absent, ProbeError: os.ErrPermission},
+	} {
+		processProbe = func([]string) (ModeProbe, installationLocator) { return p, installationLocator{} }
+		dir := t.TempDir()
+		if end, err := acquireSessionLease(dir); end != nil || !errors.Is(err, errManagedUnavailable) {
+			t.Fatal("admitted unverified mode", err)
+		}
+		if !isMaintenanceAdmissionActive(dir) {
+			t.Fatal("unknown service reported available")
+		}
+		assertGuard(t, dir, sessionUnknown)
+		if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+			t.Fatal("opened a legacy lock", err)
+		}
+	}
+}
+
+type testManagedViewConn struct {
+	invoke func(manageipc.Request) (manageipc.Reply, error)
+	closed bool
+}
+
+func (c *testManagedViewConn) Invoke(_ context.Context, q manageipc.Request) (manageipc.Reply, error) {
+	return c.invoke(q)
+}
+func (c *testManagedViewConn) Close() error { c.closed = true; return nil }
+
+func TestManagedSignalingScopedIntents(t *testing.T) {
+	t.Run("worker", testTrustedViewerIntents)
+	t.Run("idle_bye", func(t *testing.T) { testTrustedViewerDirect(t, false) })
+	t.Run("immediate_bye", func(t *testing.T) { testTrustedViewerDirect(t, true) })
+	signal := reflect.TypeFor[ControllerSignaling]()
+	source := reflect.TypeFor[ControllerPeerSource]()
+	if signal.NumMethod() != 5 || source.NumMethod() != 1 || source.Method(0).Name != "CheckAllowed" {
+		t.Fatal("unexpected managed controller capabilities")
+	}
+	for name, want := range map[string]reflect.Type{"SendHello": reflect.TypeFor[HelloIntent](), "SendOffer": reflect.TypeFor[OfferIntent](),
+		"SendVideoPath": reflect.TypeFor[PathIntent](), "SendInputPath": reflect.TypeFor[PathIntent](), "SendBye": reflect.TypeFor[ByeIntent]()} {
+		method, ok := signal.MethodByName(name)
+		if !ok || method.Type.NumIn() != 2 || method.Type.In(1) != want || method.Type.NumOut() != 1 || method.Type.Out(0) != reflect.TypeFor[error]() {
+			t.Fatal("unscoped signaling API", name)
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	host, _ := rendezvous.NewEphemeralIdentity()
+	viewer, _ := rendezvous.NewEphemeralIdentity()
+	rec := rendezvous.PeerRecord{DeviceID: host.DeviceID, PubKey: base64.StdEncoding.EncodeToString(host.Public), Role: rendezvous.RoleHost, PairedAt: 1, Revoked: new(bool)}
+	epoch, worker, route, token := manageipc.NewID(), manageipc.NewID(), manageipc.NewID(), manageipc.NewNonce()
+	m := &managedBackend{ctx: t.Context(), mode: ManagedClient, installationID: manageipc.NewID()}
+	m.snapshot.Store(&workbenchSnapshot{DeviceID: viewer.DeviceID})
+	closes := 0
+	m.exchange = func(_ context.Context, ch manageipc.Channel, q manageipc.Request) (manageipc.Reply, error) {
+		if ch != manageipc.Control || !m.viewer.mu.TryLock() {
+			t.Fatal("wrong channel or client lock held during service request")
+		}
+		m.viewer.mu.Unlock()
+		r := manageipc.Reply{Code: "ok", ServiceEpoch: epoch, Generation: 1, Revision: 1, Phase: "management-ready"}
+		switch q.Operation {
+		case "service.status":
+			r.Body.Page = []manageipc.Projection{{ID: worker, Status: r.Phase, Revision: 1}, {ID: route, Status: "viewer", Revision: 1}}
+		case "peers.list":
+			raw, _ := json.Marshal(rec)
+			r.Body.Page = []manageipc.Projection{{ID: host.DeviceID, Status: string(raw)}}
+		case "viewer.open":
+			var target manageipc.ViewerTarget
+			if json.Unmarshal(q.Body, &target) != nil || target.Host != host.DeviceID || target.CapabilityHash != viewerCapabilityHash(false) || target.Kind != "video" {
+				t.Fatal("unbound viewer request")
+			}
+			r.Body.RouteID, r.Body.RouteToken = route, token
+			r.Body.Page = []manageipc.Projection{{ID: worker, Status: "100", Revision: 101}}
+		case "viewer.close":
+			var ref manageipc.Reference
+			if json.Unmarshal(q.Body, &ref) != nil || ref.ID != route {
+				t.Fatal("unbound close")
+			}
+			closes++
+		default:
+			t.Fatal("unexpected control invocation", q.Operation)
+		}
+		return r, nil
+	}
+	var sent []string
+	c := &testManagedViewConn{invoke: func(q manageipc.Request) (manageipc.Reply, error) {
+		var fields map[string]json.RawMessage
+		var id string
+		if json.Unmarshal(q.Body, &fields) != nil || json.Unmarshal(fields["route_id"], &id) != nil || id != route {
+			t.Fatal("missing route binding")
+		}
+		for k := range fields {
+			switch k {
+			case "route_id", "hello", "sdp", "video", "path", "reason":
+			default:
+				t.Fatal("unexpected signing field", k)
+			}
+		}
+		sent = append(sent, q.Operation)
+		r := manageipc.Reply{Code: "ok", ServiceEpoch: epoch}
+		if q.Operation == rendezvous.KindHello {
+			e, err := rendezvous.SignEnvelope(host, viewer.DeviceID, rendezvous.KindReady, route, 1, 0, rendezvous.VideoReady{}, time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, _ := json.Marshal(e)
+			r.Body.Page = []manageipc.Projection{{ID: route, Status: string(raw), Revision: 1}}
+		}
+		return r, nil
+	}}
+	m.dialViewer = func(_ context.Context, r manageipc.Reply) (managedViewConnection, error) {
+		if r.Body.RouteToken != token {
+			t.Fatal("wrong one-use ticket")
+		}
+		return c, nil
+	}
+	release, err := m.acquireViewerLease(ctx, host.DeviceID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if _, err = m.acquireViewerLease(ctx, host.DeviceID, false); !errors.Is(err, manageipc.ErrBusy) {
+		t.Fatal("second owner admitted", err)
+	}
+	client, end, err := m.openSignal(ctx, host.DeviceID, cancel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer end()
+	if _, _, err = m.openSignal(ctx, host.DeviceID, cancel); err == nil {
+		t.Fatal("replayed ticket")
+	}
+	s := client.(ControllerSignaling)
+	if client.SendRelay(host.DeviceID, rendezvous.Envelope{}) == nil || s.SendBye(ctx, ByeIntent{Reason: "arbitrary"}) == nil || len(sent) != 0 {
+		t.Fatal("untyped signing allowed")
+	}
+	cfg := PairedVideoControllerConfig{Identity: &rendezvous.Identity{DeviceID: viewer.DeviceID}, Peers: m, Signaling: s, Client: client, Now: time.Now, OfferTimeout: time.Second}
+	hello := HelloIntent{VideoHelloPayload: rendezvous.VideoHelloPayload{Video: true}}
+	if _, err = negotiateVideo(ctx, &cfg, rec, rendezvous.NewReplayGuard(), nil, route, hello, 1); err != nil {
+		t.Fatal(err)
+	}
+	path := PathIntent{Local: "10.0.0.1:4444", Remote: "10.0.0.2:5555"}
+	for _, err := range []error{s.SendOffer(ctx, OfferIntent{SDP: "v=0\r\n"}), s.SendVideoPath(ctx, path), s.SendInputPath(ctx, path), s.SendBye(ctx, ByeIntent{Reason: rendezvous.ByeLocalClose})} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	rec.RevokedEpoch++
+	if s.SendHello(ctx, hello) == nil || ctx.Err() == nil {
+		t.Fatal("re-pair did not fence existing route")
+	}
+	if !reflect.DeepEqual(sent, []string{rendezvous.KindHello, rendezvous.KindOffer, rendezvous.KindVideoPath, rendezvous.KindInputPath, rendezvous.KindBye}) {
+		t.Fatal(sent)
+	}
+	end()
+	if !c.closed || closes != 0 {
+		t.Fatal("released service lease with transport")
+	}
+	release()
+	release()
+	if closes != 1 {
+		t.Fatal("lease not closed exactly once", closes)
+	}
+}
+
+func testTrustedViewerDirect(t *testing.T, immediate bool) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	controller, _ := rendezvous.NewEphemeralIdentity()
+	host, _ := rendezvous.NewEphemeralIdentity()
+	route := manageipc.NewID()
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	server, err := rendezvous.NewDirectListener(listener, rendezvous.DirectConfig{Identity: host, AuthorizePeer: func(id string) bool { return id == controller.DeviceID }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	sendBye := make(chan struct{})
+	go func() {
+		conn, err := server.Accept()
+		if err != nil {
+			done <- err
+			return
+		}
+		defer conn.Close()
+		e, err := conn.ReadEnvelope()
+		if err != nil || e.Kind != rendezvous.KindHello || e.SessionID != route || e.Epoch != 1 ||
+			rendezvous.VerifyEnvelope(e, controller.Public, controller.DeviceID, host.DeviceID, time.Now()) != nil {
+			done <- manageipc.ErrAccessDenied
+			return
+		}
+		ready, err := rendezvous.SignEnvelope(host, controller.DeviceID, rendezvous.KindReady, route, 1, 0, rendezvous.VideoReady{}, time.Now())
+		if err == nil {
+			err = conn.WriteEnvelope(ready)
+		}
+		if err != nil {
+			done <- err
+			return
+		}
+		if !immediate {
+			select {
+			case <-ctx.Done():
+				done <- ctx.Err()
+				return
+			case <-sendBye:
+			}
+		}
+		bye, err := rendezvous.SignEnvelope(host, controller.DeviceID, rendezvous.KindBye, route, 1, 0, ByeIntent{Reason: rendezvous.ByeLocalClose}, time.Now())
+		if err == nil {
+			err = conn.WriteEnvelope(bye)
+		}
+		done <- err
+		<-ctx.Done()
+	}()
+	p := rendezvous.SignalProfile{ID: "test", Mode: rendezvous.ModeDirectEndpoint, Endpoints: []rendezvous.DirectEndpointSpec{{Host: "127.0.0.1", Port: listener.Addr().(*net.TCPAddr).Port, Transport: rendezvous.TransportTCP}}}
+	s := trustedViewSignaling{id: controller, host: host.DeviceID, route: route, key: host.Public, profile: p, guard: rendezvous.NewReplayGuard(), readOnly: true, check: func() error { return nil }, reconnect: func() error { return nil }}
+	if err = s.open(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer s.close()
+	retired := make(chan struct{})
+	s.listen(ctx, func() { close(retired) })
+	formats := rendezvous.BuildControllerVideoOffer(baselineVideoCaps(), "auto", false, false)
+	hello := rendezvous.VideoHello{VideoHelloPayload: rendezvous.VideoHelloPayload{Video: true, ReadOnly: true, VideoV2: &formats}}
+	reply, err := s.execute(ctx, manageipc.Command{Request: manageipc.Request{Operation: rendezvous.KindHello}, Body: manageipc.HelloIntent{RouteID: route, Hello: hello}})
+	var ready rendezvous.Envelope
+	if err != nil || len(reply.Body.Page) != 1 || json.Unmarshal([]byte(reply.Body.Page[0].Status), &ready) != nil ||
+		ready.Kind != rendezvous.KindReady || ready.SessionID != route || rendezvous.VerifyEnvelope(ready, host.Public, host.DeviceID, controller.DeviceID, time.Now()) != nil {
+		t.Fatal("authenticated READY not delivered", err)
+	}
+	close(sendBye)
+	if err = <-done; err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-ctx.Done():
+		t.Fatal("signed BYE did not retire the route")
+	case <-retired:
+	}
+}
+
+func testTrustedViewerIntents(t *testing.T) {
+	id, _ := rendezvous.NewEphemeralIdentity()
+	host, _ := rendezvous.NewEphemeralIdentity()
+	route := manageipc.NewID()
+	checks := 0
+	s := trustedViewSignaling{id: id, key: host.Public, route: route, host: host.DeviceID, readOnly: true, guard: rendezvous.NewReplayGuard(),
+		check: func() error { return nil }, reconnect: func() error { checks++; return nil }}
+	formats := rendezvous.BuildControllerVideoOffer(baselineVideoCaps(), "auto", false, false)
+	h := rendezvous.VideoHello{VideoHelloPayload: rendezvous.VideoHelloPayload{Video: true, ReadOnly: true, VideoV2: &formats}}
+	intent := func(op string, v any) (rendezvous.Envelope, error) {
+		return s.intent(manageipc.Command{Request: manageipc.Request{Operation: op}, Body: v})
+	}
+	reject := func(op string, v any) {
+		t.Helper()
+		e, err := intent(op, v)
+		if err == nil || e.Sig != "" || e.To != "" {
+			t.Fatal("worker signed an unapproved intent", op)
+		}
+	}
+	reject("sign", []byte("arbitrary"))
+	reject(rendezvous.KindHello, manageipc.HelloIntent{RouteID: manageipc.NewID(), Hello: h})
+	control := h
+	control.ReadOnly = false
+	reject(rendezvous.KindHello, manageipc.HelloIntent{RouteID: route, Hello: control})
+	reject(rendezvous.KindOffer, manageipc.SDPIntent{RouteID: route, SDP: "arbitrary"})
+	hello := manageipc.HelloIntent{RouteID: route, Hello: h}
+	before := checks
+	sent, err := intent(rendezvous.KindHello, hello)
+	if err != nil || sent.SessionID != route || sent.Epoch != 1 || sent.Attempt != 0 || checks != before+1 ||
+		rendezvous.VerifyEnvelope(sent, id.Public, id.DeviceID, host.DeviceID, time.Now()) != nil {
+		t.Fatal("grant not bound", err)
+	}
+	bad, _ := rendezvous.SignEnvelope(host, id.DeviceID, rendezvous.KindReady, route, 1, 0, rendezvous.VideoReadyPayload{ControlMode: "desktop"}, time.Now())
+	if s.accept(sent, bad) {
+		t.Fatal("read-only escalation accepted")
+	}
+	good, _ := rendezvous.SignEnvelope(host, id.DeviceID, rendezvous.KindReady, route, 1, 0, rendezvous.VideoReady{}, time.Now())
+	if !s.accept(sent, good) || s.accept(sent, good) {
+		t.Fatal("signed READY replay not fenced")
+	}
+	reject(rendezvous.KindInputPath, manageipc.PathIntent{RouteID: route, Path: PathIntent{Local: "10.0.0.1:111", Remote: "10.0.0.2:222"}})
+	reject(rendezvous.KindBye, manageipc.ByeIntent{RouteID: route, Reason: "arbitrary"})
+	s.reconnect = func() error { return errUpdateMaintenanceActive }
+	s.epoch = 1
+	reject(rendezvous.KindHello, hello)
+	s.reconnect = func() error { return nil }
+	retry, err := intent(rendezvous.KindHello, hello)
+	if err != nil || retry.Epoch != 2 || retry.Attempt != videoBaselineAttempt {
+		t.Fatal("baseline retry", err)
+	}
+	changed, _ := rendezvous.SignEnvelope(host, id.DeviceID, rendezvous.KindReady, route, 2, videoBaselineAttempt,
+		rendezvous.VideoReady{VideoReadyPayload: rendezvous.VideoReadyPayload{Audio: true, VideoV2: selectVideo(&formats, baselineVideoCaps(), false, route)}}, time.Now())
+	if s.accept(retry, changed) {
+		t.Fatal("baseline retry expanded session scope")
+	}
+	s.check = func() error { return manageipc.ErrAccessDenied }
+	reject(rendezvous.KindBye, manageipc.ByeIntent{RouteID: route, Reason: rendezvous.ByeLocalClose})
+}
 
 func maintenanceResident(t *testing.T, dir string) *residentRun {
 	t.Helper()

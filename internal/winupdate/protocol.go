@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +17,8 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"landremote/internal/managedstate"
 )
 
 const ProtocolVersionV2 uint32 = 2
@@ -86,12 +89,15 @@ func validHex(s string, n int) bool {
 // TransactionRequest is a snapshot of the verified release and the initiating
 // desktop. Paths must be absolute. WatchPIDs should include Qt and its bridge.
 type TransactionRequest struct {
-	ProtocolVersion  uint32   `json:",omitempty"`
-	TransactionID    string   `json:",omitempty"`
-	ReleaseID        string   `json:",omitempty"`
-	MaintenanceID    string   `json:",omitempty"`
-	ResultPath       string   `json:",omitempty"`
-	StateDirs        []string `json:",omitempty"`
+	Managed          *ManagedUpdateRequest `json:",omitempty"`
+	B2Evidence       *B2Evidence           `json:",omitempty"`
+	ProtocolVersion  uint32                `json:",omitempty"`
+	TransactionID    string                `json:",omitempty"`
+	ReleaseID        string                `json:",omitempty"`
+	MaintenanceID    string                `json:",omitempty"`
+	ResultPath       string                `json:",omitempty"`
+	StateDirs        []string              `json:",omitempty"`
+	LockIDs          []LockIdentity        `json:",omitempty"`
 	InstallerPath    string
 	ExpectedSHA256   string
 	TargetVersion    string
@@ -131,8 +137,13 @@ type ticket struct {
 	AuthToken string
 }
 
+// Keep the outer "error" envelope for explicit commit rejections. Only this
+// bounded discriminator can convey recovery across the two supervisor hops.
+const failureRecovery uint8 = 1
+
 type message struct {
 	Kind            string
+	FailureKind     uint8               `json:",omitempty"`
 	ProtocolVersion uint32              `json:",omitempty"`
 	ExitDeadline    int64               `json:",omitempty"`
 	Outcome         string              `json:",omitempty"`
@@ -166,7 +177,9 @@ func (t ticket) authenticate(m message) error {
 }
 
 // Bound the frame before allocating or decoding any data from a peer.
-const maxFrame = 128 << 10
+// A B2 start frame includes base64-encoded signed evidence. Bound both
+// the outer frame and the individual decoded documents.
+const maxFrame = 512 << 10
 
 func send(w io.Writer, m message) error {
 	b, err := json.Marshal(m)
@@ -202,13 +215,23 @@ func receive(r io.Reader) (message, error) {
 	if _, err := io.ReadFull(r, b); err != nil {
 		return m, err
 	}
-	err := json.Unmarshal(b, &m)
-	return m, err
+	// A second spelling of a field must not switch a B2 start into a
+	// legacy transaction or substitute its target after validation.
+	if err := jsonv2.Unmarshal(b, &m, jsonv2.RejectUnknownMembers(true)); err != nil {
+		return message{}, err
+	}
+	if m.FailureKind != 0 && (m.FailureKind != failureRecovery || m.Kind != "error" || m.Detail != "") {
+		return message{}, errors.New("invalid update failure kind")
+	}
+	return m, nil
 }
 
 func failure(err error) message {
 	if errors.Is(err, ErrElevationCancelled) {
 		return message{Kind: "cancelled"}
+	}
+	if errors.Is(err, managedstate.ErrRecovery) {
+		return message{Kind: "error", FailureKind: failureRecovery}
 	}
 	return message{Kind: "error", Detail: err.Error()}
 }
@@ -220,6 +243,9 @@ func (m message) expect(kind string) error {
 	case "cancelled":
 		return ErrElevationCancelled
 	case "error":
+		if m.FailureKind == failureRecovery {
+			return managedstate.ErrRecovery
+		}
 		return errors.New(m.Detail)
 	default:
 		return fmt.Errorf("expected %s, received %q", kind, m.Kind)

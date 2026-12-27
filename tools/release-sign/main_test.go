@@ -112,6 +112,39 @@ func TestReleaseSignMissingArguments(t *testing.T) {
 	}
 }
 
+func TestB2SignAndVerify(t *testing.T) {
+	for _, format := range []string{"v1", "v2"} {
+		t.Run(format, func(t *testing.T) {
+			dir := t.TempDir()
+			version := "v0.2.2"
+			key := filepath.Join(dir, "test.pem")
+			runReleaseSign(t, "keygen", "-out", key)
+			pub := runReleaseSign(t, "pubkey", "-key", key)
+			installer := filepath.Join(dir, releasesig.B2InstallerName(version))
+			descriptor := filepath.Join(dir, releasesig.B2DescriptorName(version))
+			sums := filepath.Join(dir, "SHA256SUMS.txt")
+			signature := sums + ".sig"
+			writeTestFile(t, installer, "first-hop setup")
+			sign := []string{"sign", "-format", format, "-key", key, "-version", version, "-sums", sums, "-out", signature, "-b2-installer", installer}
+			verify := []string{"verify", "-pub", pub, "-version", version, "-sums", sums, "-sig", signature, "-b2-installer", installer}
+			runReleaseSign(t, sign...)
+			runReleaseSign(t, verify...)
+			if err := run(sign, io.Discard); err == nil {
+				t.Fatal("overwrote existing release files")
+			}
+			for _, path := range []string{descriptor, installer, sums, signature} {
+				old := readTestFile(t, path)
+				writeTestFile(t, path, old+"!")
+				if err := run(verify, io.Discard); err == nil {
+					t.Fatalf("accepted changed %s", filepath.Base(path))
+				}
+				writeTestFile(t, path, old)
+			}
+			runReleaseSign(t, verify...)
+		})
+	}
+}
+
 func runReleaseSign(t *testing.T, args ...string) string {
 	t.Helper()
 	var out bytes.Buffer

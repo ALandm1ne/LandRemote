@@ -5,7 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"time"
+
+	"landremote/internal/managedstate"
 )
 
 type applyOps struct {
@@ -41,7 +44,11 @@ func applyUpdate(c net.Conn, req TransactionRequest, opID string, ops applyOps) 
 func apply(c net.Conn, req TransactionRequest, opID string, ops applyOps) (reply message, err error) {
 	procs := make(processSet)
 	defer procs.close()
-	if err = procs.add(req.WatchPIDs); err != nil {
+	pin := procs.add
+	if req.B2Evidence != nil {
+		pin = func(pids []uint32) error { return procs.addB2(pids, req.InstallDir) }
+	}
+	if err = pin(req.WatchPIDs); err != nil {
 		return reply, err
 	}
 	stage, err := ops.stage(req, opID)
@@ -53,10 +60,22 @@ func apply(c net.Conn, req TransactionRequest, opID string, ops applyOps) (reply
 	if err != nil {
 		return reply, err
 	}
-	if err = validateService(initial, req.InstallDir); err != nil {
-		return reply, err
+	var locks maintenanceLocks
+	var managed *managedMaintenance
+	if req.Managed != nil {
+		managed, locks, err = reserveManaged(req, initial)
+		if err == nil {
+			defer func() { err = errors.Join(err, managed.close()) }()
+		}
+	} else {
+		if req.B2Evidence != nil && (initial.Installed || noManagedInstallation() != nil) {
+			return reply, managedstate.ErrRecovery
+		}
+		if err = validateService(initial, req.InstallDir); err != nil {
+			return reply, err
+		}
+		locks, err = reserveBoundMaintenance(req.StateDir, initial, req.LockIDs, req.StateDirs...)
 	}
-	locks, err := reserveMaintenance(req.StateDir, initial, req.StateDirs...)
 	if err != nil {
 		return reply, err
 	}
@@ -78,7 +97,7 @@ func apply(c net.Conn, req TransactionRequest, opID string, ops applyOps) (reply
 	case "abort":
 		return message{Kind: "aborted", ProtocolVersion: req.ProtocolVersion}, nil
 	case "commit":
-		if err = procs.add(decision.WatchPIDs); err != nil {
+		if err = pin(decision.WatchPIDs); err != nil {
 			return reply, err
 		}
 	default:
@@ -87,6 +106,11 @@ func apply(c net.Conn, req TransactionRequest, opID string, ops applyOps) (reply
 	deadline := time.Now().Add(5 * time.Second)
 	for _, l := range locks {
 		if err = l.acquire(activeByte, deadline); err != nil {
+			return reply, err
+		}
+	}
+	if managed != nil {
+		if err = managed.recheck(req); err != nil {
 			return reply, err
 		}
 	}
@@ -103,6 +127,12 @@ func apply(c net.Conn, req TransactionRequest, opID string, ops applyOps) (reply
 			err = errors.New("service configuration changed during update")
 		}
 	}
+	if err == nil && managed != nil {
+		err = managed.publish(req, stage.file)
+	} else if err == nil && req.B2Evidence != nil {
+		// An independent first hop cannot cross a concurrent installation.
+		err = noManagedInstallation()
+	}
 	// Setup takes its own exclusive byte 0 in PrepareToInstall. Keep byte
 	// 1 throughout, including the gap between these two acquisitions.
 	for i := len(locks) - 1; i >= 0; i-- {
@@ -112,13 +142,22 @@ func apply(c net.Conn, req TransactionRequest, opID string, ops applyOps) (reply
 		// Setup never ran. Do not undo an independent SCM policy change.
 		return reply, err
 	}
-	code, err := ops.setup(stage.path, statePath(req.StateDir), setupArgs, 5*time.Minute)
+	args := setupArgs
+	if req.B2Evidence != nil {
+		args = append(slices.Clone(args), "/B2OP="+req.TransactionID)
+	}
+	code, err := ops.setup(stage.path, statePath(req.StateDir), args, 5*time.Minute)
 	if err == nil {
 		reply.ExitCode = &code
 		reply.RebootRequired = code == 3010
 		if code != 0 && !reply.RebootRequired {
 			err = fmt.Errorf("Setup exited with code %d", code)
 		}
+	}
+	if req.B2Evidence != nil {
+		// No legacy service flags or user state paths are used to repair a
+		// managed installation. Retain X1 until the independent checks finish.
+		return finishB2(c, req, initial, managed, reply, err)
 	}
 	unlockErr := locks.close()
 	ctx, cancel := context.WithTimeout(context.Background(), recoveryTimeout)
@@ -137,6 +176,45 @@ func apply(c net.Conn, req TransactionRequest, opID string, ops applyOps) (reply
 		}
 	}
 	err = errors.Join(err, unlockErr, recoveryErr)
+	reply.Success = err == nil
+	return reply, err
+}
+
+func finishB2(c net.Conn, req TransactionRequest, initial serviceSnapshot, guard *managedMaintenance, reply message, setupErr error) (message, error) {
+	var recoveryErr error
+	if reply.ExitCode == nil {
+		reply.Outcome = "unknown"
+	} else {
+		_, recoveryErr = confirmB2Installation(req, initial)
+		reply.ServiceRestored = recoveryErr == nil
+		if recoveryErr == nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			recoveryErr = workerProbe(c)(ctx, "")
+			reply.WorkerReady = recoveryErr == nil
+		}
+		if setupErr == nil {
+			switch {
+			case recoveryErr != nil:
+				reply.Outcome = "recovery_failed"
+			case reply.RebootRequired:
+				reply.Outcome = "reboot_required"
+			default:
+				reply.Outcome = "installed"
+			}
+		}
+	}
+	if guard != nil {
+		phase := reply.Outcome
+		if reply.RebootRequired {
+			phase = "reboot_required"
+		}
+		recoveryErr = errors.Join(recoveryErr, guard.phase(phase))
+		if phase != "installed" || recoveryErr != nil {
+			recoveryErr = errors.Join(recoveryErr, guard.fence(false))
+		}
+	}
+	err := errors.Join(setupErr, recoveryErr)
 	reply.Success = err == nil
 	return reply, err
 }

@@ -30,7 +30,7 @@ const (
 	cacheTotalBudget   = 6 << 30
 	cacheScanLimit     = 32
 	cacheCleanupLimit  = 8
-	cacheMetadataLimit = maxSumsBytes + releasesig.MaxSignatureFileSize + cacheReceiptLimit
+	cacheMetadataLimit = maxSumsBytes + releasesig.MaxSignatureFileSize + releasesig.MaxB2DescriptorSize + cacheReceiptLimit
 )
 
 var (
@@ -56,6 +56,10 @@ func newUpdateCache(override string) (*updateCache, error) {
 		if err != nil {
 			return nil, errUnsafeCache
 		}
+		if b2ReleaseEnabled() {
+			// Separate high-water marks, locks, leases and cleanup budgets.
+			root = filepath.Join(filepath.Dir(root), "updates-b2")
+		}
 		trustedFrom = filepath.Dir(root)
 	}
 	if checkCacheVolume(root) != nil {
@@ -71,6 +75,8 @@ func newUpdateCache(override string) (*updateCache, error) {
 }
 
 type cachePins []*os.File
+
+var openUpdateParent = func(_ *os.File, path string) (*os.File, error) { return cacheDirectory(path, false) }
 
 func (pins cachePins) close() {
 	for i := len(pins) - 1; i >= 0; i-- {
@@ -90,9 +96,15 @@ func (c *updateCache) pin(create bool) (cachePins, error) {
 		}
 		var f *os.File
 		var err error
-		if directory {
-			f, err = cacheDirectory(path, private)
-			if create && private && errors.Is(err, os.ErrNotExist) {
+		if directory && !private {
+			var parent *os.File
+			if len(pins) != 0 {
+				parent = pins[len(pins)-1]
+			}
+			f, err = openUpdateParent(parent, path)
+		} else if directory {
+			f, err = cacheDirectory(path, true)
+			if create && errors.Is(err, os.ErrNotExist) {
 				if err = createPrivateUpdateDir(path); err == nil || errors.Is(err, os.ErrExist) {
 					f, err = cacheDirectory(path, true)
 				}
@@ -301,7 +313,7 @@ func (c *updateCache) approve(ctx context.Context, r *verifiedRelease) error {
 	if err != nil {
 		return err
 	}
-	verified, err := verifyReleaseEvidence(p, r.Tag, r.Installer, r.Sums, r.Signature)
+	verified, err := verifyReleaseBundle(p, r.Tag, r.Installer, r.Sums, r.Signature, r.Descriptor)
 	if err != nil || approvalFor(verified, "") != approvalFor(r, "") {
 		return errUpdateSignature
 	}
@@ -434,9 +446,24 @@ func cacheNames(path string, maxNames int) ([]string, error) {
 
 // An entry is flat. Reject unrecognized names, subdirectories, junctions and
 // links before performing *any* removal; never follow a path from a receipt.
+func cacheInstallerVersion(name string) string {
+	prefix := "LandRemote-Setup-"
+	if b2ReleaseEnabled() {
+		prefix = "LandRemote-B2-Setup-"
+	}
+	return strings.TrimSuffix(strings.TrimPrefix(name, prefix), "-x64.exe")
+}
+
 func validCacheInstaller(name string) bool {
-	version := strings.TrimSuffix(strings.TrimPrefix(name, "LandRemote-Setup-"), "-x64.exe")
+	version := cacheInstallerVersion(name)
 	return validUpdateTag(version) && updateInstallerName(version) == name
+}
+
+func cacheFileCount() int {
+	if b2ReleaseEnabled() {
+		return 5
+	}
+	return 4
 }
 
 func inspectCacheEntry(dir string) (cacheEntry, error) {
@@ -455,19 +482,26 @@ func inspectCacheEntry(dir string) (cacheEntry, error) {
 		return e, errUnsafeCache
 	}
 	e.modified = info.ModTime()
-	names, err := cacheNames(dir, 4)
+	names, err := cacheNames(dir, cacheFileCount())
 	if err != nil {
 		return e, errUnsafeCache
 	}
-	installer := false
+	var installer, descriptor string
 	for _, name := range names {
 		switch name {
 		case "receipt.json", "SHA256SUMS.txt", "SHA256SUMS.txt.sig":
 		default:
-			if installer || !validCacheInstaller(name) {
+			if b2ReleaseEnabled() && strings.HasPrefix(name, "LandRemote-B2-Release-") {
+				tag := strings.TrimSuffix(strings.TrimPrefix(name, "LandRemote-B2-Release-"), "-x64.json")
+				if descriptor != "" || !validUpdateTag(tag) || name != releasesig.B2DescriptorName(tag) {
+					return e, errUnsafeCache
+				}
+				descriptor = name
+			} else if installer != "" || !validCacheInstaller(name) {
 				return e, errUnsafeCache
+			} else {
+				installer = name
 			}
-			installer = true
 		}
 		f, err := cacheFile(filepath.Join(dir, name), os.O_RDONLY)
 		if err != nil {
@@ -487,6 +521,9 @@ func inspectCacheEntry(dir string) (cacheEntry, error) {
 		if fi.ModTime().After(e.modified) {
 			e.modified = fi.ModTime()
 		}
+	}
+	if descriptor != "" && installer != "" && descriptor != releasesig.B2DescriptorName(cacheInstallerVersion(installer)) {
+		return e, errUnsafeCache
 	}
 	return e, nil
 }
@@ -654,15 +691,24 @@ func (s *cacheStage) seal(ctx context.Context, r *verifiedRelease) error {
 	receipt := cacheReceipt{SchemaVersion: 1, ReleaseID: r.ReleaseID, SourceAuthority: r.Authority, Tag: r.Tag,
 		Version: r.Version, InstallerName: r.Installer.Name, InstallerSize: r.Installer.Size, CreatedAt: time.Now().UTC().Format(time.RFC3339)}
 	raw, err := json.Marshal(receipt)
-	if err != nil || len(raw) > cacheReceiptLimit || len(r.Sums) > maxSumsBytes || len(r.Signature) > releasesig.MaxSignatureFileSize {
+	if err != nil || len(raw) > cacheReceiptLimit || len(r.Sums) > maxSumsBytes || len(r.Signature) > releasesig.MaxSignatureFileSize ||
+		len(r.Descriptor) > releasesig.MaxB2DescriptorSize || b2ReleaseEnabled() != (len(r.Descriptor) > 0) {
 		return errUnsafeCache
 	}
-	for _, obj := range []struct {
+	type cacheObject struct {
 		name string
 		data []byte
-	}{
+	}
+	objects := []cacheObject{
 		{"SHA256SUMS.txt", r.Sums}, {"SHA256SUMS.txt.sig", r.Signature}, {"receipt.json", raw},
-	} {
+	}
+	if b2ReleaseEnabled() {
+		if !validUpdateTag(r.Tag) || r.Installer.Name != updateInstallerName(r.Tag) {
+			return errUnsafeCache
+		}
+		objects = append(objects, cacheObject{releasesig.B2DescriptorName(r.Tag), r.Descriptor})
+	}
+	for _, obj := range objects {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -842,7 +888,7 @@ func (c *updateCache) verifyCachedRelease(ctx context.Context, p sourcePolicy, i
 	if err != nil || e.id.volume != c.identities[c.root].volume {
 		return nil, errUnsafeCache
 	}
-	if len(e.files) != 4 {
+	if len(e.files) != cacheFileCount() {
 		return nil, &damagedCacheEntry{e, errUnsafeCache}
 	}
 	// Keep all evidence open with read-only sharing until hashing finishes.
@@ -867,8 +913,15 @@ func (c *updateCache) verifyCachedRelease(ctx context.Context, p sourcePolicy, i
 	if err != nil {
 		return nil, err
 	}
+	var descriptor []byte
+	if b2ReleaseEnabled() {
+		descriptor, err = evidence.readObject(e, releasesig.B2DescriptorName(a.ExactTag), releasesig.MaxB2DescriptorSize)
+		if err != nil {
+			return nil, err
+		}
+	}
 	installer := releaseAsset{Name: receipt.InstallerName, Size: receipt.InstallerSize}
-	r, err := verifyReleaseEvidence(p, a.ExactTag, installer, sums, sig)
+	r, err := verifyReleaseBundle(p, a.ExactTag, installer, sums, sig, descriptor)
 	if err != nil {
 		if errors.Is(err, errUpdateSignature) {
 			return nil, &damagedCacheEntry{e, err}
@@ -912,7 +965,17 @@ func (c *updateCache) verifyCachedRelease(ctx context.Context, p sourcePolicy, i
 // records protect the installer even after the bridge's read lease is gone.
 func protectedInstallers(records []winupdate.ResultRecord) map[string]bool {
 	keep := make(map[string]bool)
+	// Results are newest first. Retain the last working B2 installer as a
+	// recovery package until a newer successful installation supersedes it.
+	needRecovery := b2ReleaseEnabled()
 	for _, r := range records {
+		if needRecovery && r.Phase == "install_done" && r.Outcome == "installed" {
+			keep[r.ReleaseID] = true
+			needRecovery = false
+		}
+		if b2ReleaseEnabled() && r.Outcome == "recovery_failed" && r.Phase != "retired" {
+			keep[r.ReleaseID] = true
+		}
 		unresolved := r.Phase != "retired" && (r.Phase != "install_done" || r.Outcome == "unknown")
 		if unresolved || r.RebootRequired && !lastSystemBoot().After(r.CompletedAt) {
 			keep[r.ReleaseID] = true
@@ -1017,9 +1080,7 @@ func scanCacheEntry(dir string, protected, clear bool, info *cacheInfo) {
 }
 
 func (c *updateCache) cleanupInstalled(ctx context.Context, records []winupdate.ResultRecord) {
-	if len(protectedInstallers(records)) != 0 {
-		return
-	}
+	keep := protectedInstallers(records)
 	unlock, err := c.tryLock(0, true)
 	if err != nil {
 		return
@@ -1027,7 +1088,7 @@ func (c *updateCache) cleanupInstalled(ctx context.Context, records []winupdate.
 	defer unlock()
 	removed := 0
 	c.visitEntriesLocked(ctx, func(kind, dir string, leased bool) bool {
-		if leased {
+		if leased || kind == "releases" && keep[filepath.Base(dir)] {
 			return true
 		}
 		e, err := inspectCacheEntry(dir)
@@ -1044,7 +1105,7 @@ func (e cacheEntry) stale(kind string) bool {
 	}
 	for file := range e.files {
 		if validCacheInstaller(file) {
-			version := strings.TrimSuffix(strings.TrimPrefix(file, "LandRemote-Setup-"), "-x64.exe")
+			version := cacheInstallerVersion(file)
 			order, err := compareSemver(version, currentAppVersion())
 			return err == nil && order <= 0
 		}

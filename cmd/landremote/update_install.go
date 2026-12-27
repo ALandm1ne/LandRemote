@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"io"
 	"os"
@@ -9,8 +10,11 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"landremote/internal/managedstate"
+	"landremote/internal/manageipc"
 	"landremote/internal/windisplay"
 	"landremote/internal/winupdate"
 )
@@ -62,6 +66,7 @@ type installPermit struct {
 }
 
 type installControl struct {
+	recovery     atomic.Bool
 	mu           sync.Mutex
 	epoch        string
 	permit       *installPermit
@@ -80,6 +85,16 @@ type installEnvironment struct {
 type installActivityScope struct {
 	installEnvironment
 	Domains []installDomain
+	Managed managedInstallScope
+}
+
+// Managed clients hold no machine directory or raw lock. A service restart,
+// policy change or even a transient session invalidates an idle observation.
+type managedInstallScope struct {
+	InstallationID, ServiceEpoch                string
+	Generation, DenyRevision, AdmissionRevision uint64
+	ModelID                                     string
+	ModelRevision, ModelAdmissionRevision       uint64
 }
 
 type installDomain struct {
@@ -106,6 +121,42 @@ const (
 )
 
 var queryInstallEnvironment = platformInstallEnvironment
+var queryManagedSession = func() (uint32, error) { return 0, winupdate.ErrUnsupported }
+
+// A B2 first hop may run before a service exists. A broken or incomplete
+// build must still project recovery and may never launch a bare installer.
+func (b *desktopBridge) b2RecoveryRequired() bool {
+	return b.install.recovery.Load() || b.managed != nil && b.managed.recovery.Load() ||
+		(updateReleaseChannel != "" || b.managed != nil) && !b2TrustAvailable()
+}
+
+func (b *desktopBridge) updateRecoveryRequired() error {
+	b.install.recovery.Store(true)
+	if b.managed != nil {
+		b.managed.requireRecovery()
+	}
+	return b.updater.rejectApply(updateHelperIncompatible)
+}
+
+func (b *desktopBridge) checkUpdateChannel() error {
+	if b.managed == nil && updateReleaseChannel == "" {
+		return nil
+	}
+	if b.b2RecoveryRequired() {
+		return b.updateRecoveryRequired()
+	}
+	if !b.updateNegotiated {
+		return errInstallPermit
+	}
+	b.updater.mu.Lock()
+	outcome := b.updater.installOutcome
+	b.updater.mu.Unlock()
+	switch outcome {
+	case "reboot_required", "unknown", "recovery_failed":
+		return errors.New(installNotice(outcome))
+	}
+	return nil
+}
 
 func (u *appUpdater) installInProgress() bool {
 	u.mu.Lock()
@@ -114,6 +165,9 @@ func (u *appUpdater) installInProgress() bool {
 }
 
 func (b *desktopBridge) prepareUpdate(ctx context.Context, q desktopRequest) (*desktopUpdatePreflight, error) {
+	if err := b.checkUpdateChannel(); err != nil {
+		return nil, err
+	}
 	u := b.updater
 	u.mu.Lock()
 	ready := u.installAllowedLocked()
@@ -193,12 +247,60 @@ func displayJournalsClear(dir string) bool {
 	return true
 }
 
+func managedInstallProjection(installationID string, reply manageipc.Reply) (managedInstallScope, error) {
+	if !manageipc.ValidID(installationID) || !manageipc.ValidID(reply.ServiceEpoch) || reply.Generation == 0 ||
+		!reply.RuntimeReady || reply.Phase != "management-ready" || len(reply.Body.Page) != 1 {
+		return managedInstallScope{}, errManagedUnavailable
+	}
+	a := reply.Body.Page[0]
+	if a.ID != installationID || a.Status != "idle" || a.Revision == 0 {
+		return managedInstallScope{}, errManagedUnavailable
+	}
+	return managedInstallScope{InstallationID: installationID, ServiceEpoch: reply.ServiceEpoch,
+		Generation: reply.Generation, DenyRevision: reply.Revision, AdmissionRevision: a.Revision}, nil
+}
+
 func (b *desktopBridge) inspectInstall(ctx context.Context, elevated bool) (desktopUpdatePreflight, installActivityScope) {
 	var scope installActivityScope
-	p := desktopUpdatePreflight{ServiceManaged: b.worker != nil}
+	p := desktopUpdatePreflight{ServiceManaged: b.worker != nil || b.managed != nil}
 	block := func(reason string) (desktopUpdatePreflight, installActivityScope) {
 		p.Blocked, p.BlockReason = true, reason
 		return p, scope
+	}
+	if b.managed != nil {
+		session, err := queryManagedSession()
+		if err != nil || session == 0 || session == ^uint32(0) {
+			return block(updateConsoleUnknown)
+		}
+		reply, err := b.managed.managedMaintenance(ctx)
+		if err != nil {
+			return block(updateDomainUnknown)
+		}
+		if !reply.RuntimeReady {
+			return block(updateMaintenanceBusy)
+		}
+		// The elevated maintainer alone may take X1/X0. A busy service
+		// cannot be drained via legacy worker RPC or an unbound PID.
+		scope.Managed, err = managedInstallProjection(b.managed.installationID, reply)
+		if err != nil {
+			return block(updateDomainUnknown)
+		}
+		if m := b.model; m != nil {
+			m.mu.Lock()
+			busy := m.viewer != nil || m.pairing || m.maintenance || m.external != b.managed
+			scope.Managed.ModelID = m.ModelID
+			scope.Managed.ModelRevision = m.activityRevision
+			scope.Managed.ModelAdmissionRevision = m.admissionRevision
+			m.mu.Unlock()
+			if busy {
+				return block(updateForeignSession)
+			}
+		}
+		scope.SessionID, scope.ServiceRunning = session, true
+		return p, scope
+	}
+	if !standaloneDomain() {
+		return block(updateDomainUnknown)
 	}
 	if b.model == nil {
 		if b.residentActive != nil && b.residentActive() == sessionActive {
@@ -305,7 +407,7 @@ func activeDirections(a SessionActivitySnapshot) (bool, bool) {
 // disconnect them. A different worker or even one new reservation requires
 // a fresh user decision, including a transient reconnect during UAC.
 func (s installActivityScope) permits(next installActivityScope) bool {
-	if s.SessionID != next.SessionID || !strings.EqualFold(s.ServiceDir, next.ServiceDir) || s.ServiceRunning != next.ServiceRunning ||
+	if s.Managed != next.Managed || s.SessionID != next.SessionID || !strings.EqualFold(s.ServiceDir, next.ServiceDir) || s.ServiceRunning != next.ServiceRunning ||
 		!slices.EqualFunc(s.StateDirs, next.StateDirs, strings.EqualFold) || len(s.Domains) != len(next.Domains) {
 		return false
 	}
@@ -344,6 +446,9 @@ func (p desktopUpdatePreflight) checkConsent(allowDisconnect bool) error {
 }
 
 func (b *desktopBridge) startUpdate(q desktopRequest) (DesktopUpdateStatus, error) {
+	if err := b.checkUpdateChannel(); err != nil {
+		return DesktopUpdateStatus{}, err
+	}
 	u := b.updater
 	var permit installPermit
 	var err error
@@ -364,6 +469,9 @@ func (b *desktopBridge) startUpdate(q desktopRequest) (DesktopUpdateStatus, erro
 	supervisor := b.supervisor
 	if supervisor == nil {
 		supervisor, err = installedUpdateSupervisor()
+		if b2ReleaseEnabled() && (supervisor == nil || err != nil) {
+			return DesktopUpdateStatus{}, b.updateRecoveryRequired()
+		}
 		if err != nil {
 			return DesktopUpdateStatus{}, u.rejectApply(err.Error())
 		}
@@ -408,6 +516,13 @@ func (b *desktopBridge) startUpdate(q desktopRequest) (DesktopUpdateStatus, erro
 		if q.ClientPID != 0 {
 			req.WatchPIDs = []uint32{q.ClientPID}
 		}
+		if b2ReleaseEnabled() {
+			if err := b.bindB2Update(&req, permit); err != nil {
+				u.setTransactionPhase("aborted")
+				u.SetInstallPhase("error", err.Error(), false)
+				return
+			}
+		}
 		err := b.superviseUpdate(ctx, supervisor, req, permit, q.AllowDisconnect)
 		switch {
 		case errors.Is(err, winupdate.ErrCommitUnknown):
@@ -427,6 +542,9 @@ func (b *desktopBridge) startUpdate(q desktopRequest) (DesktopUpdateStatus, erro
 }
 
 func (b *desktopBridge) launchDevelopmentUpdate(q desktopRequest, permit *installPermit) error {
+	if b.managed != nil || updateReleaseChannel != "" || !standaloneDomain() {
+		return b.updateRecoveryRequired()
+	}
 	err := b.applyDevelopmentUpdate(permit)
 	if errors.Is(err, errUpdateSessionActive) {
 		if q.AllowDisconnect {
@@ -435,6 +553,51 @@ func (b *desktopBridge) launchDevelopmentUpdate(q desktopRequest, permit *instal
 		return b.updater.rejectApply(err.Error())
 	}
 	return err
+}
+
+func (b *desktopBridge) bindB2Update(req *winupdate.TransactionRequest, permit installPermit) error {
+	u := b.updater
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	r := u.stable.Release
+	if !b2TrustAvailable() || !u.currentLocked(u.installing) || u.stable.Cache == nil || r == nil ||
+		permit.SourceRev != u.sourceRev || r.ReleaseID != permit.ReleaseID || req.ReleaseID != r.ReleaseID ||
+		req.TargetVersion != r.Tag || req.ExpectedSHA256 != hex.EncodeToString(r.Expected[:]) ||
+		r.Installer.Name != filepath.Base(req.InstallerPath) || len(r.Descriptor) == 0 {
+		return errInstallPermit
+	}
+	req.B2Evidence = &winupdate.B2Evidence{Sums: slices.Clone(r.Sums), Signature: slices.Clone(r.Signature), Descriptor: slices.Clone(r.Descriptor)}
+	if b.managed != nil {
+		if permit.Activity.Managed.InstallationID != b.managed.installationID || !manageipc.ValidID(b.managed.installationID) {
+			return errInstallPermit
+		}
+		req.StateDir, req.StateDirs = "", nil
+		req.Managed = &winupdate.ManagedUpdateRequest{
+			Version: winupdate.ManagedProtocolVersion, OperationID: req.TransactionID, InstallationID: b.managed.installationID,
+			Kind: "update", TargetVersion: req.TargetVersion, ReleaseBundleID: r.SumsSHA256, WatchPIDs: slices.Clone(req.WatchPIDs),
+		}
+	}
+	return nil
+}
+
+// Revalidate the exact consumed permit and the application-side copy after
+// elevation. The helper independently pins and verifies its protected copy.
+func (b *desktopBridge) recheckB2Permit(p installPermit) (func(), error) {
+	b.install.mu.Lock()
+	issued := b.install.permit
+	bound := b.install.epoch == p.BridgeEpoch && issued != nil && issued.ID == p.ID && issued.Consumed && p.Consumed &&
+		issued.BridgeEpoch == p.BridgeEpoch && issued.SourceRev == p.SourceRev && issued.ReleaseID == p.ReleaseID &&
+		issued.ExpiresAt == p.ExpiresAt && time.Now().Before(p.ExpiresAt)
+	b.install.mu.Unlock()
+	u := b.updater
+	u.mu.Lock()
+	op := u.installing
+	bound = bound && u.currentLocked(op) && u.sourceRev == p.SourceRev && u.status.ReleaseID == p.ReleaseID && u.stable.Cache != nil
+	u.mu.Unlock()
+	if !bound || !b2ReleaseEnabled() || b.b2RecoveryRequired() {
+		return nil, errInstallPermit
+	}
+	return u.verifyForInstall(op)
 }
 
 func (u *appUpdater) setTransactionPhase(phase string) {
@@ -467,11 +630,21 @@ func (b *desktopBridge) superviseUpdate(ctx context.Context, supervisor updateSu
 	if errors.Is(err, winupdate.ErrElevationCancelled) {
 		return errors.New("已取消管理员授权，当前远程会话未中断")
 	}
+	if req.B2Evidence != nil && (errors.Is(err, managedstate.ErrRecovery) || errors.Is(err, winupdate.ErrUnsupported)) {
+		return b.updateRecoveryRequired()
+	}
 	if err != nil || tx == nil || ctx.Err() != nil {
 		return errors.New("无法启动更新助手或获得管理员授权，请检查安装目录和系统权限后重试")
 	}
 	u := b.updater
 	u.setTransactionPhase("elevation_ready")
+	if req.B2Evidence != nil {
+		release, err := b.recheckB2Permit(permit)
+		if err != nil {
+			return err
+		}
+		defer release()
+	}
 	p, scope := b.inspectInstall(ctx, true)
 	if err := p.checkConsent(allowDisconnect); err != nil {
 		return err
@@ -512,7 +685,7 @@ func (b *desktopBridge) superviseUpdate(ctx context.Context, supervisor updateSu
 // reservation on ordinary desktop polls, even with automation disabled.
 func (b *desktopBridge) reconcileAbortedMaintenance(ctx context.Context) {
 	m := b.model
-	if m == nil {
+	if b.managed != nil || m == nil {
 		return
 	}
 	m.mu.Lock()

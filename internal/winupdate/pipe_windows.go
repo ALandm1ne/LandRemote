@@ -47,7 +47,7 @@ func pipePeer(c net.Conn, server bool, want uint32) error {
 // The server knows the exact child created by CreateProcess or ShellExecuteEx.
 // Keep the process handle alive until it exits. A same-SID pipe client still
 // needs both that PID and the ticket delivered outside the command line.
-func acceptChild(parent context.Context, ln net.Listener, t ticket, pid uint32, exited <-chan struct{}) (net.Conn, error) {
+func acceptChild(parent context.Context, ln net.Listener, t ticket, pid uint32, exited <-chan struct{}, bootstrap ...bool) (net.Conn, error) {
 	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
 	defer cancel()
 	done := make(chan struct{})
@@ -71,6 +71,12 @@ func acceptChild(parent context.Context, ln net.Listener, t ticket, pid uint32, 
 	if err = pipePeer(c, false, pid); err == nil {
 		deadline, _ := ctx.Deadline()
 		c.SetDeadline(deadline)
+		if len(bootstrap) == 1 && bootstrap[0] {
+			if err = send(c, message{Kind: "bootstrap_b2", OpID: t.OpID, AuthToken: t.AuthToken}); err != nil {
+				c.Close()
+				return nil, err
+			}
+		}
 		var hello message
 		hello, err = receive(c)
 		if err == nil {
@@ -82,6 +88,40 @@ func acceptChild(parent context.Context, ln net.Listener, t ticket, pid uint32, 
 		return nil, err
 	}
 	return c, nil
+}
+
+// A protected B2 image cannot use a ticket in the installation directory.
+// Exchange it over the pipe after checking both OS endpoints. The parent
+// retains the ShellExecuteEx process handle throughout this handshake.
+func dialB2Watcher(pipe string) (net.Conn, string, error) {
+	if !strings.HasPrefix(pipe, pipePrefix) || !validHex(strings.TrimPrefix(pipe, pipePrefix), 16) {
+		return nil, "", errors.New("invalid B2 pipe name")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	c, err := winio.DialPipeAccess(ctx, pipe, windows.FILE_GENERIC_READ|windows.FILE_WRITE_DATA)
+	if err != nil {
+		return nil, "", err
+	}
+	fd, ok := c.(interface{ Fd() uintptr })
+	var pid uint32
+	if !ok || windows.GetNamedPipeServerProcessId(windows.Handle(fd.Fd()), &pid) != nil ||
+		pipePeer(c, true, pid) != nil || verifyWatcher(pid) != nil {
+		c.Close()
+		return nil, "", errors.New("invalid B2 watcher")
+	}
+	deadline, _ := ctx.Deadline()
+	c.SetDeadline(deadline)
+	m, err := receive(c)
+	if err != nil || m.Kind != "bootstrap_b2" || !validHex(m.OpID, 16) || !validHex(m.AuthToken, 32) {
+		c.Close()
+		return nil, "", errors.New("invalid B2 bootstrap")
+	}
+	if err = send(c, message{Kind: "hello", OpID: m.OpID, AuthToken: m.AuthToken}); err != nil {
+		c.Close()
+		return nil, "", err
+	}
+	return c, m.OpID, nil
 }
 
 func dialParent(t ticket, elevated bool) (net.Conn, error) {

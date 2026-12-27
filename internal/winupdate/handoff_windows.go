@@ -16,6 +16,7 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+	"landremote/internal/releasesig"
 )
 
 const (
@@ -42,7 +43,7 @@ func validateRequest(r TransactionRequest) error {
 		}
 	case ProtocolVersionV2:
 		if !validHex(r.TransactionID, 16) || !validHex(r.MaintenanceID, 16) || !validHex(r.ReleaseID, 32) ||
-			len(r.StateDirs) < 1 || len(r.StateDirs) > 2 || !filepath.IsAbs(r.ResultPath) ||
+			(r.Managed == nil && len(r.StateDirs) < 1) || len(r.StateDirs) > 2 || !filepath.IsAbs(r.ResultPath) ||
 			filepath.Base(r.ResultPath) != r.TransactionID+".bin" {
 			return errors.New("invalid bound update transaction")
 		}
@@ -52,7 +53,17 @@ func validateRequest(r TransactionRequest) error {
 	if !validHex(r.ExpectedSHA256, 32) || len(r.TargetVersion) > 128 || !releaseVersion.MatchString(r.TargetVersion) {
 		return errors.New("invalid release version or SHA-256")
 	}
-	paths := []string{r.InstallDir, statePath(r.StateDir), r.InstallerPath, r.HelperSourcePath}
+	if r.B2Evidence != nil || r.Managed != nil {
+		if err := r.validateB2(); err != nil {
+			return err
+		}
+	} else if strings.HasPrefix(strings.ToLower(filepath.Base(r.InstallerPath)), "landremote-b2-") {
+		return errors.New("B2 installer requires signed B2 evidence")
+	}
+	paths := []string{r.InstallDir, r.InstallerPath, r.HelperSourcePath}
+	if r.Managed == nil {
+		paths = append(paths, statePath(r.StateDir))
+	}
 	for _, dir := range r.StateDirs {
 		paths = append(paths, statePath(dir))
 	}
@@ -160,8 +171,28 @@ func BeginTransaction(ctx context.Context, req TransactionRequest) (*Transaction
 	if !slices.Contains(req.WatchPIDs, pid) {
 		req.WatchPIDs = append(req.WatchPIDs, pid)
 	}
+	if req.Managed != nil {
+		m := *req.Managed
+		m.WatchPIDs = slices.Clone(req.WatchPIDs)
+		req.Managed = &m
+	}
 	if err = validateRequest(req); err != nil {
 		return nil, err
+	}
+	if req.Managed == nil {
+		// Repeat discovery at the last boundary before the unelevated
+		// preflight may create any legacy lock object.
+		if err = noManagedInstallation(); err != nil {
+			return nil, err
+		}
+	}
+	if req.ProtocolVersion == ProtocolVersionV2 && req.Managed == nil {
+		pinned, e := pinDomains(req.StateDirs, true)
+		if e != nil {
+			return nil, e
+		}
+		defer pinned.close()
+		req.LockIDs = pinned.identities()
 	}
 	qt, err := stageOpenSource(filepath.Join(req.InstallDir, req.QtExeName))
 	if err != nil {
@@ -184,6 +215,13 @@ func readTicket(r io.Reader) (ticket, error) {
 // RunHelper is the entry point of the copied landremote-update executable.
 // The only public command-line data is a mode and, for runas, a pipe name.
 func RunHelper(args []string) error {
+	if len(args) == 1 && args[0] == "--managed-protocol-version" {
+		if _, err := releasesig.ParsePublicKeys(ReleasePublicKeys); err != nil {
+			return err
+		}
+		_, err := fmt.Fprintln(os.Stdout, ManagedProtocolVersion)
+		return err
+	}
 	if len(args) == 1 && args[0] == "--protocol-version" {
 		_, err := fmt.Fprintln(os.Stdout, ProtocolVersionV2)
 		return err
@@ -194,7 +232,14 @@ func RunHelper(args []string) error {
 	}
 	dir := filepath.Dir(exe)
 	leaf := filepath.Base(dir)
-	if !strings.EqualFold(filepath.Base(exe), helperName) || !strings.HasPrefix(leaf, helperPrefix) ||
+	b2 := len(args) > 0 && (args[0] == "user-watch-b2" || args[0] == "elevated-b2")
+	if b2 {
+		guard, e := pinB2Helper(exe)
+		if e != nil {
+			return e
+		}
+		defer guard.close()
+	} else if !strings.EqualFold(filepath.Base(exe), helperName) || !strings.HasPrefix(leaf, helperPrefix) ||
 		!validHex(strings.TrimPrefix(leaf, helperPrefix), 16) {
 		return errors.New("update supervisor must run from a private copy")
 	}
@@ -205,14 +250,17 @@ func RunHelper(args []string) error {
 	defer pins.close()
 	var t ticket
 	var sid string
-	elevated := len(args) == 3 && args[0] == "elevated-apply" && args[1] == "--pipe"
+	var c net.Conn
+	elevated := len(args) == 3 && (args[0] == "elevated-apply" || args[0] == "elevated-b2") && args[1] == "--pipe"
 	switch {
-	case len(args) == 1 && args[0] == "user-watch":
+	case len(args) == 1 && (args[0] == "user-watch" || args[0] == "user-watch-b2"):
 		sid, err = interactiveUser()
 		if err != nil {
 			return err
 		}
-		defer cleanupHelper(exe)
+		if !b2 {
+			defer cleanupHelper(exe)
+		}
 		t, err = readTicket(os.Stdin)
 	case elevated:
 		admins, e := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
@@ -222,6 +270,10 @@ func RunHelper(args []string) error {
 		member, e := windows.Token(0).IsMember(admins)
 		if e != nil || !member || !windows.GetCurrentProcessToken().IsElevated() {
 			return errors.New("elevated administrator required")
+		}
+		if b2 {
+			c, t.OpID, err = dialB2Watcher(args[2])
+			break
 		}
 		f, e := stageOpenSource(filepath.Join(dir, ticketName))
 		if e != nil {
@@ -238,7 +290,9 @@ func RunHelper(args []string) error {
 	if err != nil {
 		return err
 	}
-	c, err := dialParent(t, elevated)
+	if c == nil {
+		c, err = dialParent(t, elevated)
+	}
 	if err != nil {
 		return err
 	}
@@ -247,16 +301,42 @@ func RunHelper(args []string) error {
 	if err != nil {
 		return err
 	}
-	if start.Request == nil || start.Kind != startKind(start.Request.ProtocolVersion) {
+	if start.Request == nil || start.Kind != start.Request.startKind() || b2 != (start.Request.B2Evidence != nil) {
 		return errors.New("missing update request")
 	}
 	req := *start.Request
 	if err = validateRequest(req); err == nil {
-		err = outsideInstall(req.InstallDir, pins)
+		if b2 {
+			if t.OpID != req.TransactionID {
+				err = errors.New("B2 operation identity mismatch")
+			} else {
+				err = verifyB2Start(req, exe, elevated)
+			}
+		} else {
+			if err = noManagedInstallation(); err == nil {
+				err = outsideInstall(req.InstallDir, pins)
+			}
+		}
+	}
+	if err == nil && req.ProtocolVersion == ProtocolVersionV2 && req.Managed == nil && len(req.LockIDs) != len(req.StateDirs) {
+		err = errors.New("missing maintenance preflight identities")
 	}
 	if err == nil {
 		if elevated {
 			return applyUpdate(c, req, t.OpID, productionOps())
+		}
+		if b2 {
+			if linked, e := windows.GetCurrentProcessToken().GetLinkedToken(); e == nil {
+				linked.Close()
+			} else {
+				path, e := privateCopy(req.InstallDir, sid, req.InstallerPath, filepath.Base(req.InstallerPath))
+				if e != nil {
+					return e
+				}
+				defer os.Remove(filepath.Dir(path))
+				defer os.Remove(path)
+				req.InstallerPath = path
+			}
 		}
 		// Only this process owns the original user's logon token.
 		if req.ProtocolVersion == ProtocolVersionV2 {
@@ -314,8 +394,14 @@ func watchUpdate(bridge, admin net.Conn, req TransactionRequest, launch launcher
 	// Other users' processes are watched by the administrator only.
 	desktop := make(processSet)
 	defer desktop.close()
-	for _, pid := range req.WatchPIDs {
-		_ = desktop.add([]uint32{pid})
+	if req.B2Evidence != nil {
+		if err = desktop.addB2(req.WatchPIDs, req.InstallDir); err != nil {
+			return result, err
+		}
+	} else {
+		for _, pid := range req.WatchPIDs {
+			_ = desktop.add([]uint32{pid})
+		}
 	}
 	bridge.SetDeadline(time.Now().Add(drainTimeout))
 	admin.SetDeadline(time.Now().Add(drainTimeout + 20*time.Second))
@@ -403,6 +489,25 @@ func watchUpdate(bridge, admin net.Conn, req TransactionRequest, launch launcher
 		}
 	}
 	var args []string
+	if req.B2Evidence != nil {
+		if err != nil || result.Outcome != "installed" || !result.ServiceRestored || !result.WorkerReady || result.RebootRequired {
+			return result, errors.Join(ackErr, recordErr, err)
+		}
+		loc, e := activeLocator()
+		if e != nil || req.Managed != nil && loc.ID != req.Managed.InstallationID {
+			return result, errors.Join(ackErr, recordErr, errors.New("B2 relaunch unconfirmed"))
+		}
+		qt := filepath.Join(filepath.Dir(loc.Client.Path), req.QtExeName)
+		image, e := stageOpenSource(qt)
+		if e != nil {
+			return result, e
+		}
+		defer image.Close()
+		if !protectedObject(windows.Handle(image.Fd()), windows.SE_FILE_OBJECT, windows.FILE_GENERIC_READ|windows.FILE_GENERIC_EXECUTE) {
+			return result, errors.New("untrusted B2 Qt image")
+		}
+		return result, errors.Join(ackErr, recordErr, launch(qt))
+	}
 	if req.CustomStateDir {
 		args = []string{"--state-dir", req.StateDir}
 	}
@@ -452,7 +557,11 @@ func awaitInstall(parent context.Context, admin net.Conn, req TransactionRequest
 				return unknown, errors.New("invalid worker probe timeout")
 			}
 			ctx, cancel := context.WithTimeout(parent, time.Duration(m.TimeoutMS)*time.Millisecond)
-			err = waitWorker(ctx, req.InstallDir, m.StateDir)
+			if req.B2Evidence != nil {
+				err = waitB2Worker(ctx, req)
+			} else {
+				err = waitWorker(ctx, req.InstallDir, m.StateDir)
+			}
 			cancel()
 			if err = send(admin, message{Kind: "worker_status", Success: err == nil}); err != nil {
 				return unknown, err

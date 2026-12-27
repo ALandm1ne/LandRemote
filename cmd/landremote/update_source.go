@@ -16,6 +16,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"landremote/internal/managedstate"
 	"landremote/internal/releasesig"
 )
 
@@ -23,6 +24,23 @@ import (
 // via -X. Explicit repo_public=false still takes precedence.
 var updateRepoPublicCapability = ""
 var defaultUpdateRepoPublic = updateRepoPublicCapability == "true"
+
+// Only the Full build may discover B2 artifacts. The selected channel is
+// immutable for this process and cannot be selected by metadata or settings.
+var updateReleaseChannel = ""
+
+func b2ReleaseEnabled() bool {
+	if updateReleaseChannel != "b2" {
+		return false
+	}
+	order, err := compareSemver(currentAppVersion(), managedstate.MinimumVersion)
+	return err == nil && order >= 0
+}
+
+func b2TrustAvailable() bool {
+	_, err := releasesig.ParsePublicKeys(defaultUpdatePublicKey)
+	return b2ReleaseEnabled() && err == nil
+}
 
 const (
 	maxLatestBytes = 4 << 20
@@ -83,7 +101,7 @@ func officialMirror(raw string) bool {
 
 func policyFor(cfg updateConfig) (sourcePolicy, error) {
 	var p sourcePolicy
-	if !cfg.valid() {
+	if !cfg.valid() || updateReleaseChannel != "" && !b2ReleaseEnabled() {
 		return p, errUpdateConfig
 	}
 	p.DiscoverySource = cfg.effectiveSource()
@@ -119,6 +137,9 @@ func policyFor(cfg updateConfig) (sourcePolicy, error) {
 	}
 	if official {
 		p.Authority = "official-" + p.DiscoverySource
+	} else if b2ReleaseEnabled() {
+		// Full has no checksum-only or custom-source downgrade.
+		return sourcePolicy{}, errUpdateConfig
 	}
 	// Preserve the legacy signature requirement for builds that pin keys
 	// without baking in a channel. Such a channel remains manual-only.
@@ -130,7 +151,11 @@ func policyFor(cfg updateConfig) (sourcePolicy, error) {
 				canonical[i] = releasesig.FormatPublicKey(key)
 			}
 			slices.Sort(canonical)
-			p.TrustID = updateDigest("trust", slices.Compact(canonical)...)
+			domain := "trust"
+			if b2ReleaseEnabled() {
+				domain = "trust-b2"
+			}
+			p.TrustID = updateDigest(domain, slices.Compact(canonical)...)
 		}
 	}
 	p.BackgroundCheckAllowed = official && p.TrustID != ""
@@ -164,7 +189,7 @@ func updateDigest(domain string, fields ...string) string {
 }
 
 type verifiedRelease struct {
-	Sums, Signature                                        []byte
+	Sums, Signature, Descriptor                            []byte
 	SumsSHA256, SignatureSHA256, ManifestFormat            string
 	Expected                                               [sha256.Size]byte
 	SecurityCritical, PublicAllowed                        bool
@@ -173,6 +198,9 @@ type verifiedRelease struct {
 }
 
 func updateInstallerName(tag string) string {
+	if b2ReleaseEnabled() {
+		return releasesig.B2InstallerName(tag)
+	}
 	return "LandRemote-Setup-" + releasesig.CanonicalVersion(tag) + "-x64.exe"
 }
 
@@ -281,6 +309,10 @@ func (u *appUpdater) latestForPolicy(ctx context.Context, cfg updateConfig, p so
 }
 
 func describeRelease(s *desktopUpdateStatus, r githubRelease, requireSig bool) (installer, sums, sig releaseAsset, err error) {
+	return describeReleaseAssets(s, r, requireSig, nil)
+}
+
+func describeReleaseAssets(s *desktopUpdateStatus, r githubRelease, requireSig bool, descriptor *releaseAsset) (installer, sums, sig releaseAsset, err error) {
 	if len(r.Tag) > 128 {
 		return installer, sums, sig, errors.New("无法识别发布版本号")
 	}
@@ -299,6 +331,14 @@ func describeRelease(s *desktopUpdateStatus, r githubRelease, requireSig bool) (
 		}
 	}
 	want := updateInstallerName(r.Tag)
+	b2 := b2ReleaseEnabled()
+	var desc releaseAsset
+	if b2 {
+		order, err := compareSemver(s.CurrentVersion, managedstate.MinimumVersion)
+		if err != nil || order < 0 || !requireSig {
+			return installer, sums, sig, errUpdateSignature
+		}
+	}
 	for _, a := range r.Assets {
 		lower := strings.ToLower(a.Name)
 		switch {
@@ -312,7 +352,12 @@ func describeRelease(s *desktopUpdateStatus, r githubRelease, requireSig bool) (
 				return installer, sums, sig, errors.New("SHA256SUMS.txt.sig 重复、名称或大小无效")
 			}
 			sig = a
-		case strings.EqualFold(a.Name, want) || strings.HasPrefix(lower, "landremote-setup-") && strings.HasSuffix(lower, ".exe"):
+		case strings.HasPrefix(lower, "landremote-b2-release-"):
+			if !b2 || desc.Name != "" || a.Name != releasesig.B2DescriptorName(r.Tag) || a.Size <= 0 || a.Size > releasesig.MaxB2DescriptorSize {
+				return installer, sums, sig, errUpdateSignature
+			}
+			desc = a
+		case strings.EqualFold(a.Name, want) || (strings.HasPrefix(lower, "landremote-setup-") || strings.HasPrefix(lower, "landremote-b2-setup-")) && strings.HasSuffix(lower, ".exe"):
 			if installer.Name != "" || a.Name != want || a.Size <= 0 || a.Size > maxInstallerSize {
 				return installer, sums, sig, errors.New("Windows x64 安装包重复或与发布版本不匹配")
 			}
@@ -327,6 +372,12 @@ func describeRelease(s *desktopUpdateStatus, r githubRelease, requireSig bool) (
 	}
 	if requireSig && sig.Name == "" {
 		return installer, sums, sig, errUpdateMissingSignature
+	}
+	if b2 && desc.Name == "" {
+		return installer, sums, sig, errUpdateSignature
+	}
+	if descriptor != nil {
+		*descriptor = desc
 	}
 	s.ReleaseName = boundedUpdateText(cleanNoteLine(boundedUpdateText(r.Name, 256)), 256)
 	s.Summary, s.ReleaseNotes = releaseNotes(r.Body, r.Tag)
@@ -350,7 +401,8 @@ func (u *appUpdater) discover(ctx context.Context, cfg updateConfig, s *DesktopU
 	}
 	s.publicDisabled = r.RepoPublic != nil && !*r.RepoPublic
 	s.ResolvedSource = p.DiscoverySource
-	installer, sums, sig, err := describeRelease(s, r, p.RequireSignature)
+	var descriptor releaseAsset
+	installer, sums, sig, err := describeReleaseAssets(s, r, p.RequireSignature, &descriptor)
 	if err != nil || s.State == "up_to_date" {
 		return nil, err
 	}
@@ -380,7 +432,7 @@ func (u *appUpdater) discover(ctx context.Context, cfg updateConfig, s *DesktopU
 			Installer: installer, SumsAsset: sums, SigAsset: sig,
 		}, nil
 	}
-	release, err := u.fetchReleaseEvidence(ctx, cfg, p, r.Tag, installer, sums, sig)
+	release, err := u.fetchReleaseEvidence(ctx, cfg, p, r.Tag, installer, sums, sig, descriptor)
 	if err != nil {
 		return nil, err
 	}
@@ -389,7 +441,7 @@ func (u *appUpdater) discover(ctx context.Context, cfg updateConfig, s *DesktopU
 	return release, nil
 }
 
-func (u *appUpdater) fetchReleaseEvidence(ctx context.Context, cfg updateConfig, p sourcePolicy, tag string, installer, sums, sig releaseAsset) (*verifiedRelease, error) {
+func (u *appUpdater) fetchReleaseEvidence(ctx context.Context, cfg updateConfig, p sourcePolicy, tag string, installer, sums, sig, descriptor releaseAsset) (*verifiedRelease, error) {
 	read := func(a releaseAsset, limit int64) ([]byte, error) {
 		res, err := u.asset(ctx, cfg, a)
 		if err != nil {
@@ -420,7 +472,20 @@ func (u *appUpdater) fetchReleaseEvidence(ctx context.Context, cfg updateConfig,
 			return nil, f
 		}
 	}
-	r, err := verifyReleaseEvidence(p, tag, installer, data, signature)
+	var raw []byte
+	if b2ReleaseEnabled() {
+		if descriptor.Name != releasesig.B2DescriptorName(tag) {
+			return nil, errUpdateSignature
+		}
+		raw, err = read(descriptor, releasesig.MaxB2DescriptorSize)
+		if err != nil {
+			return nil, failureAt(err, p.DiscoverySource, "manifest")
+		}
+		if int64(len(raw)) != descriptor.Size || int64(len(data)) != sums.Size || int64(len(signature)) != sig.Size {
+			return nil, errUpdateSignature
+		}
+	}
+	r, err := verifyReleaseBundle(p, tag, installer, data, signature, raw)
 	if err != nil {
 		stage := "manifest"
 		if errors.Is(err, errUpdateSignature) || errors.Is(err, errUpdatePublicKey) {
@@ -435,8 +500,16 @@ func (u *appUpdater) fetchReleaseEvidence(ctx context.Context, cfg updateConfig,
 }
 
 func verifyReleaseEvidence(p sourcePolicy, tag string, installer releaseAsset, sums, signature []byte) (*verifiedRelease, error) {
+	return verifyReleaseBundle(p, tag, installer, sums, signature, nil)
+}
+
+func verifyReleaseBundle(p sourcePolicy, tag string, installer releaseAsset, sums, signature, descriptor []byte) (*verifiedRelease, error) {
 	if !validUpdateTag(tag) || installer.Name != updateInstallerName(tag) || installer.Size < 0 || installer.Size == 0 && p.RequireSignature ||
-		installer.Size > maxInstallerSize || len(sums) > maxSumsBytes || len(signature) > releasesig.MaxSignatureFileSize {
+		installer.Size > maxInstallerSize || len(sums) > maxSumsBytes || len(signature) > releasesig.MaxSignatureFileSize ||
+		len(descriptor) > releasesig.MaxB2DescriptorSize || b2ReleaseEnabled() != (len(descriptor) != 0) {
+		return nil, errUpdateSignature
+	}
+	if b2ReleaseEnabled() && (!persistentAuthority(p) || p.TrustID == "") {
 		return nil, errUpdateSignature
 	}
 	r := &verifiedRelease{
@@ -453,6 +526,13 @@ func verifyReleaseEvidence(p sourcePolicy, tag string, installer releaseAsset, s
 			return nil, errUpdateSignature
 		}
 		r.ManifestFormat, r.SecurityCritical = manifest.Format, manifest.SecurityCritical
+		if b2ReleaseEnabled() {
+			d, err := releasesig.VerifyB2Release(keys, tag, r.Sums, r.Signature, descriptor)
+			if err != nil || d.Size != installer.Size || d.Installer != installer.Name {
+				return nil, errUpdateSignature
+			}
+			r.Descriptor = bytes.Clone(descriptor)
+		}
 	}
 	expected, err := parseUpdateChecksum(r.Sums, r.Installer.Name)
 	if err != nil {

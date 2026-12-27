@@ -4,10 +4,67 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestB2DescriptorBinding(t *testing.T) {
+	priv := testReleaseKey("B2 signed metadata")
+	keys := []ed25519.PublicKey{priv.Public().(ed25519.PublicKey)}
+	const tag = "v0.2.2"
+	release, err := DescribeB2(tag, strings.NewReader("setup"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	descriptor, _ := json.Marshal(release)
+	verify := func(raw []byte, mutate func(string) string) error {
+		sums := fmt.Sprintf("%s  %s\r\n%s *%s\r\n", release.SHA256, release.Installer, sumsHash(raw), B2DescriptorName(tag))
+		if mutate != nil {
+			sums = mutate(sums)
+		}
+		sig, _, err := SignSums(priv, tag, []byte(sums), time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = VerifyB2Release(keys, tag, []byte(sums), sig, raw)
+		return err
+	}
+	if err := verify(descriptor, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []func(*B2Release){
+		func(d *B2Release) { d.Schema = 2 }, func(d *B2Release) { d.Product = "Other" }, func(d *B2Release) { d.Channel = "unofficial" },
+		func(d *B2Release) { d.Version = "0.2.1" }, func(d *B2Release) { d.Platform = "windows/arm64" }, func(d *B2Release) { d.Layout++ },
+		func(d *B2Release) { d.MinimumReader = 1 }, func(d *B2Release) { d.Installer = "LandRemote-Setup-0.2.2-x64.exe" },
+		func(d *B2Release) { d.Size = 0 }, func(d *B2Release) { d.Size = MaxB2InstallerSize + 1 }, func(d *B2Release) { d.SHA256 = strings.Repeat("0", 64) },
+	} {
+		d := release
+		bad(&d)
+		raw, _ := json.Marshal(d)
+		if verify(raw, nil) == nil {
+			t.Fatalf("accepted %+v", d)
+		}
+	}
+	for _, bad := range []func(string) string{
+		func(s string) string { return s + s },
+		func(s string) string { return strings.Split(s, "\r\n")[0] },
+		func(s string) string { return strings.ReplaceAll(s, "B2-", "") },
+		func(s string) string { return strings.ReplaceAll(s, "Setup", "SETUP") },
+		func(s string) string { return s + strings.Repeat(" ", MaxB2SumsSize) },
+		func(s string) string { return s + release.SHA256 + "  LandRemote-Setup-0.2.2-x64.exe\n" },
+	} {
+		if verify(descriptor, bad) == nil {
+			t.Fatal("accepted malformed signed SUMS")
+		}
+	}
+	for _, field := range []string{`"schema":1`, `"Schema":1`, `"other":true`} {
+		if verify([]byte("{"+field+","+string(descriptor[1:])), nil) == nil {
+			t.Fatal("accepted duplicate, aliased or extra descriptor field")
+		}
+	}
+}
 
 func TestManifestVersions(t *testing.T) {
 	priv := testReleaseKey("manifest V2")

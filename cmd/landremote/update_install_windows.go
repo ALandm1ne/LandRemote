@@ -12,6 +12,18 @@ import (
 	"landremote/internal/winupdate"
 )
 
+func init() {
+	queryManagedSession = winupdate.InteractiveSession
+	// Use the same attribute-only, handle-relative parent pins as the
+	// privileged installer. No SYNCHRONIZE or directory listing needed.
+	openUpdateParent = func(parent *os.File, path string) (*os.File, error) {
+		if parent != nil {
+			path = filepath.Base(path)
+		}
+		return winupdate.OpenDirectoryPin(parent, path)
+	}
+}
+
 func platformInstallEnvironment(dir string) (env installEnvironment, err error) {
 	if env.SessionID, err = winupdate.InteractiveSession(); err != nil {
 		return
@@ -53,7 +65,11 @@ func installedUpdateSupervisor() (updateSupervisor, error) {
 	if err != nil || !info.Mode().IsRegular() {
 		return nil, errors.New("无法访问更新助手 landremote-update.exe，请检查安装目录")
 	}
-	if winupdate.CheckHelperV2(context.Background(), helper) != nil {
+	check := winupdate.CheckHelperV2
+	if b2ReleaseEnabled() {
+		check = winupdate.CheckManagedHelper
+	}
+	if check(context.Background(), helper) != nil {
 		return nil, errors.New(updateHelperIncompatible)
 	}
 	return windowsUpdateSupervisor{installDir: dir, helperPath: helper}, nil
@@ -61,8 +77,13 @@ func installedUpdateSupervisor() (updateSupervisor, error) {
 
 func (s windowsUpdateSupervisor) Begin(ctx context.Context, req winupdate.TransactionRequest) (updateTransaction, error) {
 	req.InstallDir, req.HelperSourcePath = s.installDir, s.helperPath
-	defaultDir, err := resolveDefaultStateDir("")
-	req.CustomStateDir = err != nil || !strings.EqualFold(comparisonPath(req.StateDir), comparisonPath(defaultDir))
+	if req.Managed == nil {
+		if !standaloneDomain() {
+			return nil, errManagedUnavailable
+		}
+		defaultDir, err := resolveDefaultStateDir("")
+		req.CustomStateDir = err != nil || !strings.EqualFold(comparisonPath(req.StateDir), comparisonPath(defaultDir))
+	}
 	tx, err := winupdate.BeginTransaction(ctx, req)
 	if err != nil {
 		return nil, err

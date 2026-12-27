@@ -12,6 +12,22 @@ var readInstallResults = winupdate.ReadResults
 var resolveInstallResult = winupdate.ResolveResult
 var resultMaintenanceDirs = winupdate.MaintenanceDirs
 
+// A fenced installation cannot consult the normal service. The user's
+// watcher journal may explain a failure or pending reboot, but it cannot
+// attest to readiness, settle a transaction or authorize another install.
+func blockedInstallHint() desktopUpdateStatus {
+	records, err := readInstallResults()
+	if err != nil {
+		return desktopUpdateStatus{InstallOutcome: "unknown", InstallNotice: installNotice("unknown")}
+	}
+	if len(records) == 0 || records[0].Phase == "retired" {
+		return desktopUpdateStatus{}
+	}
+	r, boot := records[0], lastSystemBoot()
+	outcome := reconcileOutcome(r, currentAppVersion(), boot, false)
+	return desktopUpdateStatus{InstallOutcome: outcome, InstallNotice: resultNotice(r, outcome, boot)}
+}
+
 func installNotice(outcome string) string {
 	switch outcome {
 	case "setup_failed":
@@ -109,6 +125,9 @@ func (r *installRound) matchesResult(rec winupdate.ResultRecord) bool {
 // checks the exact watcher is gone before changing any incomplete journal.
 // A desktop restart has no local round to abort, only a journal to reconcile.
 func (b *desktopBridge) reconcileRounds(records []winupdate.ResultRecord, version, outcome string) (resolved, retry bool) {
+	if b.managed != nil || !standaloneDomain() {
+		return false, true
+	}
 	pending := b.install.pending
 	needsWrite := func(r winupdate.ResultRecord) bool {
 		return r.Outcome == "unknown" && r.Phase != "retired" &&
@@ -134,6 +153,9 @@ func (b *desktopBridge) reconcileRounds(records []winupdate.ResultRecord, versio
 		return false, true
 	}
 	defer release()
+	if !standaloneDomain() {
+		return false, true
+	}
 	for i, r := range records {
 		if needsWrite(r) {
 			next, err := resolveInstallResult(r, obsoleteResult(r, records[0], version, outcome))
@@ -150,6 +172,59 @@ func (b *desktopBridge) reconcileRounds(records []winupdate.ResultRecord, versio
 	return resolved, retry
 }
 
+// A user-watch receipt is a hint about the outcome. Only authenticated
+// service readiness and a matching terminal result may close a managed
+// round. No directory discovery, legacy recovery lock or abort RPC here.
+func (b *desktopBridge) reconcileManagedInstall(ctx context.Context, checked time.Time, pending *installRound) {
+	records, err := readInstallResults()
+	outcome, notice := "", ""
+	resolved := false
+	switch {
+	case err != nil || pending != nil && (len(records) == 0 || !pending.matchesResult(records[0])):
+		outcome, notice = "unknown", installNotice("unknown")
+	case len(records) != 0:
+		r := records[0]
+		boot := lastSystemBoot()
+		ready := false
+		if r.Phase == "install_done" {
+			reply, err := b.managed.managedMaintenance(ctx)
+			if err == nil {
+				_, err = managedInstallProjection(b.managed.installationID, reply)
+				ready = err == nil
+			}
+		}
+		outcome = reconcileOutcome(r, currentAppVersion(), boot, ready)
+		notice = resultNotice(r, outcome, boot)
+		resolved = pending != nil && ready && (outcome == "setup_failed" || outcome == "installed")
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	c, u := &b.install, b.updater
+	defer func() {
+		if err == nil && (outcome == "installed" || outcome == "") && !u.Active() && u.cache != nil {
+			u.cache.cleanupInstalled(ctx, records)
+		}
+	}()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.checked != checked || c.pending != pending {
+		return
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.closed || u.installing != nil || u.transactionPhase == "committed" {
+		return
+	}
+	u.installOutcome, u.installNotice = outcome, notice
+	c.retryResults = outcome == "unknown" || outcome == "reboot_required" || pending != nil && !resolved
+	if resolved {
+		c.pending = nil
+		u.transactionPhase = "settled"
+		u.status.State, u.status.Message = "idle", notice
+	}
+}
+
 func (b *desktopBridge) reconcileInstall(ctx context.Context, explicit bool) {
 	u, c := b.updater, &b.install
 	u.mu.Lock()
@@ -160,11 +235,22 @@ func (b *desktopBridge) reconcileInstall(ctx context.Context, explicit bool) {
 		return
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if !explicit && !c.checked.IsZero() && (!recheck && !c.retryResults || time.Since(c.checked) < 5*time.Second) {
+		c.mu.Unlock()
 		return
 	}
 	c.checked, c.retryResults = time.Now(), false
+	if b.managed != nil {
+		checked, pending := c.checked, c.pending
+		c.mu.Unlock()
+		b.reconcileManagedInstall(ctx, checked, pending)
+		return
+	}
+	defer c.mu.Unlock()
+	if !standaloneDomain() {
+		c.retryResults = true
+		return
+	}
 	records, err := readInstallResults()
 	outcome, notice := "", ""
 	resolved := false

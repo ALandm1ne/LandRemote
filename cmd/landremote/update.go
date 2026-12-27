@@ -389,6 +389,10 @@ func newAppUpdater(parent context.Context, dir string) *appUpdater {
 	}
 	var cfg updateConfig
 	if err == nil {
+		if b2ReleaseEnabled() {
+			// Never import shared machine preferences or a legacy token.
+			dir = filepath.Dir(file)
+		}
 		u.legacyPath = sharedUpdatePath(file, dir)
 		cfg, err = loadUpdateConfig(file, dir)
 	}
@@ -400,6 +404,44 @@ func newAppUpdater(parent context.Context, dir string) *appUpdater {
 		u.resetLocked(cfg)
 	}
 	return u
+}
+
+// Managed automation observes only public state on authenticated control
+// IPC. The standalone observer also looks for external SCM domains.
+func (b *desktopBridge) startDesktopUpdateScheduler() {
+	if b.managed == nil {
+		b.startUpdateScheduler()
+		return
+	}
+	u := b.updater
+	if !b.updateNegotiated || u == nil || !b2TrustAvailable() {
+		return
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.negotiated || u.closed || u.ctx.Err() != nil {
+		return
+	}
+	u.negotiated = true
+	u.restoreLocked()
+	if !u.capabilities.automation {
+		return
+	}
+	var last managedInstallScope
+	s := newUpdateScheduler(func(ctx context.Context) updateActivity {
+		p, scope := b.inspectInstall(ctx, false)
+		if p.Blocked || ctx.Err() != nil {
+			return activityUnknown
+		}
+		prev := last
+		last = scope.Managed
+		if prev.ServiceEpoch != "" && prev != last {
+			return activityUnknown
+		}
+		return activityIdle
+	})
+	b.model.setActivityWake(s.activityChanged)
+	u.startSchedulerLocked(s)
 }
 
 func (u *appUpdater) Close() {
@@ -688,7 +730,7 @@ func (u *appUpdater) check(op *updateOperation, cfg updateConfig, prior stableUp
 	// A legacy source only supplied checksums at download time. Before
 	// carrying a ready installer forward, compare its evidence again.
 	if err == nil && r != nil && prior.transient != nil && !p.RequireSignature && r.Version == prior.Release.Version {
-		r, err = u.fetchReleaseEvidence(netCtx, cfg, p, r.Tag, r.Installer, r.SumsAsset, r.SigAsset)
+		r, err = u.fetchReleaseEvidence(netCtx, cfg, p, r.Tag, r.Installer, r.SumsAsset, r.SigAsset, releaseAsset{})
 	}
 	if netCtx.Err() != nil {
 		err = updateNetworkError(netCtx.Err())
@@ -1022,6 +1064,9 @@ func (u *appUpdater) Apply() error {
 }
 
 func (u *appUpdater) applyInstaller(permit *installPermit) error {
+	if updateReleaseChannel != "" || !standaloneDomain() {
+		return errors.New(updateHelperIncompatible)
+	}
 	u.mu.Lock()
 	if !u.installAllowedLocked() || permit != nil && (permit.SourceRev != u.sourceRev || permit.ReleaseID != u.status.ReleaseID) {
 		u.mu.Unlock()
