@@ -57,7 +57,6 @@ func (m *multiSignalClient) forward(s *rendezvous.Client) {
 			if m.server(msg.From) != s || m.connection(directKey{msg.From, msg.Envelope.SessionID}) != nil {
 				continue
 			}
-			msg.PresenceVersion <<= 1
 			select {
 			case m.in <- msg:
 			case <-m.ctx.Done():
@@ -79,7 +78,6 @@ func (m *multiSignalClient) PeerPresence(peer string) rendezvous.PeerPresence {
 	if s := m.server(peer); s != nil && !p.Online {
 		w := s.PeerPresence(peer)
 		if !directMode(m.signalProfile(peer)) || w.Online || p.Known && w.Known {
-			w.Version <<= 1
 			return w
 		}
 	}

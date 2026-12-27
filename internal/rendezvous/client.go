@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -21,6 +22,8 @@ type ClientConfig struct {
 	CertPin      string
 	Token        string
 	Identity     *Identity
+	DialPolicy   DialPolicy
+	PolicyGen    uint64
 	TLSConfig    *tls.Config // optional override (e.g. tests); derived from CertPin if nil
 	PingInterval time.Duration
 	PongTimeout  time.Duration
@@ -47,15 +50,30 @@ func (c *ClientConfig) defaults() error {
 	if c.MaxBackoff <= 0 {
 		c.MaxBackoff = 30 * time.Second
 	}
+	if c.TLSConfig != nil && c.CertPin != "" {
+		return &TransportError{Class: FailureConfiguration, Err: errors.New("signal client: conflicting TLS and pin settings")}
+	}
 	if c.TLSConfig == nil && strings.HasPrefix(strings.ToLower(c.URL), "wss://") {
 		tlsCfg, err := ClientTLSConfig(c.CertPin, "")
 		if err != nil {
-			return err
+			return &TransportError{Class: FailureConfiguration, Err: err}
 		}
 		c.TLSConfig = tlsCfg
 	}
 	return nil
 }
+
+// PresenceToken identifies the local observation even when a replacement
+// client starts its sequence at the same value as the retired one.
+type PresenceToken struct {
+	SourceInstanceID uint64
+	PolicyGen        uint64
+	Seq              uint64
+}
+
+var signalSourceID atomic.Uint64
+
+func NextSourceInstanceID() uint64 { return signalSourceID.Add(1) }
 
 // RelayMessage is an incoming E2E envelope delivered by the rendezvous server.
 type RelayMessage struct {
@@ -63,15 +81,21 @@ type RelayMessage struct {
 	Envelope Envelope
 	// Local receive context only. A queued status from a retired connection
 	// must not become current when the same peer comes online again.
-	PresenceVersion uint64 `json:"-"`
+	PresenceVersion   uint64        `json:"-"`
+	PresenceToken     PresenceToken `json:"-"`
+	Inbound           string        `json:"-"`
+	BindingID         uint64        `json:"-"`
+	RouteGen          uint64        `json:"-"`
+	connectionVersion uint64
 }
 
 // PeerPresence is a snapshot for one watched peer. Version changes across
 // connections and presence transitions, but not duplicate Watch replies.
 type PeerPresence struct {
-	Version uint64
-	Known   bool
-	Online  bool
+	PresenceToken PresenceToken `json:"-"`
+	Version       uint64
+	Known         bool
+	Online        bool
 }
 
 // ClientEventType describes signaling transport and peer presence transitions.
@@ -95,6 +119,7 @@ type ClientEvent struct {
 // rendezvous server, keeping signaling availability independent of media state.
 type Client struct {
 	cfg      ClientConfig
+	sourceID uint64
 	incoming chan RelayMessage
 	events   chan ClientEvent
 
@@ -108,6 +133,10 @@ type Client struct {
 	presenceChanged chan struct{}
 	connCh          chan struct{} // closed while connected; replaced on disconnect
 	retryNow        chan struct{} // coalesced endpoint recovery notifications
+	quarantineErr   error
+	authRetry       chan struct{}
+	networkGen      uint64
+	cancelConn      context.CancelFunc
 	stopOnce        sync.Once
 	cancel          context.CancelFunc
 	done            chan struct{}
@@ -120,6 +149,7 @@ func StartClient(parent context.Context, cfg ClientConfig) (*Client, error) {
 	ctx, cancel := context.WithCancel(parent)
 	c := &Client{
 		cfg:             cfg,
+		sourceID:        NextSourceInstanceID(),
 		incoming:        make(chan RelayMessage, 64),
 		events:          make(chan ClientEvent, 32),
 		watched:         make(map[string]struct{}),
@@ -154,6 +184,55 @@ func (c *Client) Connected() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.connected
+}
+
+// CurrentRelay rejects queued relays from a replaced socket even when the
+// pool entry, peer and application-level epoch survive reconnection.
+func (c *Client) CurrentRelay(m RelayMessage) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.connected && m.connectionVersion == c.connVersion &&
+		m.PresenceToken.SourceInstanceID == c.sourceID
+}
+
+func (c *Client) AuthQuarantined() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.quarantineErr != nil
+}
+
+// RetryAuth is an explicit user retry. Endpoint changes and backoff wakeups
+// can never clear a certificate or credential failure.
+func (c *Client) RetryAuth() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.quarantineErr != nil {
+		c.quarantineErr = nil
+		c.connCh = make(chan struct{})
+		close(c.authRetry)
+		c.authRetry = nil
+	}
+}
+
+// InvalidateNetwork detaches the active socket synchronously and prevents
+// an in-flight dial from publishing a connection from the old generation.
+// The client's loop remains the sole reconnect owner, including in quarantine.
+func (c *Client) InvalidateNetwork() {
+	c.mu.Lock()
+	c.networkGen++
+	cancel, ws := c.cancelConn, c.ws
+	if ws != nil {
+		c.disconnectLocked()
+	}
+	c.mu.Unlock()
+	if ws != nil {
+		// No WebSocket or TLS close frame over the withdrawn egress.
+		ws.abort()
+	}
+	if cancel != nil {
+		cancel()
+	}
+	c.ReconnectNow()
 }
 
 // ReconnectNow interrupts reconnect backoff. A recovery during a dial is
@@ -205,10 +284,16 @@ func (c *Client) PresenceChanged() <-chan struct{} { return c.presenceChanged }
 func (c *Client) PeerPresence(peerID string) PeerPresence {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if p, ok := c.presence[peerID]; ok {
-		return p
+	return c.peerPresenceLocked(peerID)
+}
+
+func (c *Client) peerPresenceLocked(peerID string) PeerPresence {
+	p, ok := c.presence[peerID]
+	if !ok {
+		p.Version = c.connVersion
 	}
-	return PeerPresence{Version: c.connVersion}
+	p.PresenceToken = PresenceToken{SourceInstanceID: c.sourceID, PolicyGen: c.cfg.PolicyGen, Seq: p.Version}
+	return p
 }
 
 func (c *Client) changedLocked() uint64 {
@@ -263,6 +348,10 @@ func (c *Client) Watch(peerID string) {
 func (c *Client) WaitConnected(ctx context.Context) error {
 	for {
 		c.mu.Lock()
+		if err := c.quarantineErr; err != nil {
+			c.mu.Unlock()
+			return err
+		}
 		if c.connected {
 			c.mu.Unlock()
 			return nil
@@ -271,9 +360,18 @@ func (c *Client) WaitConnected(ctx context.Context) error {
 		c.mu.Unlock()
 		select {
 		case <-ctx.Done():
+			c.mu.Lock()
+			err := c.quarantineErr
+			c.mu.Unlock()
+			if err != nil {
+				return err
+			}
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return &TransportError{Class: FailureAvailability, Err: ctx.Err()}
+			}
 			return ctx.Err()
 		case <-c.done:
-			return errors.New("signal client closed")
+			return &TransportError{Class: FailureAvailability, Err: errors.New("signal client closed")}
 		case <-ch:
 		}
 	}
@@ -284,9 +382,13 @@ func (c *Client) SendRelay(to string, env Envelope) error {
 	c.mu.Lock()
 	ws := c.ws
 	connected := c.connected
+	quarantined := c.quarantineErr
 	c.mu.Unlock()
+	if quarantined != nil {
+		return quarantined
+	}
 	if !connected || ws == nil {
-		return errors.New("signal client: not connected")
+		return &TransportError{Class: FailureAvailability, Err: errors.New("signal client: not connected")}
 	}
 	raw, err := marshalWire(WireMessage{
 		Type:     WireRelay,
@@ -296,7 +398,10 @@ func (c *Client) SendRelay(to string, env Envelope) error {
 	if err != nil {
 		return err
 	}
-	return ws.WriteText(raw)
+	if err := ws.WriteText(raw); err != nil {
+		return &TransportError{Class: FailureCommitUnknown, Stage: CommitEnvelopeSent, Err: err}
+	}
+	return nil
 }
 
 func (c *Client) emit(ev ClientEvent) {
@@ -313,14 +418,48 @@ func (c *Client) run(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		ws, err := dialAndAuth(ctx, c.cfg)
+		connCtx, cancel := context.WithCancel(ctx)
+		c.mu.Lock()
+		gen := c.networkGen
+		c.cancelConn = cancel
+		c.mu.Unlock()
+		ws, err := dialAndAuth(connCtx, c.cfg)
+		var retry chan struct{}
+		c.mu.Lock()
+		stale := gen != c.networkGen || ctx.Err() != nil
+		if err == nil && !stale {
+			c.setConnectedLocked(ws)
+		} else {
+			c.cancelConn = nil
+			switch ClassifyTransportError(err) {
+			case FailureCredential, FailureSecurity, FailureAuthorization, FailureConfiguration:
+				retry = make(chan struct{})
+				c.quarantineErr, c.authRetry = err, retry
+				close(c.connCh)
+			}
+		}
+		c.mu.Unlock()
 		if err != nil {
+			cancel()
 			c.emit(ClientEvent{Type: EventSignalDown, Err: err})
+			if retry != nil {
+				select {
+				case <-ctx.Done():
+					return
+				case <-retry:
+					backoff = c.cfg.MinBackoff
+					continue
+				}
+			}
 			backoff = c.waitRetry(ctx, backoff)
 			continue
 		}
+		if stale {
+			cancel()
+			ws.abort()
+			continue
+		}
 		backoff = c.cfg.MinBackoff
-		c.setConnected(ws)
 		c.emit(ClientEvent{Type: EventSignalUp})
 
 		// Re-subscribe all watched peers after connect/reconnect.
@@ -336,7 +475,8 @@ func (c *Client) run(ctx context.Context) {
 			}
 		}
 
-		readErr := c.serveConn(ctx, ws)
+		readErr := c.serveConn(connCtx, ws)
+		cancel()
 		c.setDisconnected(ws)
 		c.emit(ClientEvent{Type: EventSignalDown, Err: readErr})
 		if ctx.Err() != nil {
@@ -348,6 +488,11 @@ func (c *Client) run(ctx context.Context) {
 
 func (c *Client) setConnected(ws *WSConn) {
 	c.mu.Lock()
+	c.setConnectedLocked(ws)
+	c.mu.Unlock()
+}
+
+func (c *Client) setConnectedLocked(ws *WSConn) {
 	select {
 	case <-c.retryNow:
 	default:
@@ -356,7 +501,6 @@ func (c *Client) setConnected(ws *WSConn) {
 	c.connected = true
 	c.connVersion = c.changedLocked()
 	close(c.connCh)
-	c.mu.Unlock()
 }
 
 func (c *Client) setDisconnected(ws *WSConn) {
@@ -369,6 +513,7 @@ func (c *Client) setDisconnected(ws *WSConn) {
 }
 
 func (c *Client) disconnectLocked() {
+	c.cancelConn = nil
 	c.ws = nil
 	c.connected = false
 	c.connCh = make(chan struct{})
@@ -423,9 +568,19 @@ func (c *Client) serveConn(ctx context.Context, ws *WSConn) error {
 		switch msg.Type {
 		case WireRelay:
 			if msg.Envelope != nil {
-				p := c.PeerPresence(msg.From)
+				c.mu.Lock()
+				if c.ws != ws {
+					c.mu.Unlock()
+					return errWSClosed
+				}
+				p := c.peerPresenceLocked(msg.From)
+				relay := RelayMessage{
+					From: msg.From, Envelope: *msg.Envelope, PresenceVersion: p.Version,
+					PresenceToken: p.PresenceToken, connectionVersion: c.connVersion,
+				}
+				c.mu.Unlock()
 				select {
-				case c.incoming <- RelayMessage{From: msg.From, Envelope: *msg.Envelope, PresenceVersion: p.Version}:
+				case c.incoming <- relay:
 				case <-connCtx.Done():
 					return connCtx.Err()
 				}
@@ -451,10 +606,12 @@ func (c *Client) serveConn(ctx context.Context, ws *WSConn) error {
 }
 
 func dialAndAuth(ctx context.Context, cfg ClientConfig) (*WSConn, error) {
-	ws, err := DialWS(ctx, cfg.URL, cfg.TLSConfig, defaultMaxWSMessage)
+	ws, err := DialWSWithPolicy(ctx, cfg.URL, cfg.TLSConfig, defaultMaxWSMessage, cfg.DialPolicy)
 	if err != nil {
 		return nil, err
 	}
+	stop := context.AfterFunc(ctx, ws.abort)
+	defer stop()
 	_ = ws.SetReadDeadline(time.Now().Add(10 * time.Second))
 	raw, err := ws.ReadMessage()
 	if err != nil {
@@ -464,7 +621,10 @@ func dialAndAuth(ctx context.Context, cfg ClientConfig) (*WSConn, error) {
 	var chal WireMessage
 	if json.Unmarshal(raw, &chal) != nil || chal.Type != WireChallenge || len(chal.Nonce) < 16 {
 		ws.Close()
-		return nil, errors.New("signal auth: invalid server challenge")
+		if chal.Type == WireError {
+			return nil, &TransportError{Class: FailureCredential, Err: errors.New("signal auth rejected")}
+		}
+		return nil, &TransportError{Class: FailureSecurity, Err: errors.New("signal auth: invalid server challenge")}
 	}
 	authBytes, err := marshalWire(buildAuthMessage(cfg.Identity, chal.Nonce, cfg.Token))
 	if err != nil {
@@ -483,12 +643,12 @@ func dialAndAuth(ctx context.Context, cfg ClientConfig) (*WSConn, error) {
 	var reply WireMessage
 	if json.Unmarshal(raw, &reply) != nil {
 		ws.Close()
-		return nil, errors.New("signal auth: malformed reply")
+		return nil, &TransportError{Class: FailureSecurity, Err: errors.New("signal auth: malformed reply")}
 	}
 	// No relay or presence processing is allowed before this first reply.
 	if reply.Type != WireAuthOK {
 		ws.Close()
-		return nil, fmt.Errorf("signal auth rejected: %s", reply.Code)
+		return nil, &TransportError{Class: FailureCredential, Err: errors.New("signal auth rejected")}
 	}
 	_ = ws.SetReadDeadline(time.Time{})
 	return ws, nil
@@ -548,10 +708,8 @@ func runPair(ctx context.Context, cfg ClientConfig, localRole, peerRole, code, l
 	}
 	defer ws.Close()
 
-	go func() {
-		<-ctx.Done()
-		_ = ws.Close()
-	}()
+	stop := context.AfterFunc(ctx, ws.abort)
+	defer stop()
 
 	var wireReq WireMessage
 	if localRole == RoleHost {

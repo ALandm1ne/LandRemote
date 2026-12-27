@@ -24,15 +24,18 @@ type PeerStatus struct {
 	epoch                 uint64
 	expires               time.Time
 	presenceVersion       uint64
+	presenceToken         rendezvous.PresenceToken
+	pair                  PairGen
 }
 
 // A later online transition cannot carry a signed lease across a disconnect,
 // even if the tracker never observed the intermediate offline state.
 func (r *PeerStatus) observe(p rendezvous.PeerPresence) {
-	if r.presenceVersion != p.Version || !p.Online {
+	if r.presenceVersion != p.Version || r.presenceToken != p.PresenceToken || !p.Online {
 		r.HostStatusPayload = rendezvous.HostStatusPayload{}
 		r.expires = time.Time{}
 		r.presenceVersion = p.Version
+		r.presenceToken = p.PresenceToken
 	}
 	r.Online, r.PresenceKnown = p.Online, p.Known
 }
@@ -65,7 +68,7 @@ func newPeerStatusTracker(id *rendezvous.Identity, s *localPeerStore, c signalTr
 	}
 	source, _ := transport.(statusPresence)
 	return &PeerStatusTracker{
-		id: id, store: s, c: c, source: source, guard: rendezvous.NewReplayGuard(),
+		id: id, store: s, c: c, source: source, guard: mediaReplayGuard(c),
 		rows: make(map[string]PeerStatus), refresh: make(chan struct{}, 1),
 		changed: make(chan struct{}), reloadRequest: make(chan chan error),
 	}
@@ -151,9 +154,13 @@ func (t *PeerStatusTracker) reloadPeers(keepFresh bool) error {
 	for _, p := range peers {
 		if p.Role == rendezvous.RoleHost && !p.IsRevoked() {
 			row := t.rows[p.DeviceID]
+			if row.pair != generationOf(p) {
+				row = PeerStatus{}
+			}
 			if !keepFresh {
 				row = PeerStatus{epoch: row.epoch}
 			}
+			row.pair = generationOf(p)
 			if t.source != nil {
 				row.observe(t.source.PeerPresence(p.DeviceID))
 			} else {
@@ -187,7 +194,7 @@ func (t *PeerStatusTracker) reconcilePresence() {
 	t.mu.Lock()
 	for id, r := range t.rows {
 		p := t.source.PeerPresence(id)
-		if p.Version == r.presenceVersion {
+		if p.Version == r.presenceVersion && p.PresenceToken == r.presenceToken {
 			continue
 		}
 		r.observe(p)
@@ -251,7 +258,12 @@ func (t *PeerStatusTracker) accept(m rendezvous.RelayMessage) {
 	ip, _ := netip.ParseAddr(p.LANIP)
 	profile := activeProfile(t.c, m.From)
 	p.LANIP = privateIP(ip)
-	if extendedCandidates(profile) {
+	if c := coordinatorFor(t.c); c != nil {
+		p.LANIP = ""
+		if a := c.active(directKey{m.From, statusSession}); a.valid() && a.ApprovedEgress.AllowsPeer(ip) {
+			p.LANIP = ip.String()
+		}
+	} else if extendedCandidates(profile) {
 		p.LANIP = ""
 		if f, err := profileFilter(profile); err == nil && f.AllowsPeerAddress(ip) {
 			p.LANIP = ip.String()
@@ -273,13 +285,13 @@ func (t *PeerStatusTracker) accept(m rendezvous.RelayMessage) {
 	}
 	t.mu.Lock()
 	r, ok := t.rows[m.From]
-	if !ok || e.Epoch <= r.epoch {
+	if !ok || e.Epoch <= r.epoch || r.pair != generationOf(rec) {
 		t.mu.Unlock()
 		return
 	}
 	if t.source != nil {
 		current := t.source.PeerPresence(m.From)
-		if !current.Online || m.PresenceVersion != current.Version {
+		if !current.Online || m.PresenceVersion != current.Version || m.PresenceToken != current.PresenceToken {
 			t.mu.Unlock()
 			return
 		}
@@ -294,7 +306,7 @@ func (t *PeerStatusTracker) accept(m rendezvous.RelayMessage) {
 	r.PresenceKnown = true
 	t.rows[m.From] = r
 	t.mu.Unlock()
-	if now.Before(r.expires) && p.LANIP != "" && p.LANIP != rec.LastLANIP {
+	if coordinatorFor(t.c) == nil && now.Before(r.expires) && p.LANIP != "" && p.LANIP != rec.LastLANIP {
 		_ = t.store.updateHint(rec, p.LANIP)
 	}
 	t.notify()

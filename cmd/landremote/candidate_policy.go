@@ -60,6 +60,89 @@ type candidateSet struct {
 	servers        []rendezvous.ICEServerSpec
 	profileID, dir string
 	loopback       bool
+	attempt        *AttemptLease
+	egress         *EgressBinding
+	relayOnly      bool
+	legacyLAN      bool
+}
+
+func (ep endpoint) attemptLease() *AttemptLease {
+	if ep.candidates == nil {
+		return nil
+	}
+	return ep.candidates.attempt
+}
+
+func (ep endpoint) authGate() *EpochAuthGate {
+	if a := ep.attemptLease(); a != nil {
+		return a.AuthGate
+	}
+	return nil
+}
+
+func (s *candidateSet) context() context.Context {
+	if s.attempt != nil {
+		return s.attempt.ctx
+	}
+	return context.Background()
+}
+
+// A media lease fixes the interface and address before either SDP is built.
+// Only the host may publish an equal-port mapping for this exact binding.
+func endpointForAttempt(ctx context.Context, a *AttemptLease, host ...bool) (endpoint, error) {
+	if a == nil || a.ctx == nil || a.AuthGate == nil || a.AuthGate.Revoked() ||
+		a.ctx.Err() != nil || ctx.Err() != nil {
+		return endpoint{}, ErrEgressUnverified
+	}
+	b := a.ApprovedEgress
+	if !b.Current() || b.NetworkGen != a.NetworkGen || b.IfIndex == 0 || b.GUID == "" ||
+		!rendezvous.ValidExternalAddress(b.Source) {
+		return endpoint{}, ErrEgressUnverified
+	}
+	row := adapterCandidate{Candidate: rendezvous.Candidate{Interface: b.Interface, Physical: b.Physical, IP: b.Source},
+		index: int(b.IfIndex), prefix: b.PrefixLen}
+	set := &candidateSet{attempt: a, egress: &b, local: []adapterCandidate{row},
+		servers: a.Plan.ICEServers, profileID: a.ProfileID, relayOnly: a.Plan.ICETransportPolicy == rendezvous.ICEPolicyRelayOnly}
+	if set.relayOnly && !slices.ContainsFunc(set.servers, rendezvous.ICEServerSpec.TURN) {
+		return endpoint{}, errNoTURN
+	}
+	if len(host) > 0 && host[0] && !set.relayOnly {
+		for _, mapping := range a.Plan.MediaPublish {
+			if !sameAdapterID(mapping.AdapterGUID, b.GUID) || mapping.LocalIP != b.Source.String() {
+				continue
+			}
+			if mapping.ExternalPort != mapping.LocalPort || set.external.IsValid() {
+				return endpoint{}, ErrEgressDenied
+			}
+			if err := set.publish(ctx, mapping.ExternalHost, mapping.ExternalPort); err != nil {
+				return endpoint{}, err
+			}
+		}
+	}
+	return endpoint{Interface: b.Interface, Index: row.index, IP: b.Source, PrefixLen: b.PrefixLen, candidates: set}, nil
+}
+
+func (s *candidateSet) publish(ctx context.Context, host string, port uint16) error {
+	if s.egress == nil || port == 0 {
+		return ErrEgressDenied
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	stop := context.AfterFunc(s.context(), cancel)
+	defer stop()
+	ips, err := s.egress.ResolveInfrastructure(ctx, host)
+	if err != nil {
+		return err
+	}
+	for _, ip := range ips {
+		ip = ip.Unmap()
+		if rendezvous.ValidExternalAddress(ip) && ip.BitLen() == s.egress.Source.BitLen() && s.egress.VerifyInfrastructure(ip) == nil {
+			s.mapped, s.external = s.egress.Source, netip.AddrPortFrom(ip, port)
+			*s.egress = s.egress.ExcludeLocalIPs(ips...)
+			return nil
+		}
+	}
+	return ErrEgressDenied
 }
 
 func approvedEndpoint(p rendezvous.SignalProfile, rows []adapterCandidate, want netip.Addr) (endpoint, error) {
@@ -75,7 +158,7 @@ func approvedEndpoint(p rendezvous.SignalProfile, rows []adapterCandidate, want 
 		if !extendedCandidates(p) && !privateIPv4(row.IP) {
 			continue
 		}
-		if f.Evaluate(row.Candidate).Allow {
+		if rendezvous.ValidExternalAddress(row.IP) && f.Evaluate(row.Candidate).Allow {
 			set.local = append(set.local, row)
 		}
 	}
@@ -84,6 +167,7 @@ func approvedEndpoint(p rendezvous.SignalProfile, rows []adapterCandidate, want 
 	}
 	slices.SortFunc(set.local, func(a, b adapterCandidate) int { return a.IP.Compare(b.IP) })
 	first := set.local[0]
+	set.local = []adapterCandidate{first}
 	return endpoint{Interface: first.Interface, Index: first.index, IP: first.IP, PrefixLen: first.prefix, candidates: set}, nil
 }
 
@@ -122,23 +206,15 @@ func sampleHostEndpoint(ctx context.Context, c signalTransport, peer string, leg
 	}
 	host, port, _ := net.SplitHostPort(hint)
 	n, _ := strconv.Atoi(port)
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	ips, _ := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-	for _, ip := range ips {
-		ip = ip.Unmap()
-		if !set.filter.AllowsPeerAddress(ip) || !rendezvous.ValidExternalAddress(ip) {
-			continue
-		}
-		for _, row := range set.local {
-			if row.IP.BitLen() == ip.BitLen() {
-				set.mapped = row.IP
-				set.external = netip.AddrPortFrom(ip, uint16(n))
-				return ep, nil
-			}
-		}
+	b, err := resolveLegacyEgress(ep)
+	if err != nil {
+		return endpoint{}, err
 	}
-	return endpoint{}, errors.New("candidate: no eligible external hint")
+	set.egress = &b
+	if err = set.publish(ctx, host, uint16(n)); err != nil {
+		return endpoint{}, err
+	}
+	return ep, nil
 }
 
 func (s *candidateSet) binding(ip netip.Addr) (adapterCandidate, bool) {
@@ -169,17 +245,34 @@ func sameEndpoint(a, b endpoint) bool {
 
 func (ep endpoint) checkLocal(sdp string) error {
 	if ep.candidates == nil {
-		return checkCandidates(sdp, ep.IP)
+		if err := checkCandidates(sdp, ep.IP); err != nil {
+			return err
+		}
+		set := legacyLANSet(ep)
+		ep.candidates = &set
+	}
+	if ep.attemptLease() != nil && !ep.candidates.current() {
+		return ErrEgressUnverified
 	}
 	_, err := ep.candidates.validateSDP(sdp, true)
+	if err != nil && ep.candidates.relayOnly {
+		return errors.Join(errNoTURN, err)
+	}
 	return err
 }
 
 func (ep *endpoint) verifiedPeer(sdp string, loopback bool) (netip.Addr, error) {
-	if ep.candidates == nil {
-		return extractVerifiedLANPeer(sdp, ep.IP, loopback)
+	var set candidateSet
+	if ep.candidates != nil {
+		set = *ep.candidates
+	} else {
+		set = legacyLANSet(*ep)
 	}
-	set := *ep.candidates
+	if set.legacyLAN {
+		if _, err := extractVerifiedLANPeer(sdp, ep.IP, loopback); err != nil {
+			return netip.Addr{}, err
+		}
+	}
 	set.loopback = loopback && ep.IP.IsLoopback()
 	remote, err := set.validateSDP(sdp, false)
 	if err != nil {
@@ -193,6 +286,12 @@ func (ep *endpoint) verifiedPeer(sdp string, loopback bool) (netip.Addr, error) 
 		return addr.Addr(), nil
 	}
 	return netip.Addr{}, errors.New("candidate: missing peer address")
+}
+
+func legacyLANSet(ep endpoint) candidateSet {
+	row := adapterCandidate{Candidate: rendezvous.Candidate{Interface: ep.Interface, IP: ep.IP, Physical: true},
+		index: ep.Index, prefix: ep.PrefixLen}
+	return candidateSet{filter: &rendezvous.CandidateFilter{}, local: []adapterCandidate{row}, legacyLAN: true, loopback: ep.IP.IsLoopback()}
 }
 
 // Give each epoch its own candidate policy snapshot. The watcher never
@@ -218,7 +317,7 @@ func (s *candidateSet) permits(kind string) bool {
 }
 
 func validICEIP(ip netip.Addr, loopback bool) bool {
-	return !ip.Is4In6() && ip.Zone() == "" && (ip.IsGlobalUnicast() || loopback && ip.IsLoopback())
+	return !ip.Is4In6() && ip.Zone() == "" && (rendezvous.ValidExternalAddress(ip) || loopback && ip.IsLoopback())
 }
 
 // A peer-reflexive address can first appear during authenticated ICE checks.
@@ -229,8 +328,17 @@ func (s *candidateSet) signedOrReflexive(addr netip.AddrPort, kind string) bool 
 }
 
 func (s *candidateSet) peerIP(ip netip.Addr) bool {
-	if s.loopback && ip.IsLoopback() {
-		return true
+	if s.loopback {
+		return ip.IsLoopback()
+	}
+	if ip == s.external.Addr() || !validICEIP(ip, false) || s.legacyLAN && !privateIPv4(ip) {
+		return false
+	}
+	if s.egress != nil && !s.egress.AllowsPeer(ip) {
+		return false
+	}
+	if s.attempt != nil {
+		return s.egress != nil
 	}
 	_, ours := s.binding(ip)
 	return !ours && s.filter != nil && s.filter.AllowsPeerAddress(ip)
@@ -259,7 +367,8 @@ func (s *candidateSet) validateSDP(sdp string, local bool) (map[netip.AddrPort]s
 			continue
 		}
 		c, err := ice.UnmarshalCandidate(value)
-		if err != nil || !s.permits(c.Type().String()) || c.NetworkType() != ice.NetworkTypeUDP4 && c.NetworkType() != ice.NetworkTypeUDP6 || c.Port() <= 0 || c.Port() > 65535 {
+		if err != nil || !s.permits(c.Type().String()) || local && s.relayOnly && c.Type() != ice.CandidateTypeRelay ||
+			c.NetworkType() != ice.NetworkTypeUDP4 && c.NetworkType() != ice.NetworkTypeUDP6 || c.Port() <= 0 || c.Port() > 65535 {
 			return nil, errors.New("candidate: unauthorized ICE candidate")
 		}
 		ip, err := netip.ParseAddr(c.Address())
@@ -296,21 +405,75 @@ func (s *candidateSet) validateSDP(sdp string, local bool) (map[netip.AddrPort]s
 	return result, nil
 }
 
-// Use one named, interface-bound socket per approved pair. Separate Pion
-// filters alone would admit the cross product of all names and addresses.
-func (s *candidateSet) mux() (ice.UDPMux, error) {
-	var muxes []ice.UDPMux
-	for _, a := range s.local {
-		var port uint16
-		if a.IP == s.mapped {
-			port = s.external.Port()
+// V1 selectors only choose a prospective local address. Re-prove the
+// physical binding before opening a socket, including on a watcher rebuild.
+func (ep endpoint) mediaSet() (*candidateSet, error) {
+	set := legacyLANSet(ep)
+	if ep.candidates != nil {
+		set = *ep.candidates
+	}
+	if len(set.local) == 0 || set.local[0].IP != ep.IP || set.local[0].index != ep.Index {
+		return nil, ErrEgressDenied
+	}
+	if set.testInterface() {
+		set.loopback = true
+		return &set, nil
+	}
+	if len(set.local) != 1 {
+		return nil, ErrEgressDenied
+	}
+	if set.egress == nil && set.attempt == nil {
+		b, err := resolveLegacyEgress(ep)
+		if err != nil {
+			return nil, err
 		}
-		conn, err := listenBoundUDP(endpoint{IP: a.IP, Index: a.index}, port)
+		set.egress = &b
+	}
+	if !set.current() || set.egress.Source != ep.IP || int(set.egress.IfIndex) != ep.Index {
+		return nil, ErrEgressUnverified
+	}
+	return &set, nil
+}
+
+// The loopback harness exercises both address families of one interface.
+// No production lease or external server can enable that harness.
+func (s *candidateSet) testInterface() bool {
+	if s.attempt != nil || s.egress != nil || len(s.local) == 0 || len(s.local) > 2 {
+		return false
+	}
+	for _, row := range s.local {
+		if !testLoopback(row.IP) || row.index != s.local[0].index || row.Interface != s.local[0].Interface {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *candidateSet) current() bool {
+	if s.attempt != nil && (s.attempt.ctx == nil || s.attempt.ctx.Err() != nil || s.attempt.AuthGate.Revoked()) {
+		return false
+	}
+	return s.egress != nil && len(s.local) == 1 && s.egress.Current() || s.loopback && s.testInterface()
+}
+
+func (s *candidateSet) mux() (ice.UDPMux, error) {
+	if s.relayOnly {
+		// Never open a host candidate socket for a relay-only attempt.
+		return ice.NewMultiUDPMuxDefault(), nil
+	}
+	if !s.current() {
+		return nil, ErrEgressUnverified
+	}
+	var muxes []ice.UDPMux
+	for _, row := range s.local {
+		fixed := *s
+		fixed.local = []adapterCandidate{row}
+		conn, err := fixed.listenUDP(s.external.Port(), nil, true)
 		if err != nil {
 			for _, m := range muxes {
 				m.Close()
 			}
-			return nil, errors.New("candidate: unable to bind approved interface")
+			return nil, err
 		}
 		muxes = append(muxes, ice.NewUDPMuxDefault(ice.UDPMuxParams{UDPConn: conn}))
 	}
@@ -318,20 +481,23 @@ func (s *candidateSet) mux() (ice.UDPMux, error) {
 }
 
 func (s *candidateSet) configure(se *webrtc.SettingEngine) error {
-	var types []webrtc.NetworkType
-	for _, a := range s.local {
+	if !s.current() {
+		return ErrEgressDenied
+	}
+	var networks []webrtc.NetworkType
+	for _, row := range s.local {
 		network := webrtc.NetworkTypeUDP4
-		if a.IP.Is6() {
+		if row.IP.Is6() {
 			network = webrtc.NetworkTypeUDP6
 		}
-		if !slices.Contains(types, network) {
-			types = append(types, network)
-		}
+		networks = append(networks, network)
 	}
-	se.SetNetworkTypes(types)
+	se.SetNetworkTypes(networks)
 	se.SetIPFilter(func(ip net.IP) bool { addr, _ := netip.AddrFromSlice(ip); _, ok := s.binding(addr.Unmap()); return ok })
-	se.SetInterfaceFilter(func(name string) bool {
-		return slices.ContainsFunc(s.local, func(a adapterCandidate) bool { return a.Interface == name })
+	se.SetInterfaceFilter(func(name string) bool { return name == s.local[0].Interface })
+	se.SetRemoteIPFilter(func(ip net.IP) bool {
+		addr, ok := netip.AddrFromSlice(ip)
+		return ok && s.peerIP(addr.Unmap())
 	})
 	if s.external.IsValid() {
 		return se.SetICEAddressRewriteRules(webrtc.ICEAddressRewriteRule{Local: s.mapped.String(), External: []string{s.external.Addr().String()}, AsCandidateType: webrtc.ICECandidateTypeHost, Mode: webrtc.ICEAddressRewriteReplace})

@@ -125,44 +125,41 @@ func UpgradeWS(w http.ResponseWriter, r *http.Request, maxMessage int) (*WSConn,
 	return newWSConn(conn, rw.Reader, false, maxMessage), nil
 }
 
-// DialWS opens an RFC 6455 WebSocket connection to a ws:// or wss:// URL.
+// DialWS remains available to loopback fixtures. Real clients must supply
+// an approved route with DialWSWithPolicy.
 func DialWS(ctx context.Context, rawURL string, tlsCfg *tls.Config, maxMessage int) (*WSConn, error) {
+	return DialWSWithPolicy(ctx, rawURL, tlsCfg, maxMessage, nil)
+}
+
+func DialWSWithPolicy(ctx context.Context, rawURL string, tlsCfg *tls.Config, maxMessage int, policy DialPolicy) (*WSConn, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		return nil, fmt.Errorf("websocket: parse url: %w", err)
+		return nil, &TransportError{Class: FailureConfiguration, Err: errors.New("websocket: invalid URL")}
 	}
-	if u.Scheme != "wss" && u.Scheme != "ws" {
-		return nil, fmt.Errorf("websocket: unsupported scheme %q", u.Scheme)
+	addr, authority, serverName, err := CanonicalDialTarget(u)
+	if err != nil {
+		return nil, &TransportError{Class: FailureConfiguration, Err: err}
 	}
-	host := u.Host
-	if _, _, err := net.SplitHostPort(host); err != nil {
-		if u.Scheme == "wss" {
-			host = net.JoinHostPort(host, "443")
-		} else {
-			host = net.JoinHostPort(host, "80")
-		}
-	}
-	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-	var conn net.Conn
+	var cfg *tls.Config
+	stage := CommitTCPConnected
 	if u.Scheme == "wss" {
-		cfg := tlsCfg
-		if cfg == nil {
-			cfg = &tls.Config{MinVersion: tls.VersionTLS13}
-		} else {
-			cfg = cfg.Clone()
+		stage = CommitTLSVerified
+		cfg = &tls.Config{MinVersion: tls.VersionTLS13}
+		if tlsCfg != nil {
+			cfg = tlsCfg.Clone()
 		}
-		if cfg.ServerName == "" && !cfg.InsecureSkipVerify {
-			h, _, _ := net.SplitHostPort(host)
-			cfg.ServerName = h
-		}
-		td := &tls.Dialer{NetDialer: dialer, Config: cfg}
-		conn, err = td.DialContext(ctx, "tcp", host)
-	} else {
-		conn, err = dialer.DialContext(ctx, "tcp", host)
+		cfg.ServerName = serverName
+	} else if _, ok := testLoopbackAddress(addr, false); !ok || tlsCfg != nil {
+		return nil, &TransportError{Class: FailureSecurity, Err: errors.New("websocket: WSS required")}
 	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	conn, err := dialStream(ctx, policy, addr, cfg, nil)
 	if err != nil {
 		return nil, err
 	}
+	stop := context.AfterFunc(ctx, func() { abortStream(conn) })
+	defer stop()
 
 	var keyBytes [16]byte
 	if _, err := rand.Read(keyBytes[:]); err != nil {
@@ -176,14 +173,18 @@ func DialWS(ctx context.Context, rawURL string, tlsCfg *tls.Config, maxMessage i
 	}
 	reqText := fmt.Sprintf(
 		"GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n",
-		path, u.Host, key,
+		path, authority, key,
 	)
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(deadline)
-	} else {
-		_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	deadline, _ := ctx.Deadline()
+	if err := conn.SetDeadline(deadline); err != nil {
+		conn.Close()
+		return nil, err
 	}
-	if _, err := io.WriteString(conn, reqText); err != nil {
+	n, err := io.WriteString(conn, reqText)
+	if err == nil && n != len(reqText) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
 		conn.Close()
 		return nil, err
 	}
@@ -195,15 +196,26 @@ func DialWS(ctx context.Context, rawURL string, tlsCfg *tls.Config, maxMessage i
 	}
 	if resp.StatusCode != http.StatusSwitchingProtocols {
 		conn.Close()
-		return nil, fmt.Errorf("websocket: handshake status %d", resp.StatusCode)
+		class := FailureProtocol
+		switch {
+		case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+			class = FailureCredential
+		case resp.StatusCode >= 500 && resp.StatusCode < 600:
+			class = FailureAvailability
+		}
+		return nil, &TransportError{Class: class, Stage: stage, Err: fmt.Errorf("websocket: handshake status %d", resp.StatusCode)}
 	}
 	if !headerContainsToken(resp.Header, "Connection", "upgrade") ||
 		!headerContainsToken(resp.Header, "Upgrade", "websocket") ||
-		strings.TrimSpace(resp.Header.Get("Sec-WebSocket-Accept")) != computeWSAccept(key) {
+		strings.TrimSpace(resp.Header.Get("Sec-WebSocket-Accept")) != computeWSAccept(key) ||
+		resp.Header.Get("Sec-WebSocket-Extensions") != "" || resp.Header.Get("Sec-WebSocket-Protocol") != "" {
 		conn.Close()
-		return nil, errors.New("websocket: invalid handshake accept")
+		return nil, &TransportError{Class: FailureProtocol, Stage: stage, Err: errors.New("websocket: invalid handshake accept")}
 	}
-	_ = conn.SetDeadline(time.Time{})
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		conn.Close()
+		return nil, err
+	}
 	return newWSConn(conn, br, true, maxMessage), nil
 }
 
@@ -213,6 +225,10 @@ func (c *WSConn) SetOnPong(fn func()) {
 
 func (c *WSConn) SetReadDeadline(t time.Time) error {
 	return c.conn.SetReadDeadline(t)
+}
+
+func (c *WSConn) abort() {
+	abortStream(c.conn)
 }
 
 func (c *WSConn) Close() error {
@@ -289,7 +305,10 @@ func (c *WSConn) writeFrame(opcode byte, payload []byte) error {
 		copy(out[n:], payload)
 	}
 	_ = c.conn.SetWriteDeadline(time.Now().Add(defaultWSWriteTimout))
-	_, err := c.conn.Write(out)
+	written, err := c.conn.Write(out)
+	if err == nil && written != len(out) {
+		err = io.ErrShortWrite
+	}
 	_ = c.conn.SetWriteDeadline(time.Time{})
 	return err
 }

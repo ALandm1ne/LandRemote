@@ -36,6 +36,29 @@ func TestCandidateDefaultIsolation(t *testing.T) {
 	}
 }
 
+func TestCandidateSymmetricMeshAndFakeIP(t *testing.T) {
+	var defaults CandidateFilter
+	preview, err := NewCandidateFilter(CandidatePolicy{
+		AllowedInterfaces: []string{"*"}, AllowedCIDRs: []string{"0.0.0.0/0", "::/0"}, AllowProxyTUN: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range []string{"100.64.0.0", "100.127.255.255", "fd7a:115c:a1e0::1", "fd7a:115c:a1e0:ffff::1",
+		"198.18.0.1", "198.19.255.255", "::ffff:198.18.0.1"} {
+		ip := netip.MustParseAddr(raw)
+		if defaults.Evaluate(Candidate{Interface: "Ethernet", Physical: true, IP: ip}).Allow ||
+			defaults.AllowsPeerAddress(ip) || preview.AllowsPeerAddress(ip) {
+			t.Fatalf("V1 selector authorized a restricted address %s", raw)
+		}
+	}
+	for _, raw := range []string{"198.18.0.1", "::ffff:198.19.255.255"} {
+		if ValidExternalAddress(netip.MustParseAddr(raw)) {
+			t.Fatal("Fake-IP accepted as a published address")
+		}
+	}
+}
+
 func TestCandidateOptIn(t *testing.T) {
 	byName := CandidatePolicy{AllowedInterfaces: []string{"Tailscale*", "wg*"}}
 	byCIDR := CandidatePolicy{AllowedCIDRs: []string{"100.64.0.0/10", "192.0.2.0/24"}}

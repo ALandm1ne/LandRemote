@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"net/netip"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/webrtc/v4"
@@ -113,9 +114,10 @@ func (l *p0Link) acceptProof(env rendezvous.Envelope) {
 
 // Keep the epoch's proof bound to the selected pair. A different nomination
 // requires a new signed exchange before control or sharing can resume.
-func (p videoPath) pinPair(dtls *webrtc.DTLSTransport, fail func(error)) bool {
-	if !p.wan {
-		return true
+func (p videoPath) pinPair(dtls *webrtc.DTLSTransport, fail func(error), gate *EpochAuthGate) bool {
+	if dtls == nil || dtls.ICETransport() == nil || gate != nil && gate.Revoked() {
+		gate.Revoke("pair_missing")
+		return false
 	}
 	matches := func(pair *webrtc.ICECandidatePair) bool {
 		return pair != nil && pair.Local != nil && pair.Remote != nil &&
@@ -124,11 +126,21 @@ func (p videoPath) pinPair(dtls *webrtc.DTLSTransport, fail func(error)) bool {
 			pair.Remote.Address == p.Remote.Addr().String() && pair.Remote.Port == p.Remote.Port() && pair.Remote.Typ.String() == p.RemoteType
 	}
 	transport := dtls.ICETransport()
+	var rejected atomic.Bool
 	transport.OnSelectedCandidatePairChange(func(pair *webrtc.ICECandidatePair) {
-		if !matches(pair) {
-			fail(errLinkLost)
+		if !matches(pair) && rejected.CompareAndSwap(false, true) {
+			// This callback runs inside Pion. Withdraw access synchronously;
+			// data-channel or PC teardown may block and belongs off this stack.
+			gate.Revoke("pair_changed")
+			if fail != nil {
+				go fail(errLinkLost)
+			}
 		}
 	})
 	pair, err := transport.GetSelectedCandidatePair()
-	return err == nil && matches(pair)
+	if err != nil || !matches(pair) || rejected.Load() {
+		gate.Revoke("pair_changed")
+		return false
+	}
+	return gate == nil || !gate.Revoked()
 }

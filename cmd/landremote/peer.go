@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/pion/ice/v4"
@@ -67,6 +68,12 @@ func udpProtocol(ip netip.Addr) string {
 func observe(p *webrtc.PeerConnection, ep endpoint, peer netip.Addr) (observation, error) {
 	return observeTransport(p.SCTP().Transport(), ep, peer)
 }
+
+// Legacy wire negotiation hands its SDP directly to Pion. Keep access to
+// that exact SDP for the lifetime of the transport. Paired sessions instead
+// take the digest from the signed envelope via endpoint.verifiedPeer.
+var lanDescriptions sync.Map // *webrtc.DTLSTransport -> *webrtc.PeerConnection
+
 func observeTransport(t *webrtc.DTLSTransport, ep endpoint, peer netip.Addr) (observation, error) {
 	if t == nil || t.ICETransport() == nil {
 		return observation{}, errors.New("direct: media transport unavailable")
@@ -86,30 +93,39 @@ func observeTransport(t *webrtc.DTLSTransport, ep endpoint, peer netip.Addr) (ob
 	remote, _ := netip.ParseAddr(pair.Remote.Address)
 	path := videoPath{Local: netip.AddrPortFrom(local, pair.Local.Port), Remote: netip.AddrPortFrom(remote, pair.Remote.Port),
 		LocalType: pair.Local.Typ.String(), RemoteType: pair.Remote.Typ.String(), certificate: sha256.Sum256(cert)}
-	mesh := false
-	set := ep.candidates
-	if set == nil {
-		if path.LocalType != "host" || path.RemoteType != "host" || local != ep.IP || remote != peer || !local.Is4() || !remote.Is4() {
-			return observation{}, errors.New("direct: selected pair violates LAN policy")
+	if ep.candidates == nil {
+		value, ok := lanDescriptions.Load(t)
+		if !ok {
+			return observation{}, errors.New("direct: missing LAN negotiation")
 		}
-	} else {
-		base := local
-		if path.LocalType != "host" {
-			base, _ = netip.ParseAddr(pair.Local.RelatedAddress)
-		} else if path.Local == set.external {
-			base = set.mapped
+		desc := value.(*webrtc.PeerConnection).RemoteDescription()
+		if desc == nil {
+			return observation{}, errors.New("direct: missing LAN SDP")
 		}
-		binding, ok := set.binding(base)
-		if !ok || !set.permits(path.LocalType) || !set.permits(path.RemoteType) ||
-			!validICEIP(local, set.loopback) || !set.peerIP(remote) || local.BitLen() != remote.BitLen() ||
-			!set.signedOrReflexive(path.Remote, path.RemoteType) ||
-			hex.EncodeToString(path.certificate[:]) != set.fingerprint {
-			return observation{}, errors.New("direct: selected pair or certificate outside signed policy")
+		if _, err := ep.verifiedPeer(desc.SDP, ep.IP.IsLoopback()); err != nil {
+			return observation{}, err
 		}
-		ep.Interface, ep.PrefixLen = binding.Interface, binding.prefix
-		mesh = binding.Candidate.Mesh()
-		path.wan = set.permits("srflx")
 	}
+	set := ep.candidates
+	base := local
+	if path.LocalType != "host" {
+		base, _ = netip.ParseAddr(pair.Local.RelatedAddress)
+	} else if path.Local == set.external {
+		base = set.mapped
+	}
+	binding, ok := set.binding(base)
+	if !ok || !set.permits(path.LocalType) || !set.permits(path.RemoteType) ||
+		set.relayOnly && path.LocalType != "relay" || set.legacyLAN && peer != remote ||
+		!validICEIP(local, set.loopback) || !set.peerIP(remote) || local.BitLen() != remote.BitLen() ||
+		!set.signedOrReflexive(path.Remote, path.RemoteType) ||
+		hex.EncodeToString(path.certificate[:]) != set.fingerprint {
+		ep.authGate().Revoke("invalid_media_identity")
+		return observation{}, &rendezvous.TransportError{Class: rendezvous.FailureSecurity, Stage: rendezvous.CommitReady,
+			Err: errors.New("direct: selected pair or certificate outside signed policy")}
+	}
+	ep.Interface, ep.PrefixLen = binding.Interface, binding.prefix
+	mesh := binding.Candidate.Mesh()
+	path.wan = set.permits("srflx") || mesh
 	path.Transport = classifyPath(path, mesh)
 	o := observation{Interface: ep.Interface, PrefixLen: ep.PrefixLen, Local: path.Local, Remote: path.Remote, Protocol: udpProtocol(local), selected: path}
 	if path.wan {
@@ -335,18 +351,16 @@ func runPeer(parent context.Context, s Signaling, controller bool, ep endpoint, 
 }
 
 func lanPeer(ep endpoint, opts ...func(*webrtc.API)) (*webrtc.PeerConnection, func(), error) {
-	if ep.candidates != nil {
-		mux, err := ep.candidates.mux()
-		if err != nil {
-			return nil, nil, err
-		}
-		return peerOnMux(ep, mux, opts...)
+	set, err := ep.mediaSet()
+	if err != nil {
+		return nil, nil, err
 	}
-	conn, e := listenLAN(ep)
-	if e != nil {
-		return nil, nil, fmt.Errorf("candidate: bind physical interface: %w", e)
+	ep.candidates = set
+	mux, err := set.mux()
+	if err != nil {
+		return nil, nil, err
 	}
-	return peerOnBoundSocket(ep, conn, opts...)
+	return peerOnMux(ep, mux, opts...)
 }
 
 // Either direction can have a different kernel limit. Never fail an otherwise
@@ -361,8 +375,13 @@ func configureUDPBuffers(c *net.UDPConn) {
 	}
 }
 
-// The peer owns this already interface-bound UDP socket, including on error.
+// Loopback fixtures can supply a loss simulator. Production sockets must
+// always be opened by the fixed candidate set.
 func peerOnBoundSocket(ep endpoint, conn net.PacketConn, opts ...func(*webrtc.API)) (*webrtc.PeerConnection, func(), error) {
+	if !testLoopback(ep.IP) || ep.attemptLease() != nil {
+		conn.Close()
+		return nil, nil, ErrEgressDenied
+	}
 	mux := ice.NewUDPMuxDefault(ice.UDPMuxParams{UDPConn: conn})
 
 	return peerOnMux(ep, mux, opts...)
@@ -373,40 +392,37 @@ func peerOnMux(ep endpoint, mux ice.UDPMux, opts ...func(*webrtc.API)) (*webrtc.
 	// sequence numbers late. Still reject duplicates throughout that window.
 	se.SetSRTPReplayProtectionWindow(videoRepairPackets)
 	se.SetICEUDPMux(mux)
-	se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
 	se.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
-	se.SetIPFilter(func(ip net.IP) bool { return ip.String() == ep.IP.String() })
-	se.SetInterfaceFilter(func(n string) bool { return n == ep.Interface })
 	se.SetIncludeLoopbackCandidate(ep.IP.IsLoopback())
-	if ep.candidates != nil {
-		if err := ep.candidates.configure(&se); err != nil {
-			mux.Close()
-			return nil, nil, err
-		}
+	s, err := ep.mediaSet()
+	if err != nil {
+		mux.Close()
+		return nil, nil, err
 	}
-	var config webrtc.Configuration
-	if s := ep.candidates; s != nil && len(s.servers) > 0 {
-		servers, err := s.iceServers()
-		if err != nil {
-			mux.Close()
-			return nil, nil, err
-		}
-		// All keeps host checks ahead of reflexive candidates and Pion’s
-		// delayed relay nomination. Empty profiles use the zero config above.
-		config.ICETransportPolicy = webrtc.ICETransportPolicyAll
-		config.ICEServers = servers
-		n, err := newICENet(s)
-		if err != nil {
-			mux.Close()
-			return nil, nil, err
-		}
-		se.SetNet(n)
+	if err := s.configure(&se); err != nil {
+		mux.Close()
+		return nil, nil, err
+	}
+	n, err := newICENet(s)
+	if err != nil {
+		mux.Close()
+		return nil, nil, err
+	}
+	se.SetNet(n)
+	config := webrtc.Configuration{ICEServers: n.servers}
+	if s.relayOnly {
+		config.ICETransportPolicy = webrtc.ICETransportPolicyRelay
 	}
 	opts = append(opts, webrtc.WithSettingEngine(se))
 	pc, e := webrtc.NewAPI(opts...).NewPeerConnection(config)
 	if e != nil {
 		mux.Close()
 		return nil, nil, e
+	}
+	if s.legacyLAN {
+		dtls := pc.SCTP().Transport()
+		lanDescriptions.Store(dtls, pc)
+		return pc, func() { lanDescriptions.Delete(dtls); pc.Close(); mux.Close() }, nil
 	}
 	return pc, func() { pc.Close(); mux.Close() }, nil
 }

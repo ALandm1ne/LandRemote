@@ -12,8 +12,8 @@ import (
 	"os/exec"
 	"strings"
 	"syscall"
+	"testing"
 	"unicode/utf16"
-	"unsafe"
 
 	"golang.org/x/sys/windows"
 	"landremote/internal/rendezvous"
@@ -101,26 +101,20 @@ func listenLAN(ep endpoint) (*net.UDPConn, error) {
 	return listenBoundUDP(ep, 0)
 }
 func listenBoundUDP(ep endpoint, port uint16) (*net.UDPConn, error) {
-	// Binding a source address alone does not constrain Windows route selection.
-	network := "udp4"
-	if ep.IP.Is6() {
-		network = "udp6"
+	if !testLoopback(ep.IP) {
+		b, err := resolveLegacyEgress(ep)
+		if err != nil {
+			return nil, err
+		}
+		return b.ListenUDP(context.Background(), port)
 	}
-	c, e := net.ListenUDP(network, net.UDPAddrFromAddrPort(netip.AddrPortFrom(ep.IP, port)))
+	c, e := net.ListenUDP(udpProtocol(ep.IP), net.UDPAddrFromAddrPort(netip.AddrPortFrom(ep.IP, port)))
 	if e != nil {
 		return nil, e
 	}
 	raw, e := c.SyscallConn()
-	if e == nil && ep.IP.Is6() {
-		var sockErr error
-		e = raw.Control(func(fd uintptr) {
-			sockErr = windows.SetsockoptInt(windows.Handle(fd), windows.IPPROTO_IPV6, 31, ep.Index)
-		})
-		if e == nil {
-			e = sockErr
-		}
-	} else if e == nil {
-		e = bindUnicastIF(raw, ep.Index)
+	if e == nil {
+		e = bindEgress(raw, EgressBinding{Source: ep.IP, IfIndex: uint32(ep.Index)})
 	}
 	if e != nil {
 		c.Close()
@@ -129,12 +123,22 @@ func listenBoundUDP(ep endpoint, port uint16) (*net.UDPConn, error) {
 	configureUDPBuffers(c)
 	return c, nil
 }
+
+func testLoopback(ip netip.Addr) bool {
+	return testing.Testing() && ip.IsLoopback() && ip.Zone() == ""
+}
+
 func dialLAN(ctx context.Context, ep endpoint, dst netip.AddrPort) (net.Conn, error) {
 	if !ep.IP.Is4() || !dst.Addr().Is4() || dst.Port() == 0 {
 		return nil, errors.New("candidate: expected IPv4 endpoint and destination")
 	}
-	// External ssh.exe/sftp.exe follow default routing (including TUN routes).
-	// Bind both source IPv4 and IP_UNICAST_IF on the in-process outbound socket.
+	if !testLoopback(ep.IP) || !testLoopback(dst.Addr()) {
+		b, err := resolveLegacyEgress(ep)
+		if err != nil {
+			return nil, err
+		}
+		return b.DialContext(ctx, "tcp4", dst.String())
+	}
 	d := net.Dialer{
 		LocalAddr: &net.TCPAddr{IP: net.IP(ep.IP.AsSlice())},
 		Control: func(_, _ string, raw syscall.RawConn) error {
@@ -145,45 +149,16 @@ func dialLAN(ctx context.Context, ep endpoint, dst netip.AddrPort) (net.Conn, er
 }
 
 func adapterCandidates() ([]adapterCandidate, error) {
-	size := uint32(16 * 1024)
-	for range 3 {
-		buf := make([]byte, size)
-		first := (*windows.IpAdapterAddresses)(unsafe.Pointer(&buf[0]))
-		err := windows.GetAdaptersAddresses(windows.AF_UNSPEC, windows.GAA_FLAG_INCLUDE_PREFIX, 0, first, &size)
-		if err == windows.ERROR_BUFFER_OVERFLOW {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		var out []adapterCandidate
-		for a := first; a != nil; a = a.Next {
-			if a.OperStatus != windows.IfOperStatusUp {
-				continue
-			}
-			row := windows.MibIfRow2{InterfaceLuid: a.Luid}
-			// The low bit is HardwareInterface in MIB_IF_ROW2.
-			physical := windows.GetIfEntry2Ex(0, &row) == nil && row.InterfaceAndOperStatusFlags&1 != 0 &&
-				(a.IfType == windows.IF_TYPE_ETHERNET_CSMACD || a.IfType == windows.IF_TYPE_IEEE80211)
-			candidate := rendezvous.Candidate{Interface: windows.UTF16PtrToString(a.FriendlyName), Description: windows.UTF16PtrToString(a.Description),
-				Physical: physical, Loopback: a.IfType == windows.IF_TYPE_SOFTWARE_LOOPBACK}
-			for u := a.FirstUnicastAddress; u != nil; u = u.Next {
-				if u.Address.Sockaddr == nil || u.DadState != 4 {
-					continue
-				} // IpDadStatePreferred
-				ip, ok := netip.AddrFromSlice(u.Address.IP())
-				if !ok {
-					continue
-				}
-				candidate.IP = ip.Unmap()
-				idx := a.IfIndex
-				if candidate.IP.Is6() {
-					idx = a.Ipv6IfIndex
-				}
-				out = append(out, adapterCandidate{candidate, int(idx), int(u.OnLinkPrefixLength)})
-			}
-		}
-		return out, nil
+	inventory, err := networkInventory()
+	if err != nil {
+		return nil, err
 	}
-	return nil, errors.New("candidate: adapter list changed during enumeration")
+	var out []adapterCandidate
+	for _, a := range inventory.Sources {
+		if rendezvous.ValidExternalAddress(a.IP) {
+			candidate := rendezvous.Candidate{IP: a.IP, Interface: a.Interface, Description: a.Description, Physical: a.Physical}
+			out = append(out, adapterCandidate{candidate, int(a.IfIndex), a.PrefixLen})
+		}
+	}
+	return out, nil
 }

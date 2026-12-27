@@ -35,6 +35,9 @@ var (
 type DirectConfig struct {
 	Identity         *Identity
 	AuthorizePeer    func(peerDeviceID string) bool
+	DialPolicy       DialPolicy
+	OnStage          func(CommitStage) // synchronous, bounded state updates only
+	History          *DirectHistory    // share across all listeners for this identity
 	HandshakeTimeout time.Duration
 	IOTimeout        time.Duration
 	ReadTimeout      time.Duration // optional longer idle period for quiet media sessions
@@ -65,7 +68,7 @@ func (cfg *DirectConfig) init() error {
 type DirectListener struct {
 	ln      net.Listener
 	cfg     DirectConfig
-	history directHistory
+	history DirectHistory
 }
 
 // NewDirectListener accepts TCP or a TLS-wrapped listener. Reuse the listener
@@ -77,7 +80,11 @@ func NewDirectListener(ln net.Listener, cfg DirectConfig) (*DirectListener, erro
 	if err := cfg.init(); err != nil {
 		return nil, err
 	}
-	return &DirectListener{ln: ln, cfg: cfg}, nil
+	l := &DirectListener{ln: ln, cfg: cfg}
+	if l.cfg.History == nil {
+		l.cfg.History = &l.history
+	}
+	return l, nil
 }
 
 func (l *DirectListener) Addr() net.Addr { return l.ln.Addr() }
@@ -105,12 +112,14 @@ func (l *DirectListener) Handshake(ctx context.Context, conn net.Conn) (*DirectC
 type DirectDialer struct {
 	TLSConfig *tls.Config
 	cfg       DirectConfig
-	history   directHistory
 }
 
 func NewDirectDialer(cfg DirectConfig) (*DirectDialer, error) {
 	if err := cfg.init(); err != nil {
 		return nil, err
+	}
+	if cfg.History == nil {
+		cfg.History = NewDirectHistory()
 	}
 	return &DirectDialer{cfg: cfg}, nil
 }
@@ -129,29 +138,45 @@ func (d *DirectDialer) checkTarget(peerID, sessionID string, epoch uint64) error
 // metadata, never a replacement address or a source of peer identity.
 func (d *DirectDialer) Dial(ctx context.Context, ep DirectEndpointSpec, peerID, sessionID string, epoch uint64) (*DirectConn, error) {
 	if err := ep.validate(); err != nil {
+		return nil, &TransportError{Class: FailureConfiguration, Err: err}
+	}
+	var cfg *tls.Config
+	if ep.Transport == TransportTCPTLS {
+		cfg = d.TLSConfig
+		if cfg == nil {
+			cfg = &tls.Config{MinVersion: tls.VersionTLS13}
+		}
+	}
+	return d.dial(ctx, net.JoinHostPort(ep.Host, strconv.Itoa(ep.Port)), cfg, peerID, sessionID, epoch)
+}
+
+// DialV2 binds TLS to the selected endpoint. Never inherit trust settings
+// (notably a different endpoint's pin) from a previous route.
+func (d *DirectDialer) DialV2(ctx context.Context, ep EndpointV2, peerID, sessionID string, epoch uint64) (*DirectConn, error) {
+	cfg, err := endpointTLS(ep)
+	if err != nil {
+		return nil, &TransportError{Class: FailureConfiguration, Err: err}
+	}
+	return d.dial(ctx, net.JoinHostPort(ep.Host, strconv.Itoa(int(ep.Port))), cfg, peerID, sessionID, epoch)
+}
+
+func endpointTLS(ep EndpointV2) (*tls.Config, error) {
+	if err := ep.validate(); err != nil {
 		return nil, err
 	}
+	if ep.Transport == TransportTCP {
+		return nil, nil
+	}
+	return ClientTLSConfig(ep.CertPinSHA256, ep.TLSName)
+}
+
+func (d *DirectDialer) dial(ctx context.Context, addr string, cfg *tls.Config, peerID, sessionID string, epoch uint64) (*DirectConn, error) {
 	if err := d.checkTarget(peerID, sessionID, epoch); err != nil {
-		return nil, err
+		return nil, directFailure(CommitNone, err)
 	}
 	ctx, cancel := context.WithTimeout(ctx, d.cfg.HandshakeTimeout)
 	defer cancel()
-	addr := net.JoinHostPort(ep.Host, strconv.Itoa(ep.Port))
-	var conn net.Conn
-	var err error
-	if ep.Transport == TransportTCPTLS {
-		cfg := &tls.Config{MinVersion: tls.VersionTLS13}
-		if d.TLSConfig != nil {
-			cfg = d.TLSConfig.Clone()
-			cfg.MinVersion = tls.VersionTLS13
-			if cfg.InsecureSkipVerify && cfg.VerifyConnection == nil && cfg.VerifyPeerCertificate == nil {
-				return nil, errors.New("direct: TLS server verification is required")
-			}
-		}
-		conn, err = (&tls.Dialer{Config: cfg}).DialContext(ctx, "tcp", addr)
-	} else {
-		conn, err = (&net.Dialer{}).DialContext(ctx, "tcp", addr)
-	}
+	conn, err := dialStream(ctx, d.cfg.DialPolicy, addr, cfg, d.cfg.OnStage)
 	if err != nil {
 		return nil, err
 	}
@@ -160,12 +185,26 @@ func (d *DirectDialer) Dial(ctx context.Context, ep DirectEndpointSpec, peerID, 
 
 // Handshake takes ownership of a connected stream, including on failure.
 func (d *DirectDialer) Handshake(ctx context.Context, conn net.Conn, peerID, sessionID string, epoch uint64) (*DirectConn, error) {
-	return d.cfg.handshake(ctx, conn, func(conn net.Conn) (*DirectConn, error) {
+	stage := CommitTCPConnected
+	if _, ok := conn.(*tls.Conn); ok {
+		stage = CommitTLSVerified
+	}
+	advance := func(next CommitStage) {
+		stage = next
+		if d.cfg.OnStage != nil {
+			d.cfg.OnStage(next)
+		}
+	}
+	dc, err := d.cfg.handshake(ctx, conn, func(conn net.Conn) (*DirectConn, error) {
 		if err := d.checkTarget(peerID, sessionID, epoch); err != nil {
 			return nil, err
 		}
-		return d.connect(conn, peerID, sessionID, epoch)
+		return d.connect(conn, peerID, sessionID, epoch, advance)
 	})
+	if err != nil {
+		return nil, directFailure(stage, err)
+	}
+	return dc, nil
 }
 
 func (cfg DirectConfig) handshake(ctx context.Context, conn net.Conn, exchange func(net.Conn) (*DirectConn, error)) (*DirectConn, error) {
@@ -175,15 +214,19 @@ func (cfg DirectConfig) handshake(ctx context.Context, conn net.Conn, exchange f
 	ctx, cancel := context.WithTimeout(ctx, cfg.HandshakeTimeout)
 	defer cancel()
 	deadline, _ := ctx.Deadline()
-	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	stop := context.AfterFunc(ctx, func() { abortStream(conn) })
 	var dc *DirectConn
 	err := conn.SetDeadline(deadline)
-	if err == nil {
+	if err == nil && ctx.Err() == nil {
 		dc, err = exchange(conn)
 	}
 	stop()
-	if ctx.Err() != nil {
+	if err == nil {
 		err = ctx.Err()
+	} else if ctx.Err() != nil && (errors.Is(err, io.ErrClosedPipe) || errors.Is(err, net.ErrClosed)) {
+		// A cancellation racing the socket deadline can surface as a
+		// closed stream. Preserve both the socket result and the timeout.
+		err = errors.Join(err, ctx.Err())
 	}
 	if err == nil {
 		err = conn.SetDeadline(time.Time{})
@@ -297,7 +340,7 @@ func (l *DirectListener) accept(conn net.Conn) (*DirectConn, error) {
 	if !l.cfg.AuthorizePeer(peer) {
 		return nil, ErrPeerUnknown
 	}
-	record, err := l.history.accept(peer, req, req.directHello)
+	record, err := l.cfg.History.accept(peer, req, req.directHello)
 	if err != nil {
 		return nil, err
 	}
@@ -308,9 +351,10 @@ func (l *DirectListener) accept(conn net.Conn) (*DirectConn, error) {
 	return newDirectConn(conn, l.cfg, req.Public, transcript, record), nil
 }
 
-func (d *DirectDialer) connect(conn net.Conn, peer, session string, epoch uint64) (*DirectConn, error) {
+func (d *DirectDialer) connect(conn net.Conn, peer, session string, epoch uint64, advance func(CommitStage)) (*DirectConn, error) {
 	id := d.cfg.Identity
 	req := directRequest{newDirectHello(id), peer, session, epoch}
+	advance(CommitDirectReqWriteStarted)
 	if err := writeDirectFrame(conn, directHandshakeLimit, req); err != nil {
 		return nil, err
 	}
@@ -325,7 +369,9 @@ func (d *DirectDialer) connect(conn net.Conn, peer, session string, epoch uint64
 	if !ed25519.Verify(server.Public, directSigningBytes(transcript, "server"), server.Sig) {
 		return nil, ErrBadSignature
 	}
+	advance(CommitChallengeVerified)
 	proof := directProof{ed25519.Sign(id.Private, directSigningBytes(transcript, "client"))}
+	advance(CommitClientProofWriteStarted)
 	if err := writeDirectFrame(conn, directHandshakeLimit, proof); err != nil {
 		return nil, err
 	}
@@ -339,20 +385,23 @@ func (d *DirectDialer) connect(conn net.Conn, peer, session string, epoch uint64
 	if !d.cfg.AuthorizePeer(peer) {
 		return nil, ErrPeerUnknown
 	}
-	record, err := d.history.accept(peer, req, server.directHello)
+	record, err := d.cfg.History.accept(peer, req, server.directHello)
 	if err != nil {
 		return nil, err
 	}
+	advance(CommitAuthenticated)
 	return newDirectConn(conn, d.cfg, server.Public, transcript, record), nil
 }
 
 // Only authenticated handshakes consume slots. Keep every nonce for the
 // entire skew window, including future-dated messages. At capacity fail
 // closed instead of evicting a nonce that could still be replayed.
-type directHistory struct {
+type DirectHistory struct {
 	mu      sync.Mutex
 	records []*directRecord
 }
+
+func NewDirectHistory() *DirectHistory { return &DirectHistory{} }
 
 type directRecord struct {
 	peer, session, nonce string
@@ -360,7 +409,7 @@ type directRecord struct {
 	at                   time.Time
 }
 
-func (h *directHistory) accept(peer string, req directRequest, hello directHello) (*directRecord, error) {
+func (h *DirectHistory) accept(peer string, req directRequest, hello directHello) (*directRecord, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	now := time.Now()
@@ -416,6 +465,7 @@ func (c *DirectConn) PeerDeviceID() string { return c.record.peer }
 func (c *DirectConn) SessionID() string    { return c.record.session }
 func (c *DirectConn) Epoch() uint64        { return c.epoch }
 func (c *DirectConn) Close() error         { return c.conn.Close() }
+func (c *DirectConn) Abort()               { abortStream(c.conn) }
 
 // The normal E2E signature remains usable by the shared session code. A
 // second signature binds it to the fresh challenges, preventing injection of
@@ -450,26 +500,26 @@ func (c *DirectConn) verify(env Envelope, pub ed25519.PublicKey, from, to string
 }
 
 func (c *DirectConn) WriteEnvelope(env Envelope) error {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
 	id := c.cfg.Identity
 	if err := c.verify(env, id.Public, id.DeviceID, c.PeerDeviceID()); err != nil {
-		return err
+		return directFailure(CommitAuthenticated, err)
 	}
 	packet := directPacket{env, ed25519.Sign(id.Private, c.packetBytes(env))}
+	c.writeMu.Lock()
 	err := c.conn.SetWriteDeadline(time.Now().Add(c.cfg.IOTimeout))
 	if err == nil {
 		err = writeDirectFrame(c.conn, directMessageLimit, packet)
 	}
+	c.writeMu.Unlock()
 	if err != nil {
 		_ = c.Close()
+		return directFailure(CommitEnvelopeSent, err)
 	}
-	return err
+	return nil
 }
 
 func (c *DirectConn) ReadEnvelope() (Envelope, error) {
 	c.readMu.Lock()
-	defer c.readMu.Unlock()
 	var packet directPacket
 	err := c.conn.SetReadDeadline(time.Now().Add(c.cfg.ReadTimeout))
 	if err == nil {
@@ -478,6 +528,7 @@ func (c *DirectConn) ReadEnvelope() (Envelope, error) {
 	if err == nil {
 		err = c.acceptPacket(packet)
 	}
+	c.readMu.Unlock()
 	if err != nil {
 		_ = c.Close()
 		return Envelope{}, err

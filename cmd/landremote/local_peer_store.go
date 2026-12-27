@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 
 	"landremote/internal/rendezvous"
@@ -15,6 +16,32 @@ import (
 // Bump under the writer lease, before publication. This also invalidates other
 // handles in this process on same-size writes within one filesystem clock tick.
 var accessWrites atomic.Uint64
+
+type pairSubscriber struct {
+	path   string
+	notify func(string)
+}
+
+var pairSubscribers sync.Map
+
+func subscribePairChanges(path string, notify func(string)) func() {
+	sub := &pairSubscriber{path, notify}
+	pairSubscribers.Store(sub, true)
+	return func() { pairSubscribers.Delete(sub) }
+}
+
+// Always called after releasing the store writer lease. A re-pair under
+// the same device key invalidates the previous generation as well.
+func (s *localPeerStore) pairChanged(peer string) {
+	s.allowed.Store(nil)
+	pairSubscribers.Range(func(key, _ any) bool {
+		sub := key.(*pairSubscriber)
+		if sub.path == s.path {
+			sub.notify(peer)
+		}
+		return true
+	})
+}
 
 type accessFileVersion struct {
 	info   os.FileInfo
@@ -157,6 +184,7 @@ func (s *localPeerStore) Upsert(r rendezvous.PeerRecord) error {
 	if err != nil {
 		return err
 	}
+	defer s.pairChanged(r.DeviceID)
 	defer release()
 	accessWrites.Add(1)
 	old, err := s.raw.Get(r.DeviceID)
@@ -183,6 +211,7 @@ func (s *localPeerStore) SetRevoked(id string, revoke bool, epoch uint64) (rende
 	if err != nil {
 		return rendezvous.PeerRecord{}, err
 	}
+	defer s.pairChanged(id)
 	defer release()
 	accessWrites.Add(1)
 	r, err := s.raw.Get(id)
@@ -207,6 +236,7 @@ func (s *localPeerStore) Remove(id string) (rendezvous.PeerRecord, error) {
 	if err != nil {
 		return rendezvous.PeerRecord{}, err
 	}
+	defer s.pairChanged(id)
 	defer release()
 	accessWrites.Add(1)
 	return s.raw.Remove(id)

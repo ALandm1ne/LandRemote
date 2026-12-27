@@ -7,6 +7,7 @@ import (
 	"io"
 	"landremote/internal/hostaccess"
 	"landremote/internal/input"
+	"landremote/internal/rendezvous"
 	"landremote/internal/windisplay"
 	"landremote/internal/wininput"
 	"landremote/internal/winservice"
@@ -125,6 +126,140 @@ func ipNotifications(ctx context.Context) <-chan struct{} {
 	return ch
 }
 
+type networkWatch struct {
+	changes     chan struct{}
+	stop        func()
+	sample      func() ([32]byte, error)
+	poll        bool
+	fingerprint [32]byte
+	generation  uint64
+}
+
+// OS callbacks only invalidate the proof and pulse a coalescing channel.
+// Each pulse changes the ticket so an older timer cannot reopen admission.
+func (c *RouteCoordinator) invalidate(w *networkWatch) {
+	c.pendingChanges.Add(1)
+	invalidateNetwork()
+	pulse(w.changes)
+}
+
+func (c *RouteCoordinator) subscribeNetwork(subscribe func(context.Context, func()) (func(), error), sample func() ([32]byte, error)) *networkWatch {
+	w := &networkWatch{changes: make(chan struct{}, 1), sample: sample, generation: networkGeneration()}
+	var err error
+	w.stop, err = subscribe(c.ctx, func() { c.invalidate(w) })
+	if err != nil {
+		w.poll = true
+		select {
+		case c.events <- rendezvous.ClientEvent{Type: "watch_degraded_polling"}:
+		default:
+		}
+		w.fingerprint, err = sample()
+		if err != nil {
+			c.invalidate(w)
+		}
+	}
+	return w
+}
+
+func (c *RouteCoordinator) watchPairChanges() {
+	pairs := time.NewTicker(time.Second)
+	defer pairs.Stop()
+	for {
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-pairs.C:
+			// Catch a revocation written by another process. Store I/O
+			// must never delay withdrawal of a network generation.
+			for _, s := range c.bindings() {
+				if s.current() == nil {
+					continue
+				}
+				rec, _, err := c.store.CheckAllowed(s.PeerID)
+				if err != nil || generationOf(rec) != s.Pair {
+					c.withdrawPeer(s.PeerID)
+				}
+			}
+		}
+	}
+}
+
+func (c *RouteCoordinator) withdrawNetwork() {
+	for _, s := range c.bindings() {
+		s.mu.Lock()
+		a, cancel, old := s.ActiveAttempt, s.cancelPrepare, s.ControlReturn
+		s.ControlReturn = nil
+		s.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		if a != nil {
+			a.revoke("network_changed")
+			a.entry.closeDirect()
+		}
+		if old != nil {
+			old.entry.closeDirect()
+		}
+	}
+	c.closeListeners()
+	for _, slot := range c.pool.unique {
+		slot.entry.server.InvalidateNetwork()
+	}
+	pulse(c.changed)
+}
+
+func (c *RouteCoordinator) watchNetwork(w *networkWatch) {
+	defer w.stop()
+	defer c.closeListeners()
+	var poll <-chan time.Time
+	if w.poll {
+		t := time.NewTicker(defaultFallbackPoll)
+		defer t.Stop()
+		poll = t.C
+	}
+	var rebuild <-chan time.Time
+	var ticket uint64
+	for {
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-poll:
+			next, err := w.sample()
+			if err != nil || next != w.fingerprint {
+				w.fingerprint = next
+				c.invalidate(w)
+			} else if w.generation != networkGeneration() && c.pendingChanges.Load() == 0 {
+				// Another runtime already withdrew this process-wide generation.
+				c.pendingChanges.Add(1)
+				pulse(w.changes)
+			}
+		case <-w.changes:
+			ticket = c.pendingChanges.Load()
+			c.withdrawNetwork()
+			rebuild = time.After(defaultDebounceWindow)
+		case <-rebuild:
+			rebuild = nil
+			if ticket != c.pendingChanges.Load() {
+				continue
+			}
+			gen := networkGeneration()
+			fingerprint, err := w.sample()
+			if err != nil || c.openListeners() != nil {
+				rebuild = time.After(defaultFallbackPoll)
+				continue
+			}
+			if gen != networkGeneration() || !c.pendingChanges.CompareAndSwap(ticket, 0) {
+				c.closeListeners()
+				pulse(w.changes)
+				continue
+			}
+			w.fingerprint, w.generation = fingerprint, gen
+			c.EndpointAvailable(netip.Addr{}, netip.Addr{})
+			pulse(c.changed)
+		}
+	}
+}
+
 type residentRun struct {
 	dir                string
 	reloadCh           chan struct{}
@@ -181,15 +316,8 @@ func startResident(parent context.Context, o residentOptions, cfg runtimeSignal)
 	d.probeDesktop = residentDesktopState
 	d.hostControlsAvailable = o.hostControlsAvailable
 	d.lanIP = statusIP(ep)
-	// Presence also publishes a stable absence to clear the old hint.
-	sampleStatus := func(ctx context.Context) (endpoint, error) {
-		e, err := sampleEndpoint(ctx)
-		if err != nil {
-			return endpoint{IP: netip.IPv4Unspecified()}, nil
-		}
-		return e, nil
-	}
-	w := newEndpointWatcher(sampleStatus, 0, 0)
+	w := newEndpointWatcher(sampleEndpoint, 0, 0)
+	w.onWithdraw = w.withdraw
 	// This process owns signaling for both local and workbench viewers.
 	w.onAvailable = c.EndpointAvailable
 	d.changes = w.Changes()

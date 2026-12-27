@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"net/netip"
 	"strings"
 	"time"
 	"unicode"
@@ -26,11 +27,18 @@ const (
 var ErrDirectPairAttempts = errors.New("direct pair: attempt limit reached")
 var errPairProof = errors.New("direct pair: authentication failed")
 
+// ListenPolicy supplies a short-lived approved listener and checks accepted
+// sockets before returning them to the pairing protocol.
+type ListenPolicy interface {
+	Listen(context.Context, string, string) (net.Listener, error)
+}
+
 type DirectPairHostConfig struct {
 	Identity                *Identity
 	Code, Label, ListenAddr string
 	TTL                     time.Duration
 	TLSConfig               *tls.Config
+	ListenPolicy            ListenPolicy
 	// Called once after binding. Empty Code requests a fresh random code.
 	OnListening func(addr net.Addr, code string)
 }
@@ -39,6 +47,7 @@ type DirectPairControllerConfig struct {
 	Identity          *Identity
 	Code, Label, Addr string
 	TLSConfig         *tls.Config
+	DialPolicy        DialPolicy
 }
 
 func ValidDirectPairAddr(addr string) bool {
@@ -81,10 +90,19 @@ func RunDirectPairHost(ctx context.Context, c DirectPairHostConfig) (PairResult,
 	}
 	ctx, cancel := context.WithTimeout(ctx, c.TTL)
 	defer cancel()
-	if c.ListenAddr == "" {
-		c.ListenAddr = ":0"
+	if c.ListenPolicy == nil {
+		addr, ok := testLoopbackAddress(c.ListenAddr, true)
+		if !ok {
+			return PairResult{}, ErrEgressUnverified
+		}
+		c.ListenAddr, c.ListenPolicy = addr, &net.ListenConfig{}
+	} else {
+		bind, err := netip.ParseAddrPort(c.ListenAddr)
+		if err != nil || !ValidExternalAddress(bind.Addr().Unmap()) {
+			return PairResult{}, ErrEgressDenied
+		}
 	}
-	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", c.ListenAddr)
+	ln, err := c.ListenPolicy.Listen(ctx, "tcp", c.ListenAddr)
 	if err != nil {
 		return PairResult{}, err
 	}
@@ -107,6 +125,9 @@ func RunDirectPairHost(ctx context.Context, c DirectPairHostConfig) (PairResult,
 		}
 		result, err := exchangePair(ctx, conn, c.Identity, c.Label, c.Code, key, true)
 		if ctx.Err() != nil {
+			if errors.Is(err, ErrBadSignature) || errors.Is(err, errPairProof) {
+				return PairResult{}, err
+			}
 			return PairResult{}, ctx.Err()
 		}
 		if err == nil {
@@ -126,18 +147,14 @@ func RunDirectPairController(ctx context.Context, c DirectPairControllerConfig) 
 	}
 	ctx, cancel := context.WithTimeout(ctx, directPairTTL)
 	defer cancel()
-	d := &net.Dialer{Timeout: 10 * time.Second}
-	var conn net.Conn
-	if c.TLSConfig != nil {
-		conn, err = (&tls.Dialer{NetDialer: d, Config: c.TLSConfig}).DialContext(ctx, "tcp", c.Addr)
-	} else {
-		conn, err = d.DialContext(ctx, "tcp", c.Addr)
-	}
+	dialCtx, stop := context.WithTimeout(ctx, 10*time.Second)
+	conn, err := dialStream(dialCtx, c.DialPolicy, c.Addr, c.TLSConfig, nil)
+	stop()
 	if err != nil {
 		return PairResult{}, err
 	}
 	res, err := exchangePair(ctx, conn, c.Identity, c.Label, c.Code, key, false)
-	if ctx.Err() != nil {
+	if err == nil && ctx.Err() != nil {
 		return PairResult{}, ctx.Err()
 	}
 	return res, err
@@ -170,7 +187,7 @@ func directPairMAC(key, data []byte) []byte {
 
 func exchangePair(ctx context.Context, c net.Conn, id *Identity, label, code string, key []byte, isHost bool) (PairResult, error) {
 	defer c.Close()
-	stop := context.AfterFunc(ctx, func() { c.Close() })
+	stop := context.AfterFunc(ctx, func() { abortStream(c) })
 	defer stop()
 	if err := c.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
 		return PairResult{}, err

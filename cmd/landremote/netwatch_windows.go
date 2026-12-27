@@ -17,6 +17,7 @@ import (
 var (
 	modIPHlpAPI                   = windows.NewLazySystemDLL("iphlpapi.dll")
 	procNotifyUnicastIPAddrChange = modIPHlpAPI.NewProc("NotifyUnicastIpAddressChange")
+	procNotifyRouteChange         = modIPHlpAPI.NewProc("NotifyRouteChange2")
 	procCancelMibChangeNotify2    = modIPHlpAPI.NewProc("CancelMibChangeNotify2")
 )
 
@@ -145,7 +146,7 @@ func dispatchIPChange(id, _ uintptr, _ uint32) uintptr {
 	return 0
 }
 
-// watchOSIPChanges subscribes to unicast IP address changes. The returned
+// watchOSIPChanges subscribes to unicast address and route changes. The returned
 // stop function waits for in-flight callbacks. As with CancelMibChangeNotify2
 // itself, onEvent must not synchronously stop its own watch.
 func watchOSIPChanges(ctx context.Context, onEvent func()) (func(), error) {
@@ -155,9 +156,29 @@ func watchOSIPChanges(ctx context.Context, onEvent func()) (func(), error) {
 	if err := procCancelMibChangeNotify2.Find(); err != nil {
 		return func() {}, err
 	}
-	return startIPWatch(ctx, onEvent, registerIPWatch, func(handle uintptr) {
+	if err := procNotifyRouteChange.Find(); err != nil {
+		return func() {}, err
+	}
+	unregister := func(handle uintptr) {
 		_, _, _ = procCancelMibChangeNotify2.Call(handle)
-	})
+	}
+	stopAddr, err := startIPWatch(ctx, onEvent, registerIPWatch, unregister)
+	if err != nil {
+		return stopAddr, err
+	}
+	stopRoute, err := startIPWatch(ctx, onEvent, func(id uintptr) (uintptr, error) {
+		var handle uintptr
+		rc, _, _ := procNotifyRouteChange.Call(uintptr(windows.AF_UNSPEC), ipChangeCallback, id, 0, uintptr(unsafe.Pointer(&handle)))
+		if rc != 0 {
+			return 0, fmt.Errorf("NotifyRouteChange2 failed: %d", rc)
+		}
+		return handle, nil
+	}, unregister)
+	if err != nil {
+		stopAddr()
+		return func() {}, err
+	}
+	return func() { stopAddr(); stopRoute() }, nil
 }
 
 func registerIPWatch(id uintptr) (uintptr, error) {

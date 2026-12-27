@@ -116,7 +116,7 @@ type HostDaemon struct {
 
 func newHostDaemon(id *rendezvous.Identity, store *localPeerStore, c signalTransport) *HostDaemon {
 	name, _ := os.Hostname()
-	return &HostDaemon{id: id, store: store, client: c, guard: rendezvous.NewReplayGuard(), commands: make(chan hostCommand), policyChanged: make(chan struct{}, 1), networkChanged: make(chan struct{}, 1), done: make(chan struct{}), status: rendezvous.HostStatusPayload{Hostname: name, SessionState: hostDesktopUnknown}}
+	return &HostDaemon{id: id, store: store, client: c, guard: mediaReplayGuard(c), commands: make(chan hostCommand), policyChanged: make(chan struct{}, 1), networkChanged: make(chan struct{}, 1), done: make(chan struct{}), status: rendezvous.HostStatusPayload{Hostname: name, SessionState: hostDesktopUnknown}}
 }
 
 // The daemon constructs its local authority once, across all video epochs.
@@ -575,6 +575,19 @@ func (d *HostDaemon) watchControllers() {
 // A peer binding may require a different NIC from the default profile.
 // Only the host loop calls this, and it never changes local control policy.
 func (d *HostDaemon) peerAddress(peer string) string {
+	if c := coordinatorFor(d.client); c != nil {
+		if a := c.active(directKey{peer, statusSession}); a.valid() {
+			return a.ApprovedEgress.Source.String()
+		}
+		for _, s := range c.bindings() {
+			if s.PeerID == peer {
+				if a := s.current(); a.valid() {
+					return a.ApprovedEgress.Source.String()
+				}
+			}
+		}
+		return ""
+	}
 	if activeProfile(d.client, peer).ID == activeProfile(d.client, "").ID {
 		return d.lanIP
 	}
@@ -604,6 +617,7 @@ func (d *HostDaemon) publish(peer string) {
 	}
 	address := d.peerAddress(peer)
 	p := d.Snapshot()
+	p.ActivePeer = ""
 	if address != p.LANIP {
 		p.LANIP = address
 		available := address != "" && d.desktopReady && (p.SessionState == hostOrdinaryDesktop || p.SessionState == hostLoginScreen)

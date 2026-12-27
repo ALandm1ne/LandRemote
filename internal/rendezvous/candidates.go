@@ -81,8 +81,9 @@ func validInterfaceText(s string) bool {
 		strings.IndexFunc(s, unicode.IsControl) < 0
 }
 
-// Evaluate checks a single interface/address pair. Apply it before binding
-// ICE sockets so separate name and address checks cannot select different NICs.
+// Evaluate matches V1 interface selectors, including their historical proxy
+// opt-in semantics for migration and display. A match confers no socket
+// privileges. Runtime callers must additionally check the address and egress.
 func (f CandidateFilter) Evaluate(c Candidate) CandidateDecision {
 	ip := c.IP.Unmap()
 	name := strings.ToLower(c.Interface)
@@ -120,7 +121,7 @@ func (f CandidateFilter) Evaluate(c Candidate) CandidateDecision {
 		return CandidateDecision{Allow: true, Reason: "allowed_interface"}
 	case len(f.prefixes) > 0:
 		return CandidateDecision{Allow: true, Reason: "allowed_cidr"}
-	case meshCGNAT.Contains(ip):
+	case meshCGNAT.Contains(ip) || meshULA.Contains(ip):
 		return CandidateDecision{Reason: "mesh_range"}
 	case proxy || !c.Physical || virtualAdapter(name, adapter):
 		return CandidateDecision{Reason: "non_physical"}
@@ -210,17 +211,17 @@ func validEndpointHost(host string) bool {
 }
 
 // AllowsPeerAddress applies the address portion of the policy to signed SDP
-// and status. Interface globs constrain local sockets only. An explicit mesh
-// interface selection permits mesh ranges even without a CIDR list.
+// and status. A V1 interface name cannot authorize a Mesh destination.
+// Authorized V2 Mesh traffic uses the attempt's GUID and CIDR binding.
 func (f CandidateFilter) AllowsPeerAddress(ip netip.Addr) bool {
 	if ip.Is4In6() {
 		return false
 	}
-	if ip.Zone() != "" || !ip.IsGlobalUnicast() || proxyTUNRange.Contains(ip) && !f.proxy {
+	if !ValidExternalAddress(ip) || meshCGNAT.Contains(ip) || meshULA.Contains(ip) {
 		return false
 	}
 	if len(f.prefixes) > 0 {
 		return slices.ContainsFunc(f.prefixes, func(p netip.Prefix) bool { return p.Contains(ip) })
 	}
-	return len(f.patterns) > 0 || !meshCGNAT.Contains(ip) && !proxyTUNRange.Contains(ip)
+	return true
 }

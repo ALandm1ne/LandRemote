@@ -38,6 +38,7 @@ type endpointWatcher struct {
 	pollInterval   time.Duration
 	changes        chan endpoint
 	onAvailable    func(previous, current netip.Addr) // also runs during WaitConnected
+	onWithdraw     func()
 }
 
 func newEndpointWatcher(sample func(context.Context) (endpoint, error), debounceWindow, pollInterval time.Duration) *endpointWatcher {
@@ -56,6 +57,19 @@ func newEndpointWatcher(sample func(context.Context) (endpoint, error), debounce
 }
 
 func (w *endpointWatcher) Changes() <-chan endpoint { return w.changes }
+
+// Legacy consumers opt into a withdrawal event so a previously published
+// endpoint cannot stay live while a replacement is being sampled.
+func (w *endpointWatcher) withdraw() {
+	for {
+		select {
+		case <-w.changes:
+		default:
+			w.changes <- endpoint{}
+			return
+		}
+	}
+}
 
 func (w *endpointWatcher) Run(ctx context.Context, initial endpoint, osNotify <-chan struct{}) {
 	stable := initial
@@ -83,8 +97,12 @@ func (w *endpointWatcher) Run(ctx context.Context, initial endpoint, osNotify <-
 	check := func(fromDebounce bool) {
 		cur, err := w.sample(ctx)
 		if err != nil || !cur.IP.IsValid() {
-			// Debounce absence like any other change. Record it internally
-			// so returning on the same adapter and IP still wakes the dialer.
+			// Withdraw authorization now. Only publication of a replacement
+			// endpoint is debounced, including recovery on the same address.
+			if w.onWithdraw != nil && stable.IP.IsValid() {
+				stable = endpoint{}
+				w.onWithdraw()
+			}
 			cur = endpoint{}
 		}
 		if sameEndpoint(cur, stable) {
@@ -275,6 +293,9 @@ func prepareP0Offer(ctx context.Context, cfg p0LinkConfig) (*webrtc.PeerConnecti
 		return nil, nil, nil, "", err
 	}
 	select {
+	case <-cfg.LocalEP.attemptLease().done():
+		closePeer()
+		return nil, nil, nil, "", ErrEgressUnverified
 	case <-ctx.Done():
 		closePeer()
 		return nil, nil, nil, "", ctx.Err()
@@ -299,7 +320,7 @@ func startP0Link(parent context.Context, pc *webrtc.PeerConnection, closePeer fu
 	if cfg.HeartbeatTimeout <= 0 {
 		cfg.HeartbeatTimeout = defaultHeartbeatTimeout
 	}
-	ctx, cancel := context.WithCancel(parent)
+	ctx, cancel := bindMediaContext(parent, cfg.LocalEP)
 	link := &p0Link{
 		peerVersion: cfg.peerVersion,
 		pc:          pc,
@@ -428,12 +449,15 @@ func runP0LinkLoop(
 				if err != nil {
 					return err
 				}
+				if !own.selected.pinPair(pc.SCTP().Transport(), func(error) { _ = dc.Close() }, cfg.LocalEP.authGate()) {
+					return errLinkLost
+				}
 				if own.Path != nil {
-					if !own.selected.pinPair(pc.SCTP().Transport(), func(error) { _ = dc.Close() }) {
-						return errLinkLost
-					}
-					if cfg.sendProof == nil || cfg.sendProof(*own.Path) != nil {
+					if cfg.sendProof == nil {
 						return errors.New("data verification: cannot send signed path")
+					}
+					if err := cfg.sendProof(*own.Path); err != nil {
+						return err
 					}
 				}
 				pathVerified.Store(true)
@@ -506,6 +530,9 @@ func runP0LinkLoop(
 						}
 					}
 				}
+				if !activateMedia(cfg.LocalEP) {
+					return rendezvous.ErrPeerRevoked
+				}
 				handshaked = true
 				lastRx = time.Now()
 				var res result
@@ -545,6 +572,7 @@ type PairedHostConfig struct {
 }
 
 type activeHostSession struct {
+	pair      PairGen
 	peerID    string
 	sessionID string
 	epoch     uint64
@@ -572,7 +600,7 @@ func RunPairedHost(ctx context.Context, cfg PairedHostConfig) error {
 		}
 	}
 
-	guard := rendezvous.NewReplayGuard()
+	guard := mediaReplayGuard(cfg.Client)
 	var active *activeHostSession
 	var activeMu sync.Mutex
 
@@ -610,7 +638,7 @@ func RunPairedHost(ctx context.Context, cfg PairedHostConfig) error {
 			if cur == nil {
 				continue
 			}
-			if _, _, err := cfg.Store.CheckAllowed(cur.peerID); err != nil {
+			if rec, _, err := cfg.Store.CheckAllowed(cur.peerID); err != nil || generationOf(rec) != cur.pair {
 				guard.MarkTerminal(cur.peerID, cur.sessionID, cur.epoch+1)
 				clearActive("local_revoked")
 				if bye, sErr := rendezvous.SignEnvelope(cfg.Identity, cur.peerID, rendezvous.KindBye, cur.sessionID, cur.epoch+1, 0, rendezvous.ByePayload{Reason: rendezvous.ByeRevoked}, cfg.Now()); sErr == nil {
@@ -641,11 +669,11 @@ func RunPairedHost(ctx context.Context, cfg PairedHostConfig) error {
 				cur := active
 				activeMu.Unlock()
 				if cur != nil && cur.peerID == msg.From && cur.sessionID == env.SessionID && cur.epoch == env.Epoch &&
-					guard.CheckNonce(msg.From, env.SessionID, env.Nonce, cfg.Now()) == nil {
+					consumeSessionNonce(cfg.Client, guard, msg, cfg.Now()) == nil {
 					cur.link.acceptProof(env)
 				}
 			case rendezvous.KindBye:
-				if err := guard.CheckNonce(msg.From, env.SessionID, env.Nonce, cfg.Now()); err != nil {
+				if err := consumeSessionNonce(cfg.Client, guard, msg, cfg.Now()); err != nil {
 					reject("bye_replay")
 					continue
 				}
@@ -676,7 +704,7 @@ func RunPairedHost(ctx context.Context, cfg PairedHostConfig) error {
 					reject("empty_sdp")
 					continue
 				}
-				localEP, err := sampleHostEndpoint(ctx, cfg.Client, msg.From, cfg.SampleEndpoint, cfg.LocalIP, cfg.AllowLoopback)
+				localEP, err := mediaEndpoint(ctx, cfg.Client, rec, env.SessionID, env.Epoch, msg.RouteGen, true, cfg.SampleEndpoint, cfg.LocalIP, cfg.AllowLoopback)
 				if err != nil {
 					reject("local_adapter:" + err.Error())
 					continue
@@ -720,36 +748,49 @@ func RunPairedHost(ctx context.Context, cfg PairedHostConfig) error {
 					link.TearDown("set_local")
 					continue
 				}
-				select {
-				case <-ctx.Done():
-					link.TearDown("ctx_done")
-					return nil
-				case <-gatherDone:
-				}
-				full := pc.LocalDescription()
-				if full == nil || localEP.checkLocal(full.SDP) != nil {
-					link.TearDown("bad_local_candidate")
-					continue
-				}
-				ansEnv, err := rendezvous.SignEnvelope(cfg.Identity, msg.From, rendezvous.KindAnswer, env.SessionID, env.Epoch, env.Attempt, rendezvous.SDPPayload{AppVersion: localAppVersion(), SDP: full.SDP}, cfg.Now())
-				if err != nil {
-					link.TearDown("sign_answer")
-					continue
-				}
-				if err := cfg.Client.SendRelay(msg.From, ansEnv); err != nil {
-					link.TearDown("send_answer")
-					continue
-				}
-
-				sess := &activeHostSession{peerID: msg.From, sessionID: env.SessionID, epoch: env.Epoch, link: link}
+				sess := &activeHostSession{pair: generationOf(rec), peerID: msg.From, sessionID: env.SessionID, epoch: env.Epoch, link: link}
 				activeMu.Lock()
 				active = sess
 				activeMu.Unlock()
 
 				go func(s *activeHostSession) {
+					defer func() {
+						activeMu.Lock()
+						if active == s {
+							active = nil
+						}
+						activeMu.Unlock()
+					}()
+					select {
+					case <-ctx.Done():
+						s.link.TearDown("ctx_done")
+						return
+					case <-s.link.done:
+						return
+					case <-time.After(defaultOfferTimeout):
+						s.link.TearDown("gather_timeout")
+						return
+					case <-gatherDone:
+					}
+					full := pc.LocalDescription()
+					current, _, check := cfg.Store.CheckAllowed(s.peerID)
+					activeMu.Lock()
+					owned := active == s
+					activeMu.Unlock()
+					if !owned || check != nil || generationOf(current) != s.pair || full == nil || localEP.checkLocal(full.SDP) != nil {
+						s.link.TearDown("gather_invalid")
+						return
+					}
+					ans, err := rendezvous.SignEnvelope(cfg.Identity, s.peerID, rendezvous.KindAnswer, s.sessionID, s.epoch, env.Attempt, rendezvous.SDPPayload{AppVersion: localAppVersion(), SDP: full.SDP}, cfg.Now())
+					if err != nil || cfg.Client.SendRelay(s.peerID, ans) != nil {
+						s.link.TearDown("send_answer")
+						return
+					}
 					select {
 					case res := <-s.link.verifiedCh:
-						_ = cfg.Store.updateHint(rec, res.Host.Remote.Addr().String())
+						if localEP.attemptLease() == nil {
+							_ = cfg.Store.updateHint(rec, res.Host.Remote.Addr().String())
+						}
 						if cfg.Redact {
 							logf("host verified peer=%s epoch=%d | %s", rendezvous.ShortID(s.peerID), s.epoch, res.redacted())
 						} else {
@@ -761,12 +802,7 @@ func RunPairedHost(ctx context.Context, cfg PairedHostConfig) error {
 					case <-s.link.done:
 						return
 					}
-					err := s.link.Wait()
-					activeMu.Lock()
-					if active == s {
-						active = nil
-					}
-					activeMu.Unlock()
+					err = s.link.Wait()
 					if err != nil && ctx.Err() == nil {
 						logf("host link ended peer=%s epoch=%d: %v (waiting for controller reconnect)", rendezvous.ShortID(s.peerID), s.epoch, err)
 					}
@@ -839,17 +875,20 @@ func RunPairedController(ctx context.Context, cfg PairedControllerConfig) error 
 	if err != nil {
 		return err
 	}
-	localEP, err := cfg.SampleEndpoint(ctx)
-	if err != nil {
-		return err
-	}
-
+	var localEP endpoint
 	watcher := newEndpointWatcher(cfg.SampleEndpoint, cfg.DebounceWindow, cfg.PollInterval)
+	watcher.onWithdraw = watcher.withdraw
 	watchCtx, cancelWatch := context.WithCancel(ctx)
 	defer cancelWatch()
-	go watcher.Run(watchCtx, localEP, cfg.OSNotify)
+	if coordinatorFor(cfg.Client) == nil {
+		localEP, err = cfg.SampleEndpoint(ctx)
+		if err != nil {
+			return err
+		}
+		go watcher.Run(watchCtx, localEP, cfg.OSNotify)
+	}
 
-	guard := rendezvous.NewReplayGuard()
+	guard := mediaReplayGuard(cfg.Client)
 	var epoch uint64
 	sendBye := func(reason string) {
 		if bye, err := rendezvous.SignEnvelope(cfg.Identity, rec.DeviceID, rendezvous.KindBye, sessionID, epoch+1, 0, rendezvous.ByePayload{Reason: reason}, cfg.Now()); err == nil {
@@ -863,19 +902,31 @@ func RunPairedController(ctx context.Context, cfg PairedControllerConfig) error 
 			sendBye(rendezvous.ByeLocalClose)
 			return nil
 		}
-		if _, peerPub, err = cfg.Store.CheckAllowed(rec.DeviceID); err != nil {
+		var current rendezvous.PeerRecord
+		if current, peerPub, err = cfg.Store.CheckAllowed(rec.DeviceID); err != nil || !samePair(rec, current) {
 			sendBye(rendezvous.ByeRevoked)
+			if err == nil {
+				return rendezvous.ErrPeerRevoked
+			}
 			return err
 		}
 		if err := cfg.Client.WaitConnected(ctx); err != nil {
+			if fatalSignalError(err) {
+				return err
+			}
 			sendBye(rendezvous.ByeLocalClose)
 			return nil
 		}
-		// Refresh latest physical endpoint before starting this epoch.
-		if latest, sErr := cfg.SampleEndpoint(ctx); sErr == nil && latest.IP.IsValid() {
-			localEP = latest
-		}
 		epoch++
+		localEP, err = mediaEndpoint(ctx, cfg.Client, rec, sessionID, epoch, 0, false, cfg.SampleEndpoint, cfg.LocalIP, cfg.AllowLoopback)
+		if err != nil || !localEP.IP.IsValid() || localEP.IP.IsUnspecified() {
+			localEP = endpoint{}
+			if fatalSignalError(err) || errors.Is(err, errNoTURN) {
+				return err
+			}
+			sleepContext(ctx, backoff)
+			continue
+		}
 		localEP.bindICEStore(filepath.Dir(cfg.Store.path))
 		pc, closePeer, dc, offerSDP, err := prepareP0Offer(ctx, p0LinkConfig{
 			Controller: true,
@@ -883,6 +934,9 @@ func RunPairedController(ctx context.Context, cfg PairedControllerConfig) error 
 			NewPeer:    cfg.NewPeer,
 		})
 		if err != nil {
+			if fatalSignalError(err) || errors.Is(err, errNoTURN) {
+				return err
+			}
 			if ctx.Err() != nil {
 				sendBye(rendezvous.ByeLocalClose)
 				return nil
@@ -902,6 +956,9 @@ func RunPairedController(ctx context.Context, cfg PairedControllerConfig) error 
 		}
 		if err := cfg.Client.SendRelay(rec.DeviceID, offerEnv); err != nil {
 			closePeer()
+			if fatalSignalError(err) {
+				return err
+			}
 			if !sleepContext(ctx, backoff) {
 				sendBye(rendezvous.ByeLocalClose)
 				return nil
@@ -925,6 +982,8 @@ func RunPairedController(ctx context.Context, cfg PairedControllerConfig) error 
 			case newEP := <-watcher.Changes():
 				localEP = newEP
 				retryReason = "local_ip_changed"
+			case <-localEP.attemptLease().done():
+				retryReason = "lease_revoked"
 			case <-ansTimer.C:
 				retryReason = "answer_timeout"
 			case msg := <-cfg.Client.Incoming():
@@ -938,7 +997,7 @@ func RunPairedController(ctx context.Context, cfg PairedControllerConfig) error 
 				if env.SessionID != sessionID {
 					continue
 				}
-				if err := guard.CheckNonce(rec.DeviceID, sessionID, env.Nonce, cfg.Now()); err != nil {
+				if err := consumeSessionNonce(cfg.Client, guard, msg, cfg.Now()); err != nil {
 					continue
 				}
 				switch env.Kind {
@@ -1025,7 +1084,9 @@ func RunPairedController(ctx context.Context, cfg PairedControllerConfig) error 
 			case res := <-link.verifiedCh:
 				verified = true
 				backoff = cfg.RetryBackoff
-				_ = cfg.Store.updateHint(rec, res.Controller.Remote.Addr().String())
+				if localEP.attemptLease() == nil {
+					_ = cfg.Store.updateHint(rec, res.Controller.Remote.Addr().String())
+				}
 				prefix := "CONNECTED"
 				if epoch > 1 {
 					prefix = "RECONNECTED"
@@ -1039,6 +1100,9 @@ func RunPairedController(ctx context.Context, cfg PairedControllerConfig) error 
 					cfg.OnConnected(epoch, res)
 				}
 			case err := <-link.done:
+				if fatalSignalError(err) {
+					return err
+				}
 				logf("controller epoch=%d direct path failed before verify: %v (retrying)", epoch, err)
 				verifyRetry = true
 			case newEP := <-watcher.Changes():
@@ -1052,7 +1116,7 @@ func RunPairedController(ctx context.Context, cfg PairedControllerConfig) error 
 				env := msg.Envelope
 				if msg.From != rec.DeviceID || env.SessionID != sessionID ||
 					rendezvous.VerifyEnvelope(env, peerPub, rec.DeviceID, cfg.Identity.DeviceID, cfg.Now()) != nil ||
-					guard.CheckNonce(rec.DeviceID, sessionID, env.Nonce, cfg.Now()) != nil {
+					consumeSessionNonce(cfg.Client, guard, msg, cfg.Now()) != nil {
 					continue
 				}
 				switch env.Kind {
@@ -1094,6 +1158,9 @@ func RunPairedController(ctx context.Context, cfg PairedControllerConfig) error 
 				link.TearDown("ip_changed")
 				goto nextEpoch
 			case err := <-link.done:
+				if fatalSignalError(err) {
+					return err
+				}
 				if ctx.Err() != nil {
 					sendBye(rendezvous.ByeLocalClose)
 					return nil
@@ -1112,7 +1179,7 @@ func RunPairedController(ctx context.Context, cfg PairedControllerConfig) error 
 				if rendezvous.VerifyEnvelope(env, peerPub, rec.DeviceID, cfg.Identity.DeviceID, cfg.Now()) != nil {
 					continue
 				}
-				if env.SessionID != sessionID || guard.CheckNonce(rec.DeviceID, sessionID, env.Nonce, cfg.Now()) != nil {
+				if env.SessionID != sessionID || consumeSessionNonce(cfg.Client, guard, msg, cfg.Now()) != nil {
 					continue
 				}
 				if env.Kind == rendezvous.KindBye {

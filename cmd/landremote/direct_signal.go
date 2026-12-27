@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 
 	"landremote/internal/rendezvous"
@@ -65,6 +66,7 @@ type directSignalClient struct {
 	lan      *rendezvous.LANDiscoveryService
 	rebind   chan struct{}
 	lanHints map[string]lanHint
+	sourceID uint64
 }
 
 var (
@@ -119,7 +121,7 @@ func newDirectSignalClient(parent context.Context, id *rendezvous.Identity, stor
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(parent)
-	c := &directSignalClient{ctx: ctx, cancel: cancel, id: id, store: store, cfg: cfg, dialer: dialer,
+	c := &directSignalClient{ctx: ctx, cancel: cancel, id: id, store: store, cfg: cfg, dialer: dialer, sourceID: rendezvous.NextSourceInstanceID(),
 		in: make(chan rendezvous.RelayMessage, 64), events: make(chan rendezvous.ClientEvent, 32), changed: make(chan struct{}, 1),
 		conns: make(map[directKey]*rendezvous.DirectConn), dialing: make(map[directKey]chan struct{}), lanHints: make(map[string]lanHint),
 		presence: make(map[string]rendezvous.PeerPresence), probing: make(map[string]bool), clocks: make(map[string]statusClock)}
@@ -137,8 +139,10 @@ func newDirectSignalClient(parent context.Context, id *rendezvous.Identity, stor
 			c.listener.Close()
 		}
 		c.mu.Lock()
-		defer c.mu.Unlock()
-		for _, dc := range c.conns {
+		retired := c.conns
+		c.conns = make(map[directKey]*rendezvous.DirectConn)
+		c.mu.Unlock()
+		for _, dc := range retired {
 			dc.Close()
 		}
 	})
@@ -172,20 +176,21 @@ func (c *directSignalClient) accept(ln net.Listener) {
 func (c *directSignalClient) install(dc *rendezvous.DirectConn) bool {
 	k := directKey{dc.PeerDeviceID(), dc.SessionID()}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	old := c.conns[k]
 	if c.ctx.Err() != nil || old != nil && old.Epoch() >= dc.Epoch() || old == nil && len(c.conns) >= 128 {
+		c.mu.Unlock()
 		dc.Close()
 		return false
-	}
-	if old != nil {
-		old.Close()
 	}
 	c.conns[k] = dc
 	if k.session == statusSession && old != nil {
 		c.markLocked(k.peer, false)
 	}
 	c.workers.Go(func() { c.read(k, dc) })
+	c.mu.Unlock()
+	if old != nil {
+		old.Close()
+	}
 	return true
 }
 
@@ -194,8 +199,8 @@ func (c *directSignalClient) markLocked(peer string, online bool) {
 	if !online && p.Known && !p.Online {
 		return
 	}
-	// Odd versions distinguish direct status from a fallback WSS subscription.
-	p.Version = (p.Version + 1) | 1
+	p.Version++
+	p.PresenceToken = rendezvous.PresenceToken{SourceInstanceID: c.sourceID, Seq: p.Version}
 	p.Known, p.Online = true, online
 	c.presence[peer] = p
 	pulse(c.changed)
@@ -247,13 +252,13 @@ func (c *directSignalClient) read(k directKey, dc *rendezvous.DirectConn) {
 				c.markLocked(k.peer, true)
 			}
 		}
-		version := c.presence[k.peer].Version
+		presence := c.presence[k.peer]
 		c.mu.Unlock()
 		if !current {
 			return
 		}
 		select {
-		case c.in <- rendezvous.RelayMessage{From: k.peer, Envelope: env, PresenceVersion: version}:
+		case c.in <- rendezvous.RelayMessage{From: k.peer, Envelope: env, PresenceVersion: presence.Version, PresenceToken: presence.PresenceToken}:
 		case <-c.ctx.Done():
 			return
 		}
@@ -308,8 +313,17 @@ func (c *directSignalClient) connect(k directKey, epoch uint64) (*rendezvous.Dir
 		ctx, cancel := context.WithTimeout(c.ctx, time.Until(deadline)/time.Duration(len(endpoints)-i))
 		dc, err := c.dialer.Dial(ctx, ep, k.peer, k.session, epoch)
 		cancel()
-		if err == nil && c.install(dc) {
-			return dc, nil
+		if err == nil {
+			if c.install(dc) {
+				return dc, nil
+			}
+			return nil, rendezvous.ErrStaleEpoch
+		}
+		if !rendezvous.CanFallback(err, true) {
+			return nil, err
+		}
+		if ep.Transport == rendezvous.TransportTCPTLS && i+1 < len(endpoints) && endpoints[i+1].Transport != rendezvous.TransportTCPTLS {
+			return nil, err
 		}
 		if c.ctx.Err() != nil {
 			return nil, c.ctx.Err()
@@ -423,16 +437,20 @@ func (c *directSignalClient) EndpointAvailable(previous, current netip.Addr) {
 		}
 		return
 	}
+	var retired []*rendezvous.DirectConn
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	clear(c.lanHints)
 	if c.lan != nil {
 		pulse(c.rebind)
 	}
 	for k, dc := range c.conns {
 		if k.session == statusSession {
-			dc.Close()
+			retired = append(retired, dc)
 		}
+	}
+	c.mu.Unlock()
+	for _, dc := range retired {
+		dc.Close()
 	}
 }
 func (c *directSignalClient) Close() { c.cancel(); c.workers.Wait() }
@@ -442,16 +460,30 @@ func (c *directSignalClient) signalProfile(peer string) rendezvous.SignalProfile
 
 type runtimeSignal struct {
 	rendezvous.ClientConfig
-	profiles rendezvous.ProfileConfig
-	direct   directOptions
-	dir      string
+	v2                                  bool
+	overrideURL, overridePin, tokenFile string
+	profiles                            rendezvous.ProfileConfig
+	direct                              directOptions
+	dir                                 string
 }
 
 func (o residentOptions) resolveRuntime(id *rendezvous.Identity) (runtimeSignal, error) {
-	cfg, err := loadEffectiveProfiles(o.dir)
+	snap, err := rendezvous.NewProfileStore(o.dir).LoadSnapshot()
 	if err != nil {
-		return runtimeSignal{}, err
+		return runtimeSignal{}, errSignalConfig
 	}
+	if snap.State == rendezvous.ConfigStateDisabled {
+		return runtimeSignal{}, errMissingSignal
+	}
+	if snap.V2.Version == rendezvous.ProfileVersionV2 {
+		if o.direct.listen != "" {
+			return runtimeSignal{}, errSignalConfig
+		}
+		// Defer acquiring the protected lease until start. Preflight callers
+		// may discard this value without ever opening a client.
+		return runtimeSignal{ClientConfig: rendezvous.ClientConfig{Identity: id}, v2: true, dir: o.dir, direct: o.direct, overrideURL: o.signal, overridePin: o.pin, tokenFile: strings.TrimSpace(o.tokenFile)}, nil
+	}
+	cfg := reconcileBuiltinProfile(snap.V1)
 	url, pin, token, err := resolveProfileSettings(cfg, o.dir, o.signal, o.pin, o.tokenFile)
 	if errors.Is(err, errMissingSignal) && (o.direct.listen != "" || lanDiscoveryEnabled && hasLANPeer(o.dir)) {
 		err = nil
@@ -513,7 +545,41 @@ func (r runtimeSignal) listen(store *localPeerStore) (net.Listener, error) {
 			return nil, errDirectTLS
 		}
 	}
-	ln, err := net.Listen("tcp", address)
+	// V1 does not carry a GUID approval. Even a legacy listener needs
+	// an explicit physical source. Wildcard listeners stay unapproved.
+	host, port, _ := net.SplitHostPort(address)
+	ip, _ := netip.ParseAddr(host)
+	var ln net.Listener
+	var err error
+	if testing.Testing() && (ip.IsLoopback() || host == "localhost") {
+		if host == "localhost" {
+			address = net.JoinHostPort(net.IPv4(127, 0, 0, 1).String(), port)
+		}
+		ln, err = net.Listen("tcp", address)
+	} else {
+		// A saved V1 port has no address. Resolve one physical source
+		// before binding, never pass a wildcard to the socket.
+		auto := host == "" && r.direct.listen == ""
+		if !auto && !privateIPv4(ip) {
+			return nil, ErrEgressDenied
+		}
+		rows, err := physicalFast()
+		if err != nil {
+			return nil, ErrEgressUnverified
+		}
+		ep, err := choose(rows, ip)
+		if err != nil {
+			return nil, ErrEgressDenied
+		}
+		b, err := resolveLegacyEgress(ep)
+		if err != nil {
+			return nil, err
+		}
+		if auto {
+			address = net.JoinHostPort(ep.IP.String(), port)
+		}
+		ln, err = b.Listen(context.Background(), "tcp", address)
+	}
 	if err != nil {
 		_, port, _ := net.SplitHostPort(address)
 		if n, parseErr := strconv.ParseUint(port, 10, 16); parseErr == nil {
@@ -557,6 +623,10 @@ func (r runtimeSignal) start(ctx context.Context, store *localPeerStore, inbound
 // A controller can discover LAN hosts without advertising or opening an
 // inbound listener. Standalone CLI roles keep their explicit listener policy.
 func (r runtimeSignal) startRoutes(ctx context.Context, store *localPeerStore, listen, lan bool) (signalClient, error) {
+
+	if r.v2 {
+		return r.startV2(ctx, store, listen)
+	}
 	primary := peerProfile(r.profiles, "")
 	if !lan && primary.Mode == rendezvous.ModeSignalServer && len(r.profiles.PeerPolicies) == 0 && r.direct.listen == "" && !extendedCandidates(primary) {
 		return rendezvous.StartClient(ctx, r.ClientConfig)
@@ -583,7 +653,7 @@ func (r runtimeSignal) startRoutes(ctx context.Context, store *localPeerStore, l
 		var port uint16
 		// A TCP hint must never refer to a TLS-only listener.
 		switch ln.(type) {
-		case *net.TCPListener, lanListener:
+		case *net.TCPListener, *egressListener, lanListener:
 			port = uint16(ln.Addr().(*net.TCPAddr).Port)
 		}
 		c.startLAN(port)
