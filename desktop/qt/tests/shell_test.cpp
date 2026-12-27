@@ -187,7 +187,6 @@ static void nativeResizeCursors(QQuickWindow *w)
     SendMessageW(hwnd, WM_EXITSIZEMOVE, 0, 0);
 }
 
-#ifdef LANDREMOTE_VIEWER_REPLAY
 // An isolated, never-switched desktop has no OS foreground window. Supply
 // just that observation to the statically linked viewer in the replay exe.
 // Qt's DLLs and the deployable viewer still import USER32 directly.
@@ -248,7 +247,13 @@ extern "C" {
     decltype(&UnhookWindowsHookEx) __imp_UnhookWindowsHookEx = testUnhook;
     decltype(&CallNextHookEx) __imp_CallNextHookEx = testCallNext;
 }
-#endif
+
+static LRESULT hookEdge(DWORD vk, DWORD scan, bool down)
+{
+    KBDLLHOOKSTRUCT k{vk,scan,down ? 0ul : DWORD(LLKHF_UP)};
+    QScopedValueRollback injecting(syntheticKey,true);
+    return installedKeyboardProc(HC_ACTION,down ? WM_KEYDOWN : WM_KEYUP,reinterpret_cast<LPARAM>(&k));
+}
 
 static QJsonObject sessionState(bool readOnly)
 {
@@ -388,29 +393,26 @@ class ShellTest : public QObject {
         // Only our synthetic offscreen scene, never a screen/desktop grab.
         QVERIFY(window->grabWindow().save(QDir::current().filePath(name)));
     }
-private slots:
-    void init() {
-        QTest::failOnWarning(QRegularExpression(".*(qrc:/desktop/|QQml|QML ).*"));
-    }
-#ifdef LANDREMOTE_VIEWER_REPLAY
-    void privateDesktopReplay() {
+    static void runOnPrivateDesktop(QStringList cases, const QString &backend) {
+        QTemporaryDir temp(QDir::current().filePath("viewer desktop XXXXXX"));
+        QVERIFY(temp.isValid());
         const auto name = QString("LandRemote-replay-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)).toStdWString();
         HDESK desktop = CreateDesktopW(name.c_str(),nullptr,nullptr,0,
             DESKTOP_CREATEWINDOW | DESKTOP_CREATEMENU | DESKTOP_ENUMERATE | DESKTOP_HOOKCONTROL |
             DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS,nullptr);
         QVERIFY(desktop);
-        QTemporaryDir temp;
         auto log = temp.filePath("replay.txt");
         QProcess child;
         auto env = QProcessEnvironment::systemEnvironment();
         env.insert("QT_QPA_PLATFORM","windows");
-        env.insert("QT_QUICK_BACKEND","rhi");
+        env.insert("QT_QUICK_BACKEND",backend);
         env.insert("LANDREMOTE_TEST_DESKTOP",QString::fromStdWString(name));
         child.setProcessEnvironment(env);
         child.setCreateProcessArgumentsModifier([&](QProcess::CreateProcessArguments *args){
             args->startupInfo->lpDesktop = const_cast<wchar_t *>(name.c_str());
         });
-        child.start(QCoreApplication::applicationFilePath(),{"replayWindow","viewerCursorLifetime","residentKeyboard","-o",log+",txt"});
+        cases << "-o" << log + ",txt";
+        child.start(QCoreApplication::applicationFilePath(),cases);
         bool exited = child.waitForFinished(30000);
         if (!exited) { child.kill(); child.waitForFinished(); }
         CloseDesktop(desktop);
@@ -419,6 +421,14 @@ private slots:
         if (file.open(QIODevice::ReadOnly)) output = file.readAll();
         QVERIFY2(exited && child.exitStatus() == QProcess::NormalExit && child.exitCode() == 0,output.constData());
         QVERIFY(output.contains("PASS") && !output.contains("SKIP"));
+    }
+private slots:
+    void init() {
+        QTest::failOnWarning(QRegularExpression(".*(qrc:/desktop/|QQml|QML ).*"));
+    }
+#ifdef LANDREMOTE_VIEWER_REPLAY
+    void privateDesktopReplay() {
+        runOnPrivateDesktop({"replayWindow","viewerCursorLifetime","residentKeyboard"}, "rhi");
     }
 
     void replayWindow_data() {
@@ -507,11 +517,7 @@ private slots:
             MSG msg{hwnd,message,param};
             return QAbstractEventDispatcher::instance()->filterNativeEvent("windows_generic_MSG",&msg,&result);
         };
-        auto edge = [](DWORD vk, DWORD scan, bool down) {
-            KBDLLHOOKSTRUCT k{vk,scan,down ? 0ul : DWORD(LLKHF_UP)};
-            QScopedValueRollback injecting(syntheticKey,true);
-            return installedKeyboardProc(HC_ACTION,down ? WM_KEYDOWN : WM_KEYUP,reinterpret_cast<LPARAM>(&k));
-        };
+        auto edge = hookEdge;
         QVERIFY(!installedKeyboardHook);
         QList<int> masks;
         QList<unsigned> usages;
@@ -1141,6 +1147,99 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(burst.endsWith(bytes(Pointer, move(999))), 1500);
         client.send(CloseSession);
         QTRY_VERIFY(burst.endsWith(bytes(CloseSession, {})));
+    }
+
+    void fullscreenWithoutPresentation() {
+        // Offscreen QPA has no HWND. Exercise both the hook and QML on the same
+        // never-switched desktop, with no global key injection or video corpus.
+        if (QGuiApplication::platformName() == "offscreen")
+            return runOnPrivateDesktop({"fullscreenWithoutPresentation"}, "software");
+        QVERIFY(onReplayDesktop());
+        RemoteViewerController::registerTypes();
+        QLocalServer server;
+        QVERIFY(server.listen("landremote-qt-viewer-" + QUuid::createUuid().toString(QUuid::WithoutBraces)));
+        QQmlApplicationEngine engine;
+        const QVariantMap descriptor{{"pipeName",server.fullServerName()},{"readOnly",false},{"token",QString(64,'a')}};
+        engine.setInitialProperties({{"descriptor",descriptor}});
+        engine.load(QUrl("qrc:/desktop/ui/RemoteViewerWindow.qml"));
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().value(0));
+        QVERIFY(window && QMetaObject::invokeMethod(window,"start"));
+        auto *surface = window->findChild<ViewerSurface *>();
+        auto *mouse = window->findChild<QQuickItem *>("canvasMouse");
+        auto *client = window->findChild<RemoteViewerController *>();
+        QVERIFY(surface && mouse && client);
+        const auto hwnd = reinterpret_cast<HWND>(window->winId());
+        QScopedValueRollback foreground(replayForeground,hwnd);
+        QTRY_VERIFY(server.hasPendingConnections());
+        ViewerWire wire{server.nextPendingConnection()};
+        wire.send(viewer::SessionState,sessionState(false));
+        QTRY_VERIFY(window->property("canControl").toBool() && window->isExposed());
+
+        auto chord = [&](bool captured, QWindow::Visibility expected) {
+            QTest::mouseMove(window,centerOf(mouse));
+            QTRY_VERIFY(window->isActive() && surface->hasActiveFocus() && !client->localUiActive());
+            QVERIFY(mouse->property("containsMouse").toBool());
+            QSignalSpy changes(window, &QWindow::visibilityChanged);
+            // Only edges passed on by the installed callback can reach Qt.
+            auto edge = [&](DWORD vk, DWORD scan, int key, bool down, Qt::KeyboardModifiers mods, bool repeat = false) {
+                QVERIFY(installedKeyboardProc);
+                const auto result = hookEdge(vk,scan,down);
+                QCOMPARE(result,captured ? 1 : 42);
+                if (result == 42) QTest::simulateEvent(window,down,key,mods,{},repeat);
+            };
+            const auto ctrlAlt = Qt::ControlModifier | Qt::AltModifier;
+            edge(VK_LCONTROL,0x1d,Qt::Key_Control,true,Qt::ControlModifier);
+            edge(VK_LMENU,0x38,Qt::Key_Alt,true,ctrlAlt);
+            edge('F',0x21,Qt::Key_F,true,ctrlAlt);
+            edge('F',0x21,Qt::Key_F,true,ctrlAlt,true);
+            edge('F',0x21,Qt::Key_F,false,ctrlAlt);
+            edge(VK_LMENU,0x38,Qt::Key_Alt,false,Qt::ControlModifier);
+            edge(VK_LCONTROL,0x1d,Qt::Key_Control,false,Qt::NoModifier);
+            QTRY_COMPARE(window->visibility(),expected);
+            QCoreApplication::processEvents();
+            QCOMPARE(changes.count(),1);
+            QCOMPARE(QGuiApplication::keyboardModifiers(),Qt::NoModifier);
+        };
+        chord(false,QWindow::FullScreen);
+        chord(false,QWindow::Windowed);
+        QCOMPARE(wire.count(viewer::Key),0);
+        QCOMPARE(wire.count(viewer::PresentReceipt),0);
+
+        // One swap establishes capture. No more frames arrive, even after reactivation.
+        surface->framePresented({0,0,1,false,1280,720});
+        QTRY_COMPARE(wire.count(viewer::Key),1); // Lock-state sync on capture.
+        const auto sync = QJsonDocument::fromJson(wire.payloads.value(viewer::Key)).object();
+        QCOMPARE(sync["usage"].toInt(-1),0);
+        chord(true,QWindow::FullScreen);
+        QTRY_COMPARE(wire.count(viewer::Key),5);
+        QList<int> edges;
+        for (const auto &bytes : wire.payloads.values(viewer::Key)) {
+            const auto key = QJsonDocument::fromJson(bytes).object();
+            const int usage = key["usage"].toInt();
+            if (usage) edges.prepend(key["down"].toBool() ? usage : -usage);
+        }
+        QCOMPARE(edges,QList<int>({0xe0,0xe2,-0xe0,-0xe2})); // Ctrl and Alt only, both released.
+
+        const auto clears = wire.count(viewer::ClearInput);
+        QWindow other;
+        other.show();
+        replayForeground = reinterpret_cast<HWND>(other.winId());
+        SetActiveWindow(replayForeground);
+        QTRY_VERIFY(other.isActive() && !window->isActive());
+        QTRY_VERIFY(wire.count(viewer::ClearInput) > clears);
+        const auto receipts = wire.count(viewer::PresentReceipt);
+        replayForeground = hwnd;
+        SetActiveWindow(hwnd);
+        QTRY_VERIFY(window->isActive());
+        chord(false,QWindow::Windowed);
+        QTest::qWait(230); // Cross a heartbeat while the presentation lease is still revoked.
+        QCOMPARE(wire.count(viewer::PresentReceipt),receipts);
+        wire.send(viewer::SessionState,sessionState(true));
+        QTRY_VERIFY(client->session()["readOnly"].toBool());
+        chord(false,QWindow::FullScreen);
+        client->closeSession();
+        QTRY_COMPARE(wire.count(viewer::CloseSession),1);
+        QCOMPARE(wire.count(viewer::Key),5);
     }
 
     void viewerViewport() {
@@ -3059,12 +3158,17 @@ private slots:
         QCOMPARE(dialog->property("conflictPolicy").toString(), "skip");
         QVERIFY(activate("remoteFileManagerEntry.remote.txt"));
         QVERIFY(activate("fileManagerDownload"));
-        QTRY_COMPARE(text("fileManagerTaskState.9007199254740994"), "传输中");
+        QTRY_COMPARE(text("fileManagerTaskState.9007199254740994"), "准备中…");
+        QCOMPARE(text("fileManagerBytes.9007199254740994"), "0 B / 512.0 KB");
+        auto *downloadProgress = item("fileManagerProgress.9007199254740994");
+        QVERIFY(downloadProgress);
+        QCOMPARE(downloadProgress->property("value").toDouble(), 0.0);
         QVERIFY(activate("fileManagerTaskCancel.9007199254740994"));
         QTRY_COMPARE(text("fileManagerTaskState.9007199254740994"), "已取消");
         const auto localLists = app.fixture.operations().count("file-manager-list-local");
         QVERIFY(activate("fileManagerDownload"));
         QTRY_COMPARE(text("fileManagerTaskState.9007199254740994"), "传输中");
+        QCOMPARE(text("fileManagerBytes.9007199254740994"), "128.0 KB / 512.0 KB");
         QVERIFY(activate("fileManagerTaskToggle.9007199254740994"));
         QTRY_COMPARE(text("fileManagerTaskState.9007199254740994"), "已暂停");
         // Resume while a stale listing is in flight. The second list must
@@ -3764,6 +3868,7 @@ private slots:
         saving.refresh();
         saving.setCloseMode("hide");
         QVERIFY(saving.waitForShutdown());
+        QVERIFY(saving.waitForShutdown());
         QCOMPARE(slow.operations(), QStringList({"snapshot", "refresh", "set-close-mode"}));
         QVERIFY(slow.trace().endsWith("closed\n"));
 
@@ -3773,8 +3878,64 @@ private slots:
         stuck.open(hung.dir.path());
         QTRY_COMPARE(hung.operations().size(), 1);
         QVERIFY(!stuck.waitForShutdown(1));
+        QVERIFY(!stuck.waitForShutdown());
         QCOMPARE(reaped.count(), 1); // The child must be gone before WM_ENDSESSION returns.
         QVERIFY(!hung.trace().contains("closed"));
+    }
+    void stableShutdownVerdict() {
+        for (bool waitAfterExit : {true, false}) {
+            Fixture f("nonzero-exit");
+            Bridge b;
+            QSignalSpy done(&b, &Bridge::shutdownComplete);
+            bool observedClean = true;
+            connect(&b, &Bridge::shutdownComplete, &b, [&] { observedClean = b.waitForShutdown(0); });
+            b.open(f.dir.path());
+            QTRY_VERIFY(b.available());
+            if (waitAfterExit) {
+                b.shutdown();
+                QTRY_COMPARE(done.count(), 1);
+            }
+            QVERIFY(!b.waitForShutdown());
+            QVERIFY(!observedClean);
+            const auto reason = b.message();
+            QVERIFY(reason.contains("23"));
+            QVERIFY(!b.waitForShutdown());
+            QCOMPARE(b.message(), reason);
+            QCOMPARE(done.count(), 1);
+            QCOMPARE(f.operations(), QStringList({"snapshot", "quit"}));
+            QVERIFY(f.trace().endsWith("closed\n"));
+        }
+
+        Fixture crash("crash");
+        Bridge crashed;
+        QSignalSpy exited(&crashed, &Bridge::shutdownComplete);
+        crashed.open(crash.dir.path());
+        QTRY_VERIFY(crashed.available());
+        crashed.refresh();
+        QTRY_VERIFY(!crashed.available());
+        const auto reason = crashed.message();
+        QVERIFY(reason.contains("已退出"));
+        QVERIFY(!crashed.waitForShutdown());
+        QVERIFY(!crashed.waitForShutdown());
+        QCOMPARE(crashed.message(), reason);
+        QCOMPARE(exited.count(), 1);
+
+        Bridge missing;
+        QSignalSpy failed(&missing, &Bridge::shutdownComplete);
+        // Exceed the CreateProcess command line limit without moving the shared fixture.
+        missing.open(crash.dir.filePath(QString(32768, 'x')));
+        QTRY_VERIFY(missing.message().contains("无法启动"));
+        const auto launchError = missing.message();
+        QVERIFY(!missing.waitForShutdown());
+        QVERIFY(!missing.waitForShutdown());
+        QCOMPARE(missing.message(), launchError);
+        QCOMPARE(failed.count(), 1);
+
+        Bridge unused;
+        QSignalSpy noop(&unused, &Bridge::shutdownComplete);
+        QVERIFY(unused.waitForShutdown());
+        QVERIFY(unused.waitForShutdown());
+        QCOMPARE(noop.count(), 1);
     }
     void restartManager() {
         Fixture f("wait-for-eof");
@@ -5792,7 +5953,8 @@ private slots:
 
 int main(int argc, char **argv) {
     qputenv("LANDREMOTE_INSTANCE_KEY", QUuid::createUuid().toByteArray());
-    const bool nativeTest = argc >= 2 && (QByteArray(argv[1]) == "nativeMarker" || QByteArray(argv[1]) == "replayWindow");
+    const bool nativeTest = argc >= 2 && (QByteArray(argv[1]) == "nativeMarker" || QByteArray(argv[1]) == "replayWindow"
+        || (QByteArray(argv[1]) == "fullscreenWithoutPresentation" && onReplayDesktop()));
     if (qgetenv("QT_QPA_PLATFORM") != (nativeTest ? "windows" : "offscreen")) return 2;
     QApplication app(argc, argv);
     loadBundledFonts(); app.setQuitOnLastWindowClosed(false);

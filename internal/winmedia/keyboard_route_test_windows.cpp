@@ -9,14 +9,16 @@ extern "C" int lr_test_keyboard_route() {
         f{'F', 0x21, false}, a{'A', 0x1e, false}, del{VK_DELETE, 0x53, true};
     int downs = 0, ups = 0, commands = 0;
     Shortcut last = Shortcut::none;
-    PhysicalKey lastUp{};
+    PhysicalKey lastDown{}, lastUp{};
+    bool bitrateHotkeys = true, audioEnabled = false;
     auto edge = [&](PhysicalKey k, bool d, DWORD flags = 0, bool active = true) {
         return r.route(
             active, flags, k, d,
             [&](PhysicalKey x, bool down) {
-                if (down)
+                if (down) {
                     ++downs;
-                else {
+                    lastDown = x;
+                } else {
                     ++ups;
                     lastUp = x;
                 }
@@ -24,7 +26,7 @@ extern "C" int lr_test_keyboard_route() {
             [&](Shortcut s) {
                 last = s;
                 ++commands;
-            });
+            }, true, audioEnabled, bitrateHotkeys);
     };
     if (edge(a, true, LLKHF_INJECTED) || edge(a, true, LLKHF_LOWER_IL_INJECTED) || edge(a, true, 0, false) ||
         downs)
@@ -49,25 +51,57 @@ extern "C" int lr_test_keyboard_route() {
     if (!edge(ctrl, true) || !edge(alt, true) || edge(del, true) || edge(del, false) || ups != 5 ||
         !edge(ctrl, false) || !edge(alt, false))
         return 8;
-    for (auto vk : {VK_OEM_PLUS, VK_OEM_MINUS, int('0')}) {
-        PhysicalKey key{UINT(vk), 0, false};
-        edge(ctrl, true);
-        edge(alt, true);
-        if (!edge(key, true) || !edge(key, true) ||
-            last != (vk == VK_OEM_PLUS    ? Shortcut::increase
-                     : vk == VK_OEM_MINUS ? Shortcut::decrease
-                                          : Shortcut::automatic) ||
-            !edge(key, false))
+    const PhysicalKey plus{VK_OEM_PLUS, 0x0d, false}, minus{VK_OEM_MINUS, 0x0c, false},
+        zero{'0', 0x0b, false}, mute{'M', 0x32, false}, end{VK_END, 0x4f, true};
+    const PhysicalKey win{VK_RWIN, 0x5c, true}, shift{VK_LSHIFT, 0x2a, false};
+    auto chord = [&](PhysicalKey key, Shortcut expected) {
+        const int d = downs, u = ups, c = commands;
+        if (!edge(ctrl, true) || !edge(alt, true) || !edge(key, true) || !edge(key, true))
+            return false;
+        if (expected != Shortcut::none)
+            return commands == c + 1 && last == expected && downs == d + 2 && ups == u + 2 &&
+                   edge(key, false) && edge(alt, false) && edge(ctrl, false) && ups == u + 2 &&
+                   commands == c + 1;
+        // Forward the trigger once and keep both modifiers held until their own physical ups.
+        return downs == d + 3 && lastDown.vk == key.vk && ups == u &&
+               edge(key, false) && ups == u + 1 && lastUp.vk == key.vk &&
+               edge(alt, false) && ups == u + 2 && lastUp.vk == alt.vk &&
+               edge(ctrl, false) && ups == u + 3 && lastUp.vk == ctrl.vk && commands == c;
+    };
+    for (bool enabled : {true, false}) {
+        bitrateHotkeys = enabled;
+        if (!chord(plus, enabled ? Shortcut::increase : Shortcut::none) ||
+            !chord(minus, enabled ? Shortcut::decrease : Shortcut::none) ||
+            !chord(zero, enabled ? Shortcut::automatic : Shortcut::none))
             return 9;
-        edge(ctrl, false);
-        edge(alt, false);
+        audioEnabled = false;
+        if (!chord(mute, Shortcut::none))
+            return 22;
+        audioEnabled = true;
+        if (!chord(f, Shortcut::fullscreen) || !chord(mute, Shortcut::mute) || !chord(end, Shortcut::sas))
+            return 23;
+        // AltGr, Shift or Win suppress shortcuts. Blur releases every forwarded key exactly once.
+        for (PhysicalKey mod : {ralt, shift, win}) {
+            const int d = downs, u = ups, c = commands;
+            const bool altGr = mod.vk == ralt.vk;
+            if (!edge(ctrl, true) || (!altGr && !edge(alt, true)) || !edge(mod, true) ||
+                !edge(f, true) || commands != c || downs != d + (altGr ? 3 : 4) || ups != u)
+                return 24;
+            r.releaseAndReset([&](PhysicalKey) { ++ups; });
+            if (ups != u + (altGr ? 3 : 4) || edge(f, false) || edge(mod, false) ||
+                edge(alt, false) || edge(ctrl, false))
+                return 25;
+        }
     }
+    bitrateHotkeys = true;
+    audioEnabled = false;
     // Even with supported=true, both lock edges and auto-repeat must reach USER;
     // only the later dequeued WM_KEYDOWN publishes a lock-state snapshot.
-    const auto oldDowns = downs, oldUps = ups;
+    const auto oldDowns = downs, oldUps = ups, oldCommands = commands;
     for (PhysicalKey k : {PhysicalKey{VK_CAPITAL, 0x3a, false}, PhysicalKey{VK_NUMLOCK, 0x45, true},
                           PhysicalKey{VK_NUMLOCK, 0x45, false}, PhysicalKey{VK_SCROLL, 0x46, false}}) {
-        if (edge(k, true) || edge(k, true) || edge(k, false) || downs != oldDowns || ups != oldUps || commands != 4)
+        if (edge(k, true) || edge(k, true) || edge(k, false) || downs != oldDowns || ups != oldUps ||
+            commands != oldCommands)
             return 10;
     }
     PhysicalKey left{VK_CONTROL, 0x1d, false}, right{VK_RCONTROL, 0x1d, true};
@@ -93,7 +127,6 @@ extern "C" int lr_test_keyboard_route() {
             return 15;
     }
     r.reset();
-    PhysicalKey end{VK_END, 0x4f, true};
     const auto beforeSAS = commands, beforeSASDowns = downs, beforeSASUps = ups;
     if (!edge(ctrl, true) || !edge(alt, true) || !edge(end, true) || !edge(end, true) ||
         commands != beforeSAS + 1 || last != Shortcut::sas || downs != beforeSASDowns + 2 ||
@@ -106,7 +139,6 @@ extern "C" int lr_test_keyboard_route() {
     if (shortcut(VK_END, {true, true, true, false}) != Shortcut::none ||
         shortcut(VK_END, {true, true, false, true}) != Shortcut::none)
         return 18;
-    const PhysicalKey win{VK_RWIN, 0x5c, true}, shift{VK_LSHIFT, 0x2a, false};
     before = ups;
     if (!edge(ctrl, true) || !edge(alt, true) || !edge(win, true) || !edge(shift, true) ||
         edge(del, true) || edge(del, false) || ups != before + 4 ||
@@ -121,8 +153,7 @@ extern "C" int lr_test_keyboard_route() {
     if (ups != before + 1 || lastUp.vk != alt.vk || edge(alt, false) || edge(a, true) || edge(a, false) ||
         !edge(win, true) || !edge(win, false) || ups != before + 2 || lastUp.vk != win.vk)
         return 20;
-    for (PhysicalKey trigger : {f, PhysicalKey{'M',0x32,false}, PhysicalKey{VK_OEM_PLUS,0x0d,false},
-                                PhysicalKey{VK_OEM_MINUS,0x0c,false}, PhysicalKey{'0',0x0b,false}, end}) {
+    for (PhysicalKey trigger : {f, mute, plus, minus, zero, end}) {
         edge(ctrl, true);
         edge(alt, true);
         int released = 0;

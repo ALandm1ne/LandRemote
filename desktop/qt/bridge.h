@@ -7,6 +7,7 @@
 #include <QPointer>
 #include <QWindow>
 #include <functional>
+#include <optional>
 
 // Only an explicit service handoff replaces the child. No reconnect/replay on failure.
 class Bridge final : public QObject {
@@ -247,16 +248,20 @@ private:
     bool applyAppInfo(const QJsonObject &reply, const QVariantMap &nextUpdate);
     void fail(const QString &message);
     void recycleBridge();
-    void ended();
+    void ended(int code, QProcess::ExitStatus status);
     void forceStop();
-    void finishShutdown();
+    bool finishShutdown();
     QProcess child;
     QPointer<QWindow> dialogOwner;
     std::function<void(quint32)> grantForeground;
     QTimer poll, deadline, reap;
     enum class Recycle { None, Closing, Starting };
     Recycle recycle = Recycle::None;
-    bool forced = false;
+    bool startRequested = false, childStarted = false, failedToStart = false;
+    bool childFinished = false, forced = false;
+    QProcess::ExitStatus exitStatus = QProcess::CrashExit;
+    int exitCode = -1;
+    std::optional<bool> shutdownVerdict;
     QByteArray buffer;
     QString pending, viewerId, stopId;
     QString configSecret; // only until the config reply has been filtered
@@ -308,7 +313,7 @@ private:
     bool configured = false, prefsReady = false;
     QString policy = QStringLiteral("unavailable");
     int timeout;
-    bool opened = false, valid = false, failed = false, stopping = false, completed = false;
+    bool valid = false, failed = false, stopping = false;
     QString backendMode;
     bool serviceStartFailed_ = false;
     bool disconnectAllowed = false, observable = false, manageable = false;

@@ -176,7 +176,9 @@ Window {
     }
     Shortcut {
         sequence: "Ctrl+Alt+F"
-        enabled: !root.canControl || client.localUiActive
+        context: Qt.WindowShortcut
+        autoRepeat: false
+        enabled: root.active
         onActivated: client.toggleFullscreen()
     }
     DropArea {

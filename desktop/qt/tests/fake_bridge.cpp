@@ -368,6 +368,8 @@ public:
                 uploadBytes = 0;
                 resumed = false;
             } else if (op == "file-manager-download") {
+                // Hold the first attempt in preparation. The retry has received its first chunk.
+                downloadBytes = downloadState == "cancelled" ? 128 * 1024 : 0;
                 downloadState = "running";
             } else if (op == "file-manager-task-action") {
                 const auto action = request["action"].toString();
@@ -379,6 +381,7 @@ public:
                 } else if (id == downloadId && action == "pause") {
                     downloadState = "paused";
                 } else if (id == downloadId && action == "resume") {
+                    downloadBytes = total;
                     downloadState = "complete";
                 } else if (id == downloadId && action == "cancel") {
                     downloadState = "cancelled";
@@ -396,13 +399,13 @@ public:
         if (!uploadState.isEmpty())
             tasks.append(task(uploadId, "upload", "local.txt", uploadState, uploadBytes));
         if (!downloadState.isEmpty())
-            tasks.append(task(downloadId, "download", "remote.txt", downloadState, downloadState == "complete" ? total : 128 * 1024));
+            tasks.append(task(downloadId, "download", "remote.txt", downloadState, downloadBytes));
         response["fileManager"] = QJsonObject{{"available", available}, {"deviceId", "synthetic-id"}, {"tasks", tasks}};
     }
 
 private:
     static constexpr int total = 512 * 1024;
-    int uploadBytes = 0;
+    int uploadBytes = 0, downloadBytes = 0;
     bool resumed = false;
     QString uploadState, downloadState, createdFolder;
     QList<QPair<QJsonObject, QJsonObject>> pending;
@@ -542,7 +545,8 @@ int main(int argc, char **argv)
             || (op == "prepare-update" && scenario == "update-late")) QThread::msleep(150);
         if (scenario == "hang") QThread::sleep(20);
         if (scenario == "slow" || (scenario == "stale" && count == 2)) QThread::msleep(300);
-        if (scenario == "crash" && count == 2) return 6;
+        // Report a Windows exception status to QProcess without crashing the runner.
+        if (scenario == "crash" && count == 2) return int(0xc0000005u);
         if (scenario == "bad-json") { std::cout << "PRIVATE-INVALID\n" << std::flush; continue; }
         if (scenario == "jumbo") { std::cout << std::string(1048577, 'x') << std::flush; continue; }
         if (scenario == "partial-exit") { std::cout << "{" << std::flush; return 0; }
@@ -897,4 +901,5 @@ int main(int argc, char **argv)
         }
     }
     record("closed");
+    return scenario == "nonzero-exit" ? 23 : 0;
 }

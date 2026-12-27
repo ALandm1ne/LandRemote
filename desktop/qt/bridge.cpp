@@ -433,6 +433,7 @@ Bridge::Bridge(QObject *parent, int requestTimeoutMs, int shutdownTimeoutMs)
     connect(&deadline, &QTimer::timeout, this, [this] { fail(tr("本地服务响应超时。请退出并重新打开工作台。")); });
     connect(&reap, &QTimer::timeout, this, &Bridge::forceStop);
     connect(&child, &QProcess::started, this, [this] {
+        childStarted = true;
         if (!stopping && !failed) {
             writeRequest(request("snapshot"));
             emit changed(); // Update commands can queue behind the first snapshot.
@@ -440,19 +441,21 @@ Bridge::Bridge(QObject *parent, int requestTimeoutMs, int shutdownTimeoutMs)
     });
     connect(&child, &QProcess::readyReadStandardOutput, this, &Bridge::readReply);
     connect(&child, &QProcess::errorOccurred, this, [this](QProcess::ProcessError e) {
-        if (!stopping && !failed && recycle != Recycle::Closing) {
-            if (e == QProcess::FailedToStart) fail(tr("无法启动同目录的 landremote.exe。请检查安装文件。"));
-            else if (e != QProcess::Crashed) fail(tr("与本地服务的通信中断。"));
+        if (e == QProcess::FailedToStart) {
+            failedToStart = true;
+            if (stopping) finishShutdown();
+            else if (!failed && recycle != Recycle::Closing) fail(tr("无法启动同目录的 landremote.exe。请检查安装文件。"));
+        } else if (!stopping && !failed && recycle != Recycle::Closing && e != QProcess::Crashed) {
+            fail(tr("与本地服务的通信中断。"));
         }
-        if (e == QProcess::FailedToStart && stopping) finishShutdown();
     });
     connect(&child, &QProcess::finished, this, &Bridge::ended);
 }
 
 void Bridge::open(const QString &stateDir, quintptr hostWindow)
 {
-    if (opened || stopping) return;
-    opened = true;
+    if (startRequested || stopping) return;
+    startRequested = true;
     epoch = newUpdateId();
     const QString program = QDir(QCoreApplication::applicationDirPath()).absoluteFilePath("landremote.exe");
     auto env = QProcessEnvironment::systemEnvironment();
@@ -1725,15 +1728,21 @@ void Bridge::recycleBridge()
     if (child.state() != QProcess::NotRunning) reap.start();
 }
 
-void Bridge::ended()
+void Bridge::ended(int code, QProcess::ExitStatus status)
 {
+    childFinished = true;
+    exitCode = code;
+    exitStatus = status;
     // The last reply (in particular resident-in-use) may arrive along with EOF.
     if (!failed && !stopping && child.bytesAvailable()) readReply();
     reap.stop();
     if (stopping) finishShutdown();
     else if (recycle == Recycle::Closing) {
         recycle = Recycle::Starting;
-        forced = false;
+        // The replacement child must establish its own shutdown verdict.
+        childStarted = childFinished = failedToStart = forced = false;
+        exitCode = -1;
+        exitStatus = QProcess::CrashExit;
         epoch = newUpdateId();
         deadline.start(std::min(timeout, 8000));
         child.start(QIODevice::ReadWrite); // same executable, arguments and host HWND
@@ -1800,21 +1809,37 @@ void Bridge::forceStop()
 bool Bridge::waitForShutdown(int timeoutMs)
 {
     shutdown();
-    if (child.state() == QProcess::NotRunning) return !forced;
-    // A previous failure or asynchronous shutdown may have used part of the grace period.
-    const int remaining = std::max(0, std::min(timeoutMs, reap.remainingTime()));
-    if (!child.waitForFinished(remaining)) {
-        // WM_ENDSESSION can exit the event loop before the asynchronous reap timer fires.
-        if (child.state() != QProcess::NotRunning) {
+    if (child.state() != QProcess::NotRunning) {
+        // A previous failure or asynchronous shutdown may have used part of the grace period.
+        const int remaining = std::max(0, std::min(timeoutMs, reap.remainingTime()));
+        if (!child.waitForFinished(remaining) && child.state() != QProcess::NotRunning) {
+            // WM_ENDSESSION can exit the event loop before the asynchronous reap timer fires.
             forceStop();
             child.waitForFinished(2000);
         }
-        return false;
     }
-    return !forced && child.exitStatus() == QProcess::NormalExit && child.exitCode() == 0;
+    return finishShutdown();
 }
 
-void Bridge::finishShutdown()
+bool Bridge::finishShutdown()
 {
-    if (!completed) { completed = true; emit shutdownComplete(); }
+    if (shutdownVerdict.has_value()) return *shutdownVerdict;
+    // NotRunning can precede the terminal signal. A timeout alone proves nothing.
+    if (!stopping || child.state() != QProcess::NotRunning) return false;
+    if (startRequested && !failedToStart && !childFinished) return false;
+
+    const bool clean = !startRequested || (childStarted && !failedToStart && !forced
+        && exitStatus == QProcess::NormalExit && exitCode == 0);
+    reap.stop();
+    shutdownVerdict = clean;
+    // A prior protocol or startup error is more informative than its aftermath.
+    if (!clean && !failed) {
+        if (failedToStart) statusText = tr("本地服务启动失败。");
+        else if (forced) statusText = tr("本地服务关闭超时，已强制停止。");
+        else if (exitStatus == QProcess::CrashExit) statusText = tr("本地服务在关闭时崩溃。");
+        else statusText = tr("本地服务关闭失败，退出码为 %1。").arg(exitCode);
+        emit changed();
+    }
+    emit shutdownComplete();
+    return clean;
 }

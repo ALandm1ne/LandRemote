@@ -52,10 +52,10 @@ foreach(group IN ITEMS protocol lifecycle viewer updater update_controls signal 
         set(cases updateToolbar updateIntent updateAutomation updateResume updateLegacy
             updateDraftConflict updateAutomationShutdown updateBackground updateReleaseRepo)
     elseif(group STREQUAL viewer)
-        set(cases wireFormat pointerMovePacing pointerMoveCoalescing viewerLifecycle viewerMenu viewerAudioOutput viewerClipboard viewerCursorMode viewerV2 viewerMediaAndHud viewerViewport viewerGeometry)
+        set(cases wireFormat pointerMovePacing pointerMoveCoalescing viewerLifecycle fullscreenWithoutPresentation viewerMenu viewerAudioOutput viewerClipboard viewerCursorMode viewerV2 viewerMediaAndHud viewerViewport viewerGeometry)
     else()
         set(cases composedWindow workbenchDesign firstClose closeFailure modalPriority trayAndRestore cancelReveal emptyAndHide hideAfterRejectedAction
-            ordinaryClose systemShutdown waitForShutdown shutdownInFlight stuckChild frontEndEof)
+            ordinaryClose systemShutdown waitForShutdown stableShutdownVerdict shutdownInFlight stuckChild frontEndEof)
     endif()
     add_test(NAME qt_shell_${group} COMMAND shell_test ${cases} -o -,txt -o shell_${group}.txt,txt)
     set_tests_properties(qt_shell_${group} PROPERTIES TIMEOUT 45 ENVIRONMENT

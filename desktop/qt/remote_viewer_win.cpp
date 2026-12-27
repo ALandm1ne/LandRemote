@@ -284,7 +284,8 @@ LRESULT CALLBACK RemoteViewerWin::keyboardProc(int code, WPARAM msg, LPARAM data
         w->syncLocks();
         if (w->route_.route(true,e.flags,k,msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN,
             [w](PhysicalKey p,bool down){ w->key(usage(p),down,w->locks_); },
-            [w](Shortcut cmd){ w->shortcutAction(cmd); }, usage(k) != 0, w->audioAvailable)) return 1;
+            [w](Shortcut cmd){ w->shortcutAction(cmd); }, usage(k) != 0, w->audioAvailable,
+            /*bitrateHotkeys=*/false)) return 1;
         if (lockKey(k.vk) && (!w->lockSync_.isActive() || w->lockSync_.interval() != 0))
             w->lockSync_.start(0);
     }

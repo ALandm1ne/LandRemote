@@ -10,7 +10,7 @@ inline HotkeyMods hotkeyModsFromKeys(bool lc, bool rc, bool la, bool ra, bool al
     return {lc || rc, (la || ra || altCtx) && !(ra && !la && !rc), shift, win};
 }
 enum class Shortcut { none, fullscreen, increase, decrease, automatic, sas, mute };
-inline Shortcut shortcut(UINT vk, HotkeyMods m, bool audioEnabled = false) {
+inline Shortcut shortcut(UINT vk, HotkeyMods m, bool audioEnabled = false, bool bitrateHotkeys = true) {
     if (!m.ctrl || !m.alt || m.shift || m.win)
         return Shortcut::none;
     switch (vk) {
@@ -19,11 +19,11 @@ inline Shortcut shortcut(UINT vk, HotkeyMods m, bool audioEnabled = false) {
     case 'F':
         return Shortcut::fullscreen;
     case VK_OEM_PLUS:
-        return Shortcut::increase;
+        return bitrateHotkeys ? Shortcut::increase : Shortcut::none;
     case VK_OEM_MINUS:
-        return Shortcut::decrease;
+        return bitrateHotkeys ? Shortcut::decrease : Shortcut::none;
     case '0':
-        return Shortcut::automatic;
+        return bitrateHotkeys ? Shortcut::automatic : Shortcut::none;
     case VK_END:
         return Shortcut::sas;
     default:
@@ -90,7 +90,7 @@ class KeyboardRoute {
     }
     template <class Emit, class Action>
     bool route(bool active, DWORD flags, PhysicalKey k, bool down, Emit emit, Action action,
-               bool supported = true, bool audioEnabled = false) {
+               bool supported = true, bool audioEnabled = false, bool bitrateHotkeys = true) {
         if (!active || flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED) || k.vk >= 256)
             return false;
         auto &s = slots[index(k)];
@@ -123,7 +123,7 @@ class KeyboardRoute {
         auto m =
             hotkeyModsFromKeys(held[VK_LCONTROL], held[VK_RCONTROL], held[VK_LMENU], held[VK_RMENU], false,
                                held[VK_LSHIFT] || held[VK_RSHIFT], held[VK_LWIN] || held[VK_RWIN]);
-        auto cmd = shortcut(k.vk, m, audioEnabled);
+        auto cmd = shortcut(k.vk, m, audioEnabled, bitrateHotkeys);
         if (cmd != Shortcut::none) {
             releaseMods(emit);
             s.owner = local_hotkey;
