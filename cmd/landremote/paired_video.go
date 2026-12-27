@@ -1564,7 +1564,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 				continue
 			}
 			if (env.Kind == rendezvous.KindHello || env.Kind == rendezvous.KindOffer) &&
-				(maintenanceActive() || isMaintenanceAdmissionActive(filepath.Dir(cfg.Store.path))) {
+				(maintenanceActive() || cfg.Resident.admissionBlocked(filepath.Dir(cfg.Store.path), msg.From, env.SessionID)) {
 				reject("update_maintenance")
 				refuse(env, byeHostUnavailable)
 				continue
@@ -2050,12 +2050,17 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 				case <-gatherDone:
 				}
 				full := pc.LocalDescription()
-				if full == nil || localEP.checkLocal(full.SDP) != nil || maintenanceActive() || isMaintenanceAdmissionActive(dir) {
+				current, _, checkErr := cfg.Store.CheckAllowed(msg.From)
+				blocked := checkErr != nil || !sameControllerPair(rec, current) || maintenanceActive() || cfg.Resident.admissionBlocked(dir, msg.From, env.SessionID)
+				if full == nil || localEP.checkLocal(full.SDP) != nil || blocked {
 					if hostIn != nil && epochIH != nil {
 						hostIn.endEpoch(epochIH)
 					}
 					epCancel()
 					closePeer()
+					if blocked {
+						refuse(env, byeHostUnavailable)
+					}
 					continue
 				}
 
@@ -2348,6 +2353,9 @@ type PairedVideoControllerConfig struct {
 
 	Identity       *rendezvous.Identity
 	Store          *localPeerStore
+	Peers          ControllerPeerSource
+	Signaling      ControllerSignaling
+	UserDir        string
 	PeerID         string
 	Client         signalTransport
 	LocalIP        netip.Addr
@@ -2376,6 +2384,32 @@ type PairedVideoControllerConfig struct {
 
 	presentationStalled           func(epoch uint64, now time.Time) bool
 	discardQueuedVideoOnReconnect bool // the sink resets its decoder at each transport boundary
+}
+
+func (cfg *PairedVideoControllerConfig) peerSource() ControllerPeerSource {
+	if cfg.Peers != nil {
+		return cfg.Peers
+	}
+	return cfg.Store
+}
+
+func (cfg *PairedVideoControllerConfig) sendControllerPath(ctx context.Context, peer, session string, epoch uint64, path videoPath, input bool) error {
+	payload := makePathPayload(path)
+	if cfg.Signaling != nil {
+		if input {
+			return cfg.Signaling.SendInputPath(ctx, payload)
+		}
+		return cfg.Signaling.SendVideoPath(ctx, payload)
+	}
+	kind := rendezvous.KindVideoPath
+	if input {
+		kind = rendezvous.KindInputPath
+	}
+	env, err := rendezvous.SignEnvelope(cfg.Identity, peer, kind, session, epoch, 0, payload, cfg.Now())
+	if err != nil {
+		return err
+	}
+	return cfg.Client.SendRelay(peer, env)
 }
 
 func (cfg *PairedVideoControllerConfig) notifyTearDown(reason string) {
@@ -2429,7 +2463,7 @@ func negotiateVideo(ctx context.Context, cfg *PairedVideoControllerConfig, rec r
 		if err := cfg.Client.WaitConnected(ctx); err != nil {
 			return empty, err
 		}
-		current, pub, err := cfg.Store.CheckAllowed(rec.DeviceID)
+		current, pub, err := cfg.peerSource().CheckAllowed(rec.DeviceID)
 		if err != nil {
 			return empty, err
 		}
@@ -2440,14 +2474,22 @@ func negotiateVideo(ctx context.Context, cfg *PairedVideoControllerConfig, rec r
 		if helloEpoch > 1 {
 			attempt = videoBaselineAttempt
 		}
-		request, err := rendezvous.SignEnvelope(cfg.Identity, rec.DeviceID, rendezvous.KindHello, sessionID, helloEpoch, attempt, hello, cfg.Now())
+		if cfg.Signaling != nil {
+			err = cfg.Signaling.SendHello(ctx, hello)
+		} else {
+			request, e := rendezvous.SignEnvelope(cfg.Identity, rec.DeviceID, rendezvous.KindHello, sessionID, helloEpoch, attempt, hello, cfg.Now())
+			if e != nil {
+				return empty, e
+			}
+			if isMaintenanceAdmissionActive(filepath.Dir(cfg.Store.path)) {
+				return empty, errUpdateMaintenanceActive
+			}
+			err = cfg.Client.SendRelay(rec.DeviceID, request)
+		}
 		if err != nil {
-			return empty, err
-		}
-		if isMaintenanceAdmissionActive(filepath.Dir(cfg.Store.path)) {
-			return empty, errUpdateMaintenanceActive
-		}
-		if err := cfg.Client.SendRelay(rec.DeviceID, request); err != nil {
+			if cfg.Signaling != nil || errors.Is(err, errUpdateMaintenanceActive) {
+				return empty, err
+			}
 			if !sleepContext(ctx, cfg.RetryBackoff) {
 				return empty, ctx.Err()
 			}
@@ -2479,7 +2521,7 @@ func negotiateVideo(ctx context.Context, cfg *PairedVideoControllerConfig, rec r
 					return empty, parseHostVideoEnd(env.Payload)
 				case rendezvous.KindReady:
 					var ready rendezvous.VideoReady
-					if env.Epoch != request.Epoch || helloEpoch > 1 && env.Attempt != request.Attempt || json.Unmarshal(env.Payload, &ready) != nil || !validControlMode(ready.ControlMode) {
+					if env.Epoch != helloEpoch || helloEpoch > 1 && env.Attempt != attempt || json.Unmarshal(env.Payload, &ready) != nil || !validControlMode(ready.ControlMode) {
 						continue
 					}
 					timer.Stop()
@@ -2497,6 +2539,18 @@ func negotiateVideo(ctx context.Context, cfg *PairedVideoControllerConfig, rec r
 }
 
 func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerConfig) error {
+	if cfg.Identity == nil || cfg.Client == nil {
+		return errManagedUnavailable
+	}
+	if cfg.Signaling != nil || cfg.Peers != nil {
+		if cfg.Peers == nil || cfg.Signaling == nil || len(cfg.Identity.Private) != 0 || cfg.Store != nil || cfg.UserDir == "" && cfg.Sharing != nil {
+			return errManagedUnavailable
+		}
+	} else if cfg.Store == nil || len(cfg.Identity.Private) == 0 {
+		return errManagedUnavailable
+	} else {
+		cfg.UserDir = filepath.Dir(cfg.Store.path)
+	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
@@ -2521,7 +2575,7 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 		logLine(fmt.Sprintf(format, args...))
 	}
 
-	rec, peerPub, err := cfg.Store.CheckAllowed(cfg.PeerID)
+	rec, peerPub, err := cfg.peerSource().CheckAllowed(cfg.PeerID)
 	if err != nil {
 		return err
 	}
@@ -2552,7 +2606,15 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 
 	guard := rendezvous.NewReplayGuard()
 	var epoch uint64
+	var managedOffers, localAudioEpoch uint64
 	sendBye := func(reason string) {
+		if cfg.Signaling != nil {
+			if reason == byeRenderError {
+				reason = rendezvous.ByeLocalClose
+			}
+			_ = cfg.Signaling.SendBye(ctx, ByeIntent{Reason: reason})
+			return
+		}
 		if bye, err := rendezvous.SignEnvelope(cfg.Identity, rec.DeviceID, rendezvous.KindBye, sessionID, epoch+1, 0, rendezvous.ByePayload{Reason: reason}, cfg.Now()); err == nil {
 			_ = cfg.Client.SendRelay(rec.DeviceID, bye)
 		}
@@ -2631,11 +2693,19 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 	hello.ClipboardLazyFiles = hello.ClipboardVersion == clipboardwire.Version2 && hello.FileTransfer
 	startSession := func(dialCtx context.Context) error {
 		for {
-			id, err := rendezvous.RandomHex(16)
-			if err != nil {
-				return err
+			if route, managed := cfg.Signaling.(*managedSignalRoute); managed {
+				// A new session needs a fresh one-use worker ticket.
+				if sessionID != "" {
+					return hostVideoEnd(rendezvous.ByeReconnectTimeout)
+				}
+				sessionID = route.route
+			} else {
+				id, err := rendezvous.RandomHex(16)
+				if err != nil {
+					return err
+				}
+				sessionID = id
 			}
-			sessionID = id
 			originalReady = rendezvous.VideoReady{}
 			// With a bound editor the current gated preference supersedes
 			// the pipe snapshot, including when the user has turned it off.
@@ -2879,7 +2949,7 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 			sendBye(rendezvous.ByeLocalClose)
 			return nil
 		}
-		current, _, err := cfg.Store.CheckAllowed(rec.DeviceID)
+		current, _, err := cfg.peerSource().CheckAllowed(rec.DeviceID)
 		if err != nil || !samePair(rec, current) {
 			sendBye(rendezvous.ByeRevoked)
 			if err != nil {
@@ -2902,7 +2972,13 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 			sleepOrSink(250 * time.Millisecond)
 			continue
 		}
-		epoch++
+		// A failed local setup did not send an OFFER. Only the Worker can
+		// consume the next epoch for a managed route.
+		if cfg.Signaling != nil {
+			epoch = managedOffers + 1
+		} else {
+			epoch++
+		}
 		format := selectedVideoFormat(selection)
 		expected, err := videoRTPCodec(format.Codec)
 		if err != nil {
@@ -2916,7 +2992,9 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 			controlEpoch = epoch
 		}
 
-		localEP.bindICEStore(filepath.Dir(cfg.Store.path))
+		if cfg.Store != nil {
+			localEP.bindICEStore(cfg.UserDir)
+		}
 		pc, closePeer, err := newVideoPeerForCodec(cfg.NewPeer, localEP, format.Codec)
 		if err != nil {
 			if sinkExited.Load() {
@@ -2938,7 +3016,14 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 		var inputDC *webrtc.DataChannel
 		inputOpenCh := make(chan *webrtc.DataChannel, 1)
 		epCtx, epCancel := context.WithCancel(ctx)
-		audioToken := playout.beginEpoch(epoch)
+		// A local failure before SendOffer still consumes an audio token.
+		// Never revive an old device callback when the wire epoch is reused.
+		if cfg.Signaling != nil {
+			localAudioEpoch++
+		} else {
+			localAudioEpoch = epoch
+		}
+		audioToken := playout.beginEpoch(localAudioEpoch)
 		epFail := make(chan error, 1)
 		failEp := func(e error) {
 			playout.revoke(audioToken)
@@ -2972,7 +3057,7 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 		}
 		var share *sharingEpoch
 		if clipOn || filesOn {
-			share = newSharingEpoch(epCtx, cfg.Sharing, preferencesFor(filepath.Dir(cfg.Store.path), rec.DeviceID), cfg.Sharing.controllerGate(), clipOn, filesOn, true)
+			share = newSharingEpoch(epCtx, cfg.Sharing, preferencesFor(cfg.UserDir, rec.DeviceID), cfg.Sharing.controllerGate(), clipOn, filesOn, true)
 			share.v2 = clipV2
 			share.lazyFiles = lazyFiles
 			share.filesV2 = filesV2
@@ -3114,24 +3199,46 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 			continue
 		}
 
-		offerEnv, err := rendezvous.SignEnvelope(
-			cfg.Identity, rec.DeviceID, rendezvous.KindOffer, sessionID, epoch, 1,
-			rendezvous.SDPPayload{SDP: full.SDP, ControlMode: controlMode, Caps: caps, VideoV2: (*rendezvous.VideoSDPV2)(selection)}, cfg.Now(),
-		)
-		if err != nil {
+		current, _, err = cfg.peerSource().CheckAllowed(rec.DeviceID)
+		if err != nil || !samePair(rec, current) {
 			epCancel()
 			closePeer()
-			return err
+			sendBye(rendezvous.ByeRevoked)
+			return hostVideoEnd(rendezvous.ByeRevoked)
 		}
-		if isMaintenanceAdmissionActive(filepath.Dir(cfg.Store.path)) {
+		if cfg.Signaling != nil {
+			err = cfg.Signaling.SendOffer(epCtx, OfferIntent{SDP: full.SDP, Video: (*rendezvous.VideoSDPV2)(selection)})
+			if err == nil {
+				managedOffers = epoch
+			}
+		} else {
+			offerEnv, e := rendezvous.SignEnvelope(
+				cfg.Identity, rec.DeviceID, rendezvous.KindOffer, sessionID, epoch, 1,
+				rendezvous.SDPPayload{SDP: full.SDP, ControlMode: controlMode, Caps: caps, VideoV2: (*rendezvous.VideoSDPV2)(selection)}, cfg.Now(),
+			)
+			if e != nil {
+				epCancel()
+				closePeer()
+				return e
+			}
+			if isMaintenanceAdmissionActive(cfg.UserDir) {
+				err = errUpdateMaintenanceActive
+			} else {
+				err = cfg.Client.SendRelay(rec.DeviceID, offerEnv)
+			}
+		}
+		if errors.Is(err, errUpdateMaintenanceActive) {
 			epCancel()
 			closePeer()
 			sendBye(rendezvous.ByeLocalClose)
 			return nil
 		}
-		if err := cfg.Client.SendRelay(rec.DeviceID, offerEnv); err != nil {
+		if err != nil {
 			epCancel()
 			closePeer()
+			if cfg.Signaling != nil {
+				return err
+			}
 			if bySink, byCtx := sleepOrSink(backoff); bySink {
 				return sinkResult()
 			} else if byCtx {
@@ -3190,6 +3297,7 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 						retryReason = "host_network_changed"
 					} else {
 						epoch = sp.CurrentEpoch
+						managedOffers = epoch
 						retryReason = "stale_epoch"
 					}
 				case rendezvous.KindAnswer:
@@ -3309,8 +3417,7 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 						continue
 					}
 					ownPath = obs.video()
-					vpEnv, err := rendezvous.SignEnvelope(cfg.Identity, rec.DeviceID, rendezvous.KindVideoPath, sessionID, epoch, 0, makePathPayload(ownPath), cfg.Now())
-					if err != nil || cfg.Client.SendRelay(rec.DeviceID, vpEnv) != nil {
+					if cfg.sendControllerPath(epCtx, rec.DeviceID, sessionID, epoch, ownPath, false) != nil {
 						verifyRetry = true
 						continue
 					}
@@ -3359,8 +3466,7 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 						continue
 					}
 					inputDC = d
-					ipEnv, err := rendezvous.SignEnvelope(cfg.Identity, rec.DeviceID, rendezvous.KindInputPath, sessionID, epoch, 0, makePathPayload(ownPath), cfg.Now())
-					if err != nil || cfg.Client.SendRelay(rec.DeviceID, ipEnv) != nil {
+					if cfg.sendControllerPath(epCtx, rec.DeviceID, sessionID, epoch, ownPath, true) != nil {
 						verifyRetry = true
 						continue
 					}
@@ -3490,7 +3596,9 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 		}
 		backoff = cfg.RetryBackoff
 		tsMapper.ResetEpoch()
-		_ = cfg.Store.updateHint(rec, ownPath.Remote.Addr().String())
+		if cfg.Store != nil {
+			_ = cfg.Store.updateHint(rec, ownPath.Remote.Addr().String())
+		}
 
 		var epWorkers sync.WaitGroup
 		if display != nil {

@@ -6,9 +6,9 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
-	"os"
 	"runtime"
 	"strings"
 	"sync"
@@ -16,34 +16,12 @@ import (
 	"time"
 
 	"landremote/internal/diag"
-	"landremote/internal/rendezvous"
 	"landremote/internal/transfer"
 )
 
 // Desktop JSONL runs only over the parent GUI's inherited stdio. Unlike the
 // read-only status pipe, it is NOT a public control listener. No cache, lease or
 // new signaling connection is created for each poll.
-type updateAutomationChange struct {
-	RequestID      string `json:"requestId"`
-	ConfigRevision string `json:"configRevision"`
-	AutoCheck      *bool  `json:"autoCheck"`
-	AutoDownload   *bool  `json:"autoDownload"`
-}
-
-type updateReceipt struct {
-	PreviousConfigRevision string `json:"previousConfigRevision,omitempty"`
-	ConfigRevision         string `json:"configRevision,omitempty"`
-	ReleaseID              string `json:"releaseId,omitempty"`
-	PreflightID            string `json:"preflightId,omitempty"`
-	DownloadID             string `json:"downloadId,omitempty"`
-	RequestID              string `json:"requestId"`
-	Operation              string `json:"operation"`
-	Status                 string `json:"status"`
-	Applied                bool   `json:"applied"`
-	Persisted              bool   `json:"persisted"`
-	Reason                 string `json:"reason"`
-}
-
 type desktopRequest struct {
 	ServiceAction   string                 `json:"-"`
 	PreflightID     string                 `json:"-"`
@@ -78,6 +56,7 @@ type desktopRequest struct {
 }
 type desktopDevice struct {
 	FirewallBlocked      bool            `json:"firewallBlocked,omitempty"`
+	CanAttemptViewer     bool            `json:"canAttemptViewer,omitempty"`
 	CanFileManager       bool            `json:"canFileManager"`
 	SuperScreenOnConnect bool            `json:"superScreenOnConnect"`
 	MediaPrefs           peerMediaConfig `json:"mediaPrefs"`
@@ -100,24 +79,10 @@ func (d desktopDevice) MarshalJSON() ([]byte, error) {
 	}{device(d), codec, chroma})
 }
 
-// The shell passes through extra descriptor keys. Only sessions advertised
-// through the bridge offer v2. Older viewers continue to send Hello v1.
-type qtViewerSession struct {
-	PipeVersions        []int  `json:"pipeVersions,omitempty"`
-	AudioOutputControls bool   `json:"audioOutputControls,omitempty"`
-	ClipboardControls   bool   `json:"clipboardControls,omitempty"`
-	SessionID           string `json:"sessionId"`
-	DeviceID            string `json:"deviceId"`
-	DeviceName          string `json:"deviceName"`
-	PipeName            string `json:"pipeName"`
-	Token               string `json:"token"`
-	ReadOnly            bool   `json:"readOnly"`
-	State               string `json:"state"`
-}
-
 type desktopReply struct {
-	CacheInfo         *cacheInfo                `json:"cacheInfo,omitempty"`
-	Firewall          *firewallHealth           `json:"firewall,omitempty"`
+	CacheInfo *cacheInfo      `json:"cacheInfo,omitempty"`
+	Firewall  *firewallHealth `json:"firewall,omitempty"`
+	desktopPolicyStatus
 	UpdateReceipt     *updateReceipt            `json:"updateReceipt,omitempty"`
 	PairState         *desktopPairState         `json:"pairState,omitempty"`
 	DiagPending       bool                      `json:"diagPending,omitempty"`
@@ -174,24 +139,13 @@ func idleDesktopReply(code, msg string) desktopReply {
 	return desktopReply{AudioOutputs: []audioOutput{}, AudioOutputState: audioOutputState{Status: "unsupported"}, Mode: "resident-in-use", HostClipboardAllowed: true, ThemeMode: "light", AudioVolume: 100, HudVisible: true, Version: 1, OK: code == "ok", Code: code, Devices: []desktopDevice{}, Host: "离线", Message: msg, ControlPolicy: "unavailable", CloseMode: "exit"}
 }
 
-func validUpdateID(s string) bool {
-	if len(s) == 0 || len(s) > 128 {
-		return false
-	}
-	for _, c := range s {
-		if c < '!' || c > '~' || c == '/' || c == '\\' {
-			return false
-		}
-	}
-	return true
-}
-
 func parseDesktopRequest(line []byte) (desktopRequest, bool) {
 	var q desktopRequest
 	var header struct {
 		Op string `json:"op"`
 	}
-	if json.Unmarshal(line, &header) != nil {
+	// Reject duplicate keys and malformed Unicode before selecting a handler.
+	if len(line)+1 >= 65536 || jsonv2.Unmarshal(line, &header) != nil {
 		return q, false
 	}
 	switch header.Op {
@@ -218,7 +172,11 @@ func parseDesktopRequest(line []byte) (desktopRequest, bool) {
 			return desktopRequest{Version: 1, Op: msg.Op, ServiceAction: msg.Action}, true
 		}
 		return q, false
-	case "start-pair", "cancel-pair", "reset-pair":
+	case "request-operator":
+		fields, err := qtFields(line, "v", "op")
+		ok := err == nil && len(fields) == 2 && decodeQtJSON(line, &q) == nil && q.Version == 1
+		return q, ok
+	case "start-pair", "cancel-pair", "reset-pair", "confirm-pair":
 		return parseDesktopPair(line, header.Op)
 	case "unpair-device", "clear-all-peers", "reset-local-identity":
 		return parsePeerManageRequest(line, header.Op)
@@ -230,102 +188,8 @@ func parseDesktopRequest(line []byte) (desktopRequest, bool) {
 		return parseFileManagerRequest(line, header.Op)
 	case "get-signal-config", "set-signal-config", "preview-signal-import", "export-signal-config", "probe-signal", "cancel-signal-probe", "signal-probe-status":
 		return parseSignalRequest(line)
-	case "snapshot":
-		var msg struct {
-			Version int    `json:"v"`
-			Op      string `json:"op"`
-			Schema  *int   `json:"updateSchema"`
-			Resume  *bool  `json:"updateResume"`
-		}
-		if _, err := qtFields(line, "v", "op", "updateSchema", "updateResume"); err != nil || decodeQtJSON(line, &msg) != nil || msg.Version != 1 || msg.Schema != nil && *msg.Schema != 4 || msg.Resume != nil && !*msg.Resume {
-			return q, false
-		}
-		q.Version, q.Op, q.UpdateResume = 1, msg.Op, msg.Resume != nil
-		if msg.Schema != nil {
-			q.UpdateSchema = *msg.Schema
-		}
-		return q, true
-	case "set-update-automation":
-		var msg struct {
-			Version int    `json:"v"`
-			Op      string `json:"op"`
-			updateAutomationChange
-		}
-		if _, err := qtFields(line, "v", "op", "requestId", "configRevision", "autoCheck", "autoDownload"); err != nil || decodeQtJSON(line, &msg) != nil || msg.Version != 1 || !validUpdateID(msg.RequestID) || !validUpdateID(msg.ConfigRevision) || msg.AutoCheck == nil && msg.AutoDownload == nil {
-			return q, false
-		}
-		return desktopRequest{Version: 1, Op: msg.Op, Automation: msg.updateAutomationChange}, true
-	case "set-update-config":
-		fields, err := qtFieldsWithNullable(line, []string{"repo", "source", "mirrorUrl"},
-			"v", "op", "requestId", "configRevision", "repo", "source", "mirrorUrl", "token", "clearToken")
-		if err != nil {
-			return q, false
-		}
-		var msg struct {
-			Version int    `json:"v"`
-			Op      string `json:"op"`
-			updateConfigChange
-		}
-		if decodeQtJSON(line, &msg) != nil || msg.Version != 1 ||
-			fields["requestId"] != nil && !validUpdateID(msg.RequestID) || fields["configRevision"] != nil && !validUpdateID(msg.ConfigRevision) ||
-			(msg.Repo == nil && msg.Source == nil && msg.MirrorURL == nil && msg.Token == "" && !msg.ClearToken) {
-			return q, false
-		}
-		return desktopRequest{Version: 1, Op: msg.Op, UpdateConfig: msg.updateConfigChange}, true
-	case "prepare-update", "apply-update":
-		var msg struct {
-			Version         int    `json:"v"`
-			Op              string `json:"op"`
-			RequestID       string `json:"requestId"`
-			ReleaseID       string `json:"releaseId"`
-			PreflightID     string `json:"preflightId"`
-			AllowDisconnect bool   `json:"allowDisconnect"`
-			ClientPID       uint32 `json:"clientPid"`
-		}
-		keys := []string{"v", "op", "requestId", "releaseId"}
-		if header.Op == "apply-update" {
-			keys = append(keys, "preflightId", "allowDisconnect", "clientPid")
-		}
-		fields, err := qtFields(line, keys...)
-		if err != nil || decodeQtJSON(line, &msg) != nil || msg.Version != 1 {
-			return q, false
-		}
-		if fields["requestId"] != nil || fields["releaseId"] != nil || fields["preflightId"] != nil {
-			if len(fields) != len(keys) || !validUpdateID(msg.RequestID) || !cacheHex(msg.ReleaseID, 64) ||
-				header.Op == "apply-update" && (!cacheHex(msg.PreflightID, 32) || msg.ClientPID == 0) {
-				return q, false
-			}
-		}
-		return desktopRequest{Version: 1, Op: msg.Op, UpdateRequestID: msg.RequestID, ReleaseID: msg.ReleaseID,
-			PreflightID: msg.PreflightID, AllowDisconnect: msg.AllowDisconnect, ClientPID: msg.ClientPID}, true
-	case "probe-update-sources", "download-update", "cancel-update":
-		var msg struct {
-			Version    int    `json:"v"`
-			Op         string `json:"op"`
-			RequestID  string `json:"requestId"`
-			Manual     *bool  `json:"manual"`
-			ReleaseID  string `json:"releaseId"`
-			DownloadID string `json:"downloadId"`
-		}
-		field := map[string]string{"probe-update-sources": "manual", "download-update": "releaseId", "cancel-update": "downloadId"}[header.Op]
-		fields, err := qtFields(line, "v", "op", "requestId", field)
-		if err != nil || decodeQtJSON(line, &msg) != nil || msg.Version != 1 ||
-			fields["requestId"] != nil && !validUpdateID(msg.RequestID) ||
-			fields["downloadId"] != nil && !validUpdateID(msg.DownloadID) ||
-			fields["releaseId"] != nil && !cacheHex(msg.ReleaseID, 64) && (msg.ReleaseID != "" || msg.RequestID == "") ||
-			msg.Op == "probe-update-sources" && (msg.Manual == nil || msg.RequestID == "") {
-			return q, false
-		}
-		return desktopRequest{Version: 1, Op: msg.Op, UpdateRequestID: msg.RequestID, ReleaseID: msg.ReleaseID, DownloadID: msg.DownloadID, Manual: msg.Manual != nil && *msg.Manual}, true
-	case "check-update":
-		var msg struct {
-			Version int    `json:"v"`
-			Op      string `json:"op"`
-		}
-		if decodeQtJSON(line, &msg) != nil || msg.Version != 1 {
-			return q, false
-		}
-		return desktopRequest{Version: 1, Op: msg.Op}, true
+	case "snapshot", "set-update-automation", "set-update-config", "prepare-update", "apply-update", "probe-update-sources", "download-update", "cancel-update", "check-update":
+		return parseDesktopUpdate(line, header.Op)
 	case "list-audio-outputs", "set-audio-output", "set-host-clipboard-allowed", "set-super-screen-on-connect", "set-media-prefs", "set-audio-volume", "set-hud-visible", "set-experimental-features", "set-theme-mode", "set-close-mode":
 		return parseDesktopSettings(line, header.Op)
 	}
@@ -444,7 +308,6 @@ func serveDesktopRequests(ctx context.Context, in io.ReadCloser, out io.Writer, 
 	defer stop()
 	lines := bufio.NewScanner(in)
 	lines.Buffer(make([]byte, 4096), 65536)
-	enc := json.NewEncoder(out)
 	for lines.Scan() {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -455,7 +318,24 @@ func serveDesktopRequests(ctx context.Context, in io.ReadCloser, out io.Writer, 
 		if valid {
 			reply = handle(q)
 		}
-		if err := enc.Encode(reply); err != nil {
+		frame, err := json.Marshal(reply)
+		if err != nil {
+			return errors.New("invalid desktop reply")
+		}
+		if len(frame)+1 > 1<<20 {
+			clear(frame)
+			reduced := idleDesktopReply("reply-too-large", "工作台状态超出大小限制")
+			reduced.desktopPolicyStatus, reduced.Mode = reply.desktopPolicyStatus, reply.Mode
+			reduced.HostClipboardAllowed = false
+			frame, err = json.Marshal(reduced)
+			if err != nil || len(frame)+1 > 1<<20 {
+				return errors.New("invalid desktop reply")
+			}
+		}
+		frame = append(frame, '\n')
+		n, err := out.Write(frame)
+		clear(frame)
+		if err != nil || n != len(frame) {
 			return errors.New("desktop UI disconnected")
 		}
 		if reply.RestartBridge || valid && q.Op == "quit" {
@@ -476,6 +356,9 @@ func serveDesktopRequests(ctx context.Context, in io.ReadCloser, out io.Writer, 
 func runDesktopBridge(ctx context.Context, o residentOptions, in io.ReadCloser, out io.Writer) error {
 	if runtime.GOOS != "windows" {
 		return errors.New("desktop bridge currently requires Windows")
+	}
+	if !standaloneDomain() {
+		return errManagedUnavailable
 	}
 	// SCM can already own startup while its worker has yet to create the mutex.
 	if dial := desktopWorker(o.dir); dial != nil {
@@ -534,58 +417,8 @@ func serveDesktopModelWithLock(ctx context.Context, m *trayModel, in io.ReadClos
 	})
 }
 
-var desktopWorker = func(string) workbenchDialer { return nil }
-
-func newServiceBridge(ctx context.Context, o residentOptions, dial workbenchDialer) *desktopBridge {
-	o.redact = true
-	w := &workbenchBackend{dial: dial, store: openPeerStore(o.dir)}
-	m := initTrayModel(ctx, o, nil, w)
-	m.qtViewers = true
-	w.ctx = m.ctx
-	w.changes = ipNotifications(m.ctx)
-	return &desktopBridge{dir: o.dir, worker: w, model: m, updater: newAppUpdater(ctx, o.dir), residentActive: func() sessionActivity { return workerActivity(ctx, dial) }}
-}
-
-// A restarting worker may not have provisioned its identity yet. Retry on
-// each poll. Never create a key, acquire the resident mutex or start WSS.
-func (b *desktopBridge) pollWorker(ctx context.Context, op string) string {
-	if op != "refresh" {
-		op = "snapshot"
-	}
-	return b.checkWorkerSnapshot(b.worker.command(ctx, workbenchRequest{Op: op}))
-}
-
-// Every worker command returns a new observation. A missing observation
-// invalidates readiness, but only the viewer pipe can report its own EOF.
-func (b *desktopBridge) checkWorkerSnapshot(code string) string {
-	m := b.model
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	s := b.worker.latest
-	if s == nil {
-		if m.viewer == nil {
-			m.id = nil
-		}
-		return "service-unavailable"
-	}
-	if m.id == nil {
-		m.id, _ = rendezvous.LoadExistingIdentity(b.dir)
-	}
-	if m.id == nil || s.DeviceID != m.id.DeviceID {
-		b.worker.latest = nil
-		if m.viewer != nil {
-			m.viewer.cancel()
-			return "identity-changed"
-		} else {
-			m.id = nil
-		}
-		return "service-unavailable"
-	}
-	clearWorkerStartupError(b.dir)
-	return code
-}
-
 type desktopBridge struct {
+	managed          *managedBackend
 	install          installControl
 	updateNegotiated bool
 	diagJob          *diagJob
@@ -748,76 +581,13 @@ func (b *desktopBridge) Close() {
 	if b.updater != nil {
 		b.updater.Close()
 	}
-	if b.worker != nil {
+	if (b.worker != nil || b.managed != nil) && b.model != nil {
 		b.model.close()
 	}
 	if b.releaseUpdate != nil {
 		b.releaseUpdate()
 		b.releaseUpdate = nil
 	}
-}
-
-func (b *desktopBridge) updateGuard() (func(), sessionActivity) {
-	guard := b.guard
-	if guard == nil {
-		guard = guardUpdate
-	}
-	release, activity := guard(b.dir)
-	if activity == sessionIdle && release == nil {
-		activity = sessionUnknown
-	}
-	return release, activity
-}
-
-// Bare development builds have no detached helper. Hold byte 0 from
-// the inactivity check through ShellExecute and until the bridge exits.
-func (b *desktopBridge) applyUpdate() error {
-	return b.applyDevelopmentUpdate(nil)
-}
-
-func (b *desktopBridge) applyDevelopmentUpdate(permit *installPermit) error {
-	release, activity := b.updateGuard()
-	if activity == sessionIdle {
-		if isMaintenanceAdmissionActive(b.dir) {
-			release()
-			return b.updater.rejectApply(updateMaintenanceBusy)
-		}
-		if b.model != nil {
-			ms, a, err := b.model.maintenanceSnapshotV2(b.updater.ctx)
-			in, out := activeDirections(a)
-			if err != nil || ms.Active || !displayJournalsClear(b.dir) {
-				activity = sessionUnknown
-			} else if in || out || a.ActiveSessions != 0 || a.SuperScreenActive {
-				activity = sessionActive
-			}
-		}
-		if (b.model == nil || b.worker != nil) && b.residentActive == nil {
-			activity = sessionUnknown
-		}
-		if activity == sessionIdle && b.residentActive != nil {
-			activity = b.residentActive()
-			if activity == sessionPipeDenied && b.model == nil && b.worker == nil {
-				// Only the already acquired kernel lease can substitute for this RPC.
-				activity = sessionIdle
-			}
-		}
-	}
-	if activity == sessionIdle {
-		if err := b.updater.applyInstaller(permit); err != nil {
-			release()
-			return err
-		}
-		// ShellExecute returns before Setup stops the worker.
-		b.releaseUpdate = release
-		return nil
-	}
-	if release != nil {
-		release()
-	}
-	if activity == sessionActive {
-		return errUpdateSessionActive
-	}
-	return b.updater.rejectApply("无法确认远程会话状态，请稍后重试")
 }
 
 func (b *desktopBridge) updateUI(edit func(*controllerUIConfig)) error {
@@ -879,32 +649,26 @@ func (b *desktopBridge) readUI(reply *desktopReply) error {
 	}
 	// Policy read failures veto sharing. Keep the workbench available for repair.
 	reply.HostClipboardAllowed = false
-	if b.dir != "" {
+	if b.dir != "" && b.managed == nil {
 		reply.HostClipboardAllowed, _ = readHostClipboardAllowed(b.dir)
 	}
 	return errors.Join(uiErr, closeErr)
 }
 
-func (b *desktopBridge) workerUnavailableReply(code string) desktopReply {
-	reply := idleDesktopReply(code, "正在连接后台系统服务…")
-	if b.worker == nil {
-		return reply
+func (b *desktopBridge) handle(ctx context.Context, q desktopRequest) desktopReply {
+	if b.managed != nil {
+		return b.handleManaged(ctx, q)
 	}
-	if message, ok := readWorkerStartupError(b.dir); ok {
-		reply.Message, reply.ServiceStartFailed = message, true
-		return reply
-	}
-	// Only check URL sources. Polling the UI must not read the enrollment token.
-	if (b.model == nil || b.model.o.direct.listen == "" && strings.TrimSpace(b.model.o.signal) == "") && strings.TrimSpace(os.Getenv("LANDREMOTE_SIGNAL_URL")) == "" {
-		cfg, err := loadSignalSettings(b.dir)
-		if err == nil && cfg.source == "none" {
-			reply.Message, reply.ServiceStartFailed = missingSignalMessage, true
-		}
-	}
+	reply := b.handleStandalone(ctx, q)
+	reply.desktopPolicyStatus = standalonePolicy(reply)
+	reply.RecoveryRequired = b.b2RecoveryRequired()
 	return reply
 }
 
-func (b *desktopBridge) handle(ctx context.Context, q desktopRequest) desktopReply {
+func (b *desktopBridge) handleStandalone(ctx context.Context, q desktopRequest) desktopReply {
+	if q.Op == "confirm-pair" || q.Op == "request-operator" {
+		return idleDesktopReply("bad-request", "此操作仅适用于托管安装")
+	}
 	if b.dir == "" && b.model != nil {
 		b.dir = b.model.o.dir
 	}
@@ -939,93 +703,11 @@ func (b *desktopBridge) handle(ctx context.Context, q desktopRequest) desktopRep
 	if q.Op == "manage-service" {
 		return b.manageService(ctx, q.ServiceAction)
 	}
-	b.reconcileInstall(ctx, q.Op == "check-update" || q.Op == "prepare-update")
 	if time.Since(b.serviceChecked) >= 2*time.Second {
 		b.refreshServiceStatus()
 	}
 	var reply desktopReply
-	var initial desktopUpdateStatus
-	var preflight *desktopUpdatePreflight
-	var err error
-	updateOp := true
-	operation := q.Op
-	var requestID string
-	var result automationResult
-	negotiationErr := errors.New("请先协商更新设置版本")
-	switch q.Op {
-	case "snapshot":
-		updateOp = false
-		b.reconcileAbortedMaintenance(ctx)
-		if q.UpdateResume && !b.updateNegotiated {
-			err = negotiationErr
-		} else {
-			if q.UpdateSchema == 4 {
-				b.updateNegotiated = true
-			}
-			if b.updateNegotiated {
-				if !b.updater.installInProgress() {
-					b.updater.refreshConfig(ctx)
-				}
-				b.startUpdateScheduler()
-				if q.UpdateResume {
-					b.updater.invalidateProbes()
-					b.updater.resumeUpdates()
-				}
-			}
-		}
-	case "set-update-automation":
-		a := q.Automation
-		requestID = a.RequestID
-		if !b.updateNegotiated {
-			err = negotiationErr
-		} else if b.updater.installInProgress() {
-			err = errors.New("更新操作进行中")
-		} else {
-			result, err = b.updater.setAutomation(ctx, a.ConfigRevision, a.AutoCheck, a.AutoDownload)
-			b.updater.wakeUpdates()
-		}
-	case "set-update-config":
-		c := q.UpdateConfig
-		requestID = c.RequestID
-		if !b.updateNegotiated && (c.RequestID != "" || c.ConfigRevision != "" || c.Source != nil && *c.Source == "auto") {
-			err = negotiationErr
-		} else if b.updateNegotiated && c.ConfigRevision == "" {
-			err = errStaleRevision
-		} else {
-			err = b.updater.setConfig(c)
-			b.updater.wakeUpdates()
-			result.Applied, result.Persisted = err == nil, err == nil
-		}
-	case "check-update":
-		initial, err = b.updater.startCheck()
-	case "probe-update-sources", "download-update", "cancel-update":
-		requestID = q.UpdateRequestID
-		if !b.updateNegotiated && (q.Op == "probe-update-sources" || requestID != "" || q.ReleaseID != "" || q.DownloadID != "") {
-			err = negotiationErr
-			break
-		}
-		switch q.Op {
-		case "probe-update-sources":
-			initial, err = b.updater.startProbe(q.Manual)
-		case "download-update":
-			initial, err = b.updater.startDownload(q.ReleaseID, b.updateNegotiated)
-		case "cancel-update":
-			initial, err = b.updater.cancelDownload(q.DownloadID)
-			result.Applied = err == nil
-		}
-	case "prepare-update", "apply-update":
-		requestID = q.UpdateRequestID
-		if !b.updateNegotiated && (requestID != "" || q.ReleaseID != "" || q.PreflightID != "") {
-			err = negotiationErr
-		} else if q.Op == "prepare-update" {
-			preflight, err = b.prepareUpdate(ctx, q)
-			result.Applied = err == nil && !preflight.Blocked
-		} else {
-			initial, err = b.startUpdate(q)
-		}
-	default:
-		updateOp = false
-	}
+	updateOp, projectUpdate := b.beginDesktopUpdate(ctx, q)
 	workerCode := "ok"
 	// Preflight and apply already queried maintenance. A presentation-only
 	// poll here can also starve pending automation controls during shutdown.
@@ -1136,65 +818,7 @@ func (b *desktopBridge) handle(ctx context.Context, q desktopRequest) desktopRep
 	}
 	reply.AppVersion, reply.AppCommit = currentAppVersion(), currentAppCommit()
 	reply.ServiceInstalled, reply.ServiceRunning = b.installed, b.running
-	reply.Update = b.updater.Snapshot()
-	reply.UpdatePreflight = preflight
-	if initial.State != "" {
-		reply.Update = initial
-	}
-	reply.Update.UpdateNegotiated = b.updateNegotiated
-	if b.updateNegotiated {
-		b.updater.mu.Lock()
-		cfg := b.updater.config
-		if cfg.Source != "" {
-			reply.Update.Source = cfg.Source
-		}
-		if cfg.Source == "auto" && cfg.MirrorURL != "" {
-			reply.Update.MirrorURL = cfg.MirrorURL
-		}
-		b.updater.mu.Unlock()
-	}
-	if requestID != "" || b.updateNegotiated && (operation == "download-update" || operation == "cancel-update" || operation == "prepare-update" || operation == "apply-update") {
-		receipt := &updateReceipt{RequestID: requestID, Operation: operation, Status: "applied", Applied: result.Applied, Persisted: result.Persisted}
-		receipt.PreviousConfigRevision, receipt.ConfigRevision = result.PreviousConfigRevision, result.ConfigRevision
-		if operation == "download-update" || operation == "prepare-update" || operation == "apply-update" {
-			receipt.ReleaseID, receipt.PreflightID = q.ReleaseID, q.PreflightID
-			if receipt.ReleaseID == "" {
-				receipt.ReleaseID = reply.Update.ReleaseID
-			}
-			if preflight != nil {
-				receipt.PreflightID = preflight.PreflightID
-			}
-		}
-		if err != nil {
-			receipt.Status, receipt.Reason = "rejected", err.Error()
-		} else if preflight != nil && preflight.Blocked {
-			receipt.Status, receipt.Reason = "rejected", preflight.BlockReason
-		} else if operation == "download-update" || operation == "probe-update-sources" || operation == "apply-update" {
-			receipt.Status = "accepted"
-			if operation == "download-update" {
-				receipt.DownloadID = initial.DownloadID
-			}
-		} else if operation == "cancel-update" {
-			receipt.DownloadID = q.DownloadID
-		} else if result.Pending {
-			receipt.Status, receipt.Reason = "pending", "正在等待后台操作停止"
-		}
-		reply.UpdateReceipt = receipt
-	}
-	if !updateOp && err == negotiationErr {
-		reply.OK, reply.Code, reply.Message = false, "update_failed", err.Error()
-	}
-	if updateOp {
-		reply.OK, reply.Code, reply.Message = true, "ok", reply.Update.Message
-		if err != nil {
-			reply.OK, reply.Code, reply.Message = false, "update_failed", err.Error()
-			if reply.Update.State != "error" && reply.Update.State != "ready" {
-				reply.Update.Message = err.Error()
-			}
-		} else if reply.Update.State == "applying" {
-			reply.Code = "update_launching"
-		}
-	}
+	projectUpdate(&reply)
 	if reply.PairState == nil && b.model != nil {
 		b.model.mu.Lock()
 		reply.PairState = b.pairSnapshotLocked()
@@ -1214,215 +838,4 @@ func (b *desktopBridge) handle(ctx context.Context, q desktopRequest) desktopRep
 		b.takeFileManagerResult(&reply)
 	}
 	return reply
-}
-
-func (b *desktopBridge) handleModel(ctx context.Context, q desktopRequest) desktopReply {
-	m := b.model
-	code, msg := "ok", ""
-	var started *qtViewerSession
-	switch q.Op {
-	case "set-super-screen-on-connect", "set-media-prefs", "set-clipboard-sync", "set-file-transfer":
-		paired := false
-		for _, p := range m.snapshot().peers {
-			if p.ID == q.DeviceID {
-				paired = true
-				break
-			}
-		}
-		if !paired {
-			code, msg = "unknown-peer", "未找到已配对设备"
-		} else if q.Op == "set-super-screen-on-connect" {
-			_, err := updateDisplayPrefs(m.o.dir, q.DeviceID, func(c peerDisplayConfig) (peerDisplayConfig, error) {
-				c.SuperScreenOnConnect = q.Enabled
-				return c, nil
-			})
-			if err != nil {
-				code, msg = "setting-failed", err.Error()
-			}
-		} else if q.Op == "set-media-prefs" {
-			if err := m.setMediaPrefs(q.DeviceID, q.MediaPrefs, q.OutputPresent); err != nil {
-				code, msg = "setting-failed", err.Error()
-			}
-		} else if err := preferencesFor(m.o.dir, q.DeviceID).set(q.Op == "set-file-transfer", q.Mode == "on"); err != nil {
-			code, msg = "setting-failed", "无法保存设备设置"
-		}
-	case "send-files", "cancel-transfer":
-		m.mu.Lock()
-		var session *sharingEpoch
-		if v := m.viewer; v != nil && v.verified && (q.Op == "cancel-transfer" || v.peer == q.DeviceID) {
-			session = v.sharing
-		}
-		m.mu.Unlock()
-		if q.Op == "cancel-transfer" {
-			if session != nil {
-				session.CancelTransfer()
-			}
-		} else {
-			kind := transfer.Downloads
-			if q.DestDir != "" {
-				kind = transfer.Explicit
-			}
-			if session == nil || session.SendFiles(q.Paths, kind, q.DestDir, false, 0, 0) != nil {
-				code, msg = "transfer-unavailable", "当前会话无法发送文件"
-			}
-		}
-	case "snapshot": // read only; a timer must not reconnect or take over a peer
-	case "refresh":
-		if b.worker == nil {
-			m.refresh()
-		}
-	case "start":
-		code, started = m.viewSession(q.DeviceID, "auto", q.ReadOnly, m.qtViewers)
-	case "stop-viewer":
-		m.mu.Lock()
-		v := m.viewer
-		m.mu.Unlock()
-		if v != nil && v.cancel != nil {
-			v.cancel()
-			wait, stop := context.WithTimeout(ctx, 2*time.Second)
-			select {
-			case <-v.done:
-			case <-wait.Done():
-				code, msg = "stop-failed", "未能确认查看器已关闭"
-			}
-			stop()
-		}
-	case "reveal":
-		m.mu.Lock()
-		v := m.viewer
-		if v == nil || v.peer != q.DeviceID || (!v.verified && v.qt == nil) || v.reveal == nil {
-			m.mu.Unlock()
-			code, msg = "no-viewer", "该设备没有可唤回的本机查看器"
-		} else {
-			show := v.reveal
-			m.mu.Unlock()
-			wait, stop := context.WithTimeout(ctx, time.Second)
-			foreground := show(wait)
-			stop()
-			if !foreground {
-				code, msg = "not-foreground", "查看器已关闭或 Windows 未允许前置；请查看任务栏"
-			}
-		}
-	case "disconnect", "set-control":
-		m.mu.Lock()
-		backend := m.backendLocked()
-		m.mu.Unlock()
-		if backend == nil {
-			code = "host-unavailable"
-			if q.Op == "disconnect" {
-				code = "not-controlled"
-			}
-		} else {
-			wait, stop := context.WithTimeout(ctx, 2*time.Second)
-			cmd := workbenchRequest{Op: q.Op}
-			if q.Op == "set-control" {
-				allow := q.Mode == "allowed"
-				cmd.Allowed = &allow
-			}
-			code = backend.command(wait, cmd)
-			stop()
-			if b.worker != nil {
-				code = b.checkWorkerSnapshot(code)
-			}
-		}
-		switch code {
-		case "service-unavailable", "identity-changed":
-			return b.workerUnavailableReply(code)
-		case "not-controlled":
-			msg = "本机当前未被控制"
-		case "host-unavailable":
-			msg = "本机服务未就绪"
-		case "policy-failed":
-			msg = "未能确认本机键鼠权限已保存"
-		case "disconnect-failed":
-			msg = "无法确认入站远控已断开"
-		}
-	case "set-close": // Legacy command remains restricted to the owner.
-		if err := b.setCloseMode(q.Mode); err != nil {
-			code, msg = "setting-failed", "无法保存关闭设置"
-		}
-	default:
-		return idleDesktopReply("bad-request", "未知操作")
-	}
-	return b.modelReply(q.Op == "snapshot", started, code, msg)
-}
-
-func (b *desktopBridge) modelReply(snapshot bool, started *qtViewerSession, code, msg string) desktopReply {
-	m := b.model
-	m.mu.Lock()
-	s := m.snapshotLocked()
-	// A serverless installation may not have a status tracker yet.
-	if m.r == nil && m.external == nil && m.id != nil && m.o.dir != "" {
-		records, _ := openPeerStore(m.o.dir).List()
-		for _, rec := range records {
-			if rec.Role == rendezvous.RoleHost && !rec.IsRevoked() {
-				s.peers = append(s.peers, PeerStatus{ID: rec.DeviceID, Label: rec.Label})
-			}
-		}
-	}
-	residents := makeStatusSnapshot(s.peers, false)
-	var viewerSession *qtViewerSession
-	if m.viewer != nil {
-		connected := m.viewer.verified && m.viewer.reveal != nil
-		if m.viewer.qt != nil {
-			current := m.viewer.qt.snapshot()
-			connected = current.State == "connected"
-			if snapshot || (started != nil && started.SessionID == current.SessionID) {
-				viewerSession = &current
-			}
-		}
-		for i := range residents.Devices {
-			p := &residents.Devices[i]
-			switch {
-			case p.DeviceID == m.viewer.peer && connected:
-				p.Phase = "connected" // our own viewer, never another controller's Busy bit
-			case p.Phase == "ready":
-				p.Phase = "waiting" // one viewer per runtime
-			}
-		}
-	}
-	if viewerSession == nil {
-		viewerSession = started
-	}
-	if msg == "" {
-		msg = s.msg
-	}
-	policy := "unavailable"
-	if !m.o.disableInboundHost && (m.external != nil || (m.r != nil && !m.r.stopped())) {
-		policy = "read-only"
-		if s.allow {
-			policy = "allowed"
-		}
-	}
-	devices := make([]desktopDevice, 0, len(residents.Devices))
-	var progress *desktopTransferStatus
-	var readyPeer string
-	if v := m.viewer; v != nil && v.sharing != nil && v.verified {
-		progress = v.sharing.status()
-		if v.sharing.fileReady() {
-			readyPeer = v.peer
-		}
-	}
-	pair, dir := b.pairSnapshotLocked(), m.o.dir
-	m.mu.Unlock()
-	// A preferences writer may be syncing the file. Snapshot the live session
-	// first so waiting for that lease never stalls route or viewer callbacks.
-	for i, row := range residents.Devices {
-		p := s.peers[i]
-		prefs, _, _ := preferencesFor(dir, row.DeviceID).snapshot()
-		canSend := readyPeer != "" && readyPeer == row.DeviceID
-		media, err := loadPeerMediaConfig(dir, row.DeviceID)
-		// viewSession already validated the selected peer before reserving its pipe.
-		if err != nil && code == "ok" && started == nil {
-			code, msg = "setting-failed", err.Error()
-		}
-		display, displayErr := loadPeerDisplayConfig(dir, row.DeviceID)
-		devices = append(devices, desktopDevice{
-			statusDevice:         row,
-			FirewallBlocked:      p.Online && p.UpdatedAt != 0 && p.InboundFirewallOK != nil && !*p.InboundFirewallOK,
-			SuperScreenOnConnect: displayErr == nil && display.SuperScreenOnConnect,
-			MediaPrefs:           media, ClipboardSync: prefs.Clipboard, FileTransfer: prefs.Files, CanSendFiles: canSend,
-		})
-	}
-	return desktopReply{PairState: pair, ViewerSession: viewerSession, Transfer: progress, Version: 1, OK: code == "ok", Code: code, AudioMuted: m.audioMuted.Load(), Devices: devices, Host: s.host, Message: msg, CanDisconnect: s.busy, ControlPolicy: policy}
 }

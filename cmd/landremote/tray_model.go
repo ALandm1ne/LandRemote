@@ -69,31 +69,32 @@ func initTrayModel(ctx context.Context, o residentOptions, id *rendezvous.Identi
 type trayModel struct {
 	ModelID string
 	sessionActivityClock
-	startFailed    bool
-	outputs        outputCache
-	audioMuted     atomic.Bool // read-only applied mute mirror
-	playback       *audioControl
-	mediaTail      chan struct{} // ordered writers, never held up by enumeration
-	ctx            context.Context
-	cancel         context.CancelFunc
-	o              residentOptions
-	id             *rendezvous.Identity
-	mu             sync.Mutex
-	maintenanceMu  sync.Mutex // serialize begin/abort without holding mu over IPC
-	maintenance    bool
-	maintenanceID  string
-	abortPendingID string // only an unacknowledged abort can be cleared by a later idle observation
-	r              *residentRun
-	external       controllerBackend
-	runController  func(context.Context, PairedVideoControllerConfig) error // optional alternate media backend; fixed at construction
-	qtViewers      bool                                                     // desktop-bridge owns Qt; tray and standalone retain their native viewer
-	viewer         *localViewer
-	pairing        bool
-	msg            string
-	pairState      desktopPairState
-	pairCancel     context.CancelFunc
-	expires        time.Time
-	workers        sync.WaitGroup
+	startFailed           bool
+	outputs               outputCache
+	audioMuted            atomic.Bool // read-only applied mute mirror
+	playback              *audioControl
+	mediaTail             chan struct{} // ordered writers, never held up by enumeration
+	ctx                   context.Context
+	cancel                context.CancelFunc
+	o                     residentOptions
+	id                    *rendezvous.Identity
+	mu                    sync.Mutex
+	maintenanceMu         sync.Mutex // serialize begin/abort without holding mu over IPC
+	maintenance           bool
+	maintenanceGeneration uint64
+	maintenanceID         string
+	abortPendingID        string // only an unacknowledged abort can be cleared by a later idle observation
+	r                     *residentRun
+	external              controllerBackend
+	runController         func(context.Context, PairedVideoControllerConfig) error // optional alternate media backend; fixed at construction
+	qtViewers             bool                                                     // desktop-bridge owns Qt; tray and standalone retain their native viewer
+	viewer                *localViewer
+	pairing               bool
+	msg                   string
+	pairState             desktopPairState
+	pairCancel            context.CancelFunc
+	expires               time.Time
+	workers               sync.WaitGroup
 }
 
 // Wake functions may only signal a buffered channel. Register the signal on a
@@ -134,6 +135,7 @@ func (m *trayModel) maintenanceBackend(begin bool) (controllerBackend, error) {
 				// Reserve against pairing, restarts and new viewers before IPC.
 				// A lost reply may mean the worker already began draining.
 				m.maintenance = true
+				m.maintenanceGeneration++
 			}
 			return b, nil
 		}
@@ -265,6 +267,9 @@ func (m *trayModel) beginMaintenanceV2(ctx context.Context, id string, expected 
 	}
 	// Reserve locally before IPC. Keep the gate on an ambiguous transport
 	// error until a matching Abort confirms the worker is no longer draining.
+	if !m.maintenance {
+		m.maintenanceGeneration++
+	}
 	m.maintenance, m.maintenanceID = true, id
 	m.mu.Unlock()
 	s, err := backend.beginMaintenanceV2(ctx, id, expected)
@@ -463,6 +468,11 @@ func (m *trayModel) tracker() *PeerStatusTracker {
 
 func (m *trayModel) close() {
 	m.cancel()
+	m.mu.Lock()
+	if m.viewer != nil && m.viewer.cancel != nil {
+		m.viewer.cancel()
+	}
+	m.mu.Unlock()
 	m.workers.Wait()
 	m.mu.Lock()
 	r := m.r
@@ -560,6 +570,13 @@ func (m *trayModel) action(fn func()) { m.workers.Add(1); go func() { defer m.wo
 func (m *trayModel) policy(allow bool) {
 	m.action(func() {
 		m.mu.Lock()
+		if b := m.external; b != nil {
+			m.mu.Unlock()
+			if b.command(m.ctx, workbenchRequest{Op: "set-control", Allowed: &allow}) != "ok" {
+				m.message("无法更改控制权限")
+			}
+			return
+		}
 		r := m.r
 		if r == nil {
 			err := m.o.policy.set(!allow)
@@ -644,14 +661,8 @@ func (m *trayModel) viewSession(peer, rate string, readOnly, qt bool) (string, *
 	if prefsErr == nil {
 		ui, prefsErr = loadControllerUIConfig(m.o.dir)
 	}
-	var releaseOnFailure func()
 	m.mu.Lock()
-	defer func() {
-		m.mu.Unlock()
-		if releaseOnFailure != nil {
-			releaseOnFailure()
-		}
-	}()
+	defer m.mu.Unlock()
 	if m.maintenance {
 		m.msg = errUpdateMaintenanceActive.Error()
 		return "viewer-unavailable", nil
@@ -669,8 +680,9 @@ func (m *trayModel) viewSession(peer, rate string, readOnly, qt bool) (string, *
 		m.msg = "主机未启动，不能连接"
 		return "not-ready", nil
 	}
+	managed, isManaged := r.(managedViewerBackend)
 	for _, p := range state.Peers {
-		if p.ID == peer && peerPhase(p) == "ready" {
+		if p.ID == peer && (peerPhase(p) == "ready" || isManaged && !p.PresenceKnown) {
 			v := &localViewer{peer: peer, readOnly: readOnly, done: make(chan struct{}), media: media, ui: ui}
 			if prefsErr != nil {
 				m.msg = prefsErr.Error()
@@ -684,8 +696,40 @@ func (m *trayModel) viewSession(peer, rate string, readOnly, qt bool) (string, *
 				}
 				v.media.BitrateMbps = bps / winmedia.Mbps
 			}
-			release, err := acquireSessionLease(m.o.dir)
-			if err != nil {
+			// The pending owner is visible to StopOutbound, maintenance
+			// and shutdown. Neither backend may block the model mutex.
+			ctx, cancel := context.WithCancel(r.viewerContext())
+			v.cancel = cancel
+			m.viewer = v
+			m.activityChangedLocked(true)
+			round, maintenance := m.activityRevision, m.maintenanceGeneration
+			m.workers.Add(1)
+			defer m.workers.Done()
+			m.mu.Unlock()
+			var release func()
+			var err error
+			if isManaged {
+				release, err = managed.acquireViewerLease(ctx, peer, readOnly)
+			} else {
+				release, err = acquireSessionLease(m.o.dir)
+			}
+			m.mu.Lock()
+			rollback := func() {
+				cancel()
+				m.mu.Unlock()
+				if release != nil {
+					release()
+				}
+				m.mu.Lock()
+				if m.viewer == v {
+					m.viewer = nil
+					m.activityChangedLocked(false)
+				}
+				close(v.done)
+			}
+			if err != nil || release == nil || m.viewer != v || m.backendLocked() != r || m.activityRevision != round ||
+				m.maintenanceGeneration != maintenance || m.maintenance || m.pairing || m.ctx.Err() != nil || ctx.Err() != nil {
+				rollback()
 				m.msg = "无法锁定会话状态，请稍后重试"
 				if errors.Is(err, errUpdateMaintenanceActive) {
 					m.msg = err.Error()
@@ -698,7 +742,7 @@ func (m *trayModel) viewSession(peer, rate string, readOnly, qt bool) (string, *
 				var err error
 				v.qt, err = openQtViewerPipe(peer, p.Label, readOnly)
 				if err != nil {
-					releaseOnFailure = release
+					rollback()
 					m.msg = "无法打开查看器管道"
 					return "viewer-unavailable", nil
 				}
@@ -713,12 +757,8 @@ func (m *trayModel) viewSession(peer, rate string, readOnly, qt bool) (string, *
 				s := v.qt.snapshot()
 				descriptor = &s
 			}
-			ctx, cancel := context.WithCancel(r.viewerContext())
-			v.cancel = cancel
 			v.output.RequestedID = resolveAudioOutput(v.ui, v.media)
 			initial := v.outputNotice(m.outputs.snapshot())
-			m.viewer = v // reserve before returning to the UI, not on first RTP
-			m.activityChangedLocked(true)
 			m.msg = "正在连接所选设备…"
 			m.action(func() {
 				initial()
@@ -780,6 +820,7 @@ func (m *trayModel) runViewer(ctx context.Context, r controllerBackend, v *local
 	if err == nil {
 		m.mu.Lock()
 		b := v.media.BitrateMbps * winmedia.Mbps
+		id := m.id
 		m.mu.Unlock()
 		var displayCfg peerDisplayConfig
 		if !v.readOnly {
@@ -803,7 +844,7 @@ func (m *trayModel) runViewer(ctx context.Context, r controllerBackend, v *local
 				BindMedia:     func(live *viewerMediaControls) { m.bindMedia(v, live) },
 				ReadOnly:      v.readOnly, DisplayConfig: displayCfg,
 				Sharing: nativeSharing(), OnSharing: func(s *sharingEpoch) { m.mu.Lock(); v.sharing = s; m.mu.Unlock() }, AudioMuted: &m.audioMuted,
-				Identity: m.id, Store: r.peerStore(), Client: route, PeerID: v.peer, Bitrate: b,
+				Identity: id, Client: route, PeerID: v.peer, Bitrate: b,
 				Visible: true, CaptureKeyboard: true, OnConnected: onConnected, OnViewerWindow: onWindow, OnViewerInput: onInput,
 				OnTearDown: func(reason string) {
 					switch reason {
@@ -837,6 +878,17 @@ func (m *trayModel) runViewer(ctx context.Context, r controllerBackend, v *local
 					}
 				},
 				SampleEndpoint: residentEndpoint, OSNotify: r.networkChanges(), Redact: m.o.redact, Out: viewerOut,
+			}
+			if backend, managed := r.(managedViewerBackend); managed {
+				signal, ok := route.(*managedSignalRoute)
+				if !ok || id == nil || id.DeviceID != signal.self || signal.peer.DeviceID != v.peer || signal.readOnly != v.readOnly {
+					err = errManagedUnavailable
+				} else {
+					cfg.Peers, cfg.Signaling, cfg.UserDir = backend, signal, m.o.dir
+					cfg.Identity = &rendezvous.Identity{DeviceID: signal.self}
+				}
+			} else {
+				cfg.Store = r.peerStore()
 			}
 			if _, external := route.(*workbenchSignalTransport); external {
 				profiles, e := rendezvous.NewProfileStore(m.o.dir).Load()

@@ -318,6 +318,9 @@ func (b *desktopBridge) reloadSignal(ctx context.Context) string {
 }
 
 func (b *desktopBridge) handleSignal(ctx context.Context, a signalRequest) desktopReply {
+	if b.managed != nil {
+		return b.managed.signalIntent(ctx, a)
+	}
 	reply := idleDesktopReply("ok", "")
 	if a.Op == "cancel-signal-probe" {
 		b.signal.stop()

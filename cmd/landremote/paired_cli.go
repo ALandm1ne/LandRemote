@@ -541,7 +541,55 @@ func pairedStreamCommand(ctx context.Context, args []string, policy pairPolicy, 
 	return RunPairedVideoHost(ctx, cfg)
 }
 
+// The managed CLI cannot supply a path, transport, enrollment secret or
+// alternate state directory. The authenticated manager selects the route.
+func managedPairedView(ctx context.Context, m *managedBackend, args []string, out io.Writer) error {
+	f := flag.NewFlagSet("paired-view", flag.ContinueOnError)
+	f.SetOutput(io.Discard)
+	host := f.String("peer", "", "paired host device ID")
+	readOnly := f.Bool("read-only", false, "connect without remote control")
+	noAudio := f.Bool("no-audio", false, "disable remote audio")
+	mute := f.Bool("mute", false, "start with remote audio muted")
+	rate := f.String("bitrate", "auto", "auto or 1..500 Mbps")
+	if f.Parse(args) != nil || f.NArg() != 0 || !cacheHex(*host, 64) {
+		return errors.New("usage: landremote paired-view --peer <device-id> [--read-only] [--no-audio] [--mute] [--bitrate auto|Mbps]")
+	}
+	bitrate, err := winmedia.ParseBitrate(*rate)
+	if err != nil {
+		return err
+	}
+	if err = requireMedia(); err != nil {
+		return err
+	}
+	if _, err = m.observe(ctx); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	release, err := m.acquireViewerLease(ctx, *host, *readOnly)
+	if err != nil {
+		return err
+	}
+	defer release()
+	client, end, err := m.openSignal(ctx, *host, cancel)
+	if err != nil {
+		return err
+	}
+	defer end()
+	route := client.(*managedSignalRoute)
+	playback := newAudioControl(nil)
+	playback.setMuted(*mute)
+	return RunPairedVideoController(ctx, PairedVideoControllerConfig{
+		Identity: &rendezvous.Identity{DeviceID: route.self}, Peers: m, Client: route, Signaling: route, PeerID: *host,
+		Bitrate: bitrate, ReadOnly: *readOnly, DisableAudio: *noAudio, playback: playback, DisplayConfig: defaultPeerDisplayConfig(),
+		SampleEndpoint: residentEndpoint, CaptureKeyboard: true, Visible: true, Redact: true, Out: out,
+	})
+}
+
 func pairedViewCommand(ctx context.Context, args []string, out io.Writer) error {
+	if !standaloneDomain() {
+		return errManagedUnavailable
+	}
 	f := flag.NewFlagSet("paired-view", flag.ContinueOnError)
 	readOnly := f.Bool("read-only", false, "connect without remote control")
 	list := f.Bool("display-list", false, "list host resolutions, refresh rates and DPI scales")

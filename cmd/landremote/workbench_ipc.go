@@ -6,10 +6,39 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"strings"
 	"time"
 
+	"landremote/internal/managedstate"
 	"landremote/internal/rendezvous"
 )
+
+// Called only by the protected owner of a live pairing lease. Decode the
+// committed default exactly once, without path, environment or CLI fallback.
+func managedPairConfig(snapshot managedstate.Snapshot) (rendezvous.ClientConfig, error) {
+	profiles, missing, err := rendezvous.DecodeBundle(snapshot.Signal)
+	if err != nil || len(missing) != 0 {
+		return rendezvous.ClientConfig{}, managedstate.ErrCredential
+	}
+	for _, p := range profiles.Profiles {
+		if p.ID != profiles.DefaultProfileID {
+			continue
+		}
+		if p.Mode != rendezvous.ModeSignalServer || !strings.HasPrefix(p.URL, "wss://") || p.TokenRequired || p.TokenRef != "" {
+			break
+		}
+		id, err := rendezvous.DecodeStoredIdentity(snapshot.Identity)
+		if err != nil {
+			return rendezvous.ClientConfig{}, managedstate.ErrRecovery
+		}
+		if id.DeviceID != snapshot.DeviceID {
+			clear(id.Private)
+			return rendezvous.ClientConfig{}, managedstate.ErrRecovery
+		}
+		return rendezvous.ClientConfig{Identity: id, URL: p.URL, CertPin: p.CertPinSHA256}, nil
+	}
+	return rendezvous.ClientConfig{}, managedstate.ErrCredential
+}
 
 // The viewer gets one peer-bound signaling route. Host lifetime, pairing,
 // credentials, and local file operations are deliberately outside this API.
@@ -41,6 +70,9 @@ type workbenchSnapshot struct {
 	SessionBusy          bool
 	DeviceID             string
 	ActivePeerID         string `json:"activePeerId,omitempty"`
+	// A successful operator-scoped query is the only positive observation.
+	// Never transmit this inferred capability on the legacy worker wire.
+	managedOperator bool
 	// Only used by the native resident UI.
 	local      rendezvous.HostStatusPayload
 	connected  bool

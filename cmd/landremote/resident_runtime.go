@@ -339,6 +339,9 @@ func (r *residentRun) beginRound(ctx context.Context, id string, expected *Sessi
 	if ctx.Err() != nil {
 		return maintenanceUnavailable(errMaintenanceOwner), errMaintenanceOwner
 	}
+	if d.admissionPending {
+		return maintenanceUnavailable(errMaintenanceBusy), errMaintenanceBusy
+	}
 	if expected != nil {
 		activeRetry := d.maintenance.Active && d.maintenance.ID == id
 		if id == "" || expected.WorkerID == "" || expected.WorkerID != r.WorkerID ||
@@ -348,6 +351,9 @@ func (r *residentRun) beginRound(ctx context.Context, id string, expected *Sessi
 	}
 	s, err := d.beginMaintenanceLocked(id, legacyIPC)
 	if err == nil && r.router != nil {
+		if !r.router.maintenance {
+			r.router.maintenanceGeneration++
+		}
 		r.router.maintenance = true
 		if d.execution == nil && r.router.dir != "" && r.maintenanceWatch == nil {
 			watch := make(chan struct{})
@@ -383,8 +389,18 @@ func (r *residentRun) watchMaintenance(watch <-chan struct{}, round string) {
 			return
 		case <-tick.C:
 		}
+		// Only a standalone watcher may examine legacy lock bytes. A B2
+		// admission barrier survives helper exit and requires a service
+		// decision, including after a takeover during this watch.
+		if !standaloneDomain() {
+			continue
+		}
 		release, err := winupdate.LockMaintenanceRecovery(r.router.dir)
 		if err != nil {
+			continue
+		}
+		if !standaloneDomain() {
+			release()
 			continue
 		}
 		state := r.clearOrphanedMaintenance(watch, round)
@@ -481,6 +497,9 @@ func (r *residentRun) roundStatus(ctx context.Context, v2 bool) (MaintenanceStat
 	d := r.host
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.admissionPending {
+		return maintenanceUnavailable(errMaintenanceBusy), SessionActivitySnapshot{}, errMaintenanceBusy
+	}
 	if r.WorkerID == "" {
 		r.WorkerID = operationID()
 	}

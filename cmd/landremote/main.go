@@ -62,6 +62,23 @@ func cli(ctx context.Context, args []string) error {
 	return cliWithPolicy(ctx, args, "")
 }
 func cliWithPolicy(ctx context.Context, args []string, policy pairPolicy) error {
+	// The Windows SCM bootstrap preserves the original invocation before
+	// rewriting argv to service-run. Recheck it here, including CLI calls
+	// made without main. A disappearing installation never enables discovery.
+	if managedServiceEntry != nil {
+		args = startupArgs
+	}
+	probe, dispatch := probeInvocation(args)
+	startMode := DetectManagedMode(probe)
+	if startMode != Standalone {
+		if dispatch == nil {
+			return errManagedUnavailable
+		}
+		return dispatch(ctx, startMode, args, os.Stdout)
+	}
+	if managedServiceEntry != nil {
+		return errManagedUnavailable
+	}
 	if defaultGUIMode && (len(args) == 0 || strings.HasPrefix(args[0], "-")) {
 		return residentCommand(ctx, "app", args, policy, os.Stdout)
 	}

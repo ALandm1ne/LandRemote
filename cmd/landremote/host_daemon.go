@@ -333,31 +333,58 @@ func (d *HostDaemon) reserveInbound(dir string, lease *func()) error {
 	if d != nil && d.execution != nil {
 		return d.reserveManagedInbound(lease)
 	}
+	var round uint64
 	if d != nil {
 		d.mu.Lock()
-		defer d.mu.Unlock()
-		if d.maintenance.Active {
+		if d.maintenance.Active || d.admissionPending {
+			d.mu.Unlock()
 			return errUpdateMaintenanceActive
 		}
+		d.admissionPending = true
+		round = d.activityRevision
+		d.mu.Unlock()
 	}
-	if *lease != nil {
-		admit, err := acquireSessionAdmission(dir)
-		if err == nil {
-			if d != nil {
-				d.activityChangedLocked(true)
-			}
-			admit()
+	reconnect := *lease != nil
+	acquire := acquireSessionLease
+	if reconnect {
+		// S0 is already held. Only try S1, never wait for maintenance.
+		acquire = acquireSessionAdmission
+	}
+	release, err := acquire(dir)
+	if d != nil {
+		d.mu.Lock()
+		d.admissionPending = false
+		if err == nil && (d.maintenance.Active || d.activityRevision != round) {
+			err = errUpdateMaintenanceActive
 		}
-		return err
 	}
-	release, err := acquireSessionLease(dir)
-	if err == nil {
+	if err == nil && !reconnect {
 		*lease = release
 		if d != nil {
 			d.setInboundStateLocked("connecting")
 		}
 	}
+	if d != nil {
+		if err == nil && reconnect {
+			d.activityChangedLocked(true)
+		}
+		d.mu.Unlock()
+	}
+	if release != nil && (err != nil || reconnect) {
+		release()
+	}
 	return err
+}
+
+// An authenticated service grant is the only admission evidence in a worker.
+// Check the precise session again after SDP gathering, which may have outlived
+// a heartbeat, revocation or desktop change.
+func (d *HostDaemon) admissionBlocked(dir, peer, session string) bool {
+	if d == nil || d.execution == nil {
+		return isMaintenanceAdmissionActive(dir)
+	}
+	s := d.execution.Snapshot()
+	return s.Peer != peer || s.Session != session || !d.execution.Allows(executeVideo)
 }
 
 // Keep the route lock free while the service acquires S1/S0. On reconnect the
@@ -371,12 +398,15 @@ func (d *HostDaemon) reserveManagedInbound(lease *func()) error {
 	}
 	d.admissionPending = true
 	round, reconnect := d.activityRevision, *lease != nil
+	expected := d.execution.Snapshot()
 	d.mu.Unlock()
 
 	release, err := d.managedAdmission(reconnect)
 	d.mu.Lock()
 	d.admissionPending = false
-	if err == nil && (d.maintenance.Active || round != d.activityRevision || !d.execution.Allows(executeVideo) ||
+	current := d.execution.Snapshot()
+	expected.Lease = current.Lease // a heartbeat can renew only the same grant
+	if err == nil && (d.maintenance.Active || round != d.activityRevision || current != expected || !d.execution.Allows(executeVideo) ||
 		(release == nil) != reconnect) {
 		err = errUpdateMaintenanceActive
 	}

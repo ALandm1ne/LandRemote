@@ -37,8 +37,9 @@ type SignalRouter struct {
 	mu           sync.Mutex
 	viewer       *viewerRoute
 	sessionActivityClock
-	maintenance bool
-	dir         string // set before the resident starts accepting routes
+	maintenance           bool
+	maintenanceGeneration uint64
+	dir                   string // set before the resident starts accepting routes
 }
 
 type viewerRoute struct {
@@ -61,19 +62,13 @@ func (r *SignalRouter) openViewer(ctx context.Context, peer string) (*viewerRout
 
 func (r *SignalRouter) reserveViewer(ctx context.Context, peer string, remote bool) (*viewerRoute, func(), error) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.maintenance {
+		r.mu.Unlock()
 		return nil, nil, errUpdateMaintenanceActive
 	}
 	if r.viewer != nil {
+		r.mu.Unlock()
 		return nil, nil, errors.New("viewer already open")
-	}
-	if r.dir != "" {
-		release, err := acquireSessionAdmission(r.dir)
-		if err != nil {
-			return nil, nil, err
-		}
-		defer release()
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	v := &viewerRoute{newRoute(ctx, r.client), r, peer, ""}
@@ -82,7 +77,9 @@ func (r *SignalRouter) reserveViewer(ctx context.Context, peer string, remote bo
 	}
 	r.viewer = v
 	r.activityChangedLocked(true)
-	return v, func() {
+	round, maintenance := r.activityRevision, r.maintenanceGeneration
+	r.mu.Unlock()
+	release := sync.OnceFunc(func() {
 		cancel()
 		r.mu.Lock()
 		if r.viewer == v {
@@ -90,27 +87,71 @@ func (r *SignalRouter) reserveViewer(ctx context.Context, peer string, remote bo
 			r.activityChangedLocked(false)
 		}
 		r.mu.Unlock()
-	}, nil
+	})
+	// Until admission completes the reserved route has no session and
+	// cannot receive frames. A concurrent Begin observes an occupied slot.
+	if r.dir != "" {
+		end, err := acquireSessionAdmission(r.dir)
+		if err != nil {
+			release()
+			return nil, nil, err
+		}
+		defer end()
+	}
+	r.mu.Lock()
+	valid := v.currentLocked(round, maintenance)
+	r.mu.Unlock()
+	if !valid {
+		release()
+		return nil, nil, errUpdateMaintenanceActive
+	}
+	return v, release, nil
+}
+
+func (v *viewerRoute) currentLocked(round, maintenance uint64) bool {
+	return v.router.viewer == v && !v.router.maintenance && v.router.maintenanceGeneration == maintenance &&
+		v.router.activityRevision == round && v.ctx.Err() == nil
 }
 
 func (v *viewerRoute) SendRelay(to string, e rendezvous.Envelope) error {
 	// Existing routes may still send their signed BYE during teardown.
 	if e.Kind == rendezvous.KindHello || e.Kind == rendezvous.KindOffer {
 		v.router.mu.Lock()
-		if v.router.maintenance || v.router.dir != "" && isMaintenanceAdmissionActive(v.router.dir) {
-			v.router.mu.Unlock()
+		round, maintenance := v.router.activityRevision, v.router.maintenanceGeneration
+		valid := to == v.peer && v.currentLocked(round, maintenance)
+		v.router.mu.Unlock()
+		if !valid {
 			return errUpdateMaintenanceActive
 		}
-		if e.Kind == rendezvous.KindHello && to == v.peer {
+		var end func()
+		if v.router.dir != "" {
+			var err error
+			end, err = acquireSessionAdmission(v.router.dir)
+			if err != nil {
+				return err
+			}
+		}
+		v.router.mu.Lock()
+		if !v.currentLocked(round, maintenance) {
+			v.router.mu.Unlock()
+			if end != nil {
+				end()
+			}
+			return errUpdateMaintenanceActive
+		}
+		if e.Kind == rendezvous.KindHello {
 			if v.session != "" && v.session != e.SessionID {
 				v.router.activityChangedLocked(true)
 			}
 			v.session = e.SessionID
 		}
-		if e.Kind == rendezvous.KindOffer && to == v.peer {
+		if e.Kind == rendezvous.KindOffer {
 			v.router.activityChangedLocked(true)
 		}
 		v.router.mu.Unlock()
+		if end != nil {
+			end()
+		}
 	}
 	return v.signalTransport.SendRelay(to, e)
 }

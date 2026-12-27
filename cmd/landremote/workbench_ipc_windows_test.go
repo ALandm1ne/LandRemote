@@ -19,10 +19,89 @@ import (
 
 	"golang.org/x/sys/windows"
 
+	"landremote/internal/manageipc"
 	"landremote/internal/rendezvous"
 	"landremote/internal/winclipboard"
 	"landremote/internal/winservice"
 )
+
+func TestManagedWorkerReadyRequiresAckAndFreshAdmission(t *testing.T) {
+	a := newWorkbenchAuthority(&workerControl{}, nil)
+	before := a.activity.Load()
+	service, worker := manageipc.NewID(), manageipc.NewID()
+	lease := winservice.WorkerLease{ServiceEpoch: service, WorkerEpoch: worker, IssuedAt: time.Second, Deadline: 2 * time.Second}
+	s := ExecutionSnapshot{ServiceEpoch: service, WorkerEpoch: worker, Lease: lease}
+	now := time.Second + winservice.WorkerLeaseInterval
+	if a.workerReady(s, now) {
+		t.Fatal("unacknowledged standby was reported ready")
+	}
+	a.acked.Store(&lease)
+	s.Lease.IssuedAt, s.Lease.Deadline = now, now+time.Second
+	if !a.workerReady(s, now) || a.workerReady(s, lease.Deadline) {
+		t.Fatal("an in-flight heartbeat changed the acknowledged deadline")
+	}
+	s.WorkerEpoch = manageipc.NewID()
+	s.Lease.WorkerEpoch = s.WorkerEpoch
+	if a.workerReady(s, now) {
+		t.Fatal("an ACK survived a Worker epoch change")
+	}
+	next := newWorkbenchAuthority(&workerControl{}, nil)
+	if next.activity.Load() <= before || next.workerReady(s, now) {
+		t.Fatal("Worker restart revived an idle maintenance permit")
+	}
+}
+
+func TestManagedViewerTicketPipe(t *testing.T) {
+	var created, end, k, u windows.Filetime
+	if err := windows.GetProcessTimes(windows.CurrentProcess(), &created, &end, &k, &u); err != nil {
+		t.Fatal(err)
+	}
+	worker := winservice.WorkerExitOutcome{WorkerEpoch: manageipc.NewID(), PID: windows.GetCurrentProcessId(), ProcessCreated: uint64(created.HighDateTime)<<32 | uint64(created.LowDateTime)}
+	reused := worker
+	reused.ProcessCreated++
+	if _, _, closePipe, err := createViewerTicketPipe(t.Context(), reused); err == nil {
+		closePipe()
+		t.Fatal("reused worker PID accepted")
+	}
+	for _, name := range []string{"delivered", "cancel", "reject"} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			handle, receive, closePipe, err := createViewerTicketPipe(ctx, worker)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer closePipe()
+			ticket := manageipc.NewNonce()
+			switch name {
+			case "cancel":
+				cancel()
+				if _, err := receive(); err == nil {
+					t.Fatal("cancelled delivery accepted")
+				}
+				_ = deliverViewerTicket(handle, "")
+			case "reject":
+				if deliverViewerTicket(handle, "untrusted") == nil {
+					t.Fatal("invalid nonce written")
+				}
+				if _, err := receive(); err == nil {
+					t.Fatal("rejection treated as a ticket")
+				}
+			default:
+				if err := deliverViewerTicket(handle, ticket); err != nil {
+					t.Fatal(err)
+				}
+				got, err := receive()
+				if err != nil || got != ticket {
+					t.Fatal("ticket delivery failed", err)
+				}
+				if _, err := receive(); err == nil {
+					t.Fatal("ticket replayed")
+				}
+			}
+		})
+	}
+}
 
 func TestMaintenanceClipboardAgentProcessExit(t *testing.T) {
 	const child = "LANDREMOTE_TEST_CLIPBOARD_EXIT"

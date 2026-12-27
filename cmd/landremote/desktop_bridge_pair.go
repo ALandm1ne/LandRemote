@@ -83,6 +83,9 @@ func parseDesktopPair(line []byte, op string) (desktopRequest, bool) {
 // Poll public configuration only. Resolve credentials at start, never on a timer.
 func (b *desktopBridge) pairSnapshotLocked() *desktopPairState {
 	m := b.model
+	if b.managed != nil {
+		return b.managed.pairProjection()
+	}
 	s := m.pairState
 	if s.Active {
 		s.ExpiresInSec = max(0, int(math.Ceil(time.Until(m.expires).Seconds())))
@@ -143,11 +146,16 @@ func (b *desktopBridge) offlinePairIdentity() *rendezvous.Identity {
 	if err != nil || s.source != "none" {
 		return nil
 	}
-	id, _ := rendezvous.LoadExistingIdentity(b.dir)
-	return id
+	return b.worker.standaloneIdentity(b.dir)
 }
 
 func (b *desktopBridge) handlePair(q desktopRequest) desktopReply {
+	if b.managed != nil {
+		return b.managed.pairIntent(b.managed.ctx, q)
+	}
+	if q.Op == "confirm-pair" {
+		return idleDesktopReply("access-denied", "仅托管配对可请求管理员确认")
+	}
 	m := b.model
 	var msg string
 	if q.Op == "start-pair" {
@@ -175,6 +183,9 @@ func (b *desktopBridge) handlePair(q desktopRequest) desktopReply {
 // The exclusive lease excludes both across processes. Holding shared
 // admission also excludes installer handoff, without draining the service.
 func (m *trayModel) startPair(p desktopPairRequest, offline *rendezvous.Identity) string {
+	if _, managed := m.external.(*managedBackend); managed || !standaloneDomain() {
+		return "配对需要系统服务授权"
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.pairing {
@@ -240,7 +251,7 @@ func (m *trayModel) startPair(p desktopPairRequest, offline *rendezvous.Identity
 			state.Phase, state.Error = "failed", "不能与本机配对。"
 		case !m.samePairIdentity(id):
 			state.Phase, state.Error = "failed", "本机身份已更改，请重试。"
-		case openPeerStore(m.o.dir).Upsert(result.Peer) != nil:
+		case saveStandalonePair(m.o.dir, result.Peer) != nil:
 			state.Phase, state.Error = "failed", "无法保存配对设备，请检查本机存储。"
 		default:
 			state.Phase, state.SAS = "paired", result.SAS
@@ -275,8 +286,12 @@ func (m *trayModel) samePairIdentity(id *rendezvous.Identity) bool {
 	if m.external == nil {
 		return true
 	}
-	current, err := rendezvous.LoadExistingIdentity(m.o.dir)
-	return err == nil && current.DeviceID == id.DeviceID && (m.id == nil || m.id.DeviceID == id.DeviceID)
+	w, ok := m.external.(*workbenchBackend)
+	if !ok {
+		return false
+	}
+	current := w.standaloneIdentity(m.o.dir)
+	return current != nil && current.DeviceID == id.DeviceID && (m.id == nil || m.id.DeviceID == id.DeviceID)
 }
 
 func (m *trayModel) runPair(ctx context.Context, p desktopPairRequest, id *rendezvous.Identity, r *residentRun) (rendezvous.PairResult, error) {
