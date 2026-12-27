@@ -5,6 +5,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"image"
+	"image/png"
 	"io"
 	"os"
 	"path/filepath"
@@ -20,12 +22,14 @@ import (
 )
 
 type delayedMock struct {
-	installed   chan clipboardwire.Message
-	offer       clipboardwire.Message
-	frozen      []byte
-	requests    atomic.Uint64
-	nextRequest atomic.Uint64
-	stall       chan struct{}
+	installed    chan clipboardwire.Message
+	afterInstall func()
+	installErr   error
+	offer        clipboardwire.Message
+	frozen       []byte
+	requests     atomic.Uint64
+	nextRequest  atomic.Uint64
+	stall        chan struct{}
 }
 
 func (c *loopClipboard) freeze(item clipboardwire.Item) {
@@ -44,19 +48,48 @@ func (c *loopClipboard) freeze(item clipboardwire.Item) {
 		c.frozen = bytes.Clone(item.ImagePNG)
 	}
 	c.offer = m
-	c.options.OnOffer(m)
+	if c.options.InvalidateFiles != nil {
+		c.options.InvalidateFiles()
+	}
+	send := c.options.OnOffer
+	cleanup := c.options.CommitLocalOffer(m)
+	// copy holds the mock watcher lock, just as notify does while freezing.
+	c.mu.Unlock()
+	defer c.mu.Lock()
+	if cleanup != nil {
+		cleanup()
+	}
+	send(m)
 }
 func (c *loopClipboard) InstallRemoteOffer(m clipboardwire.Message) error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.paused || !c.options.Allowed() {
+		c.mu.Unlock()
 		return winclipboard.ErrPaused
+	}
+	if c.echo.SuppressOffer(m.Ref) {
+		c.mu.Unlock()
+		return nil
+	}
+	if err := c.installErr; err != nil {
+		c.mu.Unlock()
+		return err
 	}
 	c.offer = m
 	c.frozen = nil
 	c.seq++
 	c.baseline = c.seq
+	c.echo.RecordOffer(m.Ref, c.seq)
+	cleanup := c.options.CommitRemoteOffer(m)
+	after := c.afterInstall
+	c.mu.Unlock()
+	if cleanup != nil {
+		cleanup()
+	}
 	c.installed <- m
+	if after != nil {
+		after()
+	}
 	return nil
 }
 func (c *loopClipboard) SnapshotSender(m clipboardwire.Message) (*clipboardwire.ChunkSender, error) {
@@ -110,6 +143,142 @@ func (c *loopClipboard) pasteOffer(t *testing.T, ctx context.Context, m clipboar
 }
 
 func TestPairedClipboardV2(t *testing.T) { runClipboardTransfer(t, true) }
+
+func TestClipboardOfferCommitOrder(t *testing.T) {
+	for _, scenario := range []string{"text", "png", "reverse", "failed-install", "echo"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			b, c, _ := loopSharing(t)
+			c.installed = make(chan clipboardwire.Message, 2)
+			sent := make(chan clipboardwire.Message, 8)
+			opts := winclipboard.Options{
+				Origin: "local", Generation: 1, Allowed: func() bool { return true },
+				AllowedKind: func(clipboardwire.Kind) bool { return true },
+			}
+			w, err := openEndpoint(ctx, b.watch, opts, true, func(_ context.Context, b []byte) error {
+				m, err := clipboardwire.DecodeV2(bytes.Clone(b))
+				if err == nil {
+					sent <- m
+				}
+				return err
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer w.Close()
+			push := func(m clipboardwire.Message) error {
+				raw, err := clipboardwire.EncodeV2(m)
+				if err != nil {
+					return err
+				}
+				_, err = w.Push(raw)
+				return err
+			}
+			a := clipboardwire.Message{Opcode: clipboardwire.OpOffer, Format: clipboardwire.FormatUTF8, TextLen: 1,
+				Ref: clipboardwire.Ref{Origin: [16]byte{1}, UpdateID: 1, Generation: 1}}
+			item := clipboardwire.Item{Kind: clipboardwire.KindText, Text: "local B"}
+			data := []byte(item.Text)
+			if scenario == "png" {
+				var buf bytes.Buffer
+				if err := png.Encode(&buf, image.NewNRGBA(image.Rect(0, 0, 1, 1))); err != nil {
+					t.Fatal(err)
+				}
+				data = buf.Bytes()
+				item = clipboardwire.Item{Kind: clipboardwire.KindImagePNG, ImagePNG: data}
+			}
+			release := make(chan struct{})
+			pushed := make(chan error, 1)
+			switch scenario {
+			case "text", "png":
+				// Native installation and unlock happened. Push has not returned.
+				c.afterInstall = func() {
+					select {
+					case <-release:
+					case <-ctx.Done():
+					}
+				}
+				go func() { pushed <- push(a) }()
+				if installed := simAwait(t, ctx, c.installed); installed.Ref != a.Ref {
+					t.Fatal("wrong remote install")
+				}
+			case "echo":
+				if err := push(a); err != nil {
+					t.Fatal(err)
+				}
+				simAwait(t, ctx, c.installed)
+			case "failed-install":
+				c.installErr = errors.New("native install failed")
+			}
+			c.copy(winclipboard.Content{Item: item})
+			local := simAwait(t, ctx, sent)
+			if local.Opcode != clipboardwire.OpOffer || local.Ref != c.offer.Ref {
+				t.Fatal("wrong local announcement")
+			}
+			switch scenario {
+			case "text", "png":
+				close(release)
+				if err := simAwait(t, ctx, pushed); err != nil {
+					t.Fatal(err)
+				}
+			case "failed-install", "echo":
+				if err := push(a); !errors.Is(err, c.installErr) || len(c.installed) != 0 {
+					t.Fatal("unexpected native replacement", err)
+				}
+			case "reverse":
+				if err := push(a); err != nil {
+					t.Fatal(err)
+				}
+			}
+			req := requestFor(local)
+			if err := push(req); err != nil {
+				t.Fatal(err)
+			}
+			begin := simAwait(t, ctx, sent)
+			if scenario == "reverse" {
+				if begin.Opcode != clipboardwire.OpError || begin.Code != clipboardwire.CodeStale || begin.Ref != local.Ref || c.offer.Ref != a.Ref {
+					t.Fatal("remote replacement did not retire local copy")
+				}
+				// The later remote offer must be renderable. Its replacement
+				// cancels the old waiter exactly once.
+				render := c.renderer()
+				done := make(chan error, 1)
+				go func() {
+					_, err := render(ctx, requestFor(a), a.TextLen)
+					done <- err
+				}()
+				if m := simAwait(t, ctx, sent); m.Opcode != clipboardwire.OpRequest || m.Ref != a.Ref {
+					t.Fatal("remote offer was not committed")
+				}
+				next := a
+				next.UpdateID++
+				if err := push(next); err != nil {
+					t.Fatal(err)
+				}
+				if err := simAwait(t, ctx, done); !errors.Is(err, context.Canceled) {
+					t.Fatal("retired render did not cancel", err)
+				}
+				if m := simAwait(t, ctx, sent); m.Opcode != clipboardwire.OpCancel || m.Ref != a.Ref || m.Code != clipboardwire.CodeStale || len(sent) != 0 {
+					t.Fatal("missing or duplicate cancellation")
+				}
+				return
+			}
+			if begin.Opcode != clipboardwire.OpBegin || begin.Ref != local.Ref || begin.Format != req.Format ||
+				begin.RequestID != req.RequestID || begin.Total != uint32(len(data)) || begin.SHA256 != sha256.Sum256(data) {
+				t.Fatalf("missing begin for current local copy: %+v", begin)
+			}
+			chunk := simAwait(t, ctx, sent)
+			if chunk.Opcode != clipboardwire.OpChunk || chunk.Ref != local.Ref || chunk.Format != req.Format ||
+				chunk.RequestID != req.RequestID || chunk.Offset != 0 || !bytes.Equal(chunk.Data, data) {
+				t.Fatal("wrong bytes or identity for current local copy")
+			}
+			req.Opcode = clipboardwire.OpComplete
+			if err := push(req); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
 
 func checkDelayedCopies(t *testing.T, ctx context.Context, s *sharingEpoch, pc *webrtc.PeerConnection, viewer, host *loopClipboard, dir string) {
 	t.Helper()

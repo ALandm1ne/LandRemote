@@ -51,6 +51,11 @@ type Options struct {
 	Generation uint64
 	OnOffer    OfferCallback
 	Render     RenderHandler
+	// Commit callbacks run under the watcher lock. Only swap references
+	// and detach old work here. The returned cleanup runs after unlock.
+	// A local file copy clears the local text/image offer with a zero Message.
+	CommitLocalOffer  func(clipboardwire.Message) func()
+	CommitRemoteOffer func(clipboardwire.Message) func()
 	// LazyFiles keeps HDROP paths in this process. InvalidateFiles runs
 	// even when the replacement is empty or an unsupported format.
 	LazyFiles       bool
@@ -368,16 +373,31 @@ func (w *Watcher) Read() (Content, error) {
 }
 
 func (w *Watcher) notify() {
+	var cleanup func()
+	var offer clipboardwire.Message
 	w.mu.Lock()
-	defer w.mu.Unlock()
+	defer func() {
+		w.mu.Unlock()
+		if cleanup != nil {
+			cleanup()
+		}
+		// The single notification worker keeps local offers in order.
+		if offer.Opcode == clipboardwire.OpOffer {
+			w.opts.OnOffer(offer)
+		}
+	}()
 	if !w.gate() || (w.opts.OnChange == nil && w.opts.OnOffer == nil) {
 		return
 	}
 	c, e := w.read()
 	if e == nil && w.gate() {
 		if w.opts.OnOffer != nil && w.snapshot != nil {
-			w.opts.OnOffer(w.snapshot.offer)
-		} else if w.opts.OnChange != nil {
+			offer = w.snapshot.offer
+		}
+		if w.opts.CommitLocalOffer != nil {
+			cleanup = w.opts.CommitLocalOffer(offer)
+		}
+		if offer.Opcode != clipboardwire.OpOffer && w.opts.OnChange != nil {
 			w.opts.OnChange(c)
 		}
 	}

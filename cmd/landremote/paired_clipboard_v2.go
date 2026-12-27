@@ -72,10 +72,11 @@ func openEndpoint(parent context.Context, watch clipboardWatch, opts winclipboar
 		opts.LazyFiles = false
 	}
 	opts.OnOffer = d.offer
+	opts.CommitRemoteOffer = func(m clipboardwire.Message) func() { return d.commit(m, true) }
+	opts.CommitLocalOffer = func(m clipboardwire.Message) func() { return d.commit(m, false) }
 	opts.Render = d.render
 	changed := opts.OnChange
 	opts.OnChange = func(c winclipboard.Content) {
-		d.replace(clipboardwire.Message{}, false)
 		if d.files != nil {
 			if opts.LocalFileCopy != nil {
 				opts.LocalFileCopy()
@@ -121,26 +122,44 @@ func (d *delayedClipboard) Close() error {
 	if d.files != nil {
 		d.files.disable()
 	}
-	d.replace(clipboardwire.Message{}, false)
+	d.clearOffers()
 	err := d.delayedWatcher.Close()
 	d.workers.Wait()
 	return err
 }
 
-func (d *delayedClipboard) replace(m clipboardwire.Message, remote bool) {
+// The watcher owns publication order. Never reenter it or wait for network
+// work with d.mu held. A detached request cannot retire its replacement.
+func (d *delayedClipboard) commit(m clipboardwire.Message, remote bool) func() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.incoming != nil {
-		d.incoming.cancel()
-	}
-	if d.outgoing != nil {
-		d.outgoing.cancel()
-	}
+	in, out := d.incoming, d.outgoing
+	d.incoming, d.outgoing = nil, nil
 	d.local, d.remote = clipboardwire.Message{}, clipboardwire.Message{}
-	if remote {
-		d.remote = m
-	} else {
-		d.local = m
+	// Close may have won the race with an in-progress install.
+	if d.ctx.Err() == nil {
+		if remote {
+			d.remote = m
+		} else {
+			d.local = m
+		}
+	}
+	if in == nil && out == nil {
+		return nil
+	}
+	return func() {
+		if in != nil {
+			in.cancel()
+		}
+		if out != nil {
+			out.cancel()
+		}
+	}
+}
+
+func (d *delayedClipboard) clearOffers() {
+	if cleanup := d.commit(clipboardwire.Message{}, false); cleanup != nil {
+		cleanup()
 	}
 }
 
@@ -152,10 +171,12 @@ func (d *delayedClipboard) control(m clipboardwire.Message) error {
 	return d.send(d.ctx, b)
 }
 func (d *delayedClipboard) offer(m clipboardwire.Message) {
-	if d.files != nil {
-		d.files.revoke()
+	d.mu.Lock()
+	current := d.local.Ref == m.Ref
+	d.mu.Unlock()
+	if !current {
+		return
 	}
-	d.replace(m, false)
 	_ = d.control(m)
 }
 func (d *delayedClipboard) reject(m clipboardwire.Message, op clipboardwire.Opcode, code clipboardwire.Code) {
@@ -187,7 +208,13 @@ func (d *delayedClipboard) render(parent context.Context, m clipboardwire.Messag
 	}
 	d.incoming = r
 	d.mu.Unlock()
-	defer func() { d.mu.Lock(); d.incoming = nil; d.mu.Unlock() }()
+	defer func() {
+		d.mu.Lock()
+		if d.incoming == r {
+			d.incoming = nil
+		}
+		d.mu.Unlock()
+	}()
 	if err := d.control(m); err != nil {
 		return winclipboard.Rendered{}, err
 	}
@@ -229,7 +256,7 @@ func (d *delayedClipboard) Push(b []byte) (*clipboardwire.Item, error) {
 		}
 		item, err := d.delayedWatcher.Push(b)
 		if item != nil {
-			d.replace(clipboardwire.Message{}, false)
+			d.clearOffers()
 		}
 		return item, err
 	}
@@ -249,10 +276,7 @@ func (d *delayedClipboard) Push(b []byte) (*clipboardwire.Item, error) {
 		}
 		// OpenClipboard may fail while the old delayed formats still belong
 		// to us. Keep their render request and reference until native success.
-		if err = d.InstallRemoteOffer(m); err == nil {
-			d.replace(m, true)
-		}
-		return nil, err
+		return nil, d.InstallRemoteOffer(m)
 	}
 	if m.Opcode == clipboardwire.OpBegin || m.Opcode == clipboardwire.OpChunk {
 		d.mu.Lock()
@@ -269,20 +293,23 @@ func (d *delayedClipboard) Push(b []byte) (*clipboardwire.Item, error) {
 		}
 		return nil, nil
 	}
+	var reject clipboardwire.Code
+	var incoming, outgoing *clipRequest
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	switch m.Opcode {
 	case clipboardwire.OpRequest:
 		if d.local.Ref != m.Ref || d.local.Format&m.Format == 0 {
-			d.reject(m, clipboardwire.OpError, clipboardwire.CodeStale)
+			reject = clipboardwire.CodeStale
 		} else if d.outgoing != nil {
-			d.reject(m, clipboardwire.OpError, clipboardwire.CodeBusy)
+			reject = clipboardwire.CodeBusy
 		} else {
 			ctx, cancel := context.WithTimeout(d.ctx, renderLimit(m.Format))
 			r := &clipRequest{request: m, cancel: cancel, ack: make(chan struct{}, 1)}
 			d.outgoing = r
 			d.workers.Add(1)
+			d.mu.Unlock()
 			go d.stream(ctx, r)
+			return nil, nil
 		}
 	case clipboardwire.OpComplete:
 		if r := d.outgoing; r.matches(m) && r.sent.Load() {
@@ -294,11 +321,21 @@ func (d *delayedClipboard) Push(b []byte) (*clipboardwire.Item, error) {
 		}
 	case clipboardwire.OpCancel, clipboardwire.OpError:
 		if d.incoming.matches(m) {
-			d.incoming.cancel()
+			incoming = d.incoming
 		}
 		if d.outgoing.matches(m) {
-			d.outgoing.cancel()
+			outgoing = d.outgoing
 		}
+	}
+	d.mu.Unlock()
+	if reject != 0 {
+		d.reject(m, clipboardwire.OpError, reject)
+	}
+	if incoming != nil {
+		incoming.cancel()
+	}
+	if outgoing != nil {
+		outgoing.cancel()
 	}
 	return nil, nil
 }
@@ -534,7 +571,7 @@ func (d *delayedClipboard) pushFile(b []byte) error {
 		}
 		f.mu.Unlock()
 		if err == nil {
-			d.replace(clipboardwire.Message{}, false)
+			d.clearOffers()
 		}
 		return err
 	}

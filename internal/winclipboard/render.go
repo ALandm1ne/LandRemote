@@ -90,8 +90,14 @@ func (w *Watcher) InstallRemoteOffer(m clipboardwire.Message) error {
 		return ErrUnsupported
 	}
 	expected := w.ops.sequence()
+	var cleanup func()
 	w.mu.Lock()
-	defer w.mu.Unlock()
+	defer func() {
+		w.mu.Unlock()
+		if cleanup != nil {
+			cleanup()
+		}
+	}()
 	if !w.gate() || !w.permitFormat(m.Format) {
 		return ErrPaused
 	}
@@ -111,6 +117,9 @@ func (w *Watcher) InstallRemoteOffer(m clipboardwire.Message) error {
 		w.activate(m)
 		active = true
 	})
+	if err == nil && (!active || seq == 0 || w.ops.sequence() != seq) {
+		err = ErrNoUpdate
+	}
 	if err != nil || !valid() {
 		if active && w.destroyOffer() {
 			_ = ops.discard()
@@ -130,6 +139,9 @@ func (w *Watcher) InstallRemoteOffer(m clipboardwire.Message) error {
 	w.lastSeq = seq
 	w.pending = nil
 	w.dropSnapshot()
+	if w.opts.CommitRemoteOffer != nil {
+		cleanup = w.opts.CommitRemoteOffer(m)
+	}
 	return nil
 }
 
