@@ -11,6 +11,10 @@ public:
     {
         if (type != "windows_generic_MSG" && type != "windows_dispatcher_MSG") return false;
         const auto *msg = static_cast<const MSG *>(message);
+        if (msg->message == WM_POWERBROADCAST && msg->wParam == PBT_APMRESUMEAUTOMATIC) {
+            shell.notifySystemResume();
+            return false;
+        }
         if (!(msg->lParam & ENDSESSION_CLOSEAPP)) return false;
         switch (msg->message) {
         case WM_QUERYENDSESSION:

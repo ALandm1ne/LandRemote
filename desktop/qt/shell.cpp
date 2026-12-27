@@ -70,15 +70,19 @@ Shell::Shell(Bridge &backend, Foreground adapter) : bridge(backend), foreground(
         present(PresentationReason::Interactive);
         if (!exiting) emit settingsRequested();
     })->setObjectName("traySettings");
-    menu->addAction(tr("检查更新…"), this, [this] {
+    updatesAction = menu->addAction(tr("检查更新…"), this, [this] {
+        if (exiting || !updatesAction->isEnabled()) return;
         present(PresentationReason::Interactive);
-        if (!exiting) emit updatesRequested();
-    })->setObjectName("trayUpdates");
+        if (bridge.update().value("state") == "ready") emit installUpdateRequested();
+        else emit updatesRequested();
+    });
+    updatesAction->setObjectName("trayUpdates");
     menu->addSeparator();
     menu->addAction(tr("退出 LandRemote"), this, &Shell::exitApp)->setObjectName("trayExit");
     for (auto *action : menu->actions())
         if (!action->isSeparator()) action->setParent(this);
     connect(menu.get(), &QMenu::aboutToShow, this, &Shell::syncTray);
+    syncControls();
 }
 Shell::~Shell() {
     cleanupTray();
@@ -210,6 +214,17 @@ void Shell::syncControls() {
     status->setText(bridge.inboundStatus());
     revoke->setEnabled(bridge.canRevokeControl() && !bridge.busy());
     disconnectInbound->setEnabled(bridge.canDisconnect() && !bridge.busy());
+    const auto update = bridge.update();
+    const auto phase = update.value("state").toString();
+    const bool installing = phase == "authorizing" || phase == "draining" || phase == "launching" || phase == "applying";
+    updatesAction->setEnabled(!installing);
+    if (phase == "ready") {
+        auto version = update.value("latestVersion").toString();
+        if (version.startsWith('v', Qt::CaseInsensitive)) version.remove(0, 1);
+        updatesAction->setText(version.isEmpty() ? tr("重启以安装更新") : tr("重启以安装更新 (v%1)").arg(version));
+    } else {
+        updatesAction->setText(installing ? tr("正在安装更新…") : tr("检查更新…"));
+    }
     if (tray) {
         const auto tip = tr("LandRemote · %1").arg(status->text());
         if (tray->toolTip() != tip) {
@@ -268,6 +283,9 @@ void Shell::hideToTray() {
 }
 void Shell::exitApp() {
     cleanupTray();
+}
+void Shell::notifySystemResume() {
+    if (!exiting) bridge.notifySystemResume();
 }
 bool Shell::hasActiveSession() const {
     // Restart Manager can query while the last viewer descriptor is still cached.

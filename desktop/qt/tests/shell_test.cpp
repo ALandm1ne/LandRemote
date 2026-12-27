@@ -13,6 +13,7 @@
 #include <QtEndian>
 #include <QUuid>
 #include <QApplication>
+#include <QDesktopServices>
 #include <QFontInfo>
 #include <QFontDatabase>
 #include <QAbstractEventDispatcher>
@@ -318,6 +319,14 @@ struct Fixture {
             if (!op.isEmpty()) list.append(op);
         }
         return list;
+    }
+    QList<QJsonObject> requests(const QString &operation) const {
+        QList<QJsonObject> result;
+        for (const auto &line : trace().split('\n')) {
+            const auto request = QJsonDocument::fromJson(line).object();
+            if (request["op"] == operation) result.append(request);
+        }
+        return result;
     }
 };
 
@@ -2315,6 +2324,13 @@ private slots:
         QTRY_VERIFY(!client->localUiActive());
         const auto clearCount = count(ClearInput);
         QVERIFY(click(window,"quickSettingsButton"));
+        auto *quickMenu = window->findChild<QObject *>("quickSettingsMenu");
+        QVERIFY(quickMenu && quickMenu->property("visible").toBool());
+        const qreal beforeX = quickMenu->property("x").toReal();
+        QVERIFY(beforeX > 8);
+        const auto aligned = [beforeX](QObject *menu) {
+            return menu->property("visible").toBool() && qAbs(menu->property("x").toReal() - beforeX) < 0.01;
+        };
         QVERIFY(quality->isVisible() && audio->isVisible() && !display->isVisible());
         auto *superScreen = window->findChild<QQuickItem *>("superScreenButton");
         QVERIFY(superScreen && !superScreen->isVisible());
@@ -2323,6 +2339,7 @@ private slots:
         QVERIFY(click(window,"qualityButton"));
         QTRY_VERIFY(qualityMenu->property("visible").toBool() && client->localUiActive());
         QCOMPARE(qualityMenu->property("width").toReal(),368.);
+        QVERIFY(aligned(qualityMenu));
         QTRY_VERIFY(count(ClearInput) > clearCount);
         auto *options = qualityMenu->property("contentItem").value<QQuickItem *>();
         QVERIFY(options);
@@ -2397,6 +2414,7 @@ private slots:
         QVERIFY(click(window,"audioButton"));
         QTRY_VERIFY(!qualityMenu->property("visible").toBool() && audioMenu->property("visible").toBool() && client->localUiActive());
         QCOMPARE(audioMenu->property("width").toReal(),368.);
+        QVERIFY(aligned(audioMenu));
         saveFixtureImage(window,"viewer-audio.png");
         auto *volume = window->findChild<QQuickItem *>("audioVolumeSlider");
         QVERIFY(volume && volume->isVisible());
@@ -2419,6 +2437,7 @@ private slots:
         QVERIFY(click(window,"quickSettingsButton"));
         QVERIFY(click(window,"hudToggleButton"));
         QVERIFY(!client->hudVisible() && !hud->isVisible());
+        QVERIFY(aligned(quickMenu));
         media["hudVisible"] = true;
         media["hudPosX"] = 0.1; // Legacy saved positions must not move the fixed overlay.
         media["hudPosY"] = 0.2;
@@ -2427,6 +2446,7 @@ private slots:
         QVERIFY(!client->hudVisible() && !toggle->property("checked").toBool());
         QVERIFY(click(window,"hudToggleButton"));
         QVERIFY(client->hudVisible() && hud->isVisible());
+        QVERIFY(aligned(quickMenu));
         checkHudPlacement();
         QCOMPARE(count(SetHudPrefs),0);
         auto *opacity = window->findChild<QQuickItem *>("hudOpacitySlider");
@@ -2457,8 +2477,18 @@ private slots:
         QTest::mouseRelease(window,Qt::LeftButton,{},middle);
         QCOMPARE(RemoteViewerController().hudOpacity(),.60);
         QCOMPARE(count(SetHudPrefs),0);
+        constexpr int cycles = 20;
+        for (int i = 0; i < cycles; ++i) {
+            for (bool expanded : {true, false}) {
+                QVERIFY(click(window, "hudExpandedSwitch"));
+                QTRY_COMPARE(drops->isVisible(), expanded);
+                checkHudPlacement();
+                QVERIFY(aligned(quickMenu));
+            }
+        }
         QTest::mouseClick(window,Qt::LeftButton,{},centerOf(expand));
         QTRY_VERIFY(drops->isVisible());
+        QVERIFY(aligned(quickMenu));
         checkHudPlacement();
         auto *capture = hud->findChild<QQuickItem *>("hudCapture");
         QVERIFY(capture && capture->isVisible());
@@ -2468,12 +2498,10 @@ private slots:
         checkRows({"01:01:01","UDP LAN","59 fps","13.7 Mbps","1920×1080","dxgi-vp · H.264",
                    "上限 60 · 自动","丢帧 5/3","音量 48%"});
         QJsonObject expectedHud{{"visible",true},{"expanded",true},{"posX",-1},{"posY",-1}};
-        QTRY_COMPARE(count(SetHudPrefs),1);
+        QTRY_COMPARE(count(SetHudPrefs),2 * cycles + 1);
         QCOMPARE(QJsonDocument::fromJson(payloads.value(SetHudPrefs)).object(),expectedHud);
         QCOMPARE(drops->property("text").toString(),"丢帧 5/3");
         QTRY_VERIFY(drops->implicitWidth() <= drops->parentItem()->width());
-        auto *quickMenu = window->findChild<QObject *>("quickSettingsMenu");
-        QVERIFY(quickMenu && quickMenu->property("visible").toBool());
         if (qEnvironmentVariableIntValue("LANDREMOTE_QT_TEST_IMAGES") == 1) {
             // Stress the lowest backdrop alpha over both extremes of synthetic video.
             QVERIFY(QMetaObject::invokeMethod(quickMenu,"close"));
@@ -2491,7 +2519,8 @@ private slots:
         QTRY_COMPARE(surface->width(),400.);
         checkHudPlacement();
         QVERIFY(quickMenu->property("visible").toBool());
-        QVERIFY(quickMenu->property("x").toReal() >= 8 && quickMenu->property("y").toReal() >= 38);
+        QTRY_COMPARE(quickMenu->property("x").toReal(),8.);
+        QVERIFY(quickMenu->property("y").toReal() >= 38);
         QVERIFY(quickMenu->property("x").toReal()+quickMenu->property("width").toReal() <= window->width()-8);
         QVERIFY(quickMenu->property("y").toReal()+quickMenu->property("height").toReal() <= window->height()-8);
         auto *disconnect = window->findChild<QQuickItem *>("disconnectButton");
@@ -2501,7 +2530,15 @@ private slots:
         QVERIFY(click(window,"hudExpandedSwitch"));
         QVERIFY(!drops->isVisible() && !capture->isVisible());
         expectedHud["expanded"] = false;
-        QTRY_COMPARE(count(SetHudPrefs),2);
+        QTRY_COMPARE(count(SetHudPrefs),2 * cycles + 2);
+        QCOMPARE(quickMenu->property("x").toReal(),8.);
+        QVERIFY(click(window, "qualityButton"));
+        QTRY_VERIFY(qualityMenu->property("visible").toBool());
+        QCOMPARE(qualityMenu->property("x").toReal(),8.);
+        QVERIFY(qualityMenu->property("width").toReal() <= window->width() - 16);
+        QVERIFY(click(window, "qualityMenuBack"));
+        QTRY_VERIFY(quickMenu->property("visible").toBool());
+        QCOMPARE(quickMenu->property("x").toReal(),8.);
         QCOMPARE(QJsonDocument::fromJson(payloads.value(SetHudPrefs)).object(),expectedHud);
         QCOMPARE(count(Pointer),0);
         stats["rttKnown"] = true; stats["rttMs"] = 9;
@@ -2535,7 +2572,7 @@ private slots:
         QTRY_COMPARE(count(SetAudioVolume),volumeEdits + 1);
         QCOMPARE(count(SetAudioMute),1);
         QCOMPARE(payloads.value(SetAudioVolume),QByteArray(R"({"volume":47})"));
-        QCOMPARE(count(SetHudPrefs),2);
+        QCOMPARE(count(SetHudPrefs),2 * cycles + 2);
         media["hudPosX"] = -0.5; // Only -1 and normalized coordinates are valid.
         send(MediaState,media);
         QTRY_COMPARE(client->session()["phase"].toString(),"closed");
@@ -2914,6 +2951,19 @@ private slots:
         QTRY_COMPARE(text("fileManagerLocalPath"), "C:/QA");
         QTRY_VERIFY(item("remoteFileManagerEntry.Documents"));
         QCOMPARE(text("fileManagerRemotePath"), "/");
+        for (const auto &title : {QStringLiteral("主控端文件"), QStringLiteral("被控端文件")}) {
+            QVERIFY(visibleItem(window->contentItem(), [&title](QQuickItem *label) {
+                return label->property("text") == title;
+            }));
+        }
+        const auto pathName = [&item](const QString &name) {
+            auto *field = item(name);
+            return QQmlExpression(qmlContext(field), field, "Accessible.name").evaluate().toString();
+        };
+        QCOMPARE(pathName("fileManagerLocalPath"), "主控端路径");
+        QCOMPARE(pathName("fileManagerRemotePath"), "被控端路径");
+        QCOMPARE(text("fileManagerUpload"), "上传到被控端");
+        QCOMPARE(text("fileManagerDownload"), "下载到主控端");
         saveFixtureImage(window, "file-manager-light.png");
 
         QVERIFY(activate("localFileManagerEntry.local.txt"));
@@ -2921,7 +2971,7 @@ private slots:
         QVERIFY(activate("remoteFileManagerRoot.computer"));
         QTRY_COMPARE(text("fileManagerRemotePath"), "此电脑");
         QTRY_VERIFY(enabled("remoteFileManagerEntry.D:"));
-        QTRY_COMPARE(text("fileManagerUploadStatus"), "请先在远端打开目标文件夹");
+        QTRY_COMPARE(text("fileManagerUploadStatus"), "请先在被控端打开目标文件夹");
         QVERIFY(activate("remoteFileManagerEntry.D:"));
         for (auto action : {"fileManagerMkdir", "fileManagerRename", "fileManagerDelete", "fileManagerUpload"})
             QVERIFY(!enabled(action));
@@ -2938,7 +2988,7 @@ private slots:
         QTRY_COMPARE(text("fileManagerLocalPath"), "此电脑");
         QTRY_VERIFY(enabled("localFileManagerEntry.C:"));
         QVERIFY(!enabled("fileManagerDownload"));
-        QTRY_COMPARE(text("fileManagerDownloadStatus"), "请先在本机打开目标文件夹");
+        QTRY_COMPARE(text("fileManagerDownloadStatus"), "请先在主控端打开目标文件夹");
         QTest::mouseDClick(window, Qt::LeftButton, {}, centerOf(item("localFileManagerEntry.C:")));
         QTRY_COMPARE(text("fileManagerLocalPath"), "C:\\");
         QTRY_VERIFY(enabled("localFileManagerRoot.C:/QA"));
@@ -3391,6 +3441,7 @@ private slots:
         QVERIFY(ui.visible("updateRepoInput"));
         QCOMPARE(ui.fixture.operations().count("check-update"), 1);
         QCOMPARE(ui.fixture.operations().count("set-update-config"), 0);
+        QCOMPARE(ui.fixture.operations().count("list-audio-outputs"), 1);
         ui.shell.cleanupTray();
         ui.shell.cleanupTray();
         ui.shell.exitApp();
@@ -4537,7 +4588,7 @@ private slots:
             QVERIFY(click(w, "updateMirrorChoice"));
             const QString manifest = "https://mirror.example:8443/channel/stable.json";
             QVERIFY(mirror->setProperty("text", manifest));
-            QCOMPARE(summary->property("text").toString(), "官方镜像 · mirror.example");
+            QCOMPARE(summary->property("text").toString(), "自定义镜像 · mirror.example");
             QVERIFY(click(w, "settingsSaveButton"));
             QTRY_COMPARE(bridge.update()["source"].toString(), "mirror");
             QCOMPARE(bridge.update()["mirrorUrl"].toString(), manifest);
@@ -4629,6 +4680,342 @@ private slots:
         QCOMPARE(b.update()["activeWorkers"].toInt(), 0);
         QCOMPARE(b.update()["bytesPerSecond"].toDouble(), 0.);
         QVERIFY(!b.update()["handoffCommitted"].toBool() && !b.updateHandoffCommitted());
+        QVERIFY(b.bridgeEpoch().isEmpty());
+        for (const auto key : {"updateNegotiated", "automationSupported", "boundInstallSupported",
+                               "sourceProbeSupported", "signatureVerified", "securityCritical"})
+            QVERIFY(!b.update().value(key).toBool());
+        QVERIFY(b.setUpdateAutomation({{"autoCheck", false}}).isEmpty());
+        QVERIFY(b.probeUpdateSources(true).isEmpty());
+        QVERIFY(!b.openUpdateRelease());
+    }
+    void updateToolbar() {
+        Workbench ui("v4-toolbar");
+        auto *w = ui.window;
+        auto &b = ui.bridge;
+        QVERIFY(w);
+        auto *top = w->findChild<QQuickItem *>("topUpdateButton");
+        auto *theme = w->findChild<QQuickItem *>("themeToggleButton");
+        auto *progress = w->findChild<QQuickItem *>("topUpdateProgress");
+        auto *tray = ui.shell.findChild<QAction *>("trayUpdates");
+        QVERIFY(top && theme && progress && tray);
+        QSignalSpy checks(&ui.shell, &Shell::updatesRequested), installs(&ui.shell, &Shell::installUpdateRequested);
+        QTRY_VERIFY(b.update()["updateNegotiated"].toBool());
+        const auto snapshots = ui.fixture.requests("snapshot");
+        QVERIFY(snapshots.size() >= 2);
+        QCOMPARE(snapshots[0].size(), 2);
+        QCOMPARE(snapshots[1]["updateSchema"].toInt(), 4);
+        QVERIFY(!top->isVisible() && tray->isEnabled());
+        QCOMPARE(tray->text(), "检查更新…");
+        ui.shell.hideToTray();
+        QVERIFY(!w->isVisible());
+        tray->trigger();
+        QCOMPARE(checks.size(), 1);
+        QVERIFY(w->isVisible() && ui.visible("updatePane"));
+        QTRY_COMPARE(b.update()["state"].toString(), "checking");
+        QVERIFY(!top->isVisible());
+        QTRY_COMPARE(b.update()["state"].toString(), "available");
+        QVERIFY(b.update()["downloadDeferred"].toBool() && top->isVisible() && top->isEnabled());
+        QVERIFY(ui.visible("topUpdateSecurityIndicator") && ui.visible("updateSecurityBanner"));
+        QCOMPARE(w->findChild<QObject *>("updateSecurityBanner")->property("text").toString(),
+                 "此版本包含重要安全修复，建议尽快更新。");
+        auto *notes = w->findChild<QQuickItem *>("releaseNotes");
+        QVERIFY(notes && notes->isVisible());
+        QCOMPARE(notes->property("text").toString(), "摘要 <b>纯文本</b>");
+        QCOMPARE(notes->property("textFormat").toInt(), int(Qt::PlainText));
+        // Intercept HTTPS even if the URL allowlist regresses. Tests must never launch a browser.
+        QDesktopServices::setUrlHandler("https", this, "unexpectedReleaseUrl");
+        const auto restore = qScopeGuard([] { QDesktopServices::unsetUrlHandler("https"); });
+        QVERIFY(!b.openUpdateRelease());
+        QVERIFY(click(w, "openReleaseNotesBtn"));
+        QVERIFY(ui.visible("updateReleaseLinkError"));
+        saveFixtureImage(w, "update-critical-details.png");
+        QVERIFY(click(w, "settingsDoneButton"));
+        QTRY_VERIFY(!ui.visible("settingsDialog"));
+        saveFixtureImage(w, "update-toolbar-light.png");
+        b.setThemeMode("dark");
+        QTRY_COMPARE(b.themeMode(), "dark");
+        w->resize(540, 500);
+        QTRY_VERIFY(top->property("compact").toBool());
+        QTRY_VERIFY(top->width() > 0 && top->width() <= 56 && top->x() + top->width() < theme->x());
+        QVERIFY(top->mapToScene({}).x() > 145);
+        saveFixtureImage(w, "update-toolbar-dark-compact.png");
+        w->resize(1000, 720);
+        QVERIFY(click(w, "topUpdateButton"));
+        QVERIFY(!w->property("installAfterDownload").toBool());
+        const auto requestId = w->property("intentRequestId").toString();
+        QCOMPARE(requestId.size(), 32);
+        QTRY_VERIFY(w->property("installAfterDownload").toBool());
+        QCOMPARE(w->property("intentBridgeEpoch").toString(), b.bridgeEpoch());
+        QCOMPARE(w->property("intentReleaseId"), b.update()["releaseId"]);
+        QCOMPARE(w->property("intentDownloadId"), b.update()["downloadId"]);
+        QCOMPARE(ui.fixture.requests("download-update").last()["requestId"].toString(), requestId);
+        QVERIFY(progress->isVisible());
+        QCOMPARE(progress->property("text").toString(), "50%");
+        QVERIFY(click(w, "topUpdateButton"));
+        QVERIFY(ui.visible("updatePane"));
+        QTRY_COMPARE(progress->property("text").toString(), "校验中");
+        QVERIFY(click(w, "settingsDoneButton"));
+        QTRY_VERIFY(ui.visible("updateConfirmDialog"));
+        QVERIFY(w->property("otherModal").toBool() && !w->property("installAfterDownload").toBool());
+        QCOMPARE(ui.fixture.operations().count("prepare-update"), 1);
+        QVERIFY(QMetaObject::invokeMethod(w, "requestClose"));
+        QTRY_VERIFY(!ui.visible("updateConfirmDialog"));
+        QVERIFY(!ui.fixture.operations().contains("apply-update"));
+        QCOMPARE(tray->text(), "重启以安装更新 (v1.3.0)");
+        QVERIFY(tray->isEnabled() && !progress->isVisible() && top->isEnabled());
+
+        // Neither the tray nor the title bar may apply other drafts implicitly.
+        QVERIFY(click(w, "openSettings") && click(w, "settingsHostClipboardAllowed"));
+        tray->trigger();
+        QCOMPARE(installs.size(), 1);
+        QTRY_VERIFY(ui.visible("updatePane") && !b.busy());
+        QVERIFY(!ui.fixture.operations().contains("set-host-clipboard-allowed"));
+        QCOMPARE(ui.fixture.operations().count("prepare-update"), 1);
+        QVERIFY(click(w, "settingsDoneButton"));
+        QVERIFY(click(w, "topUpdateButton"));
+        QTRY_VERIFY(ui.visible("updateConfirmDialog"));
+        QCOMPARE(w->property("installOrigin").toString(), "toolbar");
+        QVERIFY(click(w, "updateConfirmCancelButton"));
+        ui.shell.hideToTray();
+        tray->trigger();
+        QCOMPARE(installs.size(), 2);
+        QCOMPARE(checks.size(), 1);
+        QTRY_VERIFY(w->isVisible() && ui.visible("updateConfirmDialog"));
+        QCOMPARE(w->property("installOrigin").toString(), "tray");
+        QVERIFY(click(w, "updateConfirmProceedButton"));
+        QTRY_COMPARE(b.update()["state"].toString(), "authorizing");
+        QVERIFY(top->isVisible() && !top->isEnabled() && !tray->isEnabled());
+        QCOMPARE(tray->text(), "正在安装更新…");
+        tray->trigger();
+        QCOMPARE(installs.size(), 2);
+        QCOMPARE(checks.size(), 1);
+        QTRY_COMPARE(ui.stopped.size(), 1);
+    }
+    void updateIntent_data() {
+        QTest::addColumn<QByteArray>("scenario");
+        for (const auto *name : {"rejected", "preempt", "lost-child", "automatic", "update-recovery",
+                                 "changed-download", "update-late", "update-unbound", "unsigned", "unknown", "hidden"})
+            QTest::newRow(name) << QByteArray(name);
+    }
+    void updateIntent() {
+        QFETCH(QByteArray, scenario);
+        Workbench ui("v4-" + scenario);
+        auto *w = ui.window;
+        auto &b = ui.bridge;
+        QVERIFY(w);
+        QTRY_VERIFY(b.update()["updateNegotiated"].toBool());
+        QSignalSpy receipts(&b, &Bridge::updateOperationReceipt);
+        int prepares = 0;
+        if (scenario == "automatic" || scenario == "update-recovery") {
+            if (scenario == "automatic") QCOMPARE(b.update()["state"].toString(), "downloading");
+            QTRY_COMPARE(b.update()["state"].toString(), "ready");
+            QCOMPARE(b.update()["operationOrigin"].toString(), scenario == "automatic" ? "automatic" : "recovery");
+        } else if (scenario == "update-late" || scenario == "update-unbound") {
+            prepares = 1;
+            QSignalSpy prepared(&b, &Bridge::updatePreflightReady);
+            QVERIFY(click(w, "openSettings") && click(w, "updateTab"));
+            QTRY_VERIFY(!b.busy());
+            QVERIFY(click(w, "applyUpdateBtn"));
+            QVERIFY(!w->property("preflightRequestId").toString().isEmpty());
+            if (scenario == "update-late") {
+                QVERIFY(click(w, "generalTab"));
+                QVERIFY(w->property("preflightRequestId").toString().isEmpty());
+                QVERIFY(click(w, "updateTab"));
+                QVERIFY(ui.visible("updatePane") && prepared.isEmpty());
+            }
+            QTRY_COMPARE(prepared.size(), 1);
+            QCOMPARE(prepared.first().first().toMap()["blocked"].toBool(), scenario == "update-unbound");
+        } else if (scenario == "hidden") {
+            b.setUpdateConfig("test/error", "", false);
+            QTRY_COMPARE(b.update()["state"].toString(), "error");
+            QVERIFY(!ui.visible("topUpdateButton"));
+            b.setUpdateConfig("test/current", "", false);
+            QTRY_COMPARE(b.update()["state"].toString(), "idle");
+            b.checkUpdate();
+            QTRY_COMPARE(b.update()["state"].toString(), "up_to_date");
+            QVERIFY(!ui.visible("topUpdateButton"));
+        } else if (scenario == "unsigned") {
+            QVERIFY(click(w, "openSettings") && click(w, "updateTab"));
+            QVERIFY(b.update()["securityCritical"].toBool() && !b.update()["signatureVerified"].toBool());
+            QVERIFY(!ui.visible("topUpdateSecurityIndicator") && !ui.visible("updateSecurityBanner"));
+        } else if (scenario == "unknown") {
+            QCOMPARE(b.update()["state"].toString(), "outcome_unknown");
+            QVERIFY(click(w, "openSettings") && click(w, "updateTab"));
+            QVERIFY(ui.visible("updateInstallNotice") && ui.visible("recheckInstallBtn"));
+            QTRY_VERIFY(!b.busy());
+            QVERIFY(click(w, "recheckInstallBtn"));
+            QTRY_COMPARE(ui.fixture.operations().count("check-update"), 1);
+        } else {
+            if (scenario == "preempt") {
+                b.startDevice("synthetic-id", true);
+                QTRY_VERIFY(w->property("viewer").value<QQuickWindow *>());
+            }
+            QVERIFY(click(w, "topUpdateButton"));
+            const auto requestId = w->property("intentRequestId").toString();
+            QVERIFY(!requestId.isEmpty() && !w->property("installAfterDownload").toBool());
+            if (scenario == "preempt") b.stopViewer();
+            QTRY_VERIFY(!receipts.isEmpty());
+            const auto receipt = receipts.first().first().toMap();
+            QCOMPARE(receipt["requestId"].toString(), requestId);
+            if (scenario == "changed-download") {
+                QCOMPARE(receipt["status"].toString(), "accepted");
+                QVERIFY(w->property("installAfterDownload").toBool());
+                QTRY_COMPARE(b.update()["state"].toString(), "ready");
+                QVERIFY(receipt["downloadId"] != b.update()["downloadId"]);
+            } else {
+                QVERIFY(receipt["status"] == "rejected" || receipt["status"] == "cancelled");
+                if (scenario == "preempt") QTRY_VERIFY(ui.fixture.operations().contains("stop-viewer"));
+                if (scenario == "lost-child") QTRY_VERIFY(b.bridgeEpoch().isEmpty());
+            }
+        }
+        QCoreApplication::processEvents();
+        QVERIFY(!w->property("installAfterDownload").toBool() && w->property("installOrigin").toString().isEmpty());
+        QVERIFY(!ui.visible("updateConfirmDialog"));
+        QCOMPARE(ui.fixture.operations().count("prepare-update"), prepares);
+        QVERIFY(!ui.fixture.operations().contains("apply-update"));
+        ui.shell.exitApp();
+        QTRY_COMPARE(ui.stopped.size(), 1);
+    }
+    void updateAutomation() {
+        Workbench ui("v4-automation");
+        auto *w = ui.window;
+        auto &b = ui.bridge;
+        auto &f = ui.fixture;
+        QVERIFY(w);
+        QTRY_VERIFY(b.update()["updateNegotiated"].toBool());
+        QSignalSpy receipts(&b, &Bridge::updateOperationReceipt);
+        QVERIFY(click(w, "openSettings") && click(w, "settingsHostClipboardAllowed"));
+        QVERIFY(click(w, "updateTab"));
+        QTRY_COMPARE(receipts.size(), 1);
+        QCOMPARE(f.requests("probe-update-sources").size(), 1);
+        QCOMPARE(f.requests("probe-update-sources").first()["manual"], QJsonValue(false));
+        QCOMPARE(b.update()["source"].toString(), "auto");
+        auto item = [w](const char *name) { return w->findChild<QQuickItem *>(name); };
+        auto *check = item("autoCheckSwitch"), *download = item("autoDownloadSwitch");
+        auto *pane = item("updatePane"), *repo = item("updateRepoInput"), *token = item("updateTokenInput");
+        auto *mirror = item("updateMirrorInput"), *mirrorLatency = item("updateMirrorLatency");
+        auto *githubLatency = item("updateGitHubLatency");
+        QVERIFY(check && download && pane && repo && token && mirror && mirrorLatency && githubLatency);
+        QCOMPARE(mirrorLatency->property("text").toString(), "186 ms · 快");
+        QCOMPARE(githubLatency->property("text").toString(), "520 ms · 一般");
+        QVERIFY(click(w, "probeUpdateSourcesBtn"));
+        QTRY_COMPARE(receipts.size(), 2);
+        QCOMPARE(f.requests("probe-update-sources").last()["manual"], QJsonValue(true));
+        QVERIFY(click(w, "updateSourceToggle"));
+        QVERIFY(ui.visible("updateAutoChoice") && ui.visible("updateGitHubChoice") && ui.visible("updateMirrorChoice"));
+        QVERIFY(!mirror->isVisible() && !repo->isVisible() && !token->isVisible());
+        saveFixtureImage(w, "update-source-automatic.png");
+        QVERIFY(click(w, "updateGitHubChoice"));
+        QVERIFY(repo->setProperty("text", "org/unsaved") && token->setProperty("text", "unsaved-secret"));
+        QVERIFY(click(w, "updateMirrorChoice"));
+        QVERIFY(mirror->setProperty("text", "https://custom.example/latest.json"));
+        QVERIFY(click(w, "updateAutoChoice"));
+        QVERIFY(!mirror->isVisible() && !repo->isVisible() && !token->isVisible());
+        QVERIFY(click(w, "updateMirrorChoice"));
+
+        // Keep an ordinary save and another audio refresh queued while both switches turn off.
+        QVERIFY(check->property("checked").toBool() && download->property("checked").toBool());
+        b.listAudioOutputs();
+        b.setThemeMode("dark");
+        QVERIFY(b.busy());
+        QVERIFY(click(w, "autoDownloadSwitch") && click(w, "autoCheckSwitch"));
+        b.listAudioOutputs();
+        QTRY_COMPARE(b.themeMode(), "dark");
+        const auto changes = f.requests("set-update-automation");
+        QCOMPARE(changes.size(), 1);
+        QCOMPARE(changes.first()["autoCheck"], QJsonValue(false));
+        QCOMPARE(changes.first()["autoDownload"], QJsonValue(false));
+        QVERIFY(f.operations().indexOf("set-update-automation") < f.operations().indexOf("set-theme-mode"));
+        QVERIFY(!b.update()["autoCheck"].toBool() && !b.update()["autoDownload"].toBool());
+        QVERIFY(!download->isEnabled() && !download->property("checked").toBool());
+        QVERIFY(click(w, "autoCheckSwitch"));
+        QTRY_VERIFY(b.update()["autoCheck"].toBool() && download->isEnabled());
+        QVERIFY(click(w, "autoDownloadSwitch"));
+        QTRY_VERIFY(b.update()["autoDownload"].toBool());
+        QVERIFY(click(w, "autoCheckSwitch"));
+        QTRY_VERIFY(!b.update()["autoCheck"].toBool());
+        QVERIFY(!download->isEnabled() && download->property("checked").toBool());
+        QVERIFY(!b.update()["autoDownloadEffective"].toBool());
+        QVERIFY(pane->property("dirty").toBool() && pane->property("generalDirty").toBool());
+        QCOMPARE(pane->property("source").toString(), "mirror");
+        QCOMPARE(repo->property("text").toString(), "org/unsaved");
+        QCOMPARE(token->property("text").toString(), "unsaved-secret");
+        QCOMPARE(mirror->property("text").toString(), "https://custom.example/latest.json");
+        QVERIFY(!f.trace().contains("unsaved-secret"));
+        QVERIFY(!f.operations().contains("set-update-config") && !f.operations().contains("set-host-clipboard-allowed"));
+
+        QVERIFY(click(w, "autoCheckSwitch"));
+        QTRY_VERIFY(b.update()["autoCheck"].toBool());
+        const auto before = f.requests("set-update-automation").size();
+        b.listAudioOutputs();
+        QVERIFY(click(w, "autoCheckSwitch"));
+        ui.shell.exitApp();
+        QTRY_COMPARE(ui.stopped.count(), 1);
+        const auto saved = f.requests("set-update-automation");
+        QCOMPARE(saved.size(), before + 1);
+        QCOMPARE(saved.last()["autoCheck"], QJsonValue(false));
+        QVERIFY(f.operations().lastIndexOf("set-update-automation") < f.operations().indexOf("quit"));
+        const auto id = saved.last()["requestId"].toString();
+        QVERIFY(std::any_of(receipts.cbegin(), receipts.cend(), [&id](const QList<QVariant> &args) {
+            const auto receipt = args.first().toMap();
+            return receipt["requestId"] == id && receipt["persisted"].toBool();
+        }));
+    }
+    void updateResume() {
+        Workbench ui("v4-resume");
+        QTRY_VERIFY(ui.bridge.update()["updateNegotiated"].toBool());
+        RestartManagerFilter filter(ui.shell);
+        MSG resume{};
+        resume.message = WM_POWERBROADCAST;
+        resume.wParam = PBT_APMRESUMEAUTOMATIC;
+        qintptr result = 37;
+        QVERIFY(!filter.nativeEventFilter("other", &resume, &result));
+        for (auto type : {"windows_generic_MSG", "windows_dispatcher_MSG"}) {
+            ui.bridge.setThemeMode(type == QByteArray("windows_generic_MSG") ? "dark" : "light");
+            const auto before = ui.fixture.requests("snapshot").size();
+            QVERIFY(!filter.nativeEventFilter(type, &resume, &result));
+            QCOMPARE(result, 37);
+            QTRY_VERIFY(ui.fixture.requests("snapshot").size() > before);
+            const auto snapshot = ui.fixture.requests("snapshot").last();
+            QCOMPARE(snapshot["updateSchema"].toInt(), 4);
+            QCOMPARE(snapshot["updateResume"], QJsonValue(true));
+        }
+        QCOMPARE(ui.fixture.operations().count("set-theme-mode"), 2);
+        ui.shell.exitApp();
+        QTRY_COMPARE(ui.stopped.size(), 1);
+    }
+    void updateLegacy() {
+        Workbench ui("empty");
+        auto *w = ui.window;
+        auto &b = ui.bridge;
+        QVERIFY(w);
+        QTRY_VERIFY(b.preferencesAvailable());
+        QVERIFY(!b.update()["updateNegotiated"].toBool());
+        QVERIFY(click(w, "openSettings") && click(w, "updateTab") && click(w, "updateSourceToggle"));
+        for (const auto name : {"autoCheckSwitch", "autoDownloadSwitch"}) {
+            auto *control = w->findChild<QQuickItem *>(name);
+            QVERIFY(control && !control->isEnabled());
+        }
+        QVERIFY(!ui.visible("updateAutoChoice") && !ui.visible("probeUpdateSourcesBtn"));
+        QVERIFY(ui.visible("updateGitHubChoice") && ui.visible("updateMirrorChoice"));
+        QVERIFY(b.setUpdateAutomation({{"autoCheck", false}}).isEmpty());
+        QVERIFY(b.probeUpdateSources(true).isEmpty());
+        b.notifySystemResume();
+        QTRY_VERIFY(!b.busy());
+        QVERIFY(click(w, "checkUpdateBtn"));
+        QTRY_COMPARE(b.update()["state"].toString(), "available");
+        QVERIFY(click(w, "downloadUpdateBtn"));
+        QTRY_COMPARE(b.update()["state"].toString(), "downloading");
+        QVERIFY(!w->property("installAfterDownload").toBool());
+        QTRY_COMPARE(b.update()["state"].toString(), "ready");
+        QVERIFY(!ui.fixture.operations().contains("prepare-update"));
+        QVERIFY(click(w, "applyUpdateBtn"));
+        QTRY_COMPARE(ui.stopped.size(), 1);
+        QCOMPARE(ui.fixture.operations().count("apply-update"), 1);
+        const auto trace = ui.fixture.trace();
+        for (const auto field : {"updateSchema", "requestId", "releaseId", "downloadId", "preflightId",
+                                 "updateResume", "probe-update-sources", "set-update-automation"})
+            QVERIFY2(!trace.contains(field), field);
     }
     void updateWorkflow_data() {
         QTest::addColumn<QByteArray>("scenario");
@@ -4654,7 +5041,8 @@ private slots:
             QVERIFY(b.waitForShutdown());
             return;
         }
-        Workbench ui(scenario);
+        const bool legacy = scenario == "update-legacy";
+        Workbench ui(legacy ? scenario : "v4-" + scenario);
         auto &f = ui.fixture;
         auto &b = ui.bridge;
         auto *window = ui.window;
@@ -4663,6 +5051,7 @@ private slots:
         QSignalSpy preflight(&b, &Bridge::updatePreflightReady);
         QSignalSpy closing(&ui.shell, &Shell::shuttingDown);
         QTRY_VERIFY(b.preferencesAvailable());
+        QTRY_COMPARE(b.update()["updateNegotiated"].toBool(), !legacy);
         QTRY_COMPARE(b.update()["currentVersion"].toString(), "1.2.3");
         QCOMPARE(b.appVersion(), QStringLiteral(LANDREMOTE_VERSION));
         QVERIFY(!window->findChild<QQuickItem *>("versionChip"));
@@ -4698,10 +5087,11 @@ private slots:
             QTRY_COMPARE(b.themeMode(), "dark");
             window->resize(window->minimumSize());
         }
-        auto *badge = window->findChild<QQuickItem *>("updateBadge");
-        QVERIFY(badge && badge->isVisible());
-        QVERIFY(QMetaObject::invokeMethod(badge, "clicked"));
+        QVERIFY(ui.visible("topUpdateButton"));
+        const auto showUpdates = [window] { return click(window, "openSettings") && click(window, "updateTab"); };
+        QVERIFY(showUpdates());
         QTRY_VERIFY(ui.visible("settingsDialog") && ui.visible("updatePane"));
+        QTRY_VERIFY(!b.busy());
         const auto *version = window->findChild<QQuickItem *>("updateVersion");
         QVERIFY(version && version->isVisible());
         QCOMPARE(version->property("text").toString(),
@@ -4718,14 +5108,16 @@ private slots:
             QVERIFY(click(window, "generalTab"));
             QVERIFY(click(window, "settingsHostClipboardAllowed"));
             QVERIFY(click(window, "updateTab"));
+            QTRY_VERIFY(!b.busy());
         }
         if (!scenario.startsWith("update-")) {
             QCOMPARE(settingsPrimaries(window), QStringList{"downloadUpdateBtn"});
-            QVERIFY(label("updateMessage").contains("下载并校验后将自动重启安装。"));
+            QCOMPARE(label("updateMessage").contains("下载并校验后将自动重启安装。"), scenario != "unsaved");
             if (scenario == "ok") saveFixtureImage(window, "synthetic-updates.png");
             QVERIFY(click(window, "downloadUpdateBtn"));
+            QVERIFY(!window->property("installAfterDownload").toBool());
             QTRY_COMPARE(b.update()["state"].toString(), "downloading");
-            QVERIFY(pane->property("installAfterDownload").toBool());
+            QCOMPARE(window->property("installAfterDownload").toBool(), scenario != "unsaved");
             QCOMPARE(label("updateSize"), "32.0 MB / 64.0 MB");
             QCOMPARE(label("updateCancelButton"), "取消下载");
             if (scenario == "empty") {
@@ -4738,15 +5130,21 @@ private slots:
             if (scenario == "ok") {
                 QVERIFY(settingsPrimaries(window).isEmpty());
                 saveFixtureImage(window, "update-download.png");
+                b.listAudioOutputs();
+                b.setThemeMode(b.themeMode());
+                QVERIFY(b.busy());
                 QVERIFY(click(window, "updateCancelButton"));
+                QVERIFY(!window->property("installAfterDownload").toBool());
                 QTRY_COMPARE(b.update()["state"].toString(), "available");
+                QTRY_VERIFY(!b.busy());
                 QCOMPARE(f.operations().count("cancel-update"), 1);
-                QVERIFY(!pane->property("installAfterDownload").toBool());
+                QVERIFY(f.operations().indexOf("cancel-update") < f.operations().indexOf("set-theme-mode"));
                 QVERIFY(!f.operations().contains("prepare-update"));
                 QVERIFY(!ui.visible("updateCancelButton") && !ui.visible("updateProgress"));
                 QVERIFY(!ui.visible("updateSpeed") && !ui.visible("updateWorkers"));
                 QVERIFY(click(window, "downloadUpdateBtn"));
-                QVERIFY(pane->property("installAfterDownload").toBool());
+                QVERIFY(!window->property("installAfterDownload").toBool());
+                QTRY_VERIFY(window->property("installAfterDownload").toBool());
             }
             QTRY_COMPARE_WITH_TIMEOUT(b.update()["progress"].toInt(), 99, 1500);
             QCOMPARE(label("updateMessage"), "正在校验安装包…");
@@ -4755,7 +5153,7 @@ private slots:
             if (scenario == "viewer") {
                 QVERIFY(click(window, "settingsDoneButton"));
                 QTRY_VERIFY(!ui.visible("settingsDialog"));
-                QVERIFY(!pane->property("installAfterDownload").toBool());
+                QVERIFY(!window->property("installAfterDownload").toBool());
             }
             // With no session the ready state can pass between two event loop iterations.
             QTRY_COMPARE_WITH_TIMEOUT(b.update()["progress"].toInt(), 100, 1500);
@@ -4763,7 +5161,7 @@ private slots:
         if (scenario != "empty") QCOMPARE(b.update()["state"].toString(), "ready");
         QCOMPARE(b.update()["progress"].toInt(), 100);
         if (scenario == "unsaved") {
-            QTRY_VERIFY(!pane->property("installAfterDownload").toBool());
+            QTRY_VERIFY(!window->property("installAfterDownload").toBool());
             QCOMPARE(label("updateMessage"), "安装前请先应用或放弃其他设置的改动。");
             QCOMPARE(label("applyUpdateBtn"), "重启以安装");
             QCOMPARE(label("settingsSaveButton"), "应用");
@@ -4780,35 +5178,42 @@ private slots:
         }
         if (scenario == "viewer") {
             QVERIFY(!b.busy() && !f.operations().contains("prepare-update"));
-            QVERIFY(click(window, "updateBadge"));
-            QTRY_VERIFY(ui.visible("updatePane"));
+            QVERIFY(showUpdates());
+            QTRY_VERIFY(ui.visible("updatePane") && !b.busy());
             saveFixtureImage(window, "update-ready-dark.png");
             b.startDevice("synthetic-id", true);
             QTRY_VERIFY(window->property("viewer").value<QQuickWindow *>());
         }
         if (scenario == "viewer" || scenario.startsWith("update-")) {
-            QVERIFY(!pane->property("installAfterDownload").toBool());
+            QVERIFY(!window->property("installAfterDownload").toBool());
             QVERIFY(!b.busy() && !f.operations().contains("prepare-update"));
             QVERIFY(!f.operations().contains("apply-update"));
             QCOMPARE(settingsPrimaries(window), QStringList{"applyUpdateBtn"});
             if (scenario == "update-retry") {
                 // Leaving settings before a safe preflight reply must still prevent installation.
                 QVERIFY(click(window, "applyUpdateBtn"));
-                QVERIFY(pane->property("preflightRequested").toBool());
+                QVERIFY(!window->property("preflightRequestId").toString().isEmpty());
                 QVERIFY(click(window, "settingsDoneButton"));
                 QTRY_COMPARE(preflight.size(), 1);
                 QVERIFY(!ui.visible("settingsDialog") && !b.busy() && !f.operations().contains("apply-update"));
-                QVERIFY(click(window, "updateBadge"));
-                QTRY_VERIFY(ui.visible("updatePane"));
+                QVERIFY(showUpdates());
+                QTRY_VERIFY(ui.visible("updatePane") && !b.busy());
                 preflight.clear();
             }
             QVERIFY(click(window, "applyUpdateBtn"));
         }
         QTRY_COMPARE(preflight.size(), 1);
         const auto decision = preflight.first().first().toMap();
-        QCOMPARE(decision.size(), 10);
+        if (legacy) QCOMPARE(decision.size(), 10);
+        if (!legacy && !decision["blocked"].toBool()) {
+            QCOMPARE(decision.size(), 14);
+            QCOMPARE(decision["requestId"].toString(), f.requests("prepare-update").last()["requestId"].toString());
+            QCOMPARE(decision["releaseId"].toString(), b.update()["releaseId"].toString());
+            QCOMPARE(decision["preflightId"].toString().size(), 32);
+            QVERIFY(!decision["expiresAt"].toString().isEmpty());
+        }
         QVERIFY(!decision.contains("token"));
-        QVERIFY(!pane->property("installAfterDownload").toBool());
+        QVERIFY(!window->property("installAfterDownload").toBool());
         QCOMPARE(f.operations().count("prepare-update"), scenario == "update-retry" ? 2 : 1);
         if (scenario == "resident" || scenario == "update-invalid") {
             QVERIFY(decision["blocked"].toBool());
@@ -4871,7 +5276,7 @@ private slots:
                 QCOMPARE(label("updateState"), status);
                 QVERIFY(label("updateMessage").contains(status));
                 for (auto name : {"checkUpdateBtn","applyUpdateBtn","downloadUpdateBtn","updateCancelButton",
-                                  "settingsSaveCloseButton","settingsSaveButton"}) {
+                                  "autoCheckSwitch","autoDownloadSwitch","settingsSaveCloseButton","settingsSaveButton"}) {
                     auto *button = window->findChild<QQuickItem *>(name);
                     QVERIFY2(button && !button->isEnabled(),name);
                 }
@@ -4896,12 +5301,19 @@ private slots:
         QVERIFY(!window->property("viewer").value<QQuickWindow *>());
         QVERIFY(!f.operations().contains("stop-viewer"));
         QCOMPARE(f.operations().count("apply-update"), scenario == "update-retry" ? 3 : 1);
-        const QJsonObject apply{{"op", "apply-update"}, {"v", 1}, {"allowDisconnect", active},
-                                {"clientPid", QCoreApplication::applicationPid()}};
-        QVERIFY(f.trace().split('\n').contains(QJsonDocument(apply).toJson(QJsonDocument::Compact)));
+        const auto apply = f.requests("apply-update").last();
+        QCOMPARE(apply["allowDisconnect"], QJsonValue(active));
+        QCOMPARE(apply["clientPid"].toInteger(), QCoreApplication::applicationPid());
+        QCOMPARE(apply.size(), legacy ? 4 : 7);
+        if (!legacy) {
+            const auto lastPermit = preflight.last().first().toMap();
+            QCOMPARE(apply["releaseId"].toString(), lastPermit["releaseId"].toString());
+            QCOMPARE(apply["preflightId"].toString(), lastPermit["preflightId"].toString());
+        }
         QCOMPARE(f.operations().last(), "quit");
         QVERIFY(f.trace().endsWith("closed\n"));
     }
+    Q_INVOKABLE void unexpectedReleaseUrl(const QUrl &) { QFAIL("Invalid release link reached the URL handler"); }
     void qmlViews() {
         Fixture f("ok"); Bridge b; Shell shell(b); QQmlApplicationEngine engine;
         QStringList warnings;
@@ -4913,6 +5325,10 @@ private slots:
         QVERIFY2(!engine.rootObjects().isEmpty(), qPrintable(warnings.join('\n')));
         auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects()[0]); QVERIFY(window);
         shell.attach(window, false); window->show();
+        QVERIFY(!window->findChild<QObject *>("updateBadge"));
+        QCOMPARE(window->findChildren<QObject *>("updateConfirmDialog").size(), 1);
+        auto *top = window->findChild<QQuickItem *>("topUpdateButton");
+        QVERIFY(top && !top->isVisible());
         window->resize(540, 500);
         QTest::qWait(50);
         window->resize(1000, 720);

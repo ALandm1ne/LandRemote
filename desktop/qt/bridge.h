@@ -24,6 +24,7 @@ class Bridge final : public QObject {
     Q_PROPERTY(QVariantMap signalConfig READ signalConfig NOTIFY changed)
     Q_PROPERTY(QVariantMap signalProbe READ signalProbe NOTIFY changed)
     Q_PROPERTY(QVariantMap update READ update NOTIFY changed)
+    Q_PROPERTY(QString bridgeEpoch READ bridgeEpoch NOTIFY changed)
     Q_PROPERTY(bool updateEnabled READ updateEnabled NOTIFY changed)
     Q_PROPERTY(bool updateHandoffCommitted READ updateHandoffCommitted NOTIFY updateLaunching)
     Q_PROPERTY(bool preferencesAvailable READ preferencesAvailable NOTIFY changed)
@@ -89,12 +90,21 @@ public:
     Q_INVOKABLE void probeSignal(const QVariantMap &payload);
     Q_INVOKABLE void cancelSignalProbe();
     QVariantMap update() const { return updateInfo; }
+    QString bridgeEpoch() const { return epoch; }
     bool updateEnabled() const { return !failed && !stopping && child.state() == QProcess::Running; }
     bool updateHandoffCommitted() const { return handoffCommitted; }
     Q_INVOKABLE void setUpdateConfig(const QString &repo, const QString &token, bool clearToken);
     Q_INVOKABLE void setUpdateConfig(const QVariant &source, const QVariant &mirrorUrl,
                                      const QString &repo, const QString &token, bool clearToken);
     Q_INVOKABLE QString updateMirrorHost(const QString &url) const;
+    Q_INVOKABLE QString setUpdateAutomation(const QVariantMap &change);
+    Q_INVOKABLE QString probeUpdateSources(bool manual);
+    Q_INVOKABLE QString requestUpdateDownload(const QString &releaseId);
+    Q_INVOKABLE QString requestUpdateCancel(const QString &downloadId);
+    Q_INVOKABLE QString requestUpdatePreflight(const QString &releaseId);
+    Q_INVOKABLE QString requestUpdateApply(const QString &releaseId, const QString &preflightId, bool allowDisconnect);
+    Q_INVOKABLE bool openUpdateRelease();
+    void notifySystemResume();
     Q_INVOKABLE void checkUpdate();
     Q_INVOKABLE void downloadUpdate();
     Q_INVOKABLE void cancelUpdate();
@@ -185,10 +195,18 @@ signals:
     void fileManagerDirReady(QVariantMap listing);
     void fileManagerOpFinished(QString op, bool ok, QString message);
     void updatePreflightReady(QVariantMap preflight);
+    void boundUpdatePreflightReady(QString requestId, QVariantMap preflight);
+    void updateOperationReceipt(QVariantMap receipt);
     void updateLaunching();
     void shutdownComplete();
 private:
     void action(QJsonObject req, bool requireInbound = false);
+    QString submitUpdate(QJsonObject req);
+    bool validUpdateRequest(const QJsonObject &req) const;
+    void rejectUpdate(const QJsonObject &req, const QString &status);
+    void resetUpdateSession(const QString &status);
+    void dispatchNext();
+    void flushUpdateControls();
     void fileManagerAction(QJsonObject req);
     void flushFileManagerQueue();
     void publishFileManagerResult(const QJsonObject &reply, const QString &finished);
@@ -196,8 +214,8 @@ private:
     bool allowed(const QJsonObject &req) const;
     void writeRequest(QJsonObject req);
     void readReply();
-    bool applyReply(const QJsonObject &reply, bool committing);
-    bool applyAppInfo(const QJsonObject &reply);
+    bool applyReply(const QJsonObject &reply, bool committing, const QVariantMap &nextUpdate);
+    bool applyAppInfo(const QJsonObject &reply, const QVariantMap &nextUpdate);
     void fail(const QString &message);
     void ended();
     void forceStop();
@@ -211,6 +229,12 @@ private:
     QString pending, viewerId, stopId;
     QString configSecret; // only until the config reply has been filtered
     QJsonObject queued, deferredClose;
+    // Only the identities and flags needed to correlate a reply survive a write.
+    QJsonObject activeUpdate, automationSlot, cancelSlot, probeSlot;
+    QString epoch, permitId;
+    qint64 permitExpiryMs = 0;
+    bool schemaOffered = false, resumePending = false, checkPending = false, flushing = false;
+    bool negotiated() const { return updateInfo.value("updateNegotiated").toBool(); }
     bool queuedRequiresInbound = false;
     QVariantList rows;
     QVariantMap transferInfo;

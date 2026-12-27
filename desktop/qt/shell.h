@@ -35,10 +35,12 @@ public:
     bool hasActiveSession() const;
     bool systemShuttingDown() const { return systemShutdown; }
     void exitForSystemShutdown();
+    void notifySystemResume();
 signals:
     void systemShuttingDownChanged();
     void settingsRequested();
     void updatesRequested();
+    void installUpdateRequested();
     void shuttingDown();
     void trayChanged();
     void currentScreenChanged();
@@ -54,6 +56,7 @@ private:
     std::unique_ptr<QMenu> menu;
     std::unique_ptr<QSystemTrayIcon> tray;
     QAction *status, *revoke, *disconnectInbound, *toggle;
+    QAction *updatesAction = nullptr;
     QIcon sharingIcon;
     QTimer checkTray;
     bool hadTray = false, hiddenToTray = false, exiting = false;

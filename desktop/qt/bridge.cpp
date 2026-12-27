@@ -3,6 +3,9 @@
 #include "remote_viewer_controller.h"
 #include <QClipboard>
 #include <QCoreApplication>
+#include <QDateTime>
+#include <QDeadlineTimer>
+#include <QDesktopServices>
 #include <QDir>
 #include <QFileDialog>
 #include <QGuiApplication>
@@ -13,6 +16,7 @@
 #include <QRegularExpression>
 #include <QSet>
 #include <QUrl>
+#include <QUuid>
 #include <utility>
 #include <windows.h>
 
@@ -179,7 +183,27 @@ QString publicExport(const QString &text) {
 }
 bool isUpdateRequest(const QString &op) {
     return op == "set-update-config" || op == "check-update" || op == "download-update"
-        || op == "cancel-update" || op == "prepare-update" || op == "apply-update";
+        || op == "cancel-update" || op == "prepare-update" || op == "apply-update"
+        || op == "set-update-automation" || op == "probe-update-sources";
+}
+bool installRequest(const QString &op) {
+    return op == "download-update" || op == "prepare-update" || op == "apply-update";
+}
+QString newUpdateId() { return QUuid::createUuid().toString(QUuid::Id128); }
+bool hexId(const QString &id, int size = 32) {
+    return id.size() == size && std::all_of(id.cbegin(), id.cend(), [](QChar ch) {
+        return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
+    });
+}
+bool validRevision(const QString &revision) {
+    return !revision.isEmpty() && revision.size() <= 128 &&
+        std::all_of(revision.cbegin(), revision.cend(), [](QChar c) {
+            return c >= '!' && c <= '~' && c != '/' && c != '\\';
+        });
+}
+bool oneOf(const QJsonValue &value, std::initializer_list<const char *> names) {
+    return value.isString() && std::any_of(names.begin(), names.end(),
+        [&value](const char *name) { return value == name; });
 }
 bool isSharedPreference(const QString &op) {
     return op == "set-audio-output" || op == "set-theme-mode" || op == "set-close-mode" || op == "set-audio-volume"
@@ -208,6 +232,20 @@ bool validPreferences(const QJsonObject &reply) {
         && (!reply.contains("closeModeConfigured") || reply["closeModeConfigured"].isBool());
 }
 
+QVariantMap updateProbe(const QJsonObject &probe, bool v4) {
+    if (!v4) return {{"state", "unknown"}, {"latencyMs", -1}, {"quality", "unknown"}, {"checkedAt", QString{}}};
+    const auto latency = probe["latencyMs"].toInt(-2);
+    const auto state = probe["state"];
+    const auto quality = probe["quality"];
+    if (latency < -1 || latency > 5000 || !probe["checkedAt"].isString()
+        || !oneOf(state, {"unknown", "probing", "ok", "failed", "unsupported"})
+        || (state == "ok" ? latency < 0 || !oneOf(quality, {"fast", "normal", "slow"})
+                          : latency != -1 || !oneOf(quality, {"unknown", "unavailable"}))) return {};
+    const auto checked = probe["checkedAt"].toString();
+    if (!checked.isEmpty() && !QDateTime::fromString(checked, Qt::ISODate).isValid()) return {};
+    return scalars(probe, {"state", "latencyMs", "quality", "checkedAt"}).toVariantMap();
+}
+
 // Only publish the documented fields to QML. In particular a token must never
 // become part of a snapshot, even if an incompatible peer sends one.
 QVariantMap updateSnapshot(const QJsonObject &info, const QString &version, const QString &secret = {}) {
@@ -226,6 +264,39 @@ QVariantMap updateSnapshot(const QJsonObject &info, const QString &version, cons
     for (const auto *key : {"repo", "mirrorUrl", "defaultMirrorUrl", "latestVersion", "releaseName", "releaseNotes", "releaseUrl",
                             "assetName", "message", "checkedAt"})
         result.insert(key, info[key].toString());
+    const bool v4 = info["updateSchema"] == 4;
+    result["updateSchema"] = v4 ? 4 : 0;
+    for (const auto *key : {"updateNegotiated", "automationSupported", "boundInstallSupported", "sourceProbeSupported",
+                            "cacheSupported", "configValid", "autoCheck", "autoDownload", "autoCheckEffective",
+                            "autoDownloadEffective", "automationPending", "automationPersisted", "signatureVerified",
+                            "securityCritical", "downloadDeferred", "checkingInBackground", "revalidating"}) {
+        if (v4 && !info[key].isBool()) return {};
+        result[key] = v4 && info[key].toBool();
+    }
+    for (const auto *key : {"configRevision", "resolvedSource", "downloadSource", "operationOrigin", "releaseId",
+                            "downloadId", "summary", "notes", "installOutcome", "installNotice"}) {
+        if (v4 && !info[key].isString()) return {};
+        result[key] = v4 ? info[key].toString() : QString{};
+    }
+    for (const auto *key : {"mirrorProbe", "githubProbe"}) {
+        const auto probe = updateProbe(info[key].toObject(), v4);
+        if (probe.isEmpty()) return {};
+        result[key] = probe;
+    }
+    if (v4) {
+        const auto revision = info["configRevision"].toString();
+        if (!oneOf(info["state"], {"idle", "checking", "up_to_date", "available", "downloading", "ready",
+                                   "authorizing", "draining", "launching", "applying", "outcome_unknown", "error"})
+            || !oneOf(info["source"], {"auto", "mirror", "github"})
+            || !oneOf(info["resolvedSource"], {"", "mirror", "github"})
+            || !oneOf(info["downloadSource"], {"", "mirror", "github"})
+            || !oneOf(info["operationOrigin"], {"", "manual", "automatic", "recovery"})
+            || !oneOf(info["installOutcome"], {"", "installed", "setup_failed", "recovery_failed", "reboot_required", "unknown"})
+            || (!revision.isEmpty() && !validRevision(revision))
+            || (info["releaseId"] != "" && !hexId(info["releaseId"].toString(), 64))
+            || (info["downloadId"] != "" && !hexId(info["downloadId"].toString()))) return {};
+        result["source"] = info["source"].toString();
+    }
     // An incompatible backend could echo the submitted value in an error
     // message even when the token field itself is excluded by the allowlist.
     for (const auto &value : {secret, info["token"].toString(), info["pat"].toString()}) {
@@ -238,17 +309,70 @@ QVariantMap updateSnapshot(const QJsonObject &info, const QString &version, cons
     return result;
 }
 
-QVariantMap updatePreflight(const QJsonObject &reply) {
+QVariantMap localReceipt(const QJsonObject &req, const QString &status, const QString &reason = {}) {
+    auto receipt = scalars(req, {"requestId", "releaseId", "downloadId", "preflightId"}).toVariantMap();
+    receipt.insert("operation", req["op"].toString());
+    receipt.insert("status", status);
+    receipt.insert("reason", reason);
+    receipt.insert("applied", status == "applied");
+    receipt.insert("persisted", false);
+    return receipt;
+}
+
+QVariantMap updateReceipt(const QJsonObject &reply, const QJsonObject &req, bool v4) {
+    const auto op = req["op"].toString();
+    const auto ok = reply["ok"].toBool();
+    if (!v4) {
+        const bool accepted = op == "download-update" || op == "apply-update";
+        return localReceipt(req, !ok ? "rejected" : accepted ? "accepted" : "applied");
+    }
+
+    const auto r = reply["updateReceipt"].toObject();
+    const bool rejected = oneOf(r["status"], {"rejected", "failed", "cancelled"});
+    if (r["requestId"] != req["requestId"] || r["operation"] != op || !r["reason"].isString()
+        || !r["applied"].isBool() || !r["persisted"].isBool()
+        || (!rejected && (!ok || !oneOf(r["status"], {"accepted", "applied", "completed", "pending"})))) return {};
+    for (const auto *key : {"releaseId", "downloadId", "preflightId"}) {
+        if (r.contains(key) && (!hexId(r[key].toString(), qstrcmp(key, "releaseId") == 0 ? 64 : 32)
+            || (req.contains(key) && r[key] != req[key]))) return {};
+    }
+    if (!rejected && ((installRequest(op) && r["releaseId"] != req["releaseId"])
+        || (op == "download-update" && (r["status"] != "accepted" || !r.contains("downloadId")
+            || r["downloadId"] != reply["update"].toObject()["downloadId"]))
+        || (op == "cancel-update" && r["downloadId"] != req["downloadId"])
+        || (op == "apply-update" && r["preflightId"] != req["preflightId"]))) return {};
+    return scalars(r, {"requestId", "operation", "status", "releaseId", "downloadId", "preflightId",
+                       "applied", "persisted", "reason"}).toVariantMap();
+}
+
+QVariantMap updatePreflight(const QJsonObject &reply, const QVariantMap &receipt, bool v4) {
     const auto info = reply["updatePreflight"].toObject();
     QVariantMap result;
+    bool valid = reply["ok"].toBool() && receipt.value("status") == "applied" && receipt.value("applied").toBool();
     for (const auto *key : {"needsConfirmation", "inboundActive", "outboundActive", "superScreenActive",
-                            "canDisconnectInbound", "canStopOutbound", "serviceManaged", "blocked"})
+                            "canDisconnectInbound", "canStopOutbound", "serviceManaged", "blocked"}) {
+        valid &= info[key].isBool();
         result.insert(key, info[key].toBool());
-    for (const auto *key : {"blockReason", "sessionSummary"})
+    }
+    for (const auto *key : {"blockReason", "sessionSummary"}) {
+        valid &= !info.contains(key) || info[key].isString();
         result.insert(key, info[key].toString());
+    }
+    if (v4) {
+        for (const auto *key : {"requestId", "releaseId", "preflightId"}) {
+            valid &= info[key].isString() && info[key].toString() == receipt.value(key).toString();
+            result.insert(key, info[key].toString());
+        }
+        const auto expiry = info["expiresAt"].toString();
+        valid &= hexId(info["preflightId"].toString())
+            && QDateTime::fromString(expiry, Qt::ISODate) > QDateTime::currentDateTimeUtc();
+        result.insert("expiresAt", expiry);
+    }
     // A missing or malformed decision must never be treated as permission to install.
-    if (!reply["ok"].toBool() || !info["needsConfirmation"].isBool() || !info["blocked"].isBool()) {
+    if (!valid || info["blocked"].toBool()) {
         result["blocked"] = true;
+        if (v4) result["preflightId"] = QString{};
+        if (result["blockReason"].toString().isEmpty()) result["blockReason"] = receipt.value("reason");
         if (result["blockReason"].toString().isEmpty())
             result["blockReason"] = Bridge::tr("无法确认当前远程会话状态，请重试。");
     }
@@ -302,6 +426,7 @@ void Bridge::open(const QString &stateDir, quintptr hostWindow)
 {
     if (opened || stopping) return;
     opened = true;
+    epoch = newUpdateId();
     const QString program = QDir(QCoreApplication::applicationDirPath()).absoluteFilePath("landremote.exe");
     auto env = QProcessEnvironment::systemEnvironment();
     env.remove("LANDREMOTE_HOST_WINDOW"); // only our actual management window may be offered
@@ -317,7 +442,11 @@ void Bridge::open(const QString &stateDir, quintptr hostWindow)
     child.start(program, args, QIODevice::ReadWrite);
 }
 
-bool Bridge::busy() const { return !queued.isEmpty() || (!pending.isEmpty() && !backgroundRequest(pending)); }
+bool Bridge::busy() const {
+    const bool backgroundProbe = pending == "probe-update-sources" && !activeUpdate.value("manual").toBool();
+    return !queued.isEmpty() || !automationSlot.isEmpty() || !cancelSlot.isEmpty() || checkPending
+        || probeSlot.value("manual").toBool() || (!pending.isEmpty() && !backgroundRequest(pending) && !backgroundProbe);
+}
 bool Bridge::refreshing() const { return pending == "refresh" || queued.value("op").toString() == "refresh"; }
 QString Bridge::inboundStatus() const {
     if (!hostObservable()) return tr("本机共享状态未知");
@@ -343,7 +472,7 @@ void Bridge::setUpdateConfig(const QVariant &source, const QVariant &mirrorUrl,
     req["repo"] = repo;
     req["token"] = token;
     req["clearToken"] = clearToken;
-    action(req);
+    if (submitUpdate(req).isEmpty()) emit preferenceFinished("set-update-config", false);
 }
 QString Bridge::updateMirrorHost(const QString &url) const {
     const QUrl parsed(url, QUrl::StrictMode);
@@ -517,15 +646,133 @@ void Bridge::applySignal(const QJsonObject &reply) {
     }
 }
 
-void Bridge::checkUpdate() { action(request("check-update")); }
-void Bridge::downloadUpdate() { action(request("download-update")); }
-void Bridge::cancelUpdate() { action(request("cancel-update")); }
-void Bridge::prepareUpdate() { action(request("prepare-update")); }
-void Bridge::applyUpdate(bool allowDisconnect) {
+bool Bridge::openUpdateRelease() {
+    static const QRegularExpression repoPattern(R"(^[A-Za-z0-9._-]{1,100}/[A-Za-z0-9._-]{1,100}\z)");
+    static const QRegularExpression tagPattern(
+        R"(^v?(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?(?:\+[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?\z)");
+    const auto repo = updateInfo.value("repo").toString();
+    const auto tag = updateInfo.value("latestVersion").toString();
+    const auto url = updateInfo.value("releaseUrl").toString();
+    // Compare the original bytes before QUrl can normalize aliases or encoded separators.
+    if (!updateEnabled() || !repoPattern.match(repo).hasMatch() || repo.contains("..")
+        || repo.startsWith("./") || repo.endsWith("/.") || tag.size() > 128 || !tagPattern.match(tag).hasMatch()
+        || url != "https://github.com/" + repo + "/releases/tag/" + tag) return false;
+    return QDesktopServices::openUrl(QUrl(url, QUrl::StrictMode));
+}
+
+void Bridge::notifySystemResume() {
+    if (failed || stopping || flushing) return;
+    resumePending = true;
+    if (negotiated()) QTimer::singleShot(0, this, &Bridge::dispatchNext);
+}
+
+void Bridge::checkUpdate() {
+    if (!updateEnabled() || flushing || pending == "check-update" || checkPending) return;
+    checkPending = true;
+    dispatchNext();
+    if (checkPending) emit changed();
+}
+void Bridge::downloadUpdate() { requestUpdateDownload(updateInfo.value("releaseId").toString()); }
+void Bridge::cancelUpdate() { requestUpdateCancel(updateInfo.value("downloadId").toString()); }
+void Bridge::prepareUpdate() { requestUpdatePreflight(updateInfo.value("releaseId").toString()); }
+void Bridge::applyUpdate(bool allowDisconnect) { requestUpdateApply({}, {}, allowDisconnect); }
+
+QString Bridge::setUpdateAutomation(const QVariantMap &change) {
+    if (change.isEmpty()) return {};
+    auto req = request("set-update-automation");
+    for (auto it = change.cbegin(); it != change.cend(); ++it) {
+        if ((it.key() != "autoCheck" && it.key() != "autoDownload") || it.value().metaType().id() != QMetaType::Bool)
+            return {};
+        req[it.key()] = it.value().toBool();
+    }
+    return submitUpdate(req);
+}
+QString Bridge::probeUpdateSources(bool manual) {
+    auto req = request("probe-update-sources");
+    req["manual"] = manual;
+    return submitUpdate(req);
+}
+QString Bridge::requestUpdateDownload(const QString &releaseId) {
+    auto req = request("download-update");
+    if (negotiated()) req["releaseId"] = releaseId;
+    return submitUpdate(req);
+}
+QString Bridge::requestUpdateCancel(const QString &downloadId) {
+    auto req = request("cancel-update");
+    if (negotiated()) req["downloadId"] = downloadId;
+    return submitUpdate(req);
+}
+QString Bridge::requestUpdatePreflight(const QString &releaseId) {
+    auto req = request("prepare-update");
+    if (negotiated()) req["releaseId"] = releaseId;
+    return submitUpdate(req);
+}
+QString Bridge::requestUpdateApply(const QString &releaseId, const QString &preflightId, bool allowDisconnect) {
     auto req = request("apply-update");
+    if (negotiated()) {
+        req["releaseId"] = releaseId;
+        req["preflightId"] = preflightId;
+    }
     req["allowDisconnect"] = allowDisconnect;
     req["clientPid"] = QCoreApplication::applicationPid();
-    action(req);
+    return submitUpdate(req);
+}
+
+bool Bridge::validUpdateRequest(const QJsonObject &req) const {
+    if (!updateEnabled()) return false;
+    const auto op = req["op"].toString();
+    if (op == "set-update-automation") return negotiated() && updateInfo.value("automationSupported").toBool()
+        && validRevision(updateInfo.value("configRevision").toString());
+    if (op == "probe-update-sources") return negotiated() && updateInfo.value("sourceProbeSupported").toBool();
+    if (op == "set-update-config")
+        return !req.contains("source") || oneOf(req["source"], {"mirror", "github"}) || (negotiated() && req["source"] == "auto");
+    if (!negotiated()) return !schemaOffered;
+    if (op == "cancel-update") return hexId(req["downloadId"].toString())
+        && req["downloadId"].toString() == updateInfo.value("downloadId").toString();
+    return updateInfo.value("boundInstallSupported").toBool()
+        && hexId(req["releaseId"].toString(), 64) && req["releaseId"].toString() == updateInfo.value("releaseId").toString()
+        && (op != "apply-update" || (!permitId.isEmpty() && req["preflightId"] == permitId
+            && QDateTime::currentMSecsSinceEpoch() < permitExpiryMs));
+}
+
+void Bridge::rejectUpdate(const QJsonObject &req, const QString &status) {
+    if (req.contains("requestId")) emit updateOperationReceipt(localReceipt(req, status,
+        status == "cancelled" ? tr("更新操作已取消。") : tr("更新请求无效或已过期，请重试。")));
+}
+
+QString Bridge::submitUpdate(QJsonObject req) {
+    const auto id = newUpdateId();
+    req.insert("requestId", id);
+    const auto op = req.value("op").toString();
+    if (flushing || !validUpdateRequest(req) || (installRequest(op) && !stopId.isEmpty())) {
+        rejectUpdate(req, "rejected");
+        return {};
+    }
+    QJsonObject superseded;
+    if (op == "set-update-automation") {
+        for (const auto *key : {"autoCheck", "autoDownload"})
+            if (automationSlot.contains(key) && !req.contains(key)) req[key] = automationSlot.value(key);
+        superseded = std::exchange(automationSlot, req);
+    } else if (op == "cancel-update") {
+        superseded = std::exchange(cancelSlot, req);
+    } else if (op == "probe-update-sources") {
+        if (!req["manual"].toBool() && !probeSlot.isEmpty()) return {};
+        superseded = std::exchange(probeSlot, req);
+    } else if (queued.isEmpty()) {
+        queued = req;
+        queuedRequiresInbound = false;
+    } else {
+        rejectUpdate(req, "rejected");
+        return {};
+    }
+    rejectUpdate(superseded, "cancelled");
+    if (op == "probe-update-sources" && !req["manual"].toBool()) {
+        QTimer::singleShot(0, this, &Bridge::dispatchNext);
+    } else {
+        dispatchNext();
+        if (!pending.isEmpty() && activeUpdate.value("requestId") != id) emit changed();
+    }
+    return failed || stopping ? QString{} : id;
 }
 void Bridge::refresh() { action(request("refresh")); }
 void Bridge::startPair(const QVariantMap &params) {
@@ -549,7 +796,9 @@ void Bridge::startDevice(const QString &id, bool readOnly) {
 void Bridge::stopViewer() {
     if (!controllerAvailable() || viewerId.isEmpty()) return;
     stopId = viewerId;
-    if (pending.isEmpty()) writeRequest(request("stop-viewer"));
+    if (installRequest(pending)) rejectUpdate(std::exchange(activeUpdate, {}), "cancelled");
+    if (installRequest(queued.value("op").toString())) rejectUpdate(std::exchange(queued, {}), "cancelled");
+    dispatchNext();
 }
 void Bridge::revealDevice(const QString &id) {
     auto req = request("reveal"); req.insert("deviceId", id); action(req);
@@ -823,29 +1072,83 @@ bool Bridge::allowed(const QJsonObject &req) const
 void Bridge::action(QJsonObject req, bool requireInbound)
 {
     const QString op = req.value("op").toString();
-    if (!allowed(req) || (requireInbound && !canDisconnect())) {
+    if (flushing || !allowed(req) || (requireInbound && !canDisconnect())) {
         if (isPreference(op)) emit preferenceFinished(op, false);
         return;
     }
-    if (busy()) {
+    if (busy() && (!isPreference(op) || !queued.isEmpty() || op == "set-close-mode")) {
         // Closing is possible even while a device action or settings save is underway.
         if (op == "set-close-mode") deferredClose = std::move(req);
+        else if (isPreference(op)) emit preferenceFinished(op, false);
         return;
     }
     if (grantForeground && viewerId.isEmpty() && req.value("op") == "reveal"
         && QGuiApplication::applicationState() == Qt::ApplicationActive
         && child.state() == QProcess::Running && child.processId() > 0)
         grantForeground(child.processId()); // local click, never a poll
-    if (backgroundRequest(pending)) {
+    if (!pending.isEmpty() || !automationSlot.isEmpty() || !cancelSlot.isEmpty() || !stopId.isEmpty()) {
         queued = std::move(req); // one local intent; revalidate after the outstanding snapshot
         queuedRequiresInbound = requireInbound;
-        emit changed();
+        dispatchNext();
+        if (!queued.isEmpty()) emit changed();
     } else writeRequest(std::move(req));
+}
+
+void Bridge::dispatchNext()
+{
+    while (updateEnabled() && pending.isEmpty()) {
+        QJsonObject next;
+        bool requireInbound = false;
+        if (!stopId.isEmpty() && stopId == viewerId) {
+            const auto op = queued.value("op").toString();
+            if (!isPreference(op) && !signalCommand(op) && !diagCommand(op))
+                rejectUpdate(std::exchange(queued, {}), "cancelled");
+            writeRequest(request("stop-viewer"));
+            return;
+        }
+        if (!automationSlot.isEmpty()) next = std::exchange(automationSlot, {});
+        else if (!cancelSlot.isEmpty()) next = std::exchange(cancelSlot, {});
+        else if (flushing) return;
+        else if (!queued.isEmpty()) {
+            next = std::exchange(queued, {});
+            requireInbound = queuedRequiresInbound;
+        } else if (!deferredClose.isEmpty()) next = std::exchange(deferredClose, {});
+        else if (std::exchange(checkPending, false)) next = request("check-update");
+        else if (!probeSlot.isEmpty()) next = std::exchange(probeSlot, {});
+        else if (negotiated() && resumePending) {
+            writeRequest(request("snapshot"));
+            return;
+        } else return;
+        const auto op = next.value("op").toString();
+        if (allowed(next) && (!requireInbound || canDisconnect()) && (!next.contains("requestId") || validUpdateRequest(next))) {
+            writeRequest(std::move(next));
+            return;
+        }
+        rejectUpdate(next, "rejected");
+        if (isPreference(op)) emit preferenceFinished(op, false);
+        emit changed();
+    }
 }
 
 void Bridge::writeRequest(QJsonObject req)
 {
     pending = req.value("op").toString();
+    if (pending == "prepare-update" || pending == "apply-update") permitId.clear();
+    if (pending == "snapshot" && schemaOffered) {
+        req["updateSchema"] = 4;
+        if (negotiated() && std::exchange(resumePending, false)) req["updateResume"] = true;
+    }
+    if (req.contains("requestId") && isUpdateRequest(pending)) {
+        activeUpdate = scalars(req, {"op", "requestId", "releaseId", "downloadId", "preflightId", "manual"});
+        if (!negotiated()) {
+            // Correlate legacy replies locally. Never extend their JSONL request.
+            req.remove("requestId");
+        } else if (pending == "set-update-automation" || pending == "set-update-config") {
+            // A preceding save or toggle can have advanced the revision while queued.
+            const auto revision = updateInfo.value("configRevision").toString();
+            if (!revision.isEmpty()) req["configRevision"] = revision;
+        }
+    }
     if (pending == "set-update-config") configSecret = req["token"].toString();
     const bool mediaCommand = pending == "set-audio-output" || pending == "set-media-prefs" || pending == "set-audio-volume" || pending == "set-hud-visible";
     QByteArray line;
@@ -870,7 +1173,7 @@ void Bridge::writeRequest(QJsonObject req)
         return;
     }
     const auto sent = child.write(line);
-    if (diagCommand(pending) || signalCommand(pending) || pairCommand(pending)) line.fill(0);
+    if (diagCommand(pending) || signalCommand(pending) || pairCommand(pending) || pending == "set-update-config") line.fill(0);
     if (sent != line.size()) { fail(tr("无法向本地服务发送请求。")); return; }
     deadline.start(pending == "snapshot" ? std::min(timeout, 8000) : timeout);
     if (pending != "snapshot" && pending != "signal-probe-status") emit changed();
@@ -891,46 +1194,74 @@ void Bridge::readReply()
     if (lf < 0) return;
     const auto doc = QJsonDocument::fromJson(buffer);
     const auto reply = doc.object();
-    const bool committing = commitsUpdate(reply, pending);
-    if (lf != buffer.size() - 1 || !doc.isObject() || !applyReply(reply, committing)) {
+    const auto info = reply["update"].toObject();
+    const bool metadata = diagCommand(pending) || signalCommand(pending) || reply["code"] == "bad-request";
+    const auto nextUpdate = metadata || (!reply.contains("update") && !schemaOffered) ? updateInfo
+        : updateSnapshot(info, reply["appVersion"].toString(version), configSecret);
+    if (lf != buffer.size() - 1 || !doc.isObject() || reply["v"] != 1 || !reply["ok"].isBool()
+        || !reply["code"].isString() || nextUpdate.isEmpty()
+        || (!metadata && nextUpdate.value("updateNegotiated").toBool() != schemaOffered)) {
         fail(tr("本地服务协议不兼容。请检查前后端版本。")); return;
     }
     buffer.clear();
+    if (!schemaOffered && pending == "snapshot" && nextUpdate.value("updateSchema") == 4) {
+        // Publish a single coherent initial snapshot after the backend acknowledges V4.
+        schemaOffered = true;
+        writeRequest(request("snapshot"));
+        return;
+    }
+    QVariantMap receipt, preflight;
+    if (!activeUpdate.isEmpty()) {
+        receipt = updateReceipt(reply, activeUpdate, negotiated());
+        if (receipt.isEmpty())
+            receipt = localReceipt(activeUpdate, "rejected", tr("无法核对更新操作，请重试。"));
+        if (!configSecret.isEmpty() && receipt.value("reason").toString().contains(configSecret))
+            receipt["reason"] = QString{};
+        if (pending == "prepare-update") {
+            preflight = updatePreflight(reply, receipt, negotiated());
+            if (preflight.value("blocked").toBool())
+                receipt = localReceipt(activeUpdate, "rejected", preflight.value("blockReason").toString());
+        }
+    }
+    configSecret.clear();
+    const bool committing = commitsUpdate(reply, pending)
+        && (pending != "apply-update" || receipt.value("status") == "accepted");
+    if (!applyReply(reply, committing, nextUpdate)) {
+        fail(tr("本地服务协议不兼容。请检查前后端版本。")); return;
+    }
     if (failed || stopping) return;
     const bool wasBusy = busy();
     deadline.stop();
     const QString finished = std::exchange(pending, {});
+    const auto submitted = std::exchange(activeUpdate, {});
+    // A viewer stop may have cancelled this request while its reply was in flight.
+    if (!submitted.isEmpty()) emit updateOperationReceipt(receipt);
     if (committing && !handoffCommitted) {
         handoffCommitted = true;
         emit updateLaunching(); // The shell may synchronously begin shutdown and send quit.
         if (failed || stopping) return;
     }
-    if (backgroundRequest(finished) && !stopId.isEmpty() && stopId == viewerId) {
-        // A viewer close still takes precedence over a queued device action.
-        // Retain settings edits for revalidation after the viewer stops.
-        const auto queuedOp = queued.value("op").toString();
-        if (!isPreference(queuedOp) && !signalCommand(queuedOp) && !diagCommand(queuedOp)) queued = {};
-        writeRequest(request("stop-viewer"));
-        publishFileManagerResult(reply, finished);
-        return;
+    if (wasBusy && !busy()) emit changed();
+    // Settings can submit their next field synchronously. Always acknowledge the
+    // completed field, even when an independent control operation is waiting.
+    if (isPreference(finished) && !flushing) {
+        const bool saved = finished != "set-update-config" || !negotiated()
+            || (receipt.value("applied").toBool() && receipt.value("persisted").toBool()
+                && receipt.value("status") == "applied");
+        emit preferenceFinished(finished, reply["ok"].toBool() && saved);
     }
-    auto next = std::exchange(queued, {});
-    if (!next.isEmpty() && allowed(next) && (!queuedRequiresInbound || canDisconnect())) {
-        writeRequest(std::move(next));
-    } else {
-        if (wasBusy) emit changed();
-        // Publish the result with busy cleared. Settings may submit the next edit
-        // synchronously, but only after a successful reply for the preceding one.
-        if (isPreference(finished)) emit preferenceFinished(finished, reply["ok"].toBool());
-        if (finished == "prepare-update" && !failed && !stopping)
-            emit updatePreflightReady(updatePreflight(reply));
-        const auto rejected = next.value("op").toString();
-        if (isPreference(rejected)) emit preferenceFinished(rejected, false);
-        if (!failed && !stopping && pending.isEmpty()) {
-            if (!stopId.isEmpty() && stopId == viewerId) writeRequest(request("stop-viewer"));
-            else if (!deferredClose.isEmpty()) writeRequest(std::exchange(deferredClose, {}));
+    if (!preflight.isEmpty() && !submitted.isEmpty() && !failed && !stopping && !flushing) {
+        if (negotiated() && !preflight.value("blocked").toBool() && updateInfo.value("releaseId") == preflight.value("releaseId")) {
+            // The server also enforces identity, expiry and single use. Never queue
+            // a different permit or dispatch one that expired behind a control.
+            permitId = preflight.value("preflightId").toString();
+            permitExpiryMs = QDateTime::fromString(preflight.value("expiresAt").toString(), Qt::ISODate).toMSecsSinceEpoch();
         }
+        emit boundUpdatePreflightReady(submitted.value("requestId").toString(), preflight);
+        emit updatePreflightReady(preflight);
     }
+    dispatchNext();
+    if (flushing) return;
     if (!failed && !stopping && pending.isEmpty() && std::exchange(cancelPairPending, false))
         cancelPair();
     if (!failed && !stopping && pending.isEmpty() && finished == "reset-pair" && controllerAvailable())
@@ -950,16 +1281,13 @@ void Bridge::readReply()
     if (!failed && !stopping && finished != "signal-probe-status") poll.start();
 }
 
-bool Bridge::applyAppInfo(const QJsonObject &reply)
+bool Bridge::applyAppInfo(const QJsonObject &reply, const QVariantMap &nextUpdate)
 {
     // A service may be from another build. Its version belongs to the updater
     // snapshot. Keep the workbench version consistent with the CLI and CMake.
-    const auto backendVersion = reply["appVersion"].toString(version);
     const auto nextCommit = reply["appCommit"].toString(QStringLiteral(LANDREMOTE_COMMIT));
     const bool nextInstalled = reply["serviceInstalled"].toBool();
     const bool nextRunning = reply["serviceRunning"].toBool();
-    const auto nextUpdate = pending == "prepare-update" && !reply.contains("update") ? updateInfo
-        : updateSnapshot(reply["update"].toObject(), backendVersion, std::exchange(configSecret, {}));
     const auto nextMode = reply["closeMode"].toString(mode);
     const bool nextConfigured = reply["closeModeConfigured"].toBool(configured);
     const auto nextTheme = reply["themeMode"].toString(theme);
@@ -990,6 +1318,8 @@ bool Bridge::applyAppInfo(const QJsonObject &reply)
     commit = nextCommit;
     installed = nextInstalled;
     running = nextRunning;
+    if (nextUpdate.value("state") != "ready" || nextUpdate.value("releaseId") != updateInfo.value("releaseId")
+        || nextUpdate.value("source") != updateInfo.value("source")) permitId.clear();
     updateInfo = nextUpdate;
     mode = nextMode;
     configured = nextConfigured;
@@ -1009,7 +1339,10 @@ bool Bridge::applyAppInfo(const QJsonObject &reply)
 void Bridge::updatePollInterval() {
     const auto state = updateInfo.value("state").toString();
     const bool activeUpdate = state == "checking" || state == "downloading" || state == "authorizing"
-        || state == "draining" || state == "launching";
+        || state == "draining" || state == "launching" || state == "applying"
+        || updateInfo.value("automationPending").toBool() || updateInfo.value("checkingInBackground").toBool()
+        || updateInfo.value("revalidating").toBool() || updateInfo.value("mirrorProbe").toMap().value("state") == "probing"
+        || updateInfo.value("githubProbe").toMap().value("state") == "probing";
     const auto tasks = fileManagerInfo.value("tasks").toList();
     const bool activeTask = std::any_of(tasks.cbegin(), tasks.cend(), [](const QVariant &task) {
         const auto state = task.toMap().value("state").toString();
@@ -1020,10 +1353,9 @@ void Bridge::updatePollInterval() {
     if (poll.interval() != interval) poll.setInterval(interval);
 }
 
-bool Bridge::applyReply(const QJsonObject &reply, bool committing)
+bool Bridge::applyReply(const QJsonObject &reply, bool committing, const QVariantMap &nextUpdate)
 {
-    if (reply.value("v") != QJsonValue(1) || !reply.value("ok").isBool()
-        || !reply.value("code").isString() || !validPreferences(reply) || !validFileManagerReply(reply)) return false;
+    if (!validPreferences(reply) || !validFileManagerReply(reply)) return false;
     if (diagCommand(pending)) return applyDiag(reply);
     if (pending == "snapshot" && diagUploading && (reply.contains("diagUpload") || reply.contains("diagUploadError"))) {
         if (!finishDiagUpload(reply)) return false;
@@ -1055,7 +1387,7 @@ bool Bridge::applyReply(const QJsonObject &reply, bool committing)
     const bool conflict = reply["code"] == "resident-in-use" || reply["mode"] == "resident-in-use";
     const bool metadata = isUpdateRequest(pending) || isSharedPreference(pending);
     if (!conflict && metadata && !reply.contains("mode") && (isUpdateRequest(pending) || !valid)) {
-        if (applyAppInfo(reply)) emit changed();
+        if (applyAppInfo(reply, nextUpdate)) emit changed();
         return true;
     }
     for (const auto key : {"controllerAvailable", "hostObservable", "hostManageable"})
@@ -1089,7 +1421,7 @@ bool Bridge::applyReply(const QJsonObject &reply, bool committing)
         disconnectAllowed = false;
         policy = QStringLiteral("unavailable");
         statusText = message;
-        if (applyAppInfo(reply) || notify) emit changed();
+        if (applyAppInfo(reply, nextUpdate) || notify) emit changed();
         return true;
     }
     if (!reply.contains("closeMode") || !reply.value("devices").isArray() || !text.isString()
@@ -1146,8 +1478,19 @@ bool Bridge::applyReply(const QJsonObject &reply, bool committing)
     transferInfo = nextTransfer;
     muted = nextMuted; policy = nextPolicy; hostText = host; disconnectAllowed = can; statusText = message;
     if (next != rows) { rows = std::move(next); emit devicesChanged(); }
-    if (applyAppInfo(reply) || notify) emit changed();
+    if (applyAppInfo(reply, nextUpdate) || notify) emit changed();
     return true;
+}
+
+void Bridge::resetUpdateSession(const QString &status)
+{
+    epoch.clear();
+    permitId.clear();
+    schemaOffered = resumePending = checkPending = false;
+    updateInfo["updateSchema"] = 0;
+    updateInfo["updateNegotiated"] = false;
+    for (auto *slot : {&activeUpdate, &automationSlot, &cancelSlot, &probeSlot, &queued})
+        if (slot->contains("requestId")) rejectUpdate(std::exchange(*slot, {}), status);
 }
 
 void Bridge::fail(const QString &message)
@@ -1160,6 +1503,7 @@ void Bridge::fail(const QString &message)
     if (!viewerId.isEmpty()) { viewerId.clear(); emit viewerSessionEnded(); }
     const auto op = queued.isEmpty() ? pending : queued.value("op").toString();
     const bool closeWaiting = !deferredClose.isEmpty() && op != "set-close-mode";
+    resetUpdateSession("rejected");
     deadline.stop(); probePoll.stop(); poll.stop(); pending.clear(); queued = {}; deferredClose = {}; buffer.clear();
     transferInfo.clear(); fileManagerInfo.clear(); fileManagerQueue.clear(); hostText.clear(); statusText = message;
     if (!rows.isEmpty()) { rows.clear(); emit devicesChanged(); }
@@ -1180,10 +1524,30 @@ void Bridge::ended()
     else if (!failed) fail(tr("本地服务已退出。请重新打开工作台。"));
 }
 
+void Bridge::flushUpdateControls()
+{
+    // Consume replies in order so a queued toggle uses the revision acknowledged
+    // by the preceding operation. No nested GUI event loop or ordinary saves.
+    QDeadlineTimer budget(std::min(5500, reap.interval()));
+    while (updateEnabled() && (!automationSlot.isEmpty() || !cancelSlot.isEmpty()
+            || pending == "set-update-automation" || pending == "cancel-update")) {
+        dispatchNext();
+        if (pending.isEmpty() || budget.hasExpired()) break;
+        if (!child.waitForReadyRead(int(budget.remainingTime()))) break;
+    }
+}
+
 void Bridge::shutdown()
 {
-    if (stopping) return;
-    stopping = true; probePoll.stop(); poll.stop(); deadline.stop();
+    if (stopping || flushing) return;
+    flushing = true;
+    probePoll.stop(); poll.stop();
+    if (installRequest(pending)) rejectUpdate(std::exchange(activeUpdate, {}), "cancelled");
+    flushUpdateControls();
+    stopping = true;
+    flushing = false;
+    deadline.stop();
+    resetUpdateSession("cancelled");
     configSecret.clear();
     if (deferredClose.isEmpty() && queued.value("op") == "set-close-mode") deferredClose = queued;
     const bool wasIdle = pending.isEmpty();

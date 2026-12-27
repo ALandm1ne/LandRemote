@@ -9,6 +9,7 @@ Views.KleinDialog {
     objectName: "settingsDialog"
     required property var bridge
     required property var shell
+    required property var updateController
     required property string serviceStatus
     required property string serviceTone
     readonly property bool editable: initial !== null && bridge.preferencesAvailable && !saving && !updates.installing
@@ -34,7 +35,22 @@ Views.KleinDialog {
         "set-control": draftPolicy
     })
     readonly property var changes: initial ? Object.keys(draft).filter(op => draft[op] !== initial[op]) : []
-    readonly property bool dirty: changes.length > 0 || updates.dirty || signalPane.dirty || diagPane.dirty
+    readonly property bool dirty: visible && (changes.length > 0 || updates.dirty || signalPane.dirty || diagPane.dirty)
+    readonly property bool onUpdatePage: visible && tabs.currentIndex === 1
+    readonly property bool conflictingModal: unsaved.visible || signalPane.confirming || settingsOutput.popupOpen
+    readonly property bool confirmingUpdate: updateController.updateConfirmVisible
+    readonly property bool probeOnEntry: onUpdatePage && updates.canProbe
+    onProbeOnEntryChanged: if (probeOnEntry) Qt.callLater(settings.probeSources)
+    function probeSources() {
+        if (probeOnEntry && updates.info.autoCheckEffective) bridge.probeUpdateSources(false)
+    }
+    // Refresh once per dialog session, when General is first visited.
+    property bool outputsRequested: false
+    function loadOutputs() {
+        if (outputsRequested || tabs.currentIndex !== 0) return
+        outputsRequested = true
+        bridge.listAudioOutputs()
+    }
     property string pending: ""
     property bool checkAfterSave: false
     property bool closeAfterSave: true
@@ -45,7 +61,7 @@ Views.KleinDialog {
     width: Math.min(680, parent.width - 32)
     height: Math.min(560, parent.height - 32)
     padding: 1; topPadding: 2
-    closePolicy: dirty || saving || updates.confirming || signalPane.confirming ? Popup.NoAutoClose : Popup.CloseOnEscape | Popup.CloseOnPressOutside
+    closePolicy: dirty || saving || confirmingUpdate || signalPane.confirming ? Popup.NoAutoClose : Popup.CloseOnEscape | Popup.CloseOnPressOutside
     Overlay.modal: Rectangle {
         color: Views.Theme.scrim
         // Qt 6.8 filters presses on the dimmer before its children receive them.
@@ -55,7 +71,7 @@ Views.KleinDialog {
             parent: settings.background
             x: -settings.x; y: -settings.y
             width: settings.parent.width; height: settings.parent.height
-            enabled: settings.opened && settings.dirty && !settings.saving && !unsaved.visible && !updates.confirming && !signalPane.confirming
+            enabled: settings.opened && settings.dirty && !settings.saving && !settings.conflictingModal && !settings.confirmingUpdate
             containmentMask: QtObject {
                 function contains(p: point): bool {
                     return !settings.background.contains(backdrop.mapToItem(settings.background, p))
@@ -66,15 +82,19 @@ Views.KleinDialog {
     }
 
     function showPage(index) {
-        if (unsaved.visible || updates.confirming || signalPane.confirming || saving) return
+        if (conflictingModal || confirmingUpdate || saving) return
         tabs.currentIndex = index
         if (!visible) open()
     }
     function openUpdates() {
-        if (unsaved.visible || updates.confirming || signalPane.confirming || saving) return
+        if (conflictingModal || confirmingUpdate || saving) return
         showPage(1)
         // Keep a verified installer available for retry after a declined UAC prompt.
-        if (updates.phase !== "ready" && !updates.dirty && updates.editable) bridge.checkUpdate()
+        if (updates.phase !== "ready" && !dirty && !updates.active && bridge.preferencesAvailable) checkUpdate()
+    }
+    function checkUpdate() {
+        updateController.clearUpdateIntent()
+        bridge.checkUpdate()
     }
     function loadDraft() {
         if (initial || !bridge.preferencesAvailable) return
@@ -96,11 +116,12 @@ Views.KleinDialog {
         signalPane.reset()
         diagPane.reset()
         if (tabs.currentIndex === 3) bridge.getDiagConfig()
-        bridge.listAudioOutputs()
+        loadOutputs()
         generalScroll.contentItem.contentY = 0
         updates.contentItem.contentY = 0
     }
     onClosed: {
+        outputsRequested = false
         signalPane.cancelProbe()
         signalPane.reset()
         diagPane.reset()
@@ -111,14 +132,12 @@ Views.KleinDialog {
         previousFocus = null
     }
     function cancel() {
-        if (saving) return
-        if (updates.confirming) { updates.dismissPreflight(); return }
+        if (saving || confirmingUpdate) return
         if (unsaved.visible) unsaved.close()
         close()
     }
     function done() {
-        if (saving) return
-        if (updates.confirming) { updates.dismissPreflight(); return }
+        if (saving || confirmingUpdate) return
         if (signalPane.confirming) { signalPane.dismiss(); return }
         if (unsaved.visible) { unsaved.close(); return }
         if (dirty) unsaved.open()
@@ -126,7 +145,7 @@ Views.KleinDialog {
     }
     Shortcut {
         sequence: "Escape"
-        enabled: settings.opened && settings.dirty && !settings.saving && !unsaved.visible && !settingsOutput.popupOpen && !signalPane.confirming
+        enabled: settings.opened && settings.dirty && !settings.saving && !settings.conflictingModal && !settings.confirmingUpdate
         onActivated: settings.done()
     }
 
@@ -153,7 +172,7 @@ Views.KleinDialog {
             diagPane.save()
         } else if (checkAfterSave) {
             checkAfterSave = false
-            bridge.checkUpdate()
+            checkUpdate()
         } else if (!changes.length) {
             if (closeAfterSave) close()
         } else {
@@ -286,6 +305,7 @@ Views.KleinDialog {
                 SettingsTab { pageIndex: 2; glyph: "globe"; objectName: "signalTab"; text: qsTr("网络与信令") }
                 SettingsTab { pageIndex: 3; glyph: "activity"; objectName: "diagTab"; text: qsTr("诊断日志") }
                 onCurrentIndexChanged: {
+                    if (settings.visible) settings.loadOutputs()
                     if (currentIndex === 3 && settings.visible && !diagPane.dirty)
                         settings.bridge.getDiagConfig()
                     if (currentIndex === 2 && settings.visible && !signalPane.dirty)
@@ -308,8 +328,8 @@ Views.KleinDialog {
             ScrollView {
                 id: generalScroll
                 ScrollBar.vertical.policy: contentHeight > availableHeight ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
-                ScrollBar.vertical.palette.mid: Views.Theme.darkMode ? "#5C6270" : "#9BA0AB"
-                ScrollBar.vertical.palette.dark: Views.Theme.darkMode ? "#7A8294" : "#7A808D"
+                ScrollBar.vertical.palette.mid: Views.Theme.muted
+                ScrollBar.vertical.palette.dark: Views.Theme.secondary
                 clip: true; contentWidth: availableWidth
                 ColumnLayout {
                     width: Math.max(0, generalScroll.availableWidth - (generalScroll.effectiveScrollBarWidth > 0 ? generalScroll.effectiveScrollBarWidth + 8 : 0))
@@ -475,6 +495,7 @@ Views.KleinDialog {
                 id: updates
                 enabled: !unsaved.visible
                 bridge: settings.bridge
+                updateController: settings.updateController
                 generalDirty: settings.changes.length > 0 || signalPane.dirty || diagPane.dirty
                 saving: settings.saving
                 onCheckRequested: settings.save(true, false)
@@ -513,8 +534,7 @@ Views.KleinDialog {
                 horizontalPadding: 6
                 enabled: !settings.saving && !unsaved.visible && !updates.installing && (!settings.dirty || settings.canSave)
                 onClicked: {
-                    if (settings.saving || unsaved.visible) return
-                    if (updates.confirming) { updates.dismissPreflight(); return }
+                    if (settings.saving || unsaved.visible || settings.confirmingUpdate) return
                     if (settings.dirty) settings.save(false, true)
                     else settings.close()
                 }

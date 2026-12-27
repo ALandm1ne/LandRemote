@@ -304,7 +304,7 @@ Views.KleinDialog {
             spacing: 2
             Views.PlainLabel {
                 Layout.fillWidth: true
-                text: pane.local ? qsTr("本机文件") : qsTr("远端文件")
+                text: pane.local ? qsTr("主控端文件") : qsTr("被控端文件")
                 font.weight: Font.DemiBold
             }
             FileAction {
@@ -337,7 +337,7 @@ Views.KleinDialog {
                 Layout.fillWidth: true; Layout.minimumWidth: 0
                 readOnly: !pane.local; selectByMouse: true
                 enabled: !pane.local || pane.canBrowse
-                Accessible.name: pane.local ? qsTr("本机路径") : qsTr("远端路径")
+                Accessible.name: pane.local ? qsTr("主控端路径") : qsTr("被控端路径")
                 text: dialog.displayPath(pane.path, pane.local)
                 font.family: Views.Theme.monoFontFamily
                 onAccepted: pane.openPath(text === qsTr("此电脑") ? "computer" : text)
@@ -468,9 +468,9 @@ Views.KleinDialog {
                     const truncated = pane.listing.truncated
                     const count = pane.selectedFilePaths.length
                     if (count && pane.local && dialog.remoteListing.path === "computer")
-                        return qsTr("请先在远端打开目标文件夹")
+                        return qsTr("请先在被控端打开目标文件夹")
                     if (count && !pane.local && dialog.localListing.path === "computer")
-                        return qsTr("请先在本机打开目标文件夹")
+                        return qsTr("请先在主控端打开目标文件夹")
                     if (truncated) return qsTr("仅显示部分文件")
                     return count ? qsTr("已选 %1 项").arg(count) : ""
                 }
@@ -480,7 +480,7 @@ Views.KleinDialog {
             Views.ViewButton {
                 objectName: pane.local ? "fileManagerUpload" : "fileManagerDownload"
                 id: transfer
-                text: pane.local ? qsTr("上传到远端") : qsTr("下载到本机")
+                text: pane.local ? qsTr("上传到被控端") : qsTr("下载到主控端")
                 contentItem: RowLayout {
                     spacing: 5
                     UtilityIcon {

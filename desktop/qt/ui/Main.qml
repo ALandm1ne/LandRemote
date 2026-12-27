@@ -16,8 +16,10 @@ ApplicationWindow {
     width: 1000; height: 720; minimumWidth: 540; minimumHeight: 500
     flags: Qt.Window | Qt.FramelessWindowHint | Qt.WindowMinMaxButtonsHint | Qt.WindowSystemMenuHint
     readonly property real captionHeight: bar.height
-    readonly property bool otherModal: closePrompt.visible || deviceMedia.visible || sendDialog.visible || endInbound.visible
-        || fileManagerDialog.visible || pairDialog.visible
+    readonly property bool conflictingModal: closePrompt.visible || deviceMedia.visible || sendDialog.visible || endInbound.visible
+        || fileManagerDialog.visible || pairDialog.visible || settings.conflictingModal
+    readonly property bool updateConfirmVisible: updateConfirmDialog.visible
+    readonly property bool otherModal: conflictingModal || updateConfirmVisible
     readonly property bool hasModal: settings.visible || otherModal
     readonly property real captionEnd: hasModal ? 0 : actions.x
     readonly property rect maximizeButtonRect: hasModal ? Qt.rect(0, 0, 0, 0)
@@ -36,7 +38,9 @@ ApplicationWindow {
         value: (root.pendingTheme || root.bridge.themeMode) === "dark"
     }
     readonly property bool narrow: width < 650
-    readonly property bool hasUpdate: bridge.update.state === "available" || bridge.update.state === "ready"
+    readonly property var updateInfo: bridge.update
+    readonly property bool installing: ["authorizing", "draining", "launching", "applying"].includes(updateInfo.state)
+    readonly property bool hasUpdate: ["available", "downloading", "ready"].includes(updateInfo.state) || installing
     readonly property string serviceStatus: bridge.serviceRunning ? qsTr("系统服务运行中") : qsTr("未运行")
     readonly property string serviceTone: bridge.serviceRunning ? "online" : "neutral"
     color: Views.Theme.canvas
@@ -52,11 +56,129 @@ ApplicationWindow {
     font.pixelSize: Views.Theme.body
     onClosing: event => {
         if (shell.systemShuttingDown || bridge.updateHandoffCommitted) {
+            clearUpdateIntent()
             event.accepted = true
             return
         }
         event.accepted = false
         requestClose()
+    }
+    // A click reserves an identity. Only an accepted, matching download may
+    // turn that reservation into permission to request a preflight.
+    property bool installAfterDownload: false
+    property string installOrigin: ""
+    property string intentRequestId: ""
+    property string intentReleaseId: ""
+    property string intentDownloadId: ""
+    property string intentBridgeEpoch: ""
+    property string intentSource: ""
+    property string preflightRequestId: ""
+    property string preflightId: ""
+    property string updateBlockReason: ""
+    readonly property string updateReleaseId: updateInfo.releaseId || ""
+    onUpdateReleaseIdChanged: updateBlockReason = ""
+    property bool showUpdatesAfterModal: false
+    readonly property bool settingsBlocked: settings.dirty || settings.saving
+    onSettingsBlockedChanged: if (settingsBlocked && installOrigin) clearUpdateIntent()
+    onConflictingModalChanged: if (conflictingModal && installOrigin) clearUpdateIntent()
+    onOtherModalChanged: {
+        if (!otherModal && showUpdatesAfterModal) {
+            showUpdatesAfterModal = false
+            settings.showPage(1)
+        }
+    }
+    onVisibleChanged: if (!visible) clearUpdateIntent()
+
+    function clearUpdateIntent() {
+        installAfterDownload = false
+        installOrigin = ""
+        intentRequestId = ""
+        intentReleaseId = ""
+        intentDownloadId = ""
+        intentBridgeEpoch = ""
+        intentSource = ""
+        preflightRequestId = ""
+        preflightId = ""
+        updateBlockReason = ""
+        if (updateConfirmDialog.visible) updateConfirmDialog.close()
+    }
+    function blockInstall(reason) {
+        clearUpdateIntent()
+        updateBlockReason = reason || qsTr("无法确认当前远程会话状态，请重试。")
+        if (!otherModal) settings.showPage(1)
+    }
+    function beginIntent(origin) {
+        installOrigin = origin
+        intentBridgeEpoch = bridge.bridgeEpoch
+        intentReleaseId = updateInfo.updateNegotiated ? updateInfo.releaseId : ""
+        intentSource = updateInfo.source
+        updateBlockReason = ""
+    }
+    function intentMatches() {
+        const info = bridge.update
+        return !!installOrigin && !!intentBridgeEpoch && bridge.bridgeEpoch === intentBridgeEpoch
+            && bridge.updateEnabled && !settingsBlocked && !conflictingModal
+            && (installOrigin !== "pane" || settings.onUpdatePage)
+            && info.source === intentSource
+            && (intentReleaseId ? info.updateNegotiated && info.releaseId === intentReleaseId : !info.updateNegotiated)
+            && (!intentDownloadId || (info.downloadId === intentDownloadId && info.operationOrigin === "manual"))
+    }
+    function redirectUpdateAction() {
+        if (updateConfirmVisible) return true
+        if (conflictingModal) {
+            showUpdatesAfterModal = true
+            return true
+        }
+        if (settingsBlocked || updateInfo.revalidating || !bridge.preferencesAvailable
+                || (updateInfo.updateNegotiated && (!updateInfo.boundInstallSupported || !updateInfo.releaseId))) {
+            settings.showPage(1)
+            return true
+        }
+        return false
+    }
+    function startBoundDownloadAndInstall(origin) {
+        if (updateInfo.state !== "available" || installOrigin) return
+        // With unsaved general preferences the pane only offers a download.
+        const downloadOnly = origin === "pane" && settings.dirty && !settings.saving && !otherModal
+        if (!downloadOnly && redirectUpdateAction()) return
+        updateBlockReason = ""
+        const id = bridge.requestUpdateDownload(updateInfo.releaseId || "")
+        if (!id) {
+            blockInstall(qsTr("无法开始下载，请重试。"))
+        } else if (!downloadOnly && updateInfo.updateNegotiated) {
+            beginIntent(origin)
+            intentRequestId = id
+        }
+    }
+    function cancelUpdateDownload() {
+        clearUpdateIntent()
+        bridge.requestUpdateCancel(updateInfo.downloadId || "")
+    }
+    function requestBoundInstall(origin) {
+        if (updateInfo.state !== "ready" || preflightRequestId || redirectUpdateAction()) return
+        if (installOrigin) clearUpdateIntent()
+        beginIntent(origin)
+        sendPreflight()
+    }
+    function sendPreflight() {
+        installAfterDownload = false
+        preflightRequestId = bridge.requestUpdatePreflight(intentReleaseId)
+        if (!preflightRequestId) blockInstall(qsTr("无法检查安装条件，请重试。"))
+    }
+    function maybeInstallDownload() {
+        if (!installAfterDownload || !intentDownloadId || !intentMatches()) return
+        if (bridge.update.state !== "ready" || bridge.update.revalidating || bridge.busy || otherModal) return
+        sendPreflight()
+    }
+    function applyPreflight(allowDisconnect) {
+        if (!intentMatches() || bridge.update.state !== "ready" || bridge.update.revalidating
+                || (bridge.update.updateNegotiated && !preflightId)) {
+            clearUpdateIntent()
+            return
+        }
+        const id = bridge.requestUpdateApply(intentReleaseId, preflightId, allowDisconnect)
+        clearUpdateIntent()
+        if (!id) blockInstall(qsTr("无法开始安装，请重新确认更新。"))
     }
     property var viewer: null
     Component {
@@ -98,7 +220,53 @@ ApplicationWindow {
             window.start()
         }
         function onViewerSessionEnded() { if (root.viewer) root.viewer.finish(false) }
-        function onChanged() { if (endInbound.opened && !root.bridge.canDisconnect) endInbound.close() }
+        function onChanged() {
+            if (endInbound.opened && !root.bridge.canDisconnect) endInbound.close()
+            if (!root.installOrigin) return
+            const phase = root.bridge.update.state
+            if (!root.intentMatches() || !["available", "downloading", "ready"].includes(phase)
+                    || (phase === "available" && root.intentDownloadId)
+                    || ((root.preflightRequestId || root.updateConfirmVisible) && phase !== "ready")) {
+                root.clearUpdateIntent()
+            } else if (root.installAfterDownload && phase === "ready") {
+                Qt.callLater(root.maybeInstallDownload)
+            }
+        }
+        function onUpdateOperationReceipt(receipt) {
+            if (!receipt.requestId) return
+            const download = receipt.operation === "download-update" && receipt.requestId === root.intentRequestId
+            const preparing = receipt.operation === "prepare-update" && receipt.requestId === root.preflightRequestId
+            if (!download && !preparing) return
+            if (receipt.status === "cancelled") {
+                root.clearUpdateIntent()
+            } else if (receipt.status === "rejected" || receipt.status === "failed") {
+                root.blockInstall(receipt.reason)
+            } else if (download && receipt.status === "accepted" && !root.intentDownloadId) {
+                if (!root.intentMatches() || !receipt.downloadId || receipt.releaseId !== root.intentReleaseId) {
+                    root.clearUpdateIntent()
+                    return
+                }
+                root.intentDownloadId = receipt.downloadId
+                root.installAfterDownload = true
+                Qt.callLater(root.maybeInstallDownload)
+            }
+        }
+        function onBoundUpdatePreflightReady(requestId, preflight) {
+            if (!requestId || requestId !== root.preflightRequestId || !root.intentMatches()
+                    || (preflight.releaseId || "") !== root.intentReleaseId) return
+            root.preflightRequestId = ""
+            if (preflight.blocked || (root.intentReleaseId && !preflight.preflightId)) {
+                root.blockInstall(preflight.blockReason)
+                return
+            }
+            root.preflightId = preflight.preflightId || ""
+            if (preflight.needsConfirmation) {
+                updateConfirmDialog.summary = preflight.sessionSummary || qsTr("当前存在活动远程会话")
+                updateConfirmDialog.open()
+            } else {
+                root.applyPreflight(false)
+            }
+        }
         function onPreferenceFinished(op, ok) {
             if (op === "set-theme-mode") root.pendingTheme = ""
         }
@@ -109,16 +277,20 @@ ApplicationWindow {
     Connections {
         target: root.shell
         function onShuttingDown() {
+            root.showUpdatesAfterModal = false
+            root.clearUpdateIntent()
             if (root.viewer) root.viewer.finish(false, root.bridge.updateHandoffCommitted)
         }
         function onSettingsRequested() { if (!root.otherModal) settings.showPage(0) }
         function onUpdatesRequested() { if (!root.otherModal) settings.openUpdates() }
+        function onInstallUpdateRequested() { root.requestBoundInstall("tray") }
     }
     function toggleMaximized() {
         if (visibility === Window.Maximized) showNormal()
         else showMaximized()
     }
     function requestClose() {
+        if (updateConfirmDialog.visible) { clearUpdateIntent(); return }
         if (closePrompt.visible) { closePrompt.dismiss(); return }
         if (settings.visible) { settings.done(); return }
         if (deviceMedia.visible) { deviceMedia.close(); return }
@@ -126,6 +298,7 @@ ApplicationWindow {
         if (fileManagerDialog.visible) { fileManagerDialog.close(); return }
         if (pairDialog.visible) { pairDialog.close(); return }
         if (endInbound.visible) { endInbound.close(); return }
+        clearUpdateIntent()
         if (shell.trayAvailable && !bridge.closeModeConfigured) closePrompt.open()
         else shell.closeWindow()
     }
@@ -196,6 +369,78 @@ ApplicationWindow {
             anchors.verticalCenter: parent.verticalCenter
             anchors.right: windowButtons.left; anchors.rightMargin: 10
             spacing: 4
+            Views.ViewButton {
+                id: topUpdateButton
+                objectName: "topUpdateButton"
+                readonly property bool downloading: root.updateInfo.state === "downloading"
+                readonly property bool ready: root.updateInfo.state === "ready"
+                readonly property bool compact: root.width < 700
+                readonly property bool critical: root.updateInfo.signatureVerified === true
+                    && root.updateInfo.securityCritical === true
+                readonly property string description: root.installing ? qsTr("正在安装更新…")
+                    : downloading ? qsTr("查看下载进度 · %1").arg(text)
+                    : ready ? qsTr("重启以安装更新")
+                    : root.updateInfo.updateNegotiated ? qsTr("下载并安装更新") : qsTr("下载更新")
+                visible: root.hasUpdate
+                enabled: visible && root.bridge.updateEnabled && !root.installing && !root.preflightRequestId
+                    && (downloading || !root.intentRequestId)
+                implicitHeight: 30
+                horizontalPadding: compact ? 7 : 9
+                variant: "quiet"
+                text: root.installing ? qsTr("安装中") : ready ? qsTr("重启安装")
+                    : downloading ? (root.updateInfo.progress >= 99 ? qsTr("校验中") : root.updateInfo.progress + "%")
+                    : qsTr("更新")
+                Accessible.name: description
+                Accessible.description: critical ? qsTr("重要安全更新可用") : ""
+                contentItem: Row {
+                    spacing: 5
+                    UtilityIcon {
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 16; height: 16
+                        glyph: root.installing || topUpdateButton.ready ? "refresh" : "download"
+                        ink: topUpdateButton.enabled ? Views.Theme.accentText : Views.Theme.muted
+                    }
+                    Views.PlainLabel {
+                        visible: !topUpdateButton.compact && !topUpdateButton.downloading
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: topUpdateButton.text
+                        font: topUpdateButton.font
+                        color: topUpdateButton.enabled ? Views.Theme.accentText : Views.Theme.muted
+                    }
+                    Views.PlainLabel {
+                        objectName: "topUpdateProgress"
+                        visible: !topUpdateButton.compact && topUpdateButton.downloading
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: topUpdateButton.text
+                        font.pixelSize: Views.Theme.compact
+                        font.family: Views.Theme.monoFontFamily
+                        color: Views.Theme.accentText
+                    }
+                    UtilityIcon {
+                        objectName: "topUpdateSecurityIndicator"
+                        visible: topUpdateButton.critical
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 16; height: 16
+                        glyph: "shield"; ink: Views.Theme.danger
+                        Accessible.name: qsTr("重要安全更新可用")
+                    }
+                }
+                ToolTip {
+                    id: topUpdateTip
+                    visible: topUpdateButton.hovered
+                    delay: 450
+                    text: topUpdateButton.critical ? qsTr("重要安全更新可用") : topUpdateButton.description
+                    contentItem: Views.PlainLabel { text: topUpdateTip.text; font.pixelSize: Views.Theme.caption }
+                    background: Rectangle {
+                        color: Views.Theme.surface; border.color: Views.Theme.lineStrong; radius: Views.Theme.radius
+                    }
+                }
+                onClicked: {
+                    if (downloading) settings.showPage(1)
+                    else if (ready) root.requestBoundInstall("toolbar")
+                    else root.startBoundDownloadAndInstall("toolbar")
+                }
+            }
             ThemeToggleButton {
                 enabled: root.bridge.preferencesAvailable && !root.bridge.busy && !reveal.visible
                 onClicked: {
@@ -225,20 +470,6 @@ ApplicationWindow {
                     }
                 }
                 onClicked: settings.showPage(0)
-                AbstractButton {
-                    objectName: "updateBadge"
-                    visible: root.hasUpdate
-                    Accessible.name: qsTr("有新版本")
-                    width: 20; height: 20; x: parent.width - 14; y: -3
-                    onClicked: settings.showPage(1)
-                    background: Item {
-                        Rectangle {
-                            anchors.centerIn: parent
-                            width: 10; height: 10; radius: 5
-                            color: Views.Theme.dangerSolid; border.width: 2; border.color: Views.Theme.sidebar
-                        }
-                    }
-                }
             }
         }
         Row {
@@ -525,7 +756,66 @@ ApplicationWindow {
         id: settings
         bridge: root.bridge
         shell: root.shell
+        updateController: root
         serviceStatus: root.serviceStatus
         serviceTone: root.serviceTone
+        onOnUpdatePageChanged: {
+            if (!onUpdatePage) {
+                root.updateBlockReason = ""
+                if (root.installOrigin === "pane") root.clearUpdateIntent()
+            }
+        }
+    }
+    Views.KleinDialog {
+        id: updateConfirmDialog
+        objectName: "updateConfirmDialog"
+        property string summary
+        property var previousFocus: null
+        width: Math.min(460, root.width - 32)
+        title: qsTr("安装更新并断开远程连接？")
+        closePolicy: Popup.CloseOnEscape
+        onAboutToShow: previousFocus = root.activeFocusItem
+        onClosed: {
+            root.clearUpdateIntent()
+            summary = ""
+            if (root.visible && !root.otherModal) {
+                if (previousFocus && previousFocus.visible && previousFocus.enabled)
+                    previousFocus.forceActiveFocus()
+                else if (!settings.visible && topUpdateButton.visible && topUpdateButton.enabled)
+                    topUpdateButton.forceActiveFocus()
+            }
+            previousFocus = null
+        }
+        contentItem: ColumnLayout {
+            spacing: 14
+            Views.PlainLabel {
+                objectName: "updateSessionSummary"
+                Layout.fillWidth: true; Layout.minimumWidth: 0
+                wrapMode: Text.Wrap; color: Views.Theme.warningText; font.bold: true
+                text: updateConfirmDialog.summary
+            }
+            Views.PlainLabel {
+                Layout.fillWidth: true; Layout.minimumWidth: 0
+                wrapMode: Text.Wrap; elide: Text.ElideNone; lineHeight: 1.3
+                color: Views.Theme.secondary
+                text: qsTr("点击「继续安装」后，将先请求 Windows 管理员授权。授权通过后会自动断开当前远程连接、恢复本机显示器并重启 LandRemote 与系统服务。如果你正在远程操作本机，请在断开前完成管理员授权，更新完成后稍等片刻即可重新连接。")
+            }
+            Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Views.Theme.line }
+            RowLayout {
+                Layout.fillWidth: true; spacing: 10
+                Item { Layout.fillWidth: true }
+                Views.ViewButton {
+                    objectName: "updateConfirmCancelButton"; text: qsTr("取消")
+                    Layout.preferredWidth: 86
+                    onClicked: root.clearUpdateIntent()
+                }
+                Views.ViewButton {
+                    objectName: "updateConfirmProceedButton"; text: qsTr("继续安装"); variant: "primary"
+                    enabled: updateConfirmDialog.visible && !root.bridge.busy && !root.updateInfo.revalidating
+                        && root.updateInfo.state === "ready" && root.intentMatches()
+                    onClicked: root.applyPreflight(true)
+                }
+            }
+        }
     }
 }

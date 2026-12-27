@@ -1,11 +1,14 @@
 // Test-only peer. Refuse to run without a fixture marker in the explicit state directory.
 #include <QCoreApplication>
+#include <QDateTime>
+#include <QRegularExpression>
 #include <QDir>
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QThread>
+#include <QUuid>
 #include <iostream>
 
 static QJsonObject idleUpdate(const QString &repo, bool hasToken, const QString &version)
@@ -34,6 +37,141 @@ static void setRelease(QJsonObject &update, bool ready)
     update["activeWorkers"] = 0;
     update["bytesPerSecond"] = 0;
 }
+
+// The fixture name selects protocol support. Keep the pre-negotiation reply
+// wire-compatible with the old peer so a V4-only request cannot slip through.
+struct UpdateProtocol {
+    bool v4;
+    bool negotiated = false;
+    bool autoCheck = true, autoDownload = true;
+    int revision = 1;
+    const QString releaseId = QString(64, 'a');
+    QString downloadId, permit;
+    static QString id() { return QUuid::createUuid().toString(QUuid::Id128); }
+    QString configRevision() const { return QString::number(revision, 16).rightJustified(64, '0'); }
+
+    bool validate(const QJsonObject &req, bool first)
+    {
+        const auto op = req["op"].toString();
+        if (first && op != "snapshot") return false;
+        if (op == "snapshot") {
+            if (first || !v4) return req.size() == 2;
+            const bool resume = req.contains("updateResume");
+            if (req.size() != 3 + resume || req["updateSchema"] != QJsonValue(4)
+                || (resume && (!negotiated || req["updateResume"] != QJsonValue(true)))) return false;
+            negotiated = true;
+            return true;
+        }
+        if (op == "check-update") return req.size() == 2;
+        if (negotiated) {
+            const auto key = req["requestId"].toString();
+            if (key.size() != 32 || key.contains(QRegularExpression("[^0-9a-f]"))) return false;
+        }
+        if (op == "set-update-config" || op == "set-update-automation") {
+            if (negotiated && req["configRevision"] != configRevision()) return false;
+            if (op == "set-update-automation") {
+                const bool check = req.contains("autoCheck"), download = req.contains("autoDownload");
+                return negotiated && (check || download) && req.size() == 4 + check + download
+                    && (!check || req["autoCheck"].isBool()) && (!download || req["autoDownload"].isBool());
+            }
+            const bool source = req.contains("source"), mirror = req.contains("mirrorUrl");
+            return req.size() == (negotiated ? 7 : 5) + source + mirror && req["repo"].isString()
+                && req["token"].isString() && req["clearToken"].isBool() && (!mirror || req["mirrorUrl"].isString())
+                && (!source || req["source"] == "mirror" || req["source"] == "github"
+                    || (negotiated && req["source"] == "auto"));
+        }
+        if (op == "probe-update-sources") return negotiated && req.size() == 4 && req["manual"].isBool();
+        if (op == "cancel-update") return negotiated
+            ? req.size() == 4 && !downloadId.isEmpty() && req["downloadId"] == downloadId : req.size() == 2;
+        if (negotiated && req["releaseId"] != releaseId) return false;
+        if (op == "apply-update") {
+            const auto pid = req["clientPid"].toInteger();
+            if (!req["allowDisconnect"].isBool() || pid <= 0 || pid > UINT32_MAX) return false;
+            if (!negotiated) return req.size() == 4;
+            if (req.size() != 7 || permit.isEmpty() || req["preflightId"] != permit) return false;
+            permit.clear();
+            return true;
+        }
+        return (op == "download-update" || op == "prepare-update") && req.size() == (negotiated ? 4 : 2);
+    }
+
+    void publish(const QJsonObject &req, QJsonObject &reply, const QByteArray &scenario)
+    {
+        if (!v4) return;
+        const auto op = req["op"].toString();
+        auto info = reply["update"].toObject();
+        const auto state = info["state"].toString();
+        const bool release = !info["assetName"].toString().isEmpty();
+        const bool ok = reply["ok"].toBool();
+        if (op == "set-update-automation" && ok) {
+            autoCheck = req["autoCheck"].toBool(autoCheck);
+            autoDownload = req["autoDownload"].toBool(autoDownload);
+        }
+        if ((op == "set-update-automation" || op == "set-update-config") && ok) ++revision;
+        if (state == "downloading" && downloadId.isEmpty()) downloadId = id();
+        if (!release || state == "available") downloadId.clear();
+        const auto origin = scenario == "automatic" ? "automatic"
+            : scenario == "update-recovery" ? "recovery" : release ? "manual" : "";
+        if (scenario == "changed-download" && state == "ready") downloadId = QString(32, 'b');
+        if (scenario == "toolbar" && release) {
+            info["latestVersion"] = "v1.3.0";
+            info["releaseUrl"] = "https://github.com/test/desktop/releases/tag/v1.3.0?other";
+        }
+        const auto probe = [](int latency, const char *quality) {
+            return QJsonObject{{"state","ok"},{"latencyMs",latency},{"quality",quality},{"checkedAt","2026-12-18T12:00:00Z"}};
+        };
+        const bool effective = negotiated && autoCheck;
+        const QJsonObject fields{
+            {"updateSchema",4},{"updateNegotiated",negotiated},{"automationSupported",negotiated},
+            {"boundInstallSupported",true},{"sourceProbeSupported",true},{"cacheSupported",true},
+            {"configValid",true},{"configRevision",configRevision()},{"autoCheck",autoCheck},{"autoDownload",autoDownload},
+            {"autoCheckEffective",effective},{"autoDownloadEffective",effective && autoDownload},
+            {"automationPending",false},{"automationPersisted",true},
+            {"resolvedSource",info["source"] == "auto" ? "mirror" : info["source"].toString()},
+            {"downloadSource",downloadId.isEmpty() ? "" : "github"},{"operationOrigin",origin},
+            {"releaseId",release ? releaseId : QString{}},{"downloadId",downloadId},
+            {"signatureVerified",release && scenario != "unsigned"},
+            {"securityCritical",release && (scenario == "toolbar" || scenario == "unsigned")},
+            {"downloadDeferred",scenario == "toolbar" && state == "available"},
+            {"checkingInBackground",false},{"revalidating",false},
+            {"mirrorProbe",probe(186,"fast")},{"githubProbe",probe(520,"normal")},
+            {"summary",release ? "摘要 <b>纯文本</b>" : ""},{"notes",info["releaseNotes"]},
+            {"installOutcome",state == "outcome_unknown" ? "unknown" : ""},
+            {"installNotice",state == "outcome_unknown" ? "安装状态未知" : ""}
+        };
+        for (auto it = fields.begin(); it != fields.end(); ++it) info[it.key()] = it.value();
+        if (!negotiated) info["source"] = info["resolvedSource"];
+        reply["update"] = info;
+        if (!req.contains("requestId")) return;
+        const bool accepted = op == "download-update" || op == "probe-update-sources" || op == "apply-update";
+        const bool saved = ok && (op == "set-update-automation" || op == "set-update-config");
+        const bool applied = saved || (ok && op == "cancel-update") ||
+            (ok && op == "prepare-update" && !reply["updatePreflight"].toObject()["blocked"].toBool());
+        QJsonObject receipt{{"requestId",req["requestId"]},{"operation",op},
+            {"status",!ok ? "rejected" : accepted ? "accepted" : "applied"},
+            {"applied",applied},{"persisted",saved},{"reason",ok ? "" : "测试拒绝"}};
+        if (req.contains("releaseId")) receipt["releaseId"] = req["releaseId"];
+        if (op == "download-update" && ok) receipt["downloadId"] = downloadId;
+        if (op == "cancel-update") receipt["downloadId"] = req["downloadId"];
+        if (op == "apply-update") receipt["preflightId"] = req["preflightId"];
+        if (op == "prepare-update") {
+            auto preflight = reply["updatePreflight"].toObject();
+            preflight["requestId"] = req["requestId"];
+            preflight["releaseId"] = releaseId;
+            if (preflight["blocked"].toBool()) {
+                receipt["status"] = "rejected";
+                receipt["reason"] = preflight["blockReason"];
+            } else {
+                permit = id();
+                receipt["preflightId"] = permit;
+                if (scenario != "update-unbound") preflight["preflightId"] = permit;
+                preflight["expiresAt"] = QDateTime::currentDateTimeUtc().addSecs(60).toString(Qt::ISODateWithMs);
+            }
+            reply["updatePreflight"] = preflight;
+        }
+        reply["updateReceipt"] = receipt;
+    }
+};
 
 // Deterministic progress advances on the GUI's next poll. Never run a real updater.
 static void handleUpdate(const QJsonObject &req, QJsonObject &update, QJsonObject &reply,
@@ -70,6 +208,9 @@ static void handleUpdate(const QJsonObject &req, QJsonObject &update, QJsonObjec
             update["latestVersion"] = update["currentVersion"];
             update["message"] = "已是最新版本";
         } else setRelease(update, false);
+    } else if (op == "download-update" && scenario == "rejected") {
+        reply["ok"] = false;
+        reply["code"] = "update_failed";
     } else if (op == "download-update" && update["state"] == "available") {
         update["state"] = "downloading";
         update["message"] = "正在下载";
@@ -286,7 +427,9 @@ int main(int argc, char **argv)
     QDir dir(args[3]);
     QFile config(dir.filePath("synthetic.fixture"));
     if (!config.open(QIODevice::ReadOnly)) return 3;
-    const auto scenario = config.readAll();
+    auto scenario = config.readAll();
+    UpdateProtocol protocol{scenario.startsWith("v4-")};
+    if (protocol.v4) scenario.remove(0, 3);
     QFile log(dir.filePath("synthetic.trace"));
     if (!log.open(QIODevice::WriteOnly | QIODevice::Append)) return 4;
     auto record = [&](QByteArray line) { log.write(line + '\n'); log.flush(); };
@@ -315,6 +458,8 @@ int main(int argc, char **argv)
                       {"audioBitrateKbps",96},{"audioJitterMode","low"}};
     int count = 0, attempts = 0;
     auto update = idleUpdate("test/desktop", false, showcase ? "0.1.1" : "1.2.3");
+    if (scenario == "automation") update["source"] = "auto";
+    if (scenario == "unknown") update["state"] = "outcome_unknown";
     if (managedMirror) {
         update["hasToken"] = true;
         update["defaultMirrorUrl"] = "https://updates.example.com/latest.json";
@@ -322,6 +467,8 @@ int main(int argc, char **argv)
     }
     const bool readyUpdate = scenario.startsWith("update-");
     if (readyUpdate) setRelease(update, true);
+    if (scenario == "rejected" || scenario == "preempt" || scenario == "unsigned" || scenario == "changed-download"
+        || scenario == "automatic" || scenario == "lost-child") setRelease(update, false);
     bool inbound = scenario != "empty" && !showcase && !readyUpdate; // independent of the outbound viewer
     if (scenario == "matrix-inbound") inbound = true;
     QJsonObject home{{"id","home"},{"name","家庭"},{"mode","signal_server"},{"url","wss://home.invalid/v1/ws"},
@@ -344,28 +491,24 @@ int main(int argc, char **argv)
         auto op = req.value("op").toString();
         if (req.value("v") != QJsonValue(1)) return 5;
         const bool updateOp = op == "set-update-config" || op == "check-update" || op == "download-update"
-            || op == "cancel-update" || op == "prepare-update" || op == "apply-update";
+            || op == "cancel-update" || op == "prepare-update" || op == "apply-update"
+            || op == "set-update-automation" || op == "probe-update-sources";
+        if ((updateOp || op == "snapshot") && !protocol.validate(req, count == 0)) return 7;
         const bool signaling = op.contains("signal");
         if (signaling || op.endsWith("-pair")) {
             record(QJsonDocument(QJsonObject{{"op",op}}).toJson(QJsonDocument::Compact));
         } else if (op == "set-update-config") {
-            const bool hasSource = req.contains("source");
-            const bool hasMirrorUrl = req.contains("mirrorUrl");
-            if (req.size() != 5 + hasSource + hasMirrorUrl || !req["repo"].isString() ||
-                !req["token"].isString() || !req["clearToken"].isBool()) return 7;
-            if (hasSource && req["source"] != "mirror" && req["source"] != "github" && req["source"] != "") return 7;
-            if (hasMirrorUrl && !req["mirrorUrl"].isString()) return 7;
             auto redacted = req;
             redacted["token"] = "";
             record(QJsonDocument(redacted).toJson(QJsonDocument::Compact));
         } else {
             if (req.contains("token")) return 7;
-            if (op == "apply-update") {
-                if (req.size() != 4 || !req["allowDisconnect"].isBool() || req["clientPid"].toInteger() <= 0) return 7;
-            } else if (updateOp && req.size() != 2) return 7;
             record(QByteArray::fromStdString(line));
         }
         ++count;
+        if (op == "download-update" && scenario == "lost-child") return 6;
+        if ((op == "list-audio-outputs" && scenario == "automation")
+            || (op == "prepare-update" && scenario == "update-late")) QThread::msleep(150);
         if (scenario == "hang") QThread::sleep(20);
         if (scenario == "slow" || (scenario == "stale" && count == 2)) QThread::msleep(300);
         if (scenario == "crash" && count == 2) return 6;
@@ -507,6 +650,11 @@ int main(int argc, char **argv)
                 }
             }
             handleUpdate(req, update, reply, scenario, phase == "connected", attempts);
+            if (scenario == "automatic" && count == 2) {
+                update["state"] = "downloading";
+                reply["update"] = update;
+            }
+            protocol.publish(req, reply, scenario);
             reply["themeMode"] = theme;
             reply["closeModeConfigured"] = configured;
             reply["audioOutputDeviceId"] = outputId;
@@ -528,7 +676,7 @@ int main(int argc, char **argv)
             reply["code"] = "setting-failed";
             reply["message"] = "other-id media preferences invalid";
         }
-        if ((scenario == "viewer" || scenario == "viewer-warning" || scenario == "wait-for-eof")
+        if ((scenario == "viewer" || scenario == "viewer-warning" || scenario == "wait-for-eof" || scenario == "preempt")
             && phase == "connected" && (op == "start" || op == "snapshot"))
             reply["viewerSession"] = QJsonObject{{"sessionId","fixture-session"},{"deviceId","synthetic-id"},
                 {"deviceName","QA"},{"state","connecting"},{"readOnly",true},{"token",QString(64,'a')},

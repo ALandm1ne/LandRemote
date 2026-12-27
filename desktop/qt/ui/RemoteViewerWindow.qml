@@ -402,9 +402,7 @@ Window {
     }
     component ViewerPopup: Popup {
         parent: root.contentItem
-        // Align with the trigger unless the expanded HUD needs more room.
-        x: Math.max(8, Math.min(quickSettingsButton.x + quickSettingsButton.width,
-                               hud.visible ? hud.x - 12 : root.width) - width)
+        x: Math.max(8, Math.min(quickSettingsButton.x + quickSettingsButton.width, root.width - 8) - width)
         y: viewerTitleBar.height + 6
         width: Math.min(root.width - 16, 368)
         height: Math.min(root.height - y - 8, implicitHeight)
