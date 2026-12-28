@@ -19,9 +19,9 @@ func TestOperationMatrix(t *testing.T) {
 		names     string
 	}{
 		{Control, ToServer, CallerC0, "service.status state.snapshot state.refresh identity.public policy.get inbound.list sharing.get maintenance.status pair.status pair.cancel pair.reset viewer.close operation.status approval.prepare"},
-		{Control, ToServer, CallerO, "peers.list pair.begin viewer.open signal.get signal.export signal.probe"},
+		{Control, ToServer, CallerO, "peers.list pair.begin firewall.repair viewer.open signal.get signal.export signal.probe"},
 		{Emergency, ToServer, CallerC0, "policy.revoke policy.login.revoke inbound.disconnect sharing.restrict"},
-		{Emergency, ToServer, CallerO, "peers.revoke"},
+		{Emergency, ToServer, CallerO, "peers.revoke peers.revoke-all"},
 		{Admin, ToServer, CallerAdmin, "approval.inspect approval.commit policy.allow policy.login.allow policy.change peers.allow peers.revoke peers.remove operators.set sharing.expand pair.confirm signal.set signal.credential.set pair.cancel operation.status"},
 		{Worker, ToServer, CallerWorker, "worker.heartbeat worker.ack worker.sas worker.hint worker.restrict"},
 		{Worker, ToClient, CallerWorker, "state.snapshot worker.restrict"},

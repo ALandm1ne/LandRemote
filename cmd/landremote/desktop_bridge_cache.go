@@ -84,6 +84,9 @@ func (u *appUpdater) scanCache(ctx context.Context, clear bool) cacheInfo {
 }
 
 func (b *desktopBridge) handleCache(ctx context.Context, clear bool) desktopReply {
+	if b.updater == nil {
+		b.updater = newAppUpdater(ctx, b.dir)
+	}
 	if clear && b.updater.Active() {
 		return idleDesktopReply("busy", "更新正在进行，请稍后再清理缓存。")
 	}

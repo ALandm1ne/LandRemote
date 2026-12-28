@@ -906,7 +906,7 @@ func setupRun(args []string) {
 		setupStartup(service, expected, mgr.StartAutomatic, original.DelayedAutoStart)
 	}
 	after := setupService()
-	setupRequire(after.Installed && after.State == "stopped" && (after.StartType == "auto" || after.DelayedAutoStart))
+	setupRequire(after.Installed && after.State == "stopped" && (after.StartType == "auto" || after.StartType == "delayed-auto" && after.DelayedAutoStart))
 	e.loc.State = "active"
 	setupWriteValue(e.public, "Locator", e.loc)
 	// The built-in host must also start after upgrading a stopped service.

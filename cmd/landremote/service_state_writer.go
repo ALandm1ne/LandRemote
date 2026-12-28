@@ -149,6 +149,11 @@ func openServiceWriter(store denyStore, c managedstate.CurrentGeneration, s mana
 			if len(d.BlockedPeers) == 0 {
 				return nil, managedstate.ErrFloor
 			}
+		case "peers.revoke-all":
+			// Subsequent generations may add newly approved pairings.
+			if receipt.Generation == c.Generation && len(d.BlockedPeers) != len(s.Peers.Peers) {
+				return nil, managedstate.ErrFloor
+			}
 		case "inbound.disconnect":
 		default:
 			return nil, managedstate.ErrRecovery
@@ -208,13 +213,17 @@ func (w *serviceStateWriter) carryRepairDenials(r managedstate.MigrationRecord, 
 
 // Called in deny-floor order by Restrict. A crash after the first publication
 // leaves Pending set. The restart path refuses to grant until reconciled.
-func (w *serviceStateWriter) restrict(attempt *manageipc.Attempt, cmd manageipc.Command, snap ExecutionSnapshot) error {
+func (w *serviceStateWriter) restrict(attempt *manageipc.Attempt, cmd manageipc.Command, snap ExecutionSnapshot, state *managedstate.Snapshot) error {
 	d := *w.latest.Load()
 	if attempt == nil || d.Pending != "" || snap.GrantDenyFloor == 0 || snap.GrantDenyFloor != d.Floor+1 {
 		return managedstate.ErrFloor
 	}
 	d.Pending, d.PendingScope, d.Floor = cmd.Request.OperationID, snap.Scope, snap.GrantDenyFloor
-	if snap.Scope == revokePair {
+	all := cmd.Request.Operation == "peers.revoke-all"
+	if all && (snap.Scope != revokePair || state == nil) {
+		return managedstate.ErrInvalid
+	}
+	if snap.Scope == revokePair && !all {
 		peer, ok := cmd.Body.(manageipc.PeerTarget)
 		if !ok || peer.DeviceID == "" {
 			return managedstate.ErrInvalid
@@ -235,7 +244,13 @@ func (w *serviceStateWriter) restrict(attempt *manageipc.Attempt, cmd manageipc.
 		d.BlockSharing = true
 	case revokePair:
 		d.BlockedPeers = maps.Clone(d.BlockedPeers)
-		d.BlockedPeers[d.PendingPeer] = true
+		if all {
+			for id := range state.Peers.Peers {
+				d.BlockedPeers[id] = true
+			}
+		} else {
+			d.BlockedPeers[d.PendingPeer] = true
+		}
 	case revokeSession:
 		// Session grants are ephemeral. The durable floor prevents reuse.
 	default:

@@ -324,7 +324,7 @@ func TestRevocationBarrierJournalRestartAndReplay(t *testing.T) {
 				t.Fatal("missing grant")
 			}
 			err = b.Restrict(revokeControl, func(s ExecutionSnapshot) error {
-				return w.restrict(attempt, cmd, s)
+				return w.restrict(attempt, cmd, s, nil)
 			})
 			checkExecution(t, b, false)
 			restarted, restartErr := openServiceWriter(store, c, state)
@@ -476,5 +476,54 @@ func TestRevocationBarrierRepairCarryForward(t *testing.T) {
 				t.Fatalf("repair changed a restriction, floor, replay key or receipt: %v", err)
 			}
 		})
+	}
+}
+
+func TestManagedPeerDenialsSurviveRestart(t *testing.T) {
+	c := managedstate.CurrentGeneration{Schema: managedstate.Schema, InstallationID: manageipc.NewID(),
+		Generation: 1, ManifestSHA256: manageipc.NewNonce(), TransactionID: manageipc.NewID()}
+	state := managedstate.Snapshot{
+		History: managedstate.HistoryDocument{DenyRevision: 7},
+		Policy: managedstate.PolicyDocument{Schema: managedstate.Schema, Revision: 1,
+			Policies: map[string]managedstate.PolicyRow{managedstate.ControllerPolicy: {Revoked: true}}},
+	}
+	first, second := manageipc.NewNonce(), manageipc.NewNonce()
+	state.Peers.Peers = map[string]managedstate.Peer{first: {DeviceID: first}, second: {DeviceID: second}}
+	current, err := json.Marshal(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &denyJournalFixture{current: current}
+	if err := initializeDenials(store, c, state); err != nil {
+		t.Fatal(err)
+	}
+	for i, op := range []string{"peers.revoke", "peers.revoke-all"} {
+		w, err := openServiceWriter(store, c, state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rule, _ := manageipc.Lookup(manageipc.Emergency, manageipc.ToServer, op)
+		cmd := manageipc.Command{Rule: rule, Body: manageipc.Empty{}, Request: manageipc.Request{
+			Operation: op, OperationID: manageipc.NewID(),
+		}}
+		if i == 0 {
+			cmd.Body = manageipc.PeerTarget{DeviceID: first}
+		}
+		floor := w.latest.Load().Floor
+		attempt, _, err := w.replay.Begin(cmd, manageipc.Binding{Caller: "operator", Target: c.InstallationID}, floor, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.restrict(attempt, cmd, ExecutionSnapshot{Scope: revokePair, GrantDenyFloor: floor + 1}, &state); err != nil {
+			t.Fatal(err)
+		}
+		restarted, err := openServiceWriter(store, c, state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		blocked := restarted.latest.Load().BlockedPeers
+		if !blocked[first] || blocked[second] != (i == 1) {
+			t.Fatal("wrong peers after restart", op)
+		}
 	}
 }

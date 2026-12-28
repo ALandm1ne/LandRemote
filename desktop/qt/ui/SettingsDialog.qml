@@ -42,7 +42,7 @@ Views.KleinDialog {
     readonly property bool peerModal: peerConfirmDialog.visible
     readonly property bool canManageService: editable && !bridge.busy && !dirty
     readonly property bool canManagePeers: editable && !bridge.busy && !dirty && bridge.controllerAvailable
-    readonly property bool canResetIdentity: editable && !bridge.busy && !dirty && (bridge.mode === "resident" || bridge.mode === "service-controller")
+    readonly property bool canResetIdentity: !bridge.managedMode && editable && !bridge.busy && !dirty && (bridge.mode === "resident" || bridge.mode === "service-controller")
     property string serviceMessage: ""
     property string peerMessage: ""
     property bool peerError: false
@@ -418,17 +418,17 @@ Views.KleinDialog {
                             Item { Layout.fillWidth: true }
                             ServiceButton {
                                 objectName: "serviceInstallButton"
-                                visible: !settings.bridge.serviceInstalled
+                                visible: !settings.bridge.managedMode && !settings.bridge.serviceInstalled
                                 serviceAction: "install"; text: qsTr("安装并启动服务"); variant: "primary"
                             }
                             ServiceButton {
                                 objectName: "serviceStartButton"
-                                visible: settings.bridge.serviceInstalled && !settings.bridge.serviceRunning
+                                visible: !settings.bridge.managedMode && settings.bridge.serviceInstalled && !settings.bridge.serviceRunning
                                 serviceAction: "start"; text: qsTr("启动服务"); variant: "primary"
                             }
                             ServiceButton {
                                 objectName: "serviceRestartButton"
-                                visible: settings.bridge.serviceRunning
+                                visible: !settings.bridge.managedMode && settings.bridge.serviceRunning
                                 serviceAction: "restart"; text: qsTr("重启服务"); variant: "quiet"
                             }
                         }
@@ -439,6 +439,8 @@ Views.KleinDialog {
                                 ? Views.Theme.danger : Views.Theme.secondary
                             text: settings.bridge.serviceBusy ? qsTr("正在处理系统服务请求…")
                                 : settings.dirty ? qsTr("请先应用或取消未保存的更改后再管理系统服务。")
+                                : settings.bridge.managedMode && !settings.bridge.serviceRunning
+                                    ? qsTr("请在 Windows「服务」中启动 LandRemoteService，然后重新打开工作台。若服务缺失，请联系管理员修复安装。")
                                 : settings.bridge.managedMode ? qsTr("由系统服务托管，授权需管理员批准。")
                                 : settings.serviceMessage || (settings.bridge.serviceRunning ? qsTr("后台系统服务正常运行，支持锁屏、开机密码与 UAC 远控。")
                                     : qsTr("被控端需要后台系统服务以支持锁屏、开机密码和管理员窗口操作。"))
@@ -599,7 +601,8 @@ Views.KleinDialog {
                             }
                         }
                         SettingHint {
-                            text: qsTr("撤销并移除所有已配对设备与专属偏好，保留本机设备身份和信令配置。")
+                            text: settings.bridge.managedMode ? qsTr("撤销全部设备的配对权限，保留本机身份、信令配置和撤销记录。")
+                                : qsTr("撤销并移除所有已配对设备与专属偏好，保留本机设备身份和信令配置。")
                         }
                         Rule { Layout.topMargin: 4 }
                         SettingRow {
@@ -623,6 +626,7 @@ Views.KleinDialog {
                             color: !settings.dirty && settings.peerMessage && settings.peerError
                                 ? Views.Theme.danger : Views.Theme.secondary
                             text: settings.dirty ? qsTr("请先应用或取消未保存的更改后再管理配对与身份。")
+                                : settings.bridge.managedMode ? (settings.peerMessage || qsTr("本机身份由系统服务保护，无法在工作台直接重置。"))
                                 : settings.peerMessage || qsTr("生成全新的设备密钥并清空全部配对设备（保留信令配置）。重置后所有设备需重新配对。")
                         }
                     }

@@ -3389,7 +3389,7 @@ private slots:
         auto *banner = w->findChild<QQuickItem *>(recovery ? "managedRecoveryBanner" : "managedUpgradeBanner");
         QVERIFY(banner);
         QTRY_VERIFY(visibleItem(banner, [recovery](QQuickItem *item) {
-            return item->property("text").toString().contains(recovery ? "landremote service-recover" : "升级");
+            return item->property("text").toString().contains(recovery ? "常规与权限" : "升级");
         }));
         w->setProperty("selectedId", "synthetic-id");
         for (auto name : {"deviceAction", "readOnlyAction", "managedAttemptViewerButton", "managedReadOnlyButton",

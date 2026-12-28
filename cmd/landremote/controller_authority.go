@@ -10,11 +10,15 @@ import (
 // A device ID is insufficient to identify a specific pairing after re-pair.
 // Callers hold an immutable, validated generation from ReadCommitted.
 func matchesController(s managedstate.Snapshot, target manageipc.PeerTarget) bool {
+	return target.Role == rendezvous.RoleController && matchesPairing(s, target)
+}
+
+func matchesPairing(s managedstate.Snapshot, target manageipc.PeerTarget) bool {
 	p, present := s.Peers.Peers[target.DeviceID]
 	h, recorded := s.History.History[target.DeviceID]
 	return present && recorded && !h.Deleted &&
 		target.DeviceID == p.DeviceID && h.DeviceID == p.DeviceID &&
-		p.Role == rendezvous.RoleController && p.Role == target.Role &&
+		(p.Role == rendezvous.RoleController || p.Role == rendezvous.RoleHost) && p.Role == target.Role &&
 		p.PubKey == target.PublicKey && strconv.FormatInt(p.PairedAt, 10) == target.PairedAt &&
 		target.RevokedEpoch != nil && *target.RevokedEpoch == p.RevokedEpoch && h.RevokedEpoch == p.RevokedEpoch
 }

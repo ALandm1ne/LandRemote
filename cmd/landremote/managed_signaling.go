@@ -210,13 +210,14 @@ type viewExchange struct {
 
 func (s *trustedViewSignaling) open(ctx context.Context) error {
 	p := s.profile
-	if p.ID == "" || p.TokenRequired || p.TokenRef != "" || s.check() != nil {
+	token, builtin := builtinTokenFor(p)
+	if p.ID == "" || p.TokenRequired && !builtin || p.TokenRef != "" || s.check() != nil {
 		return manageipc.ErrAccessDenied
 	}
 	switch {
 	case p.Mode == rendezvous.ModeSignalServer && strings.HasPrefix(p.URL, "wss://"):
 		var err error
-		s.wss, err = rendezvous.StartClient(ctx, rendezvous.ClientConfig{URL: p.URL, CertPin: p.CertPinSHA256, Identity: s.id})
+		s.wss, err = rendezvous.StartClient(ctx, rendezvous.ClientConfig{URL: p.URL, Token: token, CertPin: p.CertPinSHA256, Identity: s.id})
 		return err
 	case directMode(p):
 		dial, err := rendezvous.NewDirectDialer(rendezvous.DirectConfig{Identity: s.id, IOTimeout: 2 * time.Second, ReadTimeout: 24 * time.Hour,

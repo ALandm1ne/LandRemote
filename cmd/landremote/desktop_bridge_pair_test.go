@@ -330,6 +330,20 @@ func TestManagedPairOwnerAndConfirmation(t *testing.T) {
 	if _, err := managedPairConfig(missing); err != managedstate.ErrCredential {
 		t.Fatal("accepted missing protected token")
 	}
+	t.Run("built-in only when no saved profile", func(t *testing.T) {
+		setBuiltinSignalForTest(t, url, pin, operationID())
+		fresh := snapshot
+		fresh.Signal = nil
+		cfg, err := managedPairConfig(fresh)
+		if err != nil || cfg.URL != url || cfg.CertPin != pin || cfg.Token != defaultSignalToken {
+			t.Fatal("missing managed built-in profile", err)
+		}
+		clear(cfg.Identity.Private)
+		fresh.Signal = []byte("{}")
+		if _, err := managedPairConfig(fresh); err != managedstate.ErrCredential {
+			t.Fatal("fell back after invalid protected configuration")
+		}
+	})
 	owner := approvalPrincipal{User: "user", Logon: "logon", Session: 1, PID: 2, Created: 3, Console: 4, Auth: 5}
 	other := owner
 	other.Created++

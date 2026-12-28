@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 
+	"landremote/internal/manageipc"
 	"landremote/internal/rendezvous"
 )
 
@@ -71,6 +73,9 @@ func (b *desktopBridge) refreshAfterPeerChange(ctx context.Context) {
 }
 
 func (b *desktopBridge) handlePeerManage(ctx context.Context, q desktopRequest) desktopReply {
+	if b.managed != nil || !standaloneDomain() {
+		return idleDesktopReply("access-denied", "设备身份已由系统服务保护。")
+	}
 	if b.model == nil {
 		return idleDesktopReply("resident-in-use", "请在正在管理本机的 LandRemote 实例中执行此操作。")
 	}
@@ -84,6 +89,51 @@ func (b *desktopBridge) handlePeerManage(ctx context.Context, q desktopRequest) 
 	default:
 		return idleDesktopReply("bad-request", "未知操作")
 	}
+}
+
+// Managed revocation is a durable denial, never a local store deletion.
+// Retain the history so an old approval cannot re-enable a removed pairing.
+func (b *desktopBridge) handleManagedPeerRemoval(ctx context.Context, q desktopRequest) desktopReply {
+	m := b.managed
+	s := m.observation()
+	if s == nil || !s.managedOperator {
+		return idleDesktopReply("access-denied", "请在设置中申请操作权限。")
+	}
+	if b.peerManageBusy() || m.approvalID != "" {
+		return idleDesktopReply("busy", "请等待配对、审批或更新完成。")
+	}
+	op := "peers.revoke-all"
+	var body any = manageipc.Empty{}
+	if q.Op == "unpair-device" {
+		peers, err := m.publicPeers(ctx)
+		if err != nil {
+			return idleDesktopReply("service-unavailable", "无法确认设备配对信息。")
+		}
+		for _, peer := range peers {
+			if peer.DeviceID == q.DeviceID {
+				op = "peers.revoke"
+				body = manageipc.PeerTarget{DeviceID: peer.DeviceID, Role: peer.Role, PublicKey: peer.PubKey,
+					PairedAt: strconv.FormatInt(peer.PairedAt, 10), RevokedEpoch: &peer.RevokedEpoch}
+				break
+			}
+		}
+		if op != "peers.revoke" {
+			return idleDesktopReply("unknown-peer", "未找到已配对设备。")
+		}
+	} else if q.Op != "clear-all-peers" {
+		return idleDesktopReply("bad-request", "未知操作")
+	}
+	r, err := m.invoke(ctx, manageipc.Emergency, op, body)
+	if err != nil || !r.Committed {
+		return idleDesktopReply("service-unavailable", "未能确认系统服务已撤销配对，请刷新后检查。")
+	}
+	b.fenceViewer()
+	for _, peer := range s.Peers {
+		if op == "peers.revoke-all" || peer.ID == q.DeviceID {
+			_ = removeAllPeerPrefs(b.dir, peer.ID)
+		}
+	}
+	return idleDesktopReply("ok", "系统服务已撤销配对。")
 }
 
 func (b *desktopBridge) handleUnpairDevice(ctx context.Context, id string) desktopReply {

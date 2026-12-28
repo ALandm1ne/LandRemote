@@ -123,19 +123,19 @@ Get-Content .\SHA256SUMS.txt
 
 ### 6.1 B2 托管版发行
 
-以上示例默认构建传统版。自 0.2.2 起，两个打包脚本均支持 `-B2Channel`。B2 使用独立的发布仓库和 HTTPS 镜像。桌面包另含 `landremote-service.exe`，正式构建会检查服务程序的角色限制和更新助手的两项协议版本。可用 `python tools/test_qt_package.py <目录> --offline-version 0.2.2 --b2-channel` 离线检查桌面包。
+以上示例默认构建传统版。两个打包脚本均支持 `-B2Channel`。B2 使用独立的发布仓库和 HTTPS 镜像。桌面包另含 `landremote-service.exe`，正式构建会检查服务程序的角色限制和更新助手的两项协议版本。可用 `python tools/test_qt_package.py <目录> --offline-version 0.2.6 --b2-channel` 离线检查桌面包。
 
 在受信任的离线构建机上，使用独立的新目录生成 B2 安装包。下例中的环境变量分别指向 B2 仓库名、镜像地址和签名私钥文件。可选的 `-B2ReleasePublicKeys` 接受逗号分隔的公钥，默认沿用 `-DefaultUpdatePublicKey`。两组公钥均须包含本次签名密钥对应的公钥。
 
 ```powershell
 $pub = (Get-Content -Raw .\release.pub).Trim()
-.\tools\build-installer.ps1 -B2Channel -OfficialRelease -Version 0.2.2 `
+.\tools\build-installer.ps1 -B2Channel -OfficialRelease -Version 0.2.6 `
     -DefaultUpdateRepo $env:LANDREMOTE_B2_REPO -DefaultUpdateMirror $env:LANDREMOTE_B2_MIRROR `
     -DefaultUpdatePublicKey $pub -ReleaseSigningKey $env:LANDREMOTE_SIGNING_KEY `
-    -OutputDir build/release-b2-0.2.2
+    -OutputDir build/release-b2-0.2.6
 ```
 
-脚本对安装包和描述文件生成校验清单，签名后分别由签名工具和更新助手验签。一起发布 `LandRemote-B2-Setup-0.2.2-x64.exe`、`LandRemote-B2-Release-0.2.2-x64.json`、`SHA256SUMS.txt` 和 `SHA256SUMS.txt.sig`。可用 `python -B -m unittest discover -s tools -p test_b2_release_gate.py -v` 对临时样本执行离线签名与篡改检测。
+脚本对安装包和描述文件生成校验清单，签名后分别由签名工具和更新助手验签。一起发布 `LandRemote-B2-Setup-0.2.6-x64.exe`、`LandRemote-B2-Release-0.2.6-x64.json`、`SHA256SUMS.txt` 和 `SHA256SUMS.txt.sig`。可用 `python -B -m unittest discover -s tools -p test_b2_release_gate.py -v` 对临时样本执行离线签名与篡改检测。
 
 ## 7. 可选的旧版 SSH 引导
 

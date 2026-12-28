@@ -196,3 +196,35 @@ func TestCacheUnsafeEntries(t *testing.T) {
 		requireCachePath(t, path, true)
 	}
 }
+
+func TestB2CleanupKeepsRecoveryAndPendingPackages(t *testing.T) {
+	oldVersion, oldChannel := appVersion, updateReleaseChannel
+	t.Cleanup(func() { appVersion, updateReleaseChannel = oldVersion, oldChannel })
+	appVersion, updateReleaseChannel = "0.3.0", "b2"
+	records := []winupdate.ResultRecord{
+		{ReleaseID: strings.Repeat("a", 64), Phase: "committed"},
+		{ReleaseID: strings.Repeat("b", 64), Phase: "install_done", Outcome: "installed"},
+		{ReleaseID: strings.Repeat("c", 64), Phase: "install_done", Outcome: "installed"},
+	}
+	b := testCacheBridge(t, records)
+	cache := b.updater.cache
+	var paths []string
+	for _, record := range records {
+		dir := filepath.Join(cache.root, "releases", record.ReleaseID)
+		if err := createPrivateUpdateDir(dir); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, updateInstallerName("0.2.6"))
+		if _, err := writeCacheObject(path, []byte("data")); err != nil {
+			t.Fatal(err)
+		}
+		paths = append(paths, path)
+	}
+	cache.cleanupInstalled(t.Context(), records)
+	requireCachePath(t, paths[2], false)
+	if info := b.handleCache(t.Context(), true).CacheInfo; info.ProtectedCount != 2 || info.FreedBytes != 0 {
+		t.Fatalf("lost B2 package protection: %+v", info)
+	}
+	requireCachePath(t, paths[0], true)
+	requireCachePath(t, paths[1], true)
+}

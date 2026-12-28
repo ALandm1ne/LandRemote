@@ -13,18 +13,35 @@ import (
 	"landremote/internal/rendezvous"
 )
 
-// Called only by the protected owner of a live pairing lease. Decode the
-// committed default exactly once, without path, environment or CLI fallback.
-func managedPairConfig(snapshot managedstate.Snapshot) (rendezvous.ClientConfig, error) {
-	profiles, missing, err := rendezvous.DecodeBundle(snapshot.Signal)
+// A fresh installation has no stored profile. Only the binary's built-in
+// profile may supply that default. Never fall back after a decode failure.
+func managedProfiles(raw []byte) (rendezvous.ProfileConfig, error) {
+	if raw == nil {
+		if p, _, ok := builtinDefaultSignalProfile(); ok {
+			return rendezvous.ProfileConfig{Version: 1, DefaultProfileID: p.ID, Profiles: []rendezvous.SignalProfile{p}}, nil
+		}
+		return rendezvous.ProfileConfig{}, managedstate.ErrCredential
+	}
+	cfg, missing, err := rendezvous.DecodeBundle(raw)
 	if err != nil || len(missing) != 0 {
-		return rendezvous.ClientConfig{}, managedstate.ErrCredential
+		return rendezvous.ProfileConfig{}, managedstate.ErrCredential
+	}
+	return reconcileBuiltinProfile(cfg), nil
+}
+
+// Called only by the protected owner of a live pairing lease. Never read
+// credentials from a path, the environment or a desktop-supplied endpoint.
+func managedPairConfig(snapshot managedstate.Snapshot) (rendezvous.ClientConfig, error) {
+	profiles, err := managedProfiles(snapshot.Signal)
+	if err != nil {
+		return rendezvous.ClientConfig{}, err
 	}
 	for _, p := range profiles.Profiles {
 		if p.ID != profiles.DefaultProfileID {
 			continue
 		}
-		if p.Mode != rendezvous.ModeSignalServer || !strings.HasPrefix(p.URL, "wss://") || p.TokenRequired || p.TokenRef != "" {
+		token, builtin := builtinTokenFor(p)
+		if p.Mode != rendezvous.ModeSignalServer || !strings.HasPrefix(p.URL, "wss://") || p.TokenRequired && !builtin || p.TokenRef != "" {
 			break
 		}
 		id, err := rendezvous.DecodeStoredIdentity(snapshot.Identity)
@@ -35,7 +52,7 @@ func managedPairConfig(snapshot managedstate.Snapshot) (rendezvous.ClientConfig,
 			clear(id.Private)
 			return rendezvous.ClientConfig{}, managedstate.ErrRecovery
 		}
-		return rendezvous.ClientConfig{Identity: id, URL: p.URL, CertPin: p.CertPinSHA256}, nil
+		return rendezvous.ClientConfig{Identity: id, Token: token, URL: p.URL, CertPin: p.CertPinSHA256}, nil
 	}
 	return rendezvous.ClientConfig{}, managedstate.ErrCredential
 }

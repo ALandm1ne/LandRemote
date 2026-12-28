@@ -114,7 +114,7 @@ func (h serviceDispatch) Execute(ctx context.Context, c winmanage.Caller, cmd ma
 	}
 	err = w.gate.Restrict(scope, func(s ExecutionSnapshot) error {
 		reply.Revision = s.GrantDenyFloor
-		return w.writer.restrict(attempt, cmd, s)
+		return w.writer.restrict(attempt, cmd, s, nil)
 	})
 	if err != nil {
 		return manageipc.Reply{Code: "recovery-required", Phase: "revoking"}

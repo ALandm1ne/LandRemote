@@ -5,6 +5,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"landremote/internal/manageipc"
 )
 
 var desktopWorker = func(string) workbenchDialer { return nil }
@@ -217,13 +219,15 @@ func (b *desktopBridge) handleManaged(ctx context.Context, q desktopRequest) (re
 		m.pollApproval(ctx)
 	}
 	switch {
+	case q.Op == "unpair-device" || q.Op == "clear-all-peers":
+		return b.handleManagedPeerRemoval(ctx, q)
 	case q.Op == "get-cache-info" || q.Op == "clear-cache":
-		if b.updater == nil {
-			b.updater = newAppUpdater(ctx, b.dir)
-		}
 		return b.handleCache(ctx, q.Op == "clear-cache")
-	case q.Op == "get-firewall-status":
-		return b.handleFirewall(ctx, false)
+	case q.Op == "get-firewall-status" || q.Op == "repair-firewall":
+		return localFirewall.actionWith(ctx, q.Op == "repair-firewall", func(ctx context.Context) error {
+			_, err := m.invoke(ctx, manageipc.Control, "firewall.repair", manageipc.Empty{})
+			return err
+		})
 	case q.Signal != nil:
 		return b.handleSignal(ctx, *q.Signal)
 	case q.Pair != nil:

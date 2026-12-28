@@ -1661,7 +1661,7 @@ bool Bridge::applyReply(const QJsonObject &reply, bool committing, const QVarian
     }
     // A successful approval submission is not a new observation of devices,
     // control policy or inbound sharing. Keep emergency actions available.
-    if (managedMode() && (localAck || pending == "request-operator" || pairCommand(pending)
+    if (managedMode() && (localAck || pending == "request-operator" || peerManageCommand(pending) || pairCommand(pending)
         || pending == "set-control" || pending == "disconnect" || pending == "set-host-clipboard-allowed")) {
         if (pending == "set-audio-mute" && reply["ok"] == true) {
             if (!reply["audioMuted"].isBool()) return false;

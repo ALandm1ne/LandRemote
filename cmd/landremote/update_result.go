@@ -201,19 +201,14 @@ func (b *desktopBridge) reconcileManagedInstall(ctx context.Context, checked tim
 		return
 	}
 	c, u := &b.install, b.updater
-	defer func() {
-		if err == nil && (outcome == "installed" || outcome == "") && !u.Active() && u.cache != nil {
-			u.cache.cleanupInstalled(ctx, records)
-		}
-	}()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.checked != checked || c.pending != pending {
 		return
 	}
 	u.mu.Lock()
-	defer u.mu.Unlock()
 	if u.closed || u.installing != nil || u.transactionPhase == "committed" {
+		u.mu.Unlock()
 		return
 	}
 	u.installOutcome, u.installNotice = outcome, notice
@@ -222,6 +217,11 @@ func (b *desktopBridge) reconcileManagedInstall(ctx context.Context, checked tim
 		c.pending = nil
 		u.transactionPhase = "settled"
 		u.status.State, u.status.Message = "idle", notice
+	}
+	cache := u.cache
+	u.mu.Unlock()
+	if err == nil && (outcome == "installed" || outcome == "") && cache != nil && !u.Active() {
+		cache.cleanupInstalled(ctx, records)
 	}
 }
 

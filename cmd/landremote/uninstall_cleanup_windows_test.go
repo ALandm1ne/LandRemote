@@ -127,7 +127,7 @@ func TestUninstallCleanupCaches(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			cache := []string{filepath.Join(roots.localData, "updates"), filepath.Join(roots.localData, "cache"), filepath.Join(temp, "landremote-update")}
+			cache := []string{filepath.Join(roots.localData, "updates"), filepath.Join(roots.localData, "cache"), filepath.Join(temp, "landremote-update"), filepath.Join(roots.localData, "updates-b2")}
 			for _, path := range cache {
 				putCacheFixture(t, filepath.Join(path, "nested", "data"))
 			}
@@ -347,6 +347,16 @@ func TestCheckRunningExemptsServiceAndManagedWorkerWhileCatchingIndependentBacke
 	// Healthy service + managed worker + dev build: preflight with ignoreServicePID must PASS!
 	if err := runCheckRunning(appDir, defaultServiceName, true, 1000, nil, deps); err != nil {
 		t.Fatalf("expected clean preflight for healthy service + managed worker, got %v", err)
+	}
+	legacy := deps.listProcesses
+	deps.listProcesses = func() ([]runningProcess, error) {
+		procs, err := legacy()
+		procs[0].ExeName = "landremote-service.exe"
+		procs[0].ImagePath = filepath.Join(appDir, procs[0].ExeName)
+		return procs, err
+	}
+	if err := runCheckRunning(appDir, defaultServiceName, true, 1000, nil, deps); err != nil {
+		t.Fatal("B2 manager or its own worker blocked uninstall", err)
 	}
 	// Without ignoreServicePID (post-service gate), both supervisor and worker are caught!
 	err := runCheckRunning(appDir, defaultServiceName, false, 1000, nil, deps)

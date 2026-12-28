@@ -617,7 +617,7 @@ ApplicationWindow {
         ManagedBanner {
             objectName: "managedRecoveryBanner"
             visible: root.bridge.recoveryRequired
-            text: qsTr("托管状态需要离线恢复。请联系管理员在本机运行 landremote service-recover。恢复前无法连接或配对。")
+            text: qsTr("托管状态需要离线恢复。请在「设置 → 常规与权限」查看服务状态，并联系管理员修复安装。恢复前无法连接或配对。")
         }
         ManagedBanner {
             objectName: "managedUpgradeBanner"

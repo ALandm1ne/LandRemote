@@ -323,7 +323,7 @@ class B2SetupHelperContract(unittest.TestCase):
                           'current.TransactionID == tx', 'openServiceWriter(store, current, s)')
         self.assert_order(helper_body('setupRun'), 'e.loc.State = "maintenance"', 'setupWriteValue(e.public, "Locator", e.loc)',
                           'setupCommit(&e, op, prior, previous, legacy)', 'e.loc.State = "active"',
-                          'setupWriteValue(e.public, "Locator", e.loc)', 'if !prior.Installed || prior.WasRunning',
+                          'setupWriteValue(e.public, "Locator", e.loc)', 'started := false',
                           'if !started', 'e.loc.State = "maintenance"', 'setupWriteValue(e.public, "Locator", e.loc)',
                           'setupCheck(s.Start())', 'svc.Running', 'started = true')
 
@@ -367,7 +367,7 @@ class B2SetupHelperContract(unittest.TestCase):
                           'setupStartup(service, initial.BinaryPath, original.StartType, original.DelayedAutoStart)',
                           'setupStartup(service, initial.BinaryPath, mgr.StartDisabled, false)', 'setupStop(service)',
                           'setupCommit(', 'setupRecoveryHash(service) == prior.FailureConfigHash',
-                           'setupStartup(service, expected, mgr.StartAutomatic, original.DelayedAutoStart)',
+                          'setupStartup(service, expected, mgr.StartAutomatic, original.DelayedAutoStart)',
                           'after.StartType == "auto"', 'setupCheck(s.Start())', 's.Query()).State != svc.Running')
         self.assertNotIn('if !prior.Installed || prior.WasRunning', HELPER)
 

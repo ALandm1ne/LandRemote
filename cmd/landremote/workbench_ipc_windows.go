@@ -326,6 +326,7 @@ func (a *workbenchAuthority) serveWorkbench(ctx context.Context, loc installatio
 	w := a.control
 	var server winmanage.Server
 	a.ctx = ctx
+	a.client = loc.Client
 	w.join.Go(func() { a.watchApproval(ctx) })
 	for _, ch := range []manageipc.Channel{manageipc.Control, manageipc.Emergency, manageipc.Admin, manageipc.Worker} {
 		cfg := winmanage.ServerConfig{Endpoint: winmanage.Endpoint{Channel: ch, InstallationID: loc.ID}, Console: console, ServiceEpoch: w.serviceEpoch}
@@ -379,6 +380,7 @@ func (a *workbenchAuthority) serveWorkbench(ctx context.Context, loc installatio
 type workbenchAuthority struct {
 	serviceDispatch
 	ctx      context.Context
+	client   winmanage.Image
 	pair     managedPairService
 	viewers  managedServiceViewers
 	store    *winsecurestore.Store
@@ -702,7 +704,7 @@ func (a *workbenchAuthority) approvalReplay(p approvalPrincipal, cmd manageipc.C
 func (a *workbenchAuthority) restrict(c winmanage.Caller, cmd manageipc.Command) manageipc.Reply {
 	w := a.control
 	scope := map[string]revocationScope{"policy.revoke": revokeControl, "policy.login.revoke": revokeLogin,
-		"sharing.restrict": revokeSharing, "inbound.disconnect": revokeSession, "peers.revoke": revokePair}[cmd.Request.Operation]
+		"sharing.restrict": revokeSharing, "inbound.disconnect": revokeSession, "peers.revoke": revokePair, "peers.revoke-all": revokePair}[cmd.Request.Operation]
 	if scope == 0 || cmd.Rule.Channel != manageipc.Emergency {
 		return manageipc.Reply{Code: "access-denied"}
 	}
@@ -724,7 +726,7 @@ func (a *workbenchAuthority) restrict(c winmanage.Caller, cmd manageipc.Command)
 		a.writerMu.Lock()
 		defer a.writerMu.Unlock()
 		r.Generation, r.Revision = w.writer.latest.Load().Current.Generation, s.GrantDenyFloor
-		return w.writer.restrict(attempt, cmd, s)
+		return w.writer.restrict(attempt, cmd, s, a.public.Load())
 	})
 	if err != nil {
 		return manageipc.Reply{Code: "recovery-required", Phase: "revoking"}
@@ -770,7 +772,7 @@ func (a *workbenchAuthority) Authorize(ctx context.Context, c winmanage.Caller, 
 			auth.TargetVerified = v.ApprovalID == t.ID && cmd.Request.OperationID == t.ID
 			auth.Approved = principalOf(c) == t.Approver && t.Digest == v.Digest
 		}
-	case "approval.prepare", "operation.status", "peers.list", "inbound.list", "signal.get", "pair.begin", "pair.status", "pair.cancel", "pair.reset", "viewer.open", "viewer.close":
+	case "approval.prepare", "operation.status", "peers.list", "inbound.list", "signal.get", "firewall.repair", "pair.begin", "pair.status", "pair.cancel", "pair.reset", "viewer.open", "viewer.close":
 		q := cmd
 		q.Request.Operation = "service.status"
 		q.Rule, _ = manageipc.Lookup(manageipc.Control, manageipc.ToServer, q.Request.Operation)
@@ -800,7 +802,7 @@ func (a *workbenchAuthority) Authorize(ctx context.Context, c winmanage.Caller, 
 			auth.Owner = a.approvalStatus(principalOf(c), v.ID).Code == "ok"
 			auth.TargetVerified = auth.Owner
 		}
-	case "peers.revoke":
+	case "peers.revoke", "peers.revoke-all":
 		q := cmd
 		q.Request.Operation = "policy.revoke"
 		q.Rule, _ = manageipc.Lookup(manageipc.Emergency, manageipc.ToServer, q.Request.Operation)
@@ -808,7 +810,8 @@ func (a *workbenchAuthority) Authorize(ctx context.Context, c winmanage.Caller, 
 			return auth, denied
 		}
 		target, ok := cmd.Body.(manageipc.PeerTarget)
-		auth.Caller, auth.State, auth.TargetVerified = manageipc.CallerO, manageipc.Ready, ok && matchesController(*a.public.Load(), target)
+		auth.Caller, auth.State = manageipc.CallerO, manageipc.Ready
+		auth.TargetVerified = ok && matchesPairing(*a.public.Load(), target)
 	default:
 		return a.serviceDispatch.Authorize(ctx, c, cmd)
 	}
@@ -826,7 +829,7 @@ func (a *workbenchAuthority) Execute(ctx context.Context, c winmanage.Caller, cm
 	d := w.writer.latest.Load()
 	r := manageipc.Reply{Code: "ok", Generation: d.Current.Generation, Revision: d.Floor, Phase: "management-ready"}
 	switch cmd.Request.Operation {
-	case "policy.revoke", "policy.login.revoke", "sharing.restrict", "inbound.disconnect", "peers.revoke":
+	case "policy.revoke", "policy.login.revoke", "sharing.restrict", "inbound.disconnect", "peers.revoke", "peers.revoke-all":
 		return a.restrict(c, cmd)
 	case "viewer.open", "viewer.close":
 		return a.viewerRequest(ctx, c, cmd)
@@ -925,6 +928,19 @@ func (a *workbenchAuthority) Execute(ctx context.Context, c winmanage.Caller, cm
 		}
 	case "peers.list":
 		return a.peers(d, cmd.Body.(manageipc.Page))
+	case "firewall.repair":
+		// The authenticated operator cannot supply a path or rule. Re-pin the
+		// installed client image for the duration of this fixed repair.
+		h, err := pinImage(a.client)
+		if err != nil {
+			return deny
+		}
+		defer windows.CloseHandle(h)
+		if ctx.Err() != nil || withFirewallStore(func(store firewallStore) error {
+			return setupFirewallWithStore(store, filepath.Dir(a.client.Path))
+		}) != nil {
+			return manageipc.Reply{Code: "unavailable"}
+		}
 	case "signal.get":
 		r.Phase = "managed"
 	default:
@@ -1634,7 +1650,7 @@ func (h *managedWorkerEndpoint) runViewer(ctx context.Context, l *managedWorkerV
 		return
 	}
 	defer clear(id.Private)
-	profiles, _, err := rendezvous.DecodeBundle(state.Signal)
+	profiles, err := managedProfiles(state.Signal)
 	if err != nil {
 		return
 	}

@@ -57,7 +57,9 @@ english.ServiceStopError=Cannot stop LandRemoteService.
 english.ServiceStopTimeout=LandRemoteService did not stop within 45 seconds plus up to 15 seconds for a pending stop.
 english.B2InvalidOperation=Invalid supervised update operation. Start the update again from LandRemote.
 english.B2Recovery=LandRemote could not verify the installation or service state. An administrator must review the offline recovery journal before retrying.
+#ifdef B2Channel
 english.B2InstallService=Install the managed LandRemoteService and protect this computer's device identity
+#endif
 english.ServiceActionError=LandRemote %1 failed. Check the service configuration before continuing.
 english.ServiceUninstallConfigError=Cannot read LandRemoteService configuration for uninstall.
 english.UninstallAppRunning=LandRemote is currently running. Quit LandRemote from the system tray, then click Retry to continue uninstalling, or click Cancel to exit.

@@ -691,9 +691,6 @@ func (b *desktopBridge) handleStandalone(ctx context.Context, q desktopRequest) 
 	if q.Op == "set-audio-volume" || q.Op == "set-audio-output" {
 		uiOp, saveErr = b.handleUIPreference(q)
 	}
-	if b.updater == nil {
-		b.updater = newAppUpdater(ctx, b.dir)
-	}
 	if q.Op == "get-cache-info" || q.Op == "clear-cache" {
 		return b.handleCache(ctx, q.Op == "clear-cache")
 	}

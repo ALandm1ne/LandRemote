@@ -183,7 +183,7 @@ func registry() map[ruleKey]Rule {
 	add(Control, ToServer, CallerC0, Ready|Draining, Machine, Query, decode[Page], "state.snapshot", "inbound.list")
 	add(Control, ToServer, CallerO, Ready, Machine, Query, decode[Page], "peers.list")
 	add(Control, ToServer, CallerO, Ready, Machine, Query, decode[Empty], "signal.get", "signal.export", "signal.probe")
-	add(Control, ToServer, CallerO, Ready, Machine, Intent, decode[Empty], "pair.begin")
+	add(Control, ToServer, CallerO, Ready, Machine, Intent, decode[Empty], "pair.begin", "firewall.repair")
 	add(Control, ToServer, CallerO, Ready, ExactPeer, Intent, decode[ViewerTarget], "viewer.open")
 	add(Control, ToServer, CallerC0, allStates, ExactOperation, Query, decode[Reference], "pair.status", "operation.status")
 	add(Control, ToServer, CallerC0, Ready|Draining, ExactOperation, Intent, decode[Reference], "pair.cancel", "pair.reset")
@@ -193,6 +193,7 @@ func registry() map[ruleKey]Rule {
 	add(Emergency, ToServer, CallerC0, allStates, Machine, Restrict, decode[Empty], "policy.revoke", "policy.login.revoke")
 	add(Emergency, ToServer, CallerC0, allStates, Machine, Restrict, decode[Restriction], "sharing.restrict")
 	add(Emergency, ToServer, CallerC0, allStates, ExactSession, Restrict, decode[Reference], "inbound.disconnect")
+	add(Emergency, ToServer, CallerO, allStates, Machine, Restrict, decode[Empty], "peers.revoke-all")
 	add(Emergency, ToServer, CallerO, allStates, ExactPeer, Restrict, decode[PeerTarget], "peers.revoke")
 
 	add(Admin, ToServer, CallerAdmin, allStates, ExactOperation, Query, decode[Reference], "operation.status")

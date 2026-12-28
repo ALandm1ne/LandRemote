@@ -83,7 +83,7 @@ public:
     bool serviceInstalled() const { return installed; }
     bool serviceRunning() const { return running; }
     bool canResetIdentity() const {
-        return updateEnabled() && (backendMode == "resident" || backendMode == "service-controller");
+        return !managedMode() && updateEnabled() && (backendMode == "resident" || backendMode == "service-controller");
     }
     QVariantMap cacheInfo() const { return cacheData; }
     QVariantMap firewallStatus() const { return firewallData; }
