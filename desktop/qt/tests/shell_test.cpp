@@ -4133,7 +4133,17 @@ private slots:
             QTRY_VERIFY(!ui.bridge.busy());
             QVERIFY(click(w, "pairRoleController"));
             w->findChild<QObject *>("pairCodeField")->setProperty("text", "ABCD-EFGH-JKLM-NPQR");
-            w->findChild<QObject *>("pairDirectAddrField")->setProperty("text", "studio.local:19443");
+            auto *addr = w->findChild<QQuickItem *>("pairDirectAddrField");
+            auto *start = w->findChild<QQuickItem *>("pairStartButton");
+            QVERIFY(addr && start);
+            QVERIFY(addr->property("text").toString().isEmpty());
+            QTRY_VERIFY(start->isEnabled());
+            addr->setProperty("text", "not-an-addr");
+            QVERIFY(!start->isEnabled());
+            addr->setProperty("text", "[fd00::1]:19443");
+            QVERIFY(start->isEnabled());
+            addr->setProperty("text", "studio.local:19443");
+            QVERIFY(start->isEnabled());
             QVERIFY(click(w, "pairStartButton"));
             QTRY_VERIFY(ui.visible("pairSasText"));
             QCOMPARE(w->findChild<QObject *>("pairSasText")->property("text").toString(), "024681");

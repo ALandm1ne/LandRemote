@@ -823,7 +823,7 @@ Item {
             objectName: "signalCampusHint"
             visible: pane.showReport && pane.current.id === "builtin-default"
                 && pane.result.profileId === pane.current.id && !pane.probing && !pane.result.ok && !pane.result.cancelled
-            text: qsTr("默认内测信令仅限校园网环境；校外或纯局域网请新增「直连端点」或自建信令。")
+            text: qsTr("默认内测信令仅限校园网。同一局域网内选择「局域网 / 直连」，只需配对码即可配对，之后会自动发现设备，无需配置端点。")
         }
         Row {
             visible: pane.stage >= 0 && !!pane.result.observed_pin

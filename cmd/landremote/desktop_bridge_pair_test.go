@@ -252,6 +252,12 @@ func TestDesktopPairServiceNoSignal(t *testing.T) {
 }
 
 func TestDesktopPairValidation(t *testing.T) {
+	for _, addr := range []string{"", `,"directAddr":""`, `,"directAddr":"studio.local:19443"`, `,"directAddr":"[fd00::1]:19443"`} {
+		line := `{"v":1,"op":"start-pair","role":"controller","transport":"direct","code":"ABCDEFGHJKLMNPQR"` + addr + "}"
+		if _, ok := parseDesktopRequest([]byte(line)); !ok {
+			t.Errorf("rejected direct pairing address %q", addr)
+		}
+	}
 	for _, s := range []string{
 		`{"v":2,"op":"reset-pair"}`, `{"v":1,"op":"cancel-pair","label":""}`,
 		`{"v":1,"op":"start-pair","role":"host","transport":"direct","listenPort":65536}`,

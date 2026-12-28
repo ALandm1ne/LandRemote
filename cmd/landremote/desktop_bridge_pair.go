@@ -7,8 +7,8 @@ import (
 	"net"
 	"net/url"
 	"os"
-	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -73,7 +73,7 @@ func parseDesktopPair(line []byte, op string) (desktopRequest, bool) {
 			return q, false
 		}
 		if p.Transport == "direct" {
-			return q, rendezvous.ValidDirectPairAddr(p.DirectAddr)
+			return q, p.DirectAddr == "" || rendezvous.ValidDirectPairAddr(p.DirectAddr)
 		}
 		return q, fields["directAddr"] == nil
 	}
@@ -250,7 +250,8 @@ func (m *trayModel) startPair(p desktopPairRequest, offline *rendezvous.Identity
 				m.r.tracker.Refresh()
 			}
 		}
-		if r != nil && m.r == nil && m.ctx.Err() == nil {
+		if m.r == nil && m.external == nil && m.ctx.Err() == nil && (r != nil || state.Phase == "paired" && lanDiscoveryEnabled) {
+			m.msg = ""
 			m.start()
 		}
 		release()
@@ -300,8 +301,17 @@ func (m *trayModel) runPair(ctx context.Context, p desktopPairRequest, id *rende
 	}
 	if p.Transport == "direct" {
 		if p.Role == rendezvous.RoleHost {
-			result, err = rendezvous.RunDirectPairHost(ctx, rendezvous.DirectPairHostConfig{Identity: id, Label: p.Label, ListenAddr: ":" + strconv.Itoa(p.ListenPort),
-				OnListening: func(addr net.Addr, code string) { waiting(code, addr) }})
+			beaconCtx, stop := context.WithCancel(ctx)
+			var advertiser sync.WaitGroup
+			result, err = rendezvous.RunDirectPairHost(ctx, rendezvous.DirectPairHostConfig{Identity: id, Label: p.Label, ListenAddr: lanListenAddr(p.ListenPort),
+				OnListening: func(addr net.Addr, code string) {
+					if lanDiscoveryEnabled {
+						advertiser.Go(func() { advertisePair(beaconCtx, m.o.dir, addr, code) })
+					}
+					waiting(code, addr)
+				}})
+			stop()
+			advertiser.Wait()
 			if errors.Is(err, rendezvous.ErrDirectPairAttempts) {
 				return result, errors.New("尝试次数过多，请重新生成配对码。")
 			}
@@ -309,6 +319,12 @@ func (m *trayModel) runPair(ctx context.Context, p desktopPairRequest, id *rende
 				return result, errors.New("无法监听配对端口，请更换端口后重试。")
 			}
 		} else {
+			if strings.TrimSpace(p.DirectAddr) == "" {
+				p.DirectAddr, err = discoverPair(ctx, m.o.dir, p.Code)
+				if err != nil {
+					return result, err
+				}
+			}
 			result, err = rendezvous.RunDirectPairController(ctx, rendezvous.DirectPairControllerConfig{Identity: id, Label: p.Label, Addr: p.DirectAddr, Code: p.Code})
 			if err != nil {
 				return result, errors.New("直连配对失败，请核对地址、端口和配对码。")

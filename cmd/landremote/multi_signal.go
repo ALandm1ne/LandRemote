@@ -92,13 +92,15 @@ func (m *multiSignalClient) SendRelay(peer string, env rendezvous.Envelope) erro
 	if m.connection(directKey{peer, env.SessionID}) != nil || s == nil {
 		return m.directSignalClient.SendRelay(peer, env)
 	}
-	if directMode(m.signalProfile(peer)) {
+	preferDirect := directMode(m.signalProfile(peer)) || m.directSignalClient.PeerOnline(peer) ||
+		(!s.Connected() || !s.PeerOnline(peer)) && m.hint(peer).IsValid()
+	if preferDirect || m.lan != nil {
 		switch env.Kind {
 		case rendezvous.KindHello, rendezvous.KindOffer, rendezvous.KindStatusReq:
 			m.mu.Lock()
 			pinned := env.Kind != rendezvous.KindStatusReq && m.viaServer[peer] == env.SessionID
 			m.mu.Unlock()
-			if !pinned {
+			if preferDirect && !pinned {
 				err := m.directSignalClient.SendRelay(peer, env)
 				if !errors.Is(err, errDirectDial) {
 					return err
@@ -131,7 +133,7 @@ func (m *multiSignalClient) Connected() bool {
 	if m.ctx.Err() != nil {
 		return false
 	}
-	if m.listener != nil || directMode(m.signalProfile("")) {
+	if m.listener != nil || directMode(m.signalProfile("")) || m.hasDirectPeer() {
 		return true
 	}
 	for _, s := range m.servers {

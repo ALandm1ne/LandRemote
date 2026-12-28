@@ -23,7 +23,7 @@ Views.KleinDialog {
     readonly property bool ready: (direct ? !!info.canPairDirect : !!info.canPairServer)
         && (host ? !direct || !port.text.length || port.acceptableInput && Number(port.text) <= 65535
                  : /^[A-HJ-NP-Z2-9]{16}$/.test(normalizedCode)
-                    && (!direct || /^(?:\[[0-9a-fA-F:.]+\]|[A-Za-z0-9.-]+):[1-9]\d{0,4}$/.test(address.text.trim())
+                    && (!direct || !address.text.trim() || /^(?:\[[0-9a-fA-F:.]+\]|[A-Za-z0-9.-]+):[1-9]\d{0,4}$/.test(address.text.trim())
                         && Number(address.text.split(":").pop()) <= 65535))
 
     title: qsTr("配对新设备")
@@ -54,7 +54,7 @@ Views.KleinDialog {
         const params = {role: host ? "host" : "controller", transport: direct ? "direct" : "signal_server"}
         if (!host) {
             params.code = normalizedCode
-            if (direct) params.directAddr = address.text.trim()
+            if (direct && address.text.trim()) params.directAddr = address.text.trim()
         } else if (direct && port.text) params.listenPort = Number(port.text)
         if (label.text.trim()) params.label = label.text.trim()
         submitted = true
@@ -100,7 +100,7 @@ Views.KleinDialog {
                 currentValue: dialog.direct
                 model: [
                     {objectName: "pairTransportServer", label: qsTr("信令服务器"), value: false, enabled: !!dialog.info.canPairServer},
-                    {objectName: "pairTransportDirect", label: qsTr("直连地址（免服务器）"), value: true, enabled: !!dialog.info.canPairDirect}
+                    {objectName: "pairTransportDirect", label: qsTr("局域网 / 直连（免服务器）"), value: true, enabled: !!dialog.info.canPairDirect}
                 ]
                 onChosen: direct => dialog.direct = direct
             }
@@ -133,7 +133,7 @@ Views.KleinDialog {
                 Layout.fillWidth: true
                 Layout.topMargin: 6
                 columns: 2; rowSpacing: 8; columnSpacing: 14
-                Views.PlainLabel { visible: address.visible; text: qsTr("目标主机地址") }
+                Views.PlainLabel { visible: address.visible; text: qsTr("目标地址（可选）") }
                 Views.KleinField {
                     id: address
                     objectName: "pairDirectAddrField"
@@ -141,8 +141,8 @@ Views.KleinDialog {
                     Layout.fillWidth: true
                     visible: !dialog.host && dialog.direct
                     maximumLength: 260
-                    Accessible.name: qsTr("目标主机地址")
-                    placeholderText: qsTr("主机名:端口 或 [IPv6]:端口")
+                    Accessible.name: qsTr("目标地址（可选）")
+                    placeholderText: qsTr("留空自动发现同局域网，或填 主机:端口")
                     onAccepted: code.forceActiveFocus()
                 }
                 Views.PlainLabel { visible: port.visible; text: qsTr("监听端口") }
@@ -220,7 +220,8 @@ Views.KleinDialog {
         ColumnLayout {
             visible: dialog.waiting && dialog.info.transport === "direct"
             Layout.fillWidth: true
-            Hint { text: dialog.endpoints.length ? qsTr("将对方可访问的地址和配对码通过可信渠道发给对方。") : dialog.info.notice || "" }
+            Hint { text: dialog.endpoints.length ? qsTr("同局域网设备只需输入配对码即可自动发现；跨网段请同时发送下方地址。")
+                                                 : qsTr("同局域网设备只需输入配对码即可自动发现。") + (dialog.info.notice || "") }
             RowLayout {
                 visible: dialog.endpoints.length > 0
                 CopyField {

@@ -66,6 +66,14 @@ func statusRecipient(pub ed25519.PublicKey) (*ecdh.PublicKey, error) {
 	return ecdh.X25519().NewPublicKey(be[:])
 }
 
+func identityX25519(id *Identity) (*ecdh.PrivateKey, error) {
+	if id == nil || len(id.Private) != ed25519.PrivateKeySize {
+		return nil, ErrWrongRecipient
+	}
+	digest := sha512.Sum512(id.Private.Seed())
+	return ecdh.X25519().NewPrivateKey(digest[:32])
+}
+
 func statusAAD(e Envelope) []byte {
 	var b bytes.Buffer
 	b.WriteString("landremote-host-status-v1\x00")
@@ -138,8 +146,7 @@ func decryptHostStatus(id *Identity, e Envelope) (p HostStatusPayload, err error
 	if err != nil {
 		return
 	}
-	digest := sha512.Sum512(id.Private.Seed())
-	priv, err := ecdh.X25519().NewPrivateKey(digest[:32])
+	priv, err := identityX25519(id)
 	if err != nil {
 		return
 	}

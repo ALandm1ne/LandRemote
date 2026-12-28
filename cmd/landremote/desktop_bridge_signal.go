@@ -242,7 +242,7 @@ func (b *desktopBridge) signalSummary(s signalSettings) (signalSummary, string) 
 	}
 	if s.revision != "" && scope == "user" && !restart && p.ID == builtinSignalProfileID && p.TokenRef == "" && notice == "" {
 		if bp, _, ok := builtinDefaultSignalProfile(); ok && sameSignalDestination(bp, p) {
-			notice = "当前使用内置默认信令（仅限校园网环境）。校外或纯局域网请改用「直连端点」或新增自建信令。"
+			notice = "当前使用内置默认信令（仅限校园网环境）。同一局域网内可直接用配对码配对，已配对设备会自动发现。"
 		}
 	}
 	// Do not allow a manually authored path to inflate every poll.
