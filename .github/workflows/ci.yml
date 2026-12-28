@@ -37,4 +37,15 @@ jobs:
       - run: go build ./cmd/landremote-signal
       - run: go build ./cmd/landremote-update
       - run: go test -count=1 ./tools/release-sign/...
+      - name: Cross-compile zero-Windows shared core
+        shell: pwsh
+        run: |
+          $env:CGO_ENABLED = '0'
+          $env:GOOS = 'linux'; $env:GOARCH = 'amd64'
+          go build ./internal/media/... ./internal/viewerwire/... ./internal/clientcore/... ./mobile/controller/... ./internal/rendezvous/...
+          $env:GOOS = 'darwin'; $env:GOARCH = 'arm64'
+          go build ./internal/media/... ./internal/viewerwire/... ./internal/clientcore/... ./mobile/controller/...
       - run: python -m unittest discover -s tools -p "test_installer_contract.py"
+      - run: python -m unittest discover -s tools -p "test_b2_migration_contract.py"
+      - run: python -m unittest discover -s tools -p "test_b2_installer_contract.py"
+      - run: python -m unittest discover -s tools -p "test_b2_release_gate.py"
