@@ -30,6 +30,7 @@ class Bridge final : public QObject {
     Q_PROPERTY(bool updateHandoffCommitted READ updateHandoffCommitted NOTIFY updateLaunching)
     Q_PROPERTY(bool preferencesAvailable READ preferencesAvailable NOTIFY changed)
     Q_PROPERTY(QString mode READ bridgeMode NOTIFY changed)
+    Q_PROPERTY(bool serviceStartFailed READ serviceStartFailed NOTIFY changed)
     Q_PROPERTY(bool controllerAvailable READ controllerAvailable NOTIFY changed)
     Q_PROPERTY(bool hostObservable READ hostObservable NOTIFY changed)
     Q_PROPERTY(bool hostManageable READ hostManageable NOTIFY changed)
@@ -160,6 +161,7 @@ public:
     bool hudVisible() const { return hudVisible_; }
     bool audioMuted() const { return muted; }
     QString bridgeMode() const { return backendMode; }
+    bool serviceStartFailed() const { return serviceStartFailed_; }
     bool controllerAvailable() const { return valid && updateEnabled(); }
     bool available() const { return controllerAvailable(); }
     bool hostObservable() const { return observable && updateEnabled(); }
@@ -291,5 +293,6 @@ private:
     int timeout;
     bool opened = false, valid = false, failed = false, stopping = false, completed = false;
     QString backendMode;
+    bool serviceStartFailed_ = false;
     bool disconnectAllowed = false, observable = false, manageable = false;
 };

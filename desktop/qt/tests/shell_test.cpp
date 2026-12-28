@@ -3218,7 +3218,19 @@ private slots:
         QTRY_VERIFY(ui.bridge.preferencesAvailable() && ui.visible("managedView"));
         auto *title = ui.window->findChild<QObject *>("managedTitle");
         QVERIFY(title);
-        QVERIFY(title->property("text").toString().contains("landremote signal-config --url"));
+        QVERIFY(ui.bridge.serviceStartFailed());
+        QCOMPARE(title->property("text").toString(), "后台系统服务启动失败");
+        auto *subtitle = ui.window->findChild<QObject *>("managedSubtitle");
+        auto *settings = ui.window->findChild<QObject *>("managedSettings");
+        auto *updates = ui.window->findChild<QObject *>("managedUpdates");
+        QVERIFY(subtitle && settings && updates);
+        QCOMPARE(subtitle->property("text").toString(), ui.bridge.message());
+        QVERIFY(ui.bridge.message().contains("设置 → 网络与信令"));
+        QCOMPARE(settings->property("variant").toString(), "primary");
+        QCOMPARE(updates->property("variant").toString(), "quiet");
+        auto *badge = ui.window->findChild<QObject *>("serviceBadge");
+        QVERIFY(badge && badge->property("tone").toString() == "danger");
+        saveFixtureImage(ui.window, "service-unconfigured.png");
         QVERIFY(!ui.bridge.controllerAvailable() && !ui.bridge.hostManageable());
         ui.shell.exitApp(); QTRY_COMPARE(ui.stopped.count(), 1);
     }
@@ -4160,6 +4172,8 @@ private slots:
         saveFixtureImage(w, "signal-light.png");
         QVERIFY(click(w, "signalNew"));
         QVERIFY(click(w, "signalDirect"));
+        QCOMPARE(pane->property("endpoint").toMap()["transport"].toString(), "tcp");
+        QCOMPARE(pane->property("endpoint").toMap()["port"].toInt(), 51270);
         QVERIFY(edit("endpointHost", "studio"));
         QVERIFY(click(w, "signalProbeButton"));
         QTRY_VERIFY(b.signalProbe()["running"].toBool());
@@ -4168,6 +4182,7 @@ private slots:
         QVERIFY(click(w, "signalProbeButton"));
         QTRY_VERIFY(b.signalProbe()["cancelled"].toBool());
         QVERIFY(click(w, "signalMesh"));
+        QCOMPARE(pane->property("endpoint").toMap()["host"].toString(), "studio");
         QVERIFY(click(w, "signalProbeButton"));
         QTRY_VERIFY(b.signalProbe()["running"].toBool());
         QVERIFY(click(w, "signalProbeButton"));
@@ -4242,8 +4257,14 @@ private slots:
         QTRY_VERIFY(!b.busy() && pane->property("editable").toBool());
         QVERIFY(click(w, "signalDirect"));
         QVERIFY(edit("endpointHost", "studio"));
-        QVERIFY(click(w, "endpointTCP"));
+        QVERIFY(click(w, "endpointTLS"));
         QVERIFY(edit("signalListenPort", "8443"));
+        QVERIFY(click(w, "settingsSaveButton"));
+        QTRY_VERIFY(!b.busy() && pane->property("dirty").toBool());
+        const auto warning = item("settingsSaveError")->property("text").toString();
+        QVERIFY(warning.contains("direct.crt") && warning.contains("direct.key") && !warning.contains("unexpected-secret"));
+        saveFixtureImage(w, "signal-tls-error.png");
+        QVERIFY(click(w, "endpointTCP"));
         QVERIFY(click(w, "settingsSaveButton"));
         QTRY_VERIFY(!b.busy() && !pane->property("dirty").toBool());
         auto profile = [&]() { return b.signalConfig()["profiles"].toList().first().toMap(); };
@@ -4462,6 +4483,7 @@ private slots:
         QTest::addColumn<QByteArray>("scenario");
         QTest::newRow("dark") << QByteArray("dark");
         QTest::newRow("service") << QByteArray("service-controller");
+        QTest::newRow("campus") << QByteArray("campus");
         QTest::newRow("service-actions") << QByteArray("v4-service-actions");
         QTest::newRow("service-cancelled") << QByteArray("v4-service-action-cancelled");
         QTest::newRow("service-busy") << QByteArray("v4-service-action-busy");
@@ -4506,8 +4528,17 @@ private slots:
         QCOMPARE(label("signalLatency_dns"), "8 ms");
         QVERIFY(click(w,"signalProbeButton"));
         QTRY_VERIFY(b.signalProbe()["cancelled"].toBool());
+        QVERIFY(!ui.visible("signalCampusHint"));
         QVERIFY(click(w,"signalProbeButton"));
+        if (scenario == "campus") {
+            QTRY_VERIFY(ui.visible("signalCampusHint"));
+            QVERIFY(label("signalCampusHint").contains("校园网"));
+            saveFixtureImage(w, "signal-campus.png");
+            ui.shell.exitApp(); QTRY_COMPARE(ui.stopped.count(), 1);
+            return;
+        }
         QTRY_VERIFY(b.signalProbe()["ok"].toBool());
+        QVERIFY(!ui.visible("signalCampusHint"));
         QCOMPARE(label("signalStage_auth"), "通过");
         QCOMPARE(label("signalLatency_auth"), "13 ms");
         QVERIFY(!QJsonDocument::fromVariant(b.signalProbe()).toJson().contains("unexpected-secret"));

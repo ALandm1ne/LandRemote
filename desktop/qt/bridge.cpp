@@ -667,6 +667,10 @@ void Bridge::applySignal(const QJsonObject &reply) {
         if (pending == "signal-probe-status") probePoll.stop();
         signalFailure(pending, pending == "preview-signal-import" ? tr("配置包无效，请检查格式并移除凭据。")
             : pending == "get-signal-config" ? tr("无法读取信令配置，请检查配置文件。")
+            : pending == "set-signal-config" && reply["code"] == "direct-tls"
+                ? tr("直连 tcp-tls 本机监听需要状态目录中存在有效的 direct.crt 和 direct.key。普通局域网直连请将传输协议切换为 tcp 后再保存。")
+            : pending == "set-signal-config" && reply["code"] == "builtin-destination"
+                ? tr("内置默认信令的地址和证书随版本更新。请为自定义地址输入新令牌，或新增自建信令配置。")
             : tr("操作失败，请检查配置或重新打开设置。"));
         return;
     }
@@ -1494,7 +1498,7 @@ bool Bridge::applyReply(const QJsonObject &reply, bool committing, const QVarian
         if (applyAppInfo(reply, nextUpdate)) emit changed();
         return true;
     }
-    for (const auto key : {"controllerAvailable", "hostObservable", "hostManageable"})
+    for (const auto key : {"controllerAvailable", "hostObservable", "hostManageable", "serviceStartFailed"})
         if (reply.contains(key) && !reply[key].isBool()) return false;
     const QString nextMode = conflict ? QStringLiteral("resident-in-use")
         : reply["mode"].toString(QStringLiteral("resident"));
@@ -1503,7 +1507,10 @@ bool Bridge::applyReply(const QJsonObject &reply, bool committing, const QVarian
     const bool fresh = !conflict && reply["controllerAvailable"].toBool(legacyReady);
     const bool show = !conflict && reply["hostObservable"].toBool(fresh);
     const bool manage = !conflict && reply["hostManageable"].toBool(show);
-    const bool capabilityChange = backendMode != nextMode || valid != fresh || observable != show || manageable != manage;
+    const bool startFailed = reply["serviceStartFailed"].toBool();
+    const bool capabilityChange = backendMode != nextMode || valid != fresh || observable != show || manageable != manage
+        || serviceStartFailed_ != startFailed;
+    serviceStartFailed_ = startFailed;
     backendMode = nextMode;
     observable = show;
     manageable = manage;
@@ -1611,6 +1618,7 @@ void Bridge::fail(const QString &message)
     const bool closeWaiting = !deferredClose.isEmpty() && op != "set-close-mode";
     resetUpdateSession("rejected");
     deadline.stop(); probePoll.stop(); poll.stop(); pending.clear(); queued = {}; deferredClose = {}; buffer.clear();
+    serviceStartFailed_ = false;
     transferInfo.clear(); fileManagerInfo.clear(); fileManagerQueue.clear(); hostText.clear(); statusText = message;
     if (!rows.isEmpty()) { rows.clear(); emit devicesChanged(); }
     emit changed();

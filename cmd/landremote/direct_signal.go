@@ -67,8 +67,41 @@ type directSignalClient struct {
 var (
 	errDirectDial   = errors.New("direct: no authenticated endpoint available")
 	errDirectListen = errors.New("直连监听失败，请检查端口占用和绑定地址")
-	errDirectTLS    = errors.New("直连 TLS 监听需要有效的 direct.crt 和 direct.key，或指定 --direct-cert 和 --direct-key")
+	errDirectTLS    = errors.New("直连 tcp-tls 本机监听需要状态目录中存在有效的 direct.crt 和 direct.key。普通局域网直连请将传输协议切换为 tcp 后再保存。")
 )
+
+func validateDirectTLSListeners(dir string, cfg rendezvous.ProfileConfig) error {
+	// All local TLS listeners share this certificate pair.
+	checkCert := func() error {
+		if _, err := rendezvous.ServerTLSConfig(filepath.Join(dir, "direct.crt"), filepath.Join(dir, "direct.key")); err != nil {
+			return errDirectTLS
+		}
+		return nil
+	}
+	tlsProfiles := make(map[string]bool)
+	for _, p := range cfg.Profiles {
+		if !directMode(p) || len(p.Endpoints) == 0 || p.Endpoints[0].Transport != rendezvous.TransportTCPTLS {
+			continue
+		}
+		if p.ListenPort > 0 {
+			return checkCert()
+		}
+		tlsProfiles[p.ID] = true
+	}
+	if len(tlsProfiles) == 0 {
+		return nil
+	}
+	peers, err := openPeerStore(dir).List()
+	if err != nil {
+		return errors.New("无法读取已配对设备列表，请检查后再保存。")
+	}
+	for _, rec := range peers {
+		if rec.Role == rendezvous.RoleController && !rec.IsRevoked() && tlsProfiles[peerProfile(cfg, rec.DeviceID).ID] {
+			return checkCert()
+		}
+	}
+	return nil
+}
 
 func newDirectSignalClient(parent context.Context, id *rendezvous.Identity, store *localPeerStore, cfg rendezvous.ProfileConfig, ln net.Listener) (*directSignalClient, error) {
 	config := func(role string) rendezvous.DirectConfig {
@@ -385,9 +418,9 @@ type runtimeSignal struct {
 }
 
 func (o residentOptions) resolveRuntime(id *rendezvous.Identity) (runtimeSignal, error) {
-	cfg, err := rendezvous.NewProfileStore(o.dir).Load()
+	cfg, err := loadEffectiveProfiles(o.dir)
 	if err != nil {
-		return runtimeSignal{}, errSignalConfig
+		return runtimeSignal{}, err
 	}
 	url, pin, token, err := resolveProfileSettings(cfg, o.dir, o.signal, o.pin, o.tokenFile)
 	if errors.Is(err, errMissingSignal) && o.direct.listen != "" {

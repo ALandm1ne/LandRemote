@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"strings"
+	"sync"
 
 	"landremote/internal/rendezvous"
 )
@@ -16,10 +17,32 @@ var (
 	defaultSignalToken   = ""
 )
 
+type builtinSignalKey struct{ url, pin, token string }
+
+var builtinSignalCache struct {
+	sync.Mutex
+	key     builtinSignalKey
+	profile rendezvous.SignalProfile
+	token   string
+	ok      bool
+}
+
 func builtinDefaultSignalProfile() (rendezvous.SignalProfile, string, bool) {
-	url := strings.TrimSpace(defaultSignalURL)
-	pin := strings.TrimSpace(defaultSignalCertPin)
-	tok := strings.TrimSpace(defaultSignalToken)
+	cache := &builtinSignalCache
+	cache.Lock()
+	defer cache.Unlock()
+	key := builtinSignalKey{defaultSignalURL, defaultSignalCertPin, defaultSignalToken}
+	if cache.key != key {
+		cache.profile, cache.token, cache.ok = buildBuiltinSignalProfile(key)
+		cache.key = key
+	}
+	return cache.profile, cache.token, cache.ok
+}
+
+func buildBuiltinSignalProfile(key builtinSignalKey) (rendezvous.SignalProfile, string, bool) {
+	url := strings.TrimSpace(key.url)
+	pin := strings.TrimSpace(key.pin)
+	tok := strings.TrimSpace(key.token)
 	if url == "" {
 		return rendezvous.SignalProfile{}, "", false
 	}
@@ -48,6 +71,24 @@ func builtinDefaultSignalProfile() (rendezvous.SignalProfile, string, bool) {
 		return rendezvous.SignalProfile{}, "", false
 	}
 	return cfg.Profiles[0], tok, true
+}
+
+// The caller owns the loaded profile slice. A local token is bound to its
+// exact saved destination and must never follow a built-in rotation.
+func reconcileBuiltinProfile(cfg rendezvous.ProfileConfig) rendezvous.ProfileConfig {
+	bp, _, ok := builtinDefaultSignalProfile()
+	if !ok {
+		return cfg
+	}
+	for i := range cfg.Profiles {
+		p := &cfg.Profiles[i]
+		if p.ID == builtinSignalProfileID && p.Mode == rendezvous.ModeSignalServer && p.TokenRef == "" {
+			p.URL, p.TLSPolicy = bp.URL, bp.TLSPolicy
+			p.CertPinSHA256, p.TokenRequired = bp.CertPinSHA256, bp.TokenRequired
+			break
+		}
+	}
+	return cfg
 }
 
 func builtinTokenFor(p rendezvous.SignalProfile) (string, bool) {

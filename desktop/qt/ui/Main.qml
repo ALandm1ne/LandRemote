@@ -41,8 +41,10 @@ ApplicationWindow {
     readonly property var updateInfo: bridge.update
     readonly property bool installing: ["authorizing", "draining", "launching", "applying"].includes(updateInfo.state)
     readonly property bool hasUpdate: ["available", "downloading", "ready"].includes(updateInfo.state) || installing
-    readonly property string serviceStatus: bridge.serviceRunning ? qsTr("系统服务运行中") : qsTr("未运行")
-    readonly property string serviceTone: bridge.serviceRunning ? "online" : "neutral"
+    readonly property bool startFailed: bridge.mode === "service-controller" && bridge.serviceStartFailed
+    readonly property string serviceStatus: startFailed ? qsTr("驻留模块启动失败")
+        : bridge.serviceRunning ? qsTr("系统服务运行中") : qsTr("未运行")
+    readonly property string serviceTone: startFailed ? "danger" : bridge.serviceRunning ? "online" : "neutral"
     color: Views.Theme.canvas
     palette.window: Views.Theme.canvas
     palette.base: Views.Theme.surface
@@ -525,7 +527,8 @@ ApplicationWindow {
                     objectName: "managedTitle"
                     Layout.fillWidth: true
                     horizontalAlignment: Text.AlignHCenter
-                    text: !root.bridge.updateEnabled ? qsTr("工作台暂不可用")
+                    text: root.startFailed ? qsTr("后台系统服务启动失败")
+                        : !root.bridge.updateEnabled ? qsTr("工作台暂不可用")
                         : root.conflict ? qsTr("已有其他实例运行")
                         : root.bridge.mode === "service-controller" ? (root.bridge.message || qsTr("正在连接后台系统服务…"))
                         : qsTr("正在启动工作台…")
@@ -537,7 +540,8 @@ ApplicationWindow {
                     horizontalAlignment: Text.AlignHCenter
                     wrapMode: Text.Wrap; color: Views.Theme.secondary
                     font.pixelSize: Views.Theme.compact
-                    text: !root.bridge.updateEnabled ? root.bridge.message
+                    objectName: "managedSubtitle"
+                    text: root.startFailed || !root.bridge.updateEnabled ? root.bridge.message
                         : root.conflict ? qsTr("请在已打开的 LandRemote 实例中管理设备和远控会话。")
                         : qsTr("连接后将自动显示已配对设备。")
                 }
@@ -552,10 +556,14 @@ ApplicationWindow {
                     }
                     Views.ViewButton {
                         objectName: "managedUpdates"; text: qsTr("检查更新")
-                        variant: "primary"; onClicked: settings.showPage(1)
+                        variant: root.startFailed ? "quiet" : "primary"
+                        onClicked: settings.showPage(1)
                     }
                     Views.ViewButton {
-                        text: qsTr("打开设置"); onClicked: settings.showPage(0)
+                        objectName: "managedSettings"
+                        text: qsTr("打开设置")
+                        variant: root.startFailed ? "primary" : "secondary"
+                        onClicked: settings.showPage(0)
                     }
                 }
             }

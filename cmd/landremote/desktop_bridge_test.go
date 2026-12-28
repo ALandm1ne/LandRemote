@@ -50,12 +50,18 @@ func TestDesktopServiceMissingSignaling(t *testing.T) {
 	snapshot := func() desktopReply { return b.handle(t.Context(), desktopRequest{Op: "snapshot"}) }
 	r := snapshot()
 	if r.Mode != "service-controller" || !r.ServiceRunning || r.ControllerAvailable || r.HostManageable ||
-		r.Code != "service-unavailable" || !strings.Contains(r.Message, "尚未配置信令服务器") || !strings.Contains(r.Message, "landremote signal-config --url") {
+		r.Code != "service-unavailable" || !r.ServiceStartFailed || r.Message != missingSignalMessage {
 		t.Fatal(r)
 	}
 	const url = "wss://example.invalid"
+	if _, err := rendezvous.LoadOrCreateIdentity(dir); err != nil {
+		t.Fatal(err)
+	}
+	if r := snapshot(); !r.PairState.CanPairDirect || !r.ServiceStartFailed || r.Message != missingSignalMessage {
+		t.Fatal("offline pairing hid service guidance", r)
+	}
 	b.model.o.signal = url
-	if r := snapshot(); r.Message != "正在连接后台系统服务…" {
+	if r := snapshot(); r.ServiceStartFailed || r.Message != "正在连接后台系统服务…" {
 		t.Fatal(r)
 	}
 	b.model.o.signal = ""

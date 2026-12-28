@@ -357,6 +357,61 @@ func TestDirectDesktopSignal(t *testing.T) {
 	}
 }
 
+func TestSaveSignalTLSListener(t *testing.T) {
+	host, _ := rendezvous.NewEphemeralIdentity()
+	ctrl, _ := rendezvous.NewEphemeralIdentity()
+	hs, vs := pairStores(t, host, ctrl)
+	cfg := testSignalConfig()
+	p := directProfile(localListener(t).Addr())
+	p.Endpoints[0].Transport = rendezvous.TransportTCPTLS
+	cfg.Profiles[0] = p
+	save := func(store *localPeerStore, wantTLSFailure bool) {
+		t.Helper()
+		b := desktopBridge{dir: filepath.Dir(store.path)}
+		old, err := loadSignalSettings(b.dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, _ := json.Marshal(cfg)
+		r := signalCommand(t, &b, signalRequest{Op: "set-signal-config", Revision: old.revision, Bundle: data})
+		if wantTLSFailure {
+			if r.OK || r.Code != "direct-tls" || r.Message != errDirectTLS.Error() {
+				t.Fatal("missing TLS warning", r.Message)
+			}
+			after, err := loadSignalSettings(b.dir)
+			if err != nil || old.revision != after.revision {
+				t.Fatal("rejected draft persisted")
+			}
+		} else if !r.OK {
+			t.Fatal(r.Message)
+		}
+	}
+	save(hs, false) // An unused direct profile does not listen.
+	cfg.DefaultProfileID = p.ID
+	save(vs, false) // Outbound only.
+	save(hs, true)
+	cfg.PeerPolicies = map[string]rendezvous.PeerConnectPolicy{ctrl.DeviceID: {BoundProfileID: "home"}}
+	save(hs, false)
+	cfg.DefaultProfileID = "home"
+	cfg.Profiles[0].Mode = rendezvous.ModeVirtualMesh
+	cfg.PeerPolicies[ctrl.DeviceID] = rendezvous.PeerConnectPolicy{BoundProfileID: p.ID}
+	save(hs, true)
+	if _, err := hs.SetRevoked(ctrl.DeviceID, true, 0); err != nil {
+		t.Fatal(err)
+	}
+	save(hs, false)
+	cfg.Profiles[0].ListenPort = p.Endpoints[0].Port
+	save(hs, true)
+	cfg.Profiles[0].Endpoints[0].Transport = rendezvous.TransportTCP
+	save(hs, false)
+	cfg.Profiles[0].Endpoints[0].Transport = rendezvous.TransportTCPTLS
+	dir := filepath.Dir(hs.path)
+	if _, err := rendezvous.GenerateSelfSignedCert(filepath.Join(dir, "direct.crt"), filepath.Join(dir, "direct.key"), []string{"localhost"}); err != nil {
+		t.Fatal(err)
+	}
+	save(hs, false)
+}
+
 func TestDirectPeerPolicyRestart(t *testing.T) {
 	dir := t.TempDir()
 	p := directProfile(localListener(t).Addr())

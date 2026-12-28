@@ -17,11 +17,12 @@ import (
 )
 
 var (
-	errMissingSignal = errors.New("missing signaling URL; pass --signal or configure a profile")
-	errSignalSecret  = errors.New("无法读取或保存信令令牌，请重新输入")
-	errSignalConfig  = errors.New("信令配置无效或无法读取，请检查配置文件")
-	errSignalDraft   = errors.New("请检查配置名称、地址、证书指纹及网络规则")
-	signalSaveMu     sync.Mutex
+	errMissingSignal      = errors.New("missing signaling URL; pass --signal or configure a profile")
+	errSignalSecret       = errors.New("无法读取或保存信令令牌，请重新输入")
+	errSignalConfig       = errors.New("信令配置无效或无法读取，请检查配置文件")
+	errSignalDraft        = errors.New("请检查配置名称、地址、证书指纹及网络规则")
+	errBuiltinDestination = errors.New("内置默认信令的地址和证书随版本更新。请为自定义地址输入新令牌，或新增自建信令配置。")
+	signalSaveMu          sync.Mutex
 )
 
 func bindSignalAliases(f *flag.FlagSet, url, pin, file *string) {
@@ -152,10 +153,18 @@ func sameSignalDestination(a, b rendezvous.SignalProfile) bool {
 		a.URL == b.URL && a.TLSPolicy == b.TLSPolicy && a.CertPinSHA256 == b.CertPinSHA256
 }
 
-func resolveSignalSettings(dir, flagURL, flagPin, flagFile string) (string, string, string, error) {
+func loadEffectiveProfiles(dir string) (rendezvous.ProfileConfig, error) {
 	cfg, err := rendezvous.NewProfileStore(dir).Load()
 	if err != nil {
-		return "", "", "", errSignalConfig
+		return rendezvous.ProfileConfig{}, errSignalConfig
+	}
+	return reconcileBuiltinProfile(cfg), nil
+}
+
+func resolveSignalSettings(dir, flagURL, flagPin, flagFile string) (string, string, string, error) {
+	cfg, err := loadEffectiveProfiles(dir)
+	if err != nil {
+		return "", "", "", err
 	}
 	return resolveProfileSettings(cfg, dir, flagURL, flagPin, flagFile)
 }
@@ -243,9 +252,9 @@ type signalSettings struct {
 }
 
 func loadSignalSettings(dir string) (signalSettings, error) {
-	cfg, err := rendezvous.NewProfileStore(dir).Load()
+	cfg, err := loadEffectiveProfiles(dir)
 	if err != nil {
-		return signalSettings{}, errSignalConfig
+		return signalSettings{}, err
 	}
 	s := signalSettings{cfg: cfg, source: "profiles"}
 	if len(cfg.Profiles) == 0 {
@@ -351,6 +360,9 @@ func (b *desktopBridge) saveSignal(req signalRequest) (signalSettings, error) {
 	if err != nil {
 		return old, errSignalDraft
 	}
+	if err := validateDirectTLSListeners(b.dir, cfg); err != nil {
+		return old, err
+	}
 	for id, e := range req.Tokens {
 		if findSignal(cfg, id).Mode != rendezvous.ModeSignalServer || e.Clear && e.Token != "" || len(e.Token) > 4096 {
 			return old, errSignalDraft
@@ -438,6 +450,13 @@ func (b *desktopBridge) saveSignal(req signalRequest) (signalSettings, error) {
 		}
 		keep[cfg.Profiles[i].TokenRef] = true
 	}
+	// Do not silently discard destination edits on the next reconciliation.
+	if bp, _, ok := builtinDefaultSignalProfile(); ok {
+		p := findSignal(cfg, builtinSignalProfileID)
+		if p.Mode == rendezvous.ModeSignalServer && p.TokenRef == "" && !sameSignalDestination(bp, p) {
+			return old, errBuiltinDestination
+		}
+	}
 	// Recheck after potentially slow DPAPI or legacy-file I/O.
 	current, err := loadSignalSettings(b.dir)
 	if err != nil {
@@ -453,6 +472,7 @@ func (b *desktopBridge) saveSignal(req signalRequest) (signalSettings, error) {
 		return old, errors.New("无法保存信令配置，请检查写入权限")
 	}
 	created = nil
+	clearWorkerStartupError(b.dir)
 	for _, p := range old.cfg.Profiles {
 		for _, server := range p.ICEServers {
 			if ref := server.CredentialRef; ref != "" && !keep[ref] {

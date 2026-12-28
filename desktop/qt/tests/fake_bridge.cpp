@@ -501,8 +501,9 @@ int main(int argc, char **argv)
     if (scenario == "matrix-inbound") inbound = true;
     QJsonObject home{{"id","home"},{"name","家庭"},{"mode","signal_server"},{"url","wss://home.invalid/v1/ws"},
         {"tls_policy","system_ca"},{"token_required",true},{"hasToken",true},{"tokenRef","unexpected-secret"}};
+    if (scenario == "campus") home["id"] = "builtin-default";
     QJsonArray profiles{home};
-    QString defaultId = "home";
+    QString defaultId = home["id"].toString();
     int revision = 1, polls = 0;
     QJsonObject probe;
     FileManagerFixture fileManager;
@@ -674,8 +675,9 @@ int main(int argc, char **argv)
                     reply[key] = ready;
                 if (!ready) {
                     reply["code"] = "service-unavailable";
+                    if (scenario == "unconfigured") reply["serviceStartFailed"] = true;
                     reply["message"] = scenario == "unconfigured"
-                        ? "尚未配置信令服务器。请用 landremote signal-config --url 指定服务器地址，再完成设备配对。"
+                        ? "尚未配置信令服务器，请先停止服务并在「设置 → 网络与信令」完成配置。"
                         : "正在连接后台系统服务…";
                 }
             }
@@ -814,7 +816,15 @@ int main(int argc, char **argv)
         if (signaling) {
             const bool managed = service || resident;
             reply["ok"] = true;
-            if (op == "set-signal-config") {
+            const auto draftProfiles = req["bundle"].toObject()["profiles"].toArray();
+            const auto first = draftProfiles.isEmpty() ? QJsonObject{} : draftProfiles.first().toObject();
+            const auto endpoints = first["endpoints"].toArray();
+            if (op == "set-signal-config" && first["listen_port"].toInt() > 0 && !endpoints.isEmpty()
+                && endpoints.first().toObject()["transport"] == "tcp-tls") {
+                reply["ok"] = false;
+                reply["code"] = "direct-tls";
+                reply["message"] = "unexpected-secret";
+            } else if (op == "set-signal-config") {
                 if (managed || req["revision"].toString() != QString::number(revision)) return 8;
                 if (scenario == "signal-hot-reload") reply["restartBridge"] = true;
                 const auto config = req["bundle"].toObject();
@@ -862,7 +872,8 @@ int main(int argc, char **argv)
             } else if (op == "signal-probe-status" && ++polls == 4) {
                 probe["running"] = false;
                 probe["stage"] = probe["finalStage"];
-                probe["ok"] = true;
+                probe["ok"] = scenario != "campus";
+                if (scenario == "campus") probe["code"] = "auth_rejected";
                 probe["auth_ms"] = 13;
                 if (probe["stage"] != "tcp") probe["observed_pin"] = "sha256:" + QString(64, 'a');
             } else if (op == "preview-signal-import") {

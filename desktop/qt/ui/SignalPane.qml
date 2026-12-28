@@ -178,8 +178,10 @@ Item {
     function changeMode(mode) {
         if (mode === current.mode) return
         if (server) tokenEdit({})
-        change({mode:mode, endpoints:current.endpoints || [{host:"", port:443, transport:"tcp-tls"}],
-                tls_policy:current.tls_policy || "system_ca"})
+        const values = {mode:mode, tls_policy:current.tls_policy || "system_ca"}
+        if (mode !== "signal_server" && !current.endpoints?.length)
+            values.endpoints = [{host:"", port:51270, transport:"tcp"}]
+        change(values)
     }
     function addProfile() {
         let suffix = Date.now()
@@ -560,7 +562,7 @@ Item {
                 visible: !pane.server
                 topPadding: 4
                 bottomPadding: 6
-                text: qsTr("仅连接已配对设备。TCP 仅适用于加密网络，TLS 需主机证书。")
+                text: qsTr("仅连接已配对设备（Ed25519 鉴权，媒体全程 DTLS-SRTP 加密）。局域网/虚拟组网默认推荐 tcp；tcp-tls 需主机配置 direct.crt 与 direct.key。")
             }
             Row {
                 visible: !pane.server
@@ -601,7 +603,7 @@ Item {
                     Layout.fillWidth: true
                     currentValue: pane.endpoint.transport
                     model: [
-                        {label: "tcp-tls", value: "tcp-tls"},
+                        {objectName: "endpointTLS", label: "tcp-tls", value: "tcp-tls"},
                         {objectName: "endpointTCP", label: "tcp", value: "tcp"}
                     ]
                     onChosen: value => pane.setEndpoint({transport: value})
@@ -769,6 +771,12 @@ Item {
             topPadding: 4
             text: pane.errors[pane.result.code] || ""
             color: pane.result.cancelled ? Views.Theme.secondary : Views.Theme.danger
+        }
+        Hint {
+            objectName: "signalCampusHint"
+            visible: pane.showReport && pane.current.id === "builtin-default"
+                && pane.result.profileId === pane.current.id && !pane.probing && !pane.result.ok && !pane.result.cancelled
+            text: qsTr("默认内测信令仅限校园网环境；校外或纯局域网请新增「直连端点」或自建信令。")
         }
         Row {
             visible: pane.stage >= 0 && !!pane.result.observed_pin

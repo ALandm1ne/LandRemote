@@ -240,8 +240,10 @@ func (b *desktopBridge) signalSummary(s signalSettings) (signalSummary, string) 
 			notice = "信令配置已保存。请在会话结束后重启工作台以应用更改。"
 		}
 	}
-	if s.revision != "" && scope == "user" && !restart && s.source == "builtin" && notice == "" {
-		notice = "当前使用内置默认信令（内测），可随时新增或导入自建信令覆盖。"
+	if s.revision != "" && scope == "user" && !restart && p.ID == builtinSignalProfileID && p.TokenRef == "" && notice == "" {
+		if bp, _, ok := builtinDefaultSignalProfile(); ok && sameSignalDestination(bp, p) {
+			notice = "当前使用内置默认信令（仅限校园网环境）。校外或纯局域网请改用「直连端点」或新增自建信令。"
+		}
 	}
 	// Do not allow a manually authored path to inflate every poll.
 	if len(p.URL) > 4096 {
@@ -316,6 +318,15 @@ func (b *desktopBridge) handleSignal(ctx context.Context, a signalRequest) deskt
 				data, err = json.MarshalIndent(s.cfg, "", "  ")
 			} else {
 				data, err = rendezvous.NewProfileStore(b.dir).ExportRedacted()
+				// ExportRedacted reads the on-disk snapshot, which can predate
+				// a rotation. Only refresh a profile known to have no local token.
+				p := findSignal(s.cfg, builtinSignalProfileID)
+				if err == nil && p.Mode == rendezvous.ModeSignalServer && p.TokenRef == "" {
+					var public rendezvous.ProfileConfig
+					if err = json.Unmarshal(data, &public); err == nil {
+						data, err = json.MarshalIndent(reconcileBuiltinProfile(public), "", "  ")
+					}
+				}
 			}
 			if err != nil {
 				err = errSignalConfig
@@ -336,6 +347,12 @@ func (b *desktopBridge) handleSignal(ctx context.Context, a signalRequest) deskt
 		reply = idleDesktopReply("signal-error", "配置过大，无法在工作台中处理")
 	} else if err != nil {
 		reply.OK, reply.Code, reply.Message = false, "signal-error", err.Error()
+		switch err {
+		case errDirectTLS:
+			reply.Code = "direct-tls"
+		case errBuiltinDestination:
+			reply.Code = "builtin-destination"
+		}
 	}
 	return reply
 }

@@ -144,6 +144,7 @@ type desktopReply struct {
 	AppCommit             string                  `json:"appCommit"`
 	ServiceInstalled      bool                    `json:"serviceInstalled"`
 	ServiceRunning        bool                    `json:"serviceRunning"`
+	ServiceStartFailed    bool                    `json:"serviceStartFailed,omitempty"`
 	RestartBridge         bool                    `json:"restartBridge,omitempty"`
 	Update                desktopUpdateStatus     `json:"update"`
 	UpdatePreflight       *desktopUpdatePreflight `json:"updatePreflight,omitempty"`
@@ -624,6 +625,7 @@ func (b *desktopBridge) checkWorkerSnapshot(code string) string {
 		}
 		return "service-unavailable"
 	}
+	clearWorkerStartupError(b.dir)
 	return code
 }
 
@@ -737,6 +739,7 @@ func (b *desktopBridge) manageService(ctx context.Context, action string) deskto
 		b.releaseResident()
 		reply.RestartBridge = true
 	}
+	startedAt := time.Now()
 	err = runElevatedServiceAction(ctx, action, b.dir)
 	b.refreshServiceStatus()
 	reply.ServiceInstalled, reply.ServiceRunning = b.installed, b.running
@@ -750,6 +753,11 @@ func (b *desktopBridge) manageService(ctx context.Context, action string) deskto
 		reply.Code, reply.Message = "service-error", "系统服务操作未完成，请确认管理员权限且服务未被系统禁用。"
 	default:
 		reply.OK, reply.Code, reply.Message = true, "ok", "系统服务操作已完成。"
+		if action == "start" {
+			clearPriorWorkerStartupError(b.dir, startedAt)
+		} else if action == "stop" || action == "uninstall" {
+			clearWorkerStartupError(b.dir)
+		}
 	}
 	return reply
 }
@@ -926,15 +934,23 @@ func (b *desktopBridge) readUI(reply *desktopReply) error {
 	return errors.Join(uiErr, closeErr)
 }
 
-func (b *desktopBridge) workerUnavailableMessage() string {
+func (b *desktopBridge) workerUnavailableReply(code string) desktopReply {
+	reply := idleDesktopReply(code, "正在连接后台系统服务…")
+	if b.worker == nil {
+		return reply
+	}
+	if message, ok := readWorkerStartupError(b.dir); ok {
+		reply.Message, reply.ServiceStartFailed = message, true
+		return reply
+	}
 	// Only check URL sources. Polling the UI must not read the enrollment token.
-	if b.worker != nil && (b.model == nil || b.model.o.direct.listen == "" && strings.TrimSpace(b.model.o.signal) == "") && strings.TrimSpace(os.Getenv("LANDREMOTE_SIGNAL_URL")) == "" {
+	if (b.model == nil || b.model.o.direct.listen == "" && strings.TrimSpace(b.model.o.signal) == "") && strings.TrimSpace(os.Getenv("LANDREMOTE_SIGNAL_URL")) == "" {
 		cfg, err := loadSignalSettings(b.dir)
 		if err == nil && cfg.source == "none" {
-			return "尚未配置信令服务器。请用 landremote signal-config --url 指定服务器地址，再完成设备配对。"
+			reply.Message, reply.ServiceStartFailed = missingSignalMessage, true
 		}
 	}
-	return "正在连接后台系统服务…"
+	return reply
 }
 
 func (b *desktopBridge) handle(ctx context.Context, q desktopRequest) desktopReply {
@@ -1071,7 +1087,7 @@ func (b *desktopBridge) handle(ctx context.Context, q desktopRequest) desktopRep
 		if workerCode == "refresh-failed" {
 			reply = b.modelReply(false, nil, workerCode, "设备刷新失败")
 		} else {
-			reply = idleDesktopReply(workerCode, b.workerUnavailableMessage())
+			reply = b.workerUnavailableReply(workerCode)
 			reply.OK = uiOp
 		}
 	case b.model != nil && uiOp:
@@ -1196,9 +1212,6 @@ func (b *desktopBridge) handle(ctx context.Context, q desktopRequest) desktopRep
 		b.model.mu.Lock()
 		reply.PairState = b.pairSnapshotLocked()
 		b.model.mu.Unlock()
-	}
-	if reply.Code == "service-unavailable" && reply.PairState != nil && reply.PairState.CanPairDirect {
-		reply.Message = "尚未配置信令服务器，可使用直连地址配对。"
 	}
 	reply.FileManager = b.fileManagerSnapshot()
 	for i := range reply.Devices {
@@ -1327,7 +1340,7 @@ func (b *desktopBridge) handleModel(ctx context.Context, q desktopRequest) deskt
 		}
 		switch code {
 		case "service-unavailable", "identity-changed":
-			return idleDesktopReply(code, b.workerUnavailableMessage())
+			return b.workerUnavailableReply(code)
 		case "not-controlled":
 			msg = "本机当前未被控制"
 		case "host-unavailable":

@@ -129,16 +129,22 @@ func residentCommand(ctx context.Context, name string, args []string, policy pai
 		return errors.New("host is already running for this state directory")
 	}
 	defer release()
+	startupError := func(err error) error {
+		if name == "host-daemon" {
+			writeWorkerStartupError(dir, err)
+		}
+		return err
+	}
 	if name == "host-daemon" {
 		recoverPendingSuperScreen(dir, func(line string) { fmt.Fprintln(out, line) }, func(path string) superScreenController { return windisplay.NewSuperScreenManager(path) })
 	}
 	id, err := rendezvous.LoadOrCreateIdentity(dir)
 	if err != nil {
-		return err
+		return startupError(err)
 	}
 	cfg, err := o.config(id)
 	if err != nil {
-		return err
+		return startupError(err)
 	}
 	if name == "paired-status" {
 		ctx, cancel := context.WithTimeout(ctx, o.timeout)
@@ -166,27 +172,30 @@ func residentCommand(ctx context.Context, name string, args []string, policy pai
 		defer stopCancel()
 		releaseStop, err := watchResidentStopEvent(o.stopEvent, stopCancel)
 		if err != nil {
-			return err
+			return startupError(err)
 		}
 		defer releaseStop()
 	}
 	o.setHostDaemonControls(ctx, name)
 	r, err := startResident(ctx, o, cfg)
 	if err != nil {
-		return err
+		return startupError(err)
 	}
 	defer r.close()
 	stopStatus, err := serveResidentStatus(ctx, dir, func() *PeerStatusTracker { return r.tracker })
 	if err != nil {
-		return err
+		return startupError(err)
 	}
 	defer stopStatus()
 	if o.sasPipe != "" || o.stopEvent != "" {
 		stopWorkbench, err := serveWorkerWorkbench(r, dir)
 		if err != nil {
-			return err
+			return startupError(err)
 		}
 		defer stopWorkbench()
+	}
+	if name == "host-daemon" {
+		clearWorkerStartupError(dir)
 	}
 	fmt.Fprintln(out, "Resident host running; waiting for paired controllers.")
 	select {

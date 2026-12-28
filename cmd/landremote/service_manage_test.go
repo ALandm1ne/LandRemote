@@ -56,6 +56,7 @@ func TestManageServiceHandoff(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			state := tc.before
 			dir := t.TempDir()
+			writeWorkerStartupError(dir, errSignalConfig)
 			m := initTrayModel(t.Context(), residentOptions{dir: dir}, nil, nil)
 			b := desktopBridge{dir: dir, model: m, serviceStatus: func() (bool, bool) {
 				return state != "absent", state == "running"
@@ -85,6 +86,9 @@ func TestManageServiceHandoff(t *testing.T) {
 				t.Fatal(line)
 			}
 			r := b.handle(t.Context(), q)
+			if _, found := readWorkerStartupError(dir); tc.action != "install" && found != (tc.err != nil) {
+				t.Fatal("unexpected startup error after service action", tc.action, found)
+			}
 			if calls != 1 || (released == 1) != tc.release || r.OK != (tc.err == nil) || r.Code != tc.code ||
 				r.RestartBridge != tc.restart || r.ServiceInstalled != (tc.after != "absent") || r.ServiceRunning != (tc.after == "running") {
 				t.Fatalf("calls %d, releases %d, reply %+v", calls, released, r)

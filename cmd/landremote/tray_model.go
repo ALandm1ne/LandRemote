@@ -426,7 +426,16 @@ func (m *trayModel) start() {
 	m.startFailed = false
 	if e != nil {
 		m.startFailed = !errors.Is(e, errMissingSignal)
-		m.msg = "未配置信令服务器，请先运行 landremote signal-config"
+		switch {
+		case errors.Is(e, errMissingSignal):
+			m.msg = "尚未配置信令服务器，请打开「设置 → 网络与信令」完成配置"
+		case errors.Is(e, errSignalSecret):
+			m.msg = "无法读取信令令牌，请打开「设置 → 网络与信令」重新输入"
+		case errors.Is(e, errSignalConfig):
+			m.msg = "信令配置无效或无法读取，请打开「设置 → 网络与信令」检查"
+		default:
+			m.msg = e.Error()
+		}
 		return
 	}
 	m.r, e = startResident(m.ctx, m.o, cfg)

@@ -17,6 +17,34 @@ func testSignalConfig() rendezvous.ProfileConfig {
 	}}
 }
 
+func TestTrayStartSignalErrors(t *testing.T) {
+	setBuiltinSignalForTest(t, "", "", "")
+	t.Setenv("LANDREMOTE_SIGNAL_URL", "")
+	dir := t.TempDir()
+	m := initTrayModel(t.Context(), residentOptions{dir: dir}, nil, nil)
+	defer m.close()
+	m.start()
+	if m.startFailed || m.msg != "尚未配置信令服务器，请打开「设置 → 网络与信令」完成配置" {
+		t.Fatal(m.msg)
+	}
+	cfg := testSignalConfig()
+	cfg.Profiles[1].TokenRequired = true
+	if err := rendezvous.NewProfileStore(dir).Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+	m.start()
+	if !m.startFailed || m.msg != "无法读取信令令牌，请打开「设置 → 网络与信令」重新输入" {
+		t.Fatal(m.msg)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "signal-profiles.json"), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	m.start()
+	if !m.startFailed || m.msg != "信令配置无效或无法读取，请打开「设置 → 网络与信令」检查" {
+		t.Fatal(m.msg)
+	}
+}
+
 func TestSignalProfileResolution(t *testing.T) {
 	dir := t.TempDir()
 	file := filepath.Join(dir, "signal-token.txt")

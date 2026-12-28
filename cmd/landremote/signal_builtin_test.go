@@ -64,7 +64,7 @@ func TestBuiltinSignalPrecedenceAndNoDPAPI(t *testing.T) {
 	if !getReply.OK || getReply.Signal.Source != "builtin" || !getReply.SignalConfig.Profiles[0].HasToken {
 		t.Fatalf("bad get-signal-config: %+v", getReply.Signal)
 	}
-	if !strings.Contains(getReply.SignalConfig.Notice, "内置默认信令") {
+	if !strings.Contains(getReply.SignalConfig.Notice, "内置默认信令（仅限校园网环境）") {
 		t.Fatalf("missing builtin notice: %q", getReply.SignalConfig.Notice)
 	}
 	wire, _ := json.Marshal(getReply)
@@ -136,6 +136,70 @@ func TestBuiltinSignalPrecedenceAndNoDPAPI(t *testing.T) {
 	u, _, _, err = resolveSignalSettings(t.TempDir(), "wss://flag.invalid/v1/ws", "", "")
 	if err != nil || u != "wss://flag.invalid/v1/ws" {
 		t.Fatalf("flag did not override builtin: %q err=%v", u, err)
+	}
+}
+
+func TestSavedBuiltinRotation(t *testing.T) {
+	b := desktopBridge{dir: t.TempDir()}
+	setBuiltinSignalForTest(t, "wss://old.example.invalid", "sha256:"+strings.Repeat("a", 64), "fixture-v1")
+	s, err := loadSignalSettings(b.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &s.cfg.Profiles[0]
+	p.AllowProxyTUN = true
+	p.Name = "Campus"
+	p.AllowedInterfaces = []string{"test*"}
+	p.ICEServers = []rendezvous.ICEServerSpec{{URLs: []string{"stun:example.invalid"}}}
+	data, _ := json.Marshal(s.cfg)
+	writeWorkerStartupError(b.dir, errSignalSecret)
+	if _, err := b.saveSignal(signalRequest{Revision: s.revision, Bundle: data}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := readWorkerStartupError(b.dir); ok {
+		t.Fatal("save left stale failure")
+	}
+
+	const url = "wss://new.example.invalid"
+	pin := "sha256:" + strings.Repeat("b", 64)
+	setBuiltinSignalForTest(t, url, pin, "fixture-v2")
+	s, err = loadSignalSettings(b.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := s.cfg.Profiles[0]
+	if got.URL != url || got.CertPinSHA256 != pin || !got.TokenRequired || got.TokenRef != "" ||
+		!got.AllowProxyTUN || got.Name != "Campus" || len(got.AllowedInterfaces) != 1 || len(got.ICEServers) != 1 {
+		t.Fatal("rotation failed or overwrote local rules")
+	}
+	u, cert, token, err := resolveSignalSettings(b.dir, "", "", "")
+	if err != nil || u != url || cert != pin || token != "fixture-v2" {
+		t.Fatal("resolution did not rotate", err)
+	}
+	runtime, err := (residentOptions{dir: b.dir}).resolveRuntime(nil)
+	if err != nil || runtime.profiles.Profiles[0].URL != url || runtime.Token != token {
+		t.Fatal("stale runtime profile", err)
+	}
+	export := signalCommand(t, &b, signalRequest{Op: "export-signal-config"})
+	if !export.OK || !strings.Contains(export.SignalExport, url) || !strings.Contains(export.SignalExport, pin) || strings.Contains(export.SignalExport, token) {
+		t.Fatal("export did not reflect the new public destination")
+	}
+
+	// A user-supplied destination with its own token is independent of later builds.
+	s.cfg.Profiles[0].URL = "wss://custom.example.invalid"
+	data, _ = json.Marshal(s.cfg)
+	req := signalRequest{Revision: s.revision, Bundle: data}
+	if _, err := b.saveSignal(req); err != errBuiltinDestination {
+		t.Fatal("silently accepted an ambiguous destination", err)
+	}
+	req.Tokens = map[string]signalTokenEdit{builtinSignalProfileID: {Token: "fixture-custom"}}
+	if _, err := b.saveSignal(req); err != nil {
+		t.Fatal(err)
+	}
+	setBuiltinSignalForTest(t, "wss://third.example.invalid", "", "")
+	u, cert, token, err = resolveSignalSettings(b.dir, "", "", "")
+	if err != nil || u != s.cfg.Profiles[0].URL || cert != pin || token != "fixture-custom" {
+		t.Fatal("custom override lost", err)
 	}
 }
 
