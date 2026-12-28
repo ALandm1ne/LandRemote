@@ -206,7 +206,7 @@ func uninstallCleanupCommand(ctx context.Context, args []string, out io.Writer) 
 func uninstallCleanupWithDeps(ctx context.Context, args []string, out io.Writer, deps uninstallCleanupDeps) error {
 	f := flag.NewFlagSet("uninstall-cleanup", flag.ContinueOnError)
 	f.SetOutput(io.Discard)
-	action := f.String("action", "", "check-running | setup-firewall | cleanup-firewall | cleanup-autostart | has-data | record-recovery | cleanup-data")
+	action := f.String("action", "", "check-running | check-install | cleanup-program | setup-firewall | cleanup-firewall | cleanup-autostart | has-data | record-recovery | cleanup-data")
 	appDir := f.String("app-dir", "", "installed application directory")
 	stateDir := f.String("state-dir", "", "machine state directory")
 	sasJournal := f.String("sas-journal", "", "optional SAS policy recovery journal path")
@@ -214,13 +214,15 @@ func uninstallCleanupWithDeps(ctx context.Context, args []string, out io.Writer,
 	ignoreServicePID := f.Bool("ignore-service-pid", false, "ignore only the running LandRemoteService PID and its managed worker")
 	purge := f.Bool("purge", false, "delete local LandRemote data directories")
 	if err := f.Parse(args); err != nil || f.NArg() != 0 {
-		return errors.New("usage: landremote uninstall-cleanup --action <check-running|setup-firewall|cleanup-firewall|cleanup-autostart|has-data|record-recovery|cleanup-data> --app-dir DIR [--state-dir DIR] [--sas-journal PATH] [--service-name NAME] [--ignore-service-pid] [--purge]")
+		return errors.New("usage: landremote uninstall-cleanup --action <check-running|check-install|cleanup-program|setup-firewall|cleanup-firewall|cleanup-autostart|has-data|record-recovery|cleanup-data> --app-dir DIR [--state-dir DIR] [--sas-journal PATH] [--service-name NAME] [--ignore-service-pid] [--purge]")
 	}
 	cleanAppDir, err := normalizeFixedDir(*appDir)
 	if err != nil {
 		return fmt.Errorf("invalid --app-dir: %w", err)
 	}
 	switch *action {
+	case "check-install", "cleanup-program":
+		return cleanInstalledProgram(cleanAppDir, *action == "cleanup-program")
 	case "check-running":
 		return runCheckRunning(cleanAppDir, *serviceName, *ignoreServicePID, uint32(os.Getpid()), out, deps)
 	case "setup-firewall", "cleanup-firewall":

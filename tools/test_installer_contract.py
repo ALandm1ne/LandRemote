@@ -183,7 +183,7 @@ class InstallerContract(unittest.TestCase):
                                 ('LOCKFILE_FAIL_IMMEDIATELY', 1), ('LOCKFILE_EXCLUSIVE_LOCK', 2),
                                 ('ERROR_SHARING_VIOLATION', 32), ('ERROR_LOCK_VIOLATION', 33)):
             self.assertIn(f'{constant} = {value};', CODE)
-        guard = CODE.split('function AcquireSessionGuard', 1)[1].split('function PrepareToInstall', 1)[0]
+        guard = CODE.split('function AcquireSessionGuard', 1)[1].split('\nend;', 1)[0]
         self.assertIn("CreateFileW(AddBackslash(StateDir) + 'session-activity.lock', "
                       "GENERIC_READ or GENERIC_WRITE, FILE_SHARE_READ or FILE_SHARE_WRITE, "
                       "0, Creation, Attributes, 0)", ' '.join(guard.split()))
@@ -195,7 +195,7 @@ class InstallerContract(unittest.TestCase):
                           'UnlockFileEx(SessionGuard, 0, 1, 0, Ov)', 'CloseHandle(SessionGuard)', 'SessionGuard := 0')
 
     def test_guard_handoff_and_errors(self):
-        guard = CODE.split('function AcquireSessionGuard', 1)[1].split('function PrepareToInstall', 1)[0]
+        guard = CODE.split('function AcquireSessionGuard', 1)[1].split('\nend;', 1)[0]
         self.assert_order(guard, "Result := CustomMessage('SessionGuardError')",
                           'if not DirExists(StateDir)', 'if not ForceDirectories(StateDir) then exit;',
                           'Creation := OPEN_ALWAYS;', 'Attributes := FILE_ATTRIBUTE_NORMAL;',
@@ -209,7 +209,7 @@ class InstallerContract(unittest.TestCase):
         self.assertEqual(guard.count("Result := '';"), 1)
 
     def test_supervised_standalone_uses_existing_lock_and_installs_service(self):
-        guard = CODE.split('function AcquireSessionGuard', 1)[1].split('function PrepareToInstall', 1)[0]
+        guard = CODE.split('function AcquireSessionGuard', 1)[1].split('\nend;', 1)[0]
         self.assert_order(guard, 'if IsSupervisedUpdate and not ServiceWasInstalledBeforeUpgrade then',
                           "StateDir := GetEnv('LANDREMOTE_UPDATE_STATE_DIR');",
                           'GetDriveTypeW(Copy(StateDir, 1, 3))', 'ExpandFileName(StateDir) <> StateDir',
@@ -576,6 +576,53 @@ class InstallerContract(unittest.TestCase):
                    "QuotedPath(ExpandConstant('{app}')), Code)) or (Code <> 0) then " \
                    f"Log(Format('LandRemote firewall {action} returned %d', [Code]));"
             self.assertIn(hook, ' '.join(block.split()))
+
+    def test_interactive_upgrade_mode_and_silent_bypass(self):
+        for b2 in (False, True):
+            code = installer_source(b2).split('[Code]', 1)[1]
+            self.assert_order(code, 'function InteractiveUpgrade',
+                              'IsUpgrade and not WizardSilent and not IsSupervisedUpdate',
+                              'procedure InitializeWizard', 'if not InteractiveUpgrade then exit;',
+                              'CreateInputOptionPage(wpWelcome', "CustomMessage('UpgradeInPlace')",
+                              "CustomMessage('CleanReinstall')", 'UpgradeModePage.SelectedValueIndex := 0;',
+                              'function CleanRequested', 'Result := False;',
+                              'if WizardSilent or IsSupervisedUpdate or (UpgradeModePage = nil) then exit;',
+                              'UpgradeModePage.SelectedValueIndex = 1;', 'and CleanRequested then begin',
+                              'WizardForm.TasksList.Checked[0] := True;')
+            self.assertIn("HasSetupSwitch('/SUPERVISEDUPDATE')", code)
+        chinese = (TOOLS / 'installer/Languages/ChineseSimplified.isl').read_text(encoding='utf-8-sig')
+        for text in ('UpgradeInPlace=在原基础上升级（推荐）', 'CleanReinstall=完全卸载后全新安装',
+                     '永久清除本机已有配对关系与配置', '安装后需要重新配对', 'CleanConfirm=', 'CleanFailed='):
+            self.assertIn(text, chinese)
+
+    def test_clean_reinstall_before_staging(self):
+        for b2 in (False, True):
+            code = installer_source(b2).split('[Code]', 1)[1]
+            self.assert_order(code, 'function CheckCleanProcesses', '--action check-running',
+                              '--ignore-service-pid', 'UninstallExitBusy', 'MB_RETRYCANCEL',
+                              'function PrepareCleanReinstall', 'if not CleanRequested then exit;',
+                              "RegQueryStringValue(HKLM, UninstallKey, 'InstallLocation'",
+                              "CheckAudioInstall('clean')", r"ExpandConstant('{tmp}\landremote.exe')",
+                              "GetSHA256OfFile(Exe), '{#HostHash}'", '--action check-install',
+                              'CheckCleanProcesses(Cleanup, AppArgs, True)', 'ReadServicePaths',
+                              "CustomMessage('CleanConfirm')", 'AcquireSessionGuard',
+                              '--action record-recovery', "'service-uninstall' + DataArgs",
+                              'ReleaseSessionGuard', 'if ServiceState <> 0 then exit;',
+                              'CheckCleanProcesses(Cleanup, AppArgs, False)', '--action cleanup-data',
+                              '--action cleanup-autostart', '--action cleanup-firewall',
+                              '--action cleanup-data --purge', '--action cleanup-program',
+                              'ServiceWasInstalledBeforeUpgrade := False', "SASJournal := ''",
+                              "ServiceArgs := ''", 'CleanPrepared := True;', 'function PrepareToInstall',
+                              'Result := PrepareCleanReinstall;', "if Result <> '' then exit;",
+                              "RunB2Setup('prepare')" if b2 else "CheckAudioInstall('prepare')",
+                              'procedure CurStepChanged', '--action setup-firewall',
+                              "RunB2Setup('commit')" if b2 else "ManageService('service-install')")
+        cleanup = (ROOT / 'cmd/landremote/uninstall_cleanup_windows.go').read_text(encoding='utf-8')
+        self.assert_order(cleanup, 'func runCleanupData', 'reconcileSASOnce', 'SuperScreenJournalFilename',
+                          'windisplay.JournalFilename', 'if purge {', 'purgeTreePinned(')
+        program = (ROOT / 'cmd/landremote/clean_install_windows.go').read_text(encoding='utf-8')
+        self.assert_order(program, 'protectedAudioInstallDir', 'registry.LOCAL_MACHINE', 'InstallLocation',
+                          'DisplayRecovery', 'sas-policy-journal.json', 'packagedEntry(', 'purgeTreePinned(')
 
     def test_clean_uninstall_checks_running_app_and_purges_safely(self):
         self.assertNotIn('DelTree(', CODE)

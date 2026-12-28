@@ -55,6 +55,15 @@ Name: "chinesesimplified"; MessagesFile: "Languages\ChineseSimplified.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [CustomMessages]
+english.UpgradeModeTitle=Choose how to reinstall LandRemote
+english.UpgradeModeDescription=An existing installation was found.
+english.UpgradeModePrompt=Choose an installation mode. Clean installation permanently removes device pairings and local settings.
+english.UpgradeInPlace=Upgrade in place (recommended)
+english.UpgradeInPlaceNote=Keep device keys, paired devices, signaling configuration and preferences. Upgrade and restart the background service.
+english.CleanReinstall=Uninstall completely and install fresh
+english.CleanReinstallNote=Remove the old program, service, firewall rules, cache, local settings and pairings. You will need to pair again.
+english.CleanConfirm=All local pairings, device keys and configuration will be deleted. This cannot be undone. Continue with a clean installation?
+english.CleanFailed=Clean installation stopped. Check the previous installation, service and pending display or SAS recovery before retrying.
 english.TaskDesktopIcon=Create a desktop shortcut
 english.TaskAutoStart=Start LandRemote when I sign in to Windows
 english.LaunchAfterInstall=Launch LandRemote
@@ -155,6 +164,8 @@ type
   end;
 
 var
+  UpgradeModePage: TInputOptionWizardPage;
+  CleanPrepared: Boolean;
   DesktopTaskResetOnUpgrade: Boolean;
   ServiceWasInstalledBeforeUpgrade, RestoreOnAbort: Boolean;
   StateDir, SASJournal, ServiceArgs: String;
@@ -263,6 +274,28 @@ begin
   Result := RegKeyExists(HKLM, UninstallKey) or RegKeyExists(HKCU, UninstallKey);
 end;
 
+function InteractiveUpgrade: Boolean;
+begin
+  Result := IsUpgrade and not WizardSilent and not IsSupervisedUpdate;
+end;
+
+procedure InitializeWizard;
+begin
+  if not InteractiveUpgrade then exit;
+  UpgradeModePage := CreateInputOptionPage(wpWelcome, CustomMessage('UpgradeModeTitle'),
+    CustomMessage('UpgradeModeDescription'), CustomMessage('UpgradeModePrompt'), True, False);
+  UpgradeModePage.Add(CustomMessage('UpgradeInPlace') + #13#10 + CustomMessage('UpgradeInPlaceNote'));
+  UpgradeModePage.Add(CustomMessage('CleanReinstall') + #13#10 + CustomMessage('CleanReinstallNote'));
+  UpgradeModePage.SelectedValueIndex := 0;
+end;
+
+function CleanRequested: Boolean;
+begin
+  Result := False;
+  if WizardSilent or IsSupervisedUpdate or (UpgradeModePage = nil) then exit;
+  Result := UpgradeModePage.SelectedValueIndex = 1;
+end;
+
 function ShouldCreateDesktopIcon: Boolean;
 begin
   { Older updaters may leave the saved desktop task selected. }
@@ -284,6 +317,11 @@ end;
 
 procedure CurPageChanged(CurPageID: Integer);
 begin
+  if (CurPageID = wpSelectTasks) and CleanRequested then begin
+    WizardForm.TasksList.Checked[0] := True;
+    DesktopTaskResetOnUpgrade := False;
+    exit;
+  end;
   { Keep a manual selection when returning to this page via Back. }
   if (CurPageID = wpSelectTasks) and not WizardSilent and not DesktopTaskResetOnUpgrade and
       IsUpgrade and not HasExplicitTasks then begin
@@ -534,6 +572,125 @@ begin
     RaiseException(CustomMessage('AudioRecoveryRequired'));
 end;
 
+{ Only bundled, verified helpers run elevated. Never execute a previous
+  uninstaller or recursively delete a directory supplied by the wizard. }
+function RunCleanHelper(Exe, Params: String): Integer;
+begin
+  if not Exec(Exe, Params, ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, Result) then
+    Result := -1;
+end;
+
+function CheckCleanProcesses(Exe, AppArgs: String; IgnoreService: Boolean): String;
+var
+  Params: String;
+  Code: Integer;
+begin
+  Params := 'uninstall-cleanup --action check-running' + AppArgs;
+  if IgnoreService then Params := Params + ' --ignore-service-pid';
+  repeat
+    Code := RunCleanHelper(Exe, Params);
+    if Code = 0 then begin
+      Result := '';
+      exit;
+    end;
+    Result := CustomMessage('UninstallCheckFailed');
+    if Code <> UninstallExitBusy then exit;
+    Result := CustomMessage('UninstallAppRunning');
+  until MsgBox(Result, mbConfirmation, MB_RETRYCANCEL) <> IDRETRY;
+end;
+
+function PrepareCleanReinstall: String;
+var
+  OldDir, Exe, Cleanup, AppArgs, DataArgs, ServiceParams: String;
+  State: Integer;
+  Managed: Boolean;
+begin
+  Result := '';
+  if CleanPrepared then exit;
+  if not CleanRequested then exit;
+  Result := CustomMessage('CleanFailed');
+  { Never trust an HKCU path for elevated deletion. }
+  if not RegQueryStringValue(HKLM, UninstallKey, 'InstallLocation', OldDir) then exit;
+  OldDir := RemoveBackslashUnlessRoot(OldDir);
+  if (Length(OldDir) <= 3) or (Pos('"', OldDir) <> 0) or (ExpandFileName(OldDir) <> OldDir) then exit;
+  if Pos(Uppercase(AddBackslash(OldDir)), Uppercase(ExpandConstant('{srcexe}'))) = 1 then exit;
+  if not CheckAudioInstall('clean') then begin
+    Result := CustomMessage('AudioRecoveryRequired');
+    exit;
+  end;
+  Exe := ExpandConstant('{tmp}\landremote.exe');
+  if not FileCopy(ExpandConstant('{tmp}\audio-install-check.exe'), Exe, False) then exit;
+  if CompareText(GetSHA256OfFile(Exe), '{#HostHash}') <> 0 then exit;
+  Managed := RegKeyExists(HKLM, 'Software\LandRemote\B2');
+  Cleanup := Exe;
+#ifdef B2Channel
+  { Managed dispatch rejects legacy CLI actions. Use the bundled privileged helper. }
+  if Managed then Cleanup := ExpandConstant('{tmp}\b2-setup.exe');
+#else
+  if Managed then exit;
+#endif
+  AppArgs := ' --app-dir ' + QuotedPath(OldDir);
+  if RunCleanHelper(Cleanup, 'uninstall-cleanup --action check-install' + AppArgs) <> 0 then exit;
+  Result := CheckCleanProcesses(Cleanup, AppArgs, True);
+  if Result <> '' then exit;
+  Result := CustomMessage('CleanFailed');
+  State := ServiceState;
+  if (State <> 0) and (State <> ServiceStopped) and (State <> ServiceRunning) then exit;
+  StateDir := ExpandConstant('{commonappdata}\LandRemote');
+  SASJournal := '';
+  if not Managed and (State <> 0) then begin
+    if not ReadServicePaths then exit;
+    if CompareText(StateDir, ExpandConstant('{commonappdata}\LandRemote')) <> 0 then exit;
+  end;
+  DataArgs := ' --state-dir ' + QuotedPath(StateDir);
+  if SASJournal <> '' then DataArgs := DataArgs + ' --sas-journal ' + QuotedPath(SASJournal);
+  if MsgBox(CustomMessage('CleanConfirm'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) <> IDYES then exit;
+  RestoreOnAbort := False;
+#ifdef B2Channel
+  if Managed then begin
+    if (State <> 0) and (RunCleanHelper(Cleanup, 'uninstall ' + QuotedPath(OldDir)) <> 0) then exit;
+  end else
+#endif
+  begin
+    Result := AcquireSessionGuard;
+    if Result <> '' then exit;
+    Result := CustomMessage('CleanFailed');
+    try
+      if SASJournal <> '' then
+        if RunCleanHelper(Exe, 'uninstall-cleanup --action record-recovery' + AppArgs + DataArgs) <> 0 then exit;
+      if State <> 0 then begin
+        ServiceParams := 'service-uninstall' + DataArgs;
+        if RunCleanHelper(Exe, ServiceParams) <> 0 then exit;
+      end;
+    finally
+      ReleaseSessionGuard;
+    end;
+  end;
+  if ServiceState <> 0 then exit;
+  Result := CheckCleanProcesses(Cleanup, AppArgs, False);
+  if Result <> '' then exit;
+  Result := CustomMessage('CleanFailed');
+  { Reconcile DisplayRecovery, Super Screen and SAS before purging anything.
+    A partial result vetoes removal of the old binaries and recovery package. }
+  if RunCleanHelper(Cleanup, 'uninstall-cleanup --action cleanup-data' + AppArgs + DataArgs) <> 0 then exit;
+  if RunCleanHelper(Cleanup, 'uninstall-cleanup --action cleanup-autostart' + AppArgs) <> 0 then exit;
+  if RunCleanHelper(Cleanup, 'uninstall-cleanup --action cleanup-firewall' + AppArgs) <> 0 then exit;
+  if RunCleanHelper(Cleanup, 'uninstall-cleanup --action cleanup-data --purge' + AppArgs + DataArgs) <> 0 then exit;
+#ifdef B2Channel
+  if Managed then
+    if RunCleanHelper(Cleanup, 'purge-removed ' + QuotedPath(OldDir)) <> 0 then exit;
+#endif
+  if RunCleanHelper(Cleanup, 'uninstall-cleanup --action cleanup-program' + AppArgs) <> 0 then exit;
+  RemoveDir(OldDir);
+  StateDir := ExpandConstant('{commonappdata}\LandRemote');
+  ServiceWasInstalledBeforeUpgrade := False;
+  PreviousImagePath := '';
+  SASJournal := '';
+  ServiceArgs := '';
+  CleanPrepared := True;
+  Result := '';
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   State, Code: Integer;
@@ -545,6 +702,9 @@ begin
   Result := CustomMessage('B2Recovery');
   if CompareText(ExpandConstant('{app}'), ExpandConstant('{autopf}\LandRemote\{#MyAppVersion}')) <> 0 then exit;
   ExtractTemporaryFile('b2-setup.exe');
+  Result := PrepareCleanReinstall;
+  if Result <> '' then exit;
+  Result := CustomMessage('B2Recovery');
   if RunB2Setup('prepare') then Result := '';
   exit;
 #else
@@ -553,6 +713,8 @@ begin
     exit;
   end;
 #endif
+  Result := PrepareCleanReinstall;
+  if Result <> '' then exit;
   { The wizard can retry preparation after a stop failure. }
   ReleaseSessionGuard;
   State := ServiceState;

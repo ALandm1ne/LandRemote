@@ -269,6 +269,13 @@ func audioInstallCheck(args []string) error {
 		return errAudioRecovery
 	}
 	switch phase {
+	case "clean":
+		// Check the embedded target before removing any old binaries. Older
+		// releases need not contain their own K1 rollback installer.
+		if !protectedAudioInstallDir(dir, true) {
+			return errAudioRecovery
+		}
+		return nil
 	case "staged":
 		// The protected, versioned directory and its full recovery Setup
 		// must already match before the B2 helper can stop the old service.

@@ -649,9 +649,66 @@ func setupCommit(e *setupEvidence, tx string, prior managedstate.ServiceIntent, 
 	setupMust(openServiceWriter(store, current, s))
 }
 
+// A normal uninstall retains the machine identity. Only an explicit clean
+// reinstall can retire it, after service removal and journal reconciliation.
+// Leave the closed locator in place if any verification or deletion fails.
+func setupPurgeRemoved(dir string) {
+	public := setupOpenKey(installKey, false)
+	private := setupOpenKey(setupPrivate, false)
+	var loc installationLocator
+	setupCheck(readAnchorValue(public, "Locator", &loc))
+	setupRequire(loc.State == "maintenance" && manageipc.ValidID(loc.ID) &&
+		strings.EqualFold(loc.Client.Path, filepath.Join(dir, "landremote.exe")))
+	var removed managedstate.CurrentGeneration
+	setupCheck(readAnchorValue(private, "Removed", &removed))
+	_, _, err := private.GetValue("UpdateIntent", nil)
+	setupRequire(errors.Is(err, registry.ErrNotExist) && !setupService().Installed)
+	pd := setupMust(windows.KnownFolderPath(windows.FOLDERID_ProgramData, 0))
+	store := setupMust(openMachineStore(loc))
+	binding := store.Binding()
+	func() {
+		defer store.Close()
+		guard := setupMust(store.BeginMaintenance(nil, setupStopped, setupStopped))
+		defer guard.Close()
+		setupRequire(setupMust(managedstate.DecodeCurrent(setupMust(store.ReadCurrent()), loc.ID)) == removed)
+		setupCheckJournal(store)
+		setupCheck(withAudioLock(store, func(db audioDB) error {
+			floor, err := db.floor()
+			if err != nil || floor.Dirty {
+				return managedstate.ErrRecovery
+			}
+			return nil
+		}))
+		owner := setupMust(store.Exclusive(winsecurestore.DisplayOwnerLock))
+		defer owner.Close()
+		recovery := setupMust(store.Exclusive(winsecurestore.DisplayRecoveryLock))
+		defer recovery.Close()
+		for _, entry := range setupMust(os.ReadDir(filepath.Join(pd, "LandRemoteService", "display"))) {
+			setupRequire(entry.Name() == filepath.Base(string(winsecurestore.DisplayOwnerLock)) ||
+				entry.Name() == filepath.Base(string(winsecurestore.DisplayRecoveryLock)))
+		}
+		setupRequire(!setupService().Installed)
+	}()
+	for _, root := range []string{"LandRemoteService", "LandRemoteCoord"} {
+		path := filepath.Join(pd, root)
+		setupRequire(setupID(path, true) == binding.Objects[root].File)
+		setupRequire(!setupMust(purgeTreePinned(path, nil, nil)) && setupAbsent(path))
+	}
+	// Close both handles before deleting the private key and then its parent.
+	setupCheck(private.Close())
+	setupCheck(public.Close())
+	setupCheck(registry.DeleteKey(registry.LOCAL_MACHINE, setupPrivate))
+	setupCheck(registry.DeleteKey(registry.LOCAL_MACHINE, installKey))
+}
+
 func setupRun(args []string) {
-	setupRequire(len(args) == 1 && (args[0] == "uninstall" || args[0] == "check-uninstall") || len(args) == 3 && (args[0] == "prepare" || args[0] == "commit"))
-	uninstall := len(args) == 1
+	if len(args) == 2 && args[0] == "purge-removed" {
+		setupPurgeRemoved(args[1])
+		return
+	}
+	clean := len(args) == 2 && args[0] == "uninstall"
+	setupRequire(clean || len(args) == 1 && (args[0] == "uninstall" || args[0] == "check-uninstall") || len(args) == 3 && (args[0] == "prepare" || args[0] == "commit"))
+	uninstall := clean || len(args) == 1
 	op, installer := "", ""
 	if !uninstall {
 		installer, op = args[1], args[2]
@@ -692,6 +749,13 @@ func setupRun(args []string) {
 		setupRequire(setupDigest(manifest) == current.ManifestSHA256 && info.Generation == current.Generation &&
 			info.InstallationID == e.loc.ID && info.MinimumReader == managedstate.MinimumReader &&
 			info.Schema == managedstate.Schema && info.TransactionID == current.TransactionID)
+		if clean {
+			// The bundled helper may be newer than the installed generation.
+			setupRequire(setupMust(rendezvous.CompareAppVersion(appVersion, info.AcceptedVersion)) >= 0 &&
+				setupMust(rendezvous.CompareAppVersion(appVersion, info.MinimumVersion)) >= 0)
+			dir = filepath.Join(root, info.AcceptedVersion)
+			setupRequire(strings.EqualFold(dir, args[1]))
+		}
 		if uninstall {
 			setupRequire(initial.Installed && strings.EqualFold(e.loc.Client.Path, filepath.Join(dir, "landremote.exe")))
 		} else {

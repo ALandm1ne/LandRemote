@@ -334,6 +334,15 @@ AutoStartProgramGroupDescription=开机启动：
 AutoStartProgram=自动启动 %1
 AddonHostProgramNotFound=在所选文件夹中找不到 %1。%n%n仍要继续吗？
 
+UpgradeModeTitle=选择安装方式
+UpgradeModeDescription=检测到已安装的 LandRemote。
+UpgradeModePrompt=请选择安装方式。全新安装将永久清除本机已有配对关系与配置。
+UpgradeInPlace=在原基础上升级（推荐）
+UpgradeInPlaceNote=保留已有设备身份密钥、已配对设备、信令配置与偏好设置，并平滑升级和重启后台服务。
+CleanReinstall=完全卸载后全新安装
+CleanReinstallNote=清理旧版程序、后台服务、防火墙规则、缓存、本机配置和配对数据。安装后需要重新配对。
+CleanConfirm=即将永久删除本机所有配对关系、设备身份密钥与配置。此操作无法撤销，是否继续全新安装？
+CleanFailed=全新安装已停止。请检查旧版安装目录、服务状态和待恢复的显示器或 SAS 策略后再试。
 TaskDesktopIcon=创建桌面快捷方式
 TaskAutoStart=登录 Windows 时自动启动 LandRemote
 LaunchAfterInstall=立即启动 LandRemote

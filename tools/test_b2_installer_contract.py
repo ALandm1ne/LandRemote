@@ -327,6 +327,16 @@ class B2SetupHelperContract(unittest.TestCase):
                           'if !started', 'e.loc.State = "maintenance"', 'setupWriteValue(e.public, "Locator", e.loc)',
                           'setupCheck(s.Start())', 'svc.Running', 'started = true')
 
+    def test_clean_reinstall_requires_verified_removal(self):
+        self.assert_order(CODE, 'function PrepareCleanReinstall', r"Cleanup := ExpandConstant('{tmp}\b2-setup.exe')",
+                          "'uninstall ' + QuotedPath(OldDir)", 'if ServiceState <> 0 then exit;',
+                          "'purge-removed ' + QuotedPath(OldDir)", '--action cleanup-program')
+        self.assert_order(helper_body('setupPurgeRemoved'), 'loc.State == "maintenance"',
+                          'readAnchorValue(private, "Removed"', 'UpdateIntent', '!setupService().Installed',
+                          'openMachineStore(loc)', 'BeginMaintenance', '== removed', 'setupCheckJournal',
+                          'floor.Dirty', 'DisplayOwnerLock', 'DisplayRecoveryLock',
+                          'binding.Objects[root].File', 'purgeTreePinned', 'registry.DeleteKey')
+
     def test_uninstall_rechecks_journals_before_removing_service(self):
         self.assert_order(helper_body('setupCheckJournal'), 'winservice.OpenRunJournal(store)', 'journal.ReadRunState()',
                           'setupRequire(!run.Dirty)')
