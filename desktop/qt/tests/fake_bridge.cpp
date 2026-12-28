@@ -511,7 +511,7 @@ int main(int argc, char **argv)
         {"code",""},{"directEndpoints",QJsonArray{}},{"expiresInSec",0},{"sas",""},{"peerId",""},
         {"peerName",""},{"error",""},{"canPairServer",!service && scenario != "empty"},
         {"canPairDirect",true},{"serviceManaged",service},
-        {"notice",service ? "后台服务正在占用信令连接：可选择直连配对，或先在「设置 → 常规与权限」停止服务后使用信令服务器配对。"
+        {"notice",service ? "后台服务正在使用信令连接。请选择局域网或直连配对，同一局域网内只需输入配对码。"
             : scenario == "empty" ? "可直接配对。使用服务器配对前，请在设置中配置默认信令服务器。" : ""}};
     auto pairing = idlePair;
     QSet<QString> removedPeers;
@@ -653,6 +653,7 @@ int main(int argc, char **argv)
             {"canDisconnect", inbound}, {"closeMode", mode}};
         if (op == "get-diag-config")
             reply["diagConfig"] = QJsonObject{{"uploadUrl",""},{"hasToken",false},{"defaultExportDir","C:/Downloads"}};
+        if (scenario == "service-action-stopped") reply["message"] = "主机诊断\n连接状态";
         if (scenario == "matrix-four") {
             reply["devices"] = QJsonArray{row,
                 QJsonObject{{"name","客厅电脑"},{"phase","ready"},{"deviceId","living"}},
@@ -666,7 +667,7 @@ int main(int argc, char **argv)
             reply["message"] = resident ? "系统服务正在运行" : "本机已就绪";
         }
         if (scenario != "legacy") {
-            reply["serviceInstalled"] = state.isEmpty() ? resident || service || workbench || scenario == "ok" : state != "absent";
+            reply["serviceInstalled"] = state.isEmpty() ? resident || service || workbench || scenario == "ok" || scenario == "service-action-stopped" : state != "absent";
             reply["serviceRunning"] = resident || service;
             if (service || scenario == "managed" || managedMirror) {
                 const bool ready = service && scenario != "unconfigured" && !(scenario == "restart" && count == 2);
@@ -677,7 +678,7 @@ int main(int argc, char **argv)
                     reply["code"] = "service-unavailable";
                     if (scenario == "unconfigured") reply["serviceStartFailed"] = true;
                     reply["message"] = scenario == "unconfigured"
-                        ? "尚未配置信令服务器，请先停止服务并在「设置 → 网络与信令」完成配置。"
+                        ? "尚未配置信令服务器，请在「设置 → 网络与信令」完成配置。"
                         : "正在连接后台系统服务…";
                 }
             }
@@ -756,8 +757,7 @@ int main(int argc, char **argv)
             const bool installed = reply["serviceInstalled"].toBool();
             const bool running = reply["serviceRunning"].toBool();
             if (req.size() != 3 || !((action == "install" && !installed)
-                || (action == "start" && installed && !running) || (action == "stop" && running)
-                || (action == "uninstall" && installed))) return 7;
+                || (action == "start" && installed && !running) || (action == "restart" && running))) return 7;
             if (scenario == "service-action-busy") {
                 reply["ok"] = false;
                 reply["code"] = "busy";
@@ -768,12 +768,12 @@ int main(int argc, char **argv)
                 reply["message"] = "已取消管理员授权。";
                 reply["restartBridge"] = action == "install" || action == "start";
             } else {
-                const QByteArray next = action == "uninstall" ? "absent" : action == "stop" ? "stopped" : "running";
+                const QByteArray next = "running";
                 if (!serviceState.open(QIODevice::WriteOnly) || serviceState.write(next) != next.size()) return 7;
                 serviceState.close();
-                reply["serviceInstalled"] = next != "absent";
-                reply["serviceRunning"] = next == "running";
-                reply["restartBridge"] = true;
+                reply["serviceInstalled"] = true;
+                reply["serviceRunning"] = true;
+                reply["restartBridge"] = action != "restart";
                 reply["message"] = "系统服务操作已完成。";
             }
         }
@@ -789,17 +789,11 @@ int main(int argc, char **argv)
             removedPeers.insert("travel");
         } else if (op == "reset-local-identity") {
             if (req.size() != 2) return 7;
-            if (service) {
-                reply["ok"] = false;
-                reply["code"] = "service-running";
-                reply["message"] = "请先停止 LandRemoteService 后再重置本机设备身份。";
-            } else {
-                removedPeers.insert("synthetic-id");
-                reply["ok"] = true;
-                reply["code"] = "ok";
-                reply["message"] = "已重置本机设备身份，正在重新上线…";
-                reply["restartBridge"] = true;
-            }
+            removedPeers.insert("synthetic-id");
+            reply["ok"] = true;
+            reply["code"] = "ok";
+            reply["message"] = service ? "已重置本机设备身份，后台服务正在重新上线…" : "已重置本机设备身份，正在重新上线…";
+            reply["restartBridge"] = true;
         }
         if (op == "unpair-device" || op == "clear-all-peers") {
             reply["ok"] = true;
@@ -825,7 +819,7 @@ int main(int argc, char **argv)
                 reply["code"] = "direct-tls";
                 reply["message"] = "unexpected-secret";
             } else if (op == "set-signal-config") {
-                if (managed || req["revision"].toString() != QString::number(revision)) return 8;
+                if (req["revision"].toString() != QString::number(revision)) return 8;
                 if (scenario == "signal-hot-reload") reply["restartBridge"] = true;
                 const auto config = req["bundle"].toObject();
                 profiles = config["profiles"].toArray();
@@ -852,10 +846,10 @@ int main(int argc, char **argv)
                 }
             }
             if (op == "get-signal-config" || op == "set-signal-config") {
-                reply["signalConfig"] = QJsonObject{{"revision",QString::number(revision)},{"editable",!managed},
+                reply["signalConfig"] = QJsonObject{{"revision",QString::number(revision)},{"editable",true},
                     {"scope",managed ? "service-managed" : "user"},{"source","profiles"},{"profiles",profiles},
                     {"defaultProfileId",defaultId},{"token","unexpected-secret"},
-                    {"notice",managed ? "当前信令由 LandRemoteService 管理。仍可自检与导出。"
+                    {"notice",managed && op == "set-signal-config" ? "信令配置已保存，后台服务已自动重载。"
                         : reply.value("restartBridge").toBool() ? "信令配置已保存，正在自动重连…" : ""}};
             } else if (op == "probe-signal") {
                 polls = 0;

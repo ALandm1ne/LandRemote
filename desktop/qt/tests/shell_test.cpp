@@ -4323,28 +4323,45 @@ private:
         QVERIFY(settings && pane && importButton && badge && hint);
         QSignalSpy finished(&b, &Bridge::serviceActionFinished), restarted(&b, &Bridge::bridgeRestarted);
         QSignalSpy closed(settings, SIGNAL(closed()));
-        QVERIFY(click(w, "openSettings") && click(w, "signalTab"));
+        const bool stopped = scenario.endsWith("-stopped");
+        const char *recover = stopped ? "serviceStartButton" : "serviceInstallButton";
+        QTRY_VERIFY(ui.visible("serviceWarningLink"));
+        if (stopped) {
+            auto *feedback = item("feedback");
+            auto *tip = w->findChild<QObject *>("feedbackToolTip");
+            QVERIFY(feedback && tip);
+            QTRY_COMPARE(feedback->property("text").toString(), "主机诊断 · 连接状态");
+            QCOMPARE(feedback->property("maximumLineCount").toInt(), 1);
+            QCOMPARE(feedback->property("elide").toInt(), int(Qt::ElideRight));
+            QCOMPARE(tip->property("text").toString(), "主机诊断\n连接状态");
+            QCOMPARE(feedback->parentItem()->height(), 30.);
+        }
+        QVERIFY(click(w, "serviceWarningLink"));
+        QTRY_VERIFY(ui.visible(recover));
+        QVERIFY(!item("serviceStopButton") && !item("serviceUninstallButton"));
+        QVERIFY(click(w, "signalTab"));
         QTRY_VERIFY(!b.busy() && importButton->isEnabled());
         QVERIFY(click(w, "generalTab"));
         QVERIFY(click(w, "settingsHostClipboardAllowed"));
-        QVERIFY(!click(w, "serviceInstallButton"));
+        QVERIFY(!click(w, recover));
         QVERIFY(hint->property("text").toString().contains("未保存"));
         QVERIFY(click(w, "settingsHostClipboardAllowed"));
-        QVERIFY(click(w, "serviceInstallButton") && click(w, "serviceCancelButton"));
+        QVERIFY(click(w, recover) && click(w, "serviceCancelButton"));
         QVERIFY(!ui.visible("serviceConfirmDialog") && ui.fixture.requests("manage-service").isEmpty());
 
         const bool rejected = scenario.endsWith("-busy"), cancelled = scenario.endsWith("-cancelled");
         struct Step { const char *action, *button, *status; };
-        const Step steps[] = {{"install","serviceInstallButton","未安装"}, {"stop","serviceStopButton","运行中"},
-                              {"start","serviceStartButton","已停止"}, {"uninstall","serviceUninstallButton","运行中"}};
+        const Step steps[] = {{stopped ? "start" : "install", recover, stopped ? "已停止" : "未安装"},
+                              {"restart", "serviceRestartButton", "运行中"}};
         int count = 0;
         for (const auto &step : steps) {
             const QString action = step.action;
             QCOMPARE(badge->property("text").toString(), step.status);
             QCOMPARE(ui.visible("serviceInstallButton"), !b.serviceInstalled());
             QCOMPARE(ui.visible("serviceStartButton"), b.serviceInstalled() && !b.serviceRunning());
-            QCOMPARE(ui.visible("serviceStopButton"), b.serviceRunning());
-            QCOMPARE(ui.visible("serviceUninstallButton"), b.serviceInstalled());
+            QCOMPARE(ui.visible("serviceRestartButton"), b.serviceRunning());
+            QCOMPARE(badge->property("tone").toString(), b.serviceRunning() ? "online" : "warning");
+            QVERIFY(hint->property("text").toString().contains(b.serviceRunning() ? "开机密码" : "管理员窗口"));
             if (!rejected && !cancelled) saveFixtureImage(w, "service-before-" + action + ".png");
             QVERIFY(click(w, step.button));
             QVERIFY(ui.visible("serviceConfirmDialog") && settings->property("conflictingModal").toBool());
@@ -4361,7 +4378,7 @@ private:
             const auto requests = ui.fixture.requests("manage-service");
             QCOMPARE(requests.size(), count);
             QCOMPARE(requests.last()["action"].toString(), action);
-            const int recycles = rejected ? 0 : count;
+            const int recycles = rejected ? 0 : 1;
             QTRY_COMPARE(restarted.count(), recycles);
             QTRY_VERIFY(!b.busy() && b.available() && b.update()["updateNegotiated"].toBool());
             QCOMPARE(ui.fixture.trace().count("opened"), recycles + 1);
@@ -4374,21 +4391,28 @@ private:
                 break;
             }
             // Verify the refresh while General is still open. Visiting Signal would request it again.
-            const bool running = action == "install" || action == "start";
-            QCOMPARE(b.serviceInstalled(), action != "uninstall");
-            QCOMPARE(b.serviceRunning(), running);
-            QCOMPARE(b.bridgeMode(), running ? "service-controller" : "resident");
-            QTRY_COMPARE(b.signalConfig()["scope"].toString(), running ? "service-managed" : "user");
-            QTRY_COMPARE(importButton->isEnabled(), !running);
-            if (action == "install") {
+            QVERIFY(b.serviceInstalled() && b.serviceRunning() && !ui.visible("serviceWarningLink"));
+            QCOMPARE(b.bridgeMode(), "service-controller");
+            QTRY_COMPARE(b.signalConfig()["scope"].toString(), "service-managed");
+            QTRY_VERIFY(importButton->isEnabled() && b.signalConfig()["editable"].toBool());
+            if (action != "restart") {
                 w->resize(540, 580);
                 QVERIFY(click(w, "signalTab"));
-                auto *notice = item("signalNotice"), *manage = item("signalManageService");
+                QTRY_VERIFY(!b.busy() && !item("signalManageService"));
+                QVERIFY(click(w, "signalImport") && click(w, "signalBundleClose"));
+                auto *url = item("signalUrl");
+                QVERIFY(url && url->setProperty("text", "wss://reloaded.invalid/v1/ws")
+                    && QMetaObject::invokeMethod(url, "textEdited"));
+                QTRY_VERIFY(item("settingsSaveButton")->isEnabled());
+                QVERIFY(click(w, "settingsSaveButton"));
+                auto *notice = item("signalNotice");
+                QTRY_VERIFY(!b.busy() && notice && notice->isVisible()
+                    && notice->property("text").toString().contains("自动重载"));
+                QCOMPARE(restarted.count(), 1);
                 auto *view = pane->property("contentItem").value<QQuickItem *>();
-                QVERIFY(notice && manage && view && notice->isVisible() && manage->isVisible());
-                QCOMPARE(notice->property("text").toString(), b.signalConfig()["notice"].toString());
+                QVERIFY(view);
                 auto bounds = [pane](QQuickItem *i) { return i->mapRectToItem(pane, i->boundingRect()); };
-                QTRY_VERIFY(!b.busy() && view->height() > 0 && view->property("contentHeight").toReal() > view->height());
+                QTRY_VERIFY(view->height() > 0 && view->property("contentHeight").toReal() > view->height());
                 const auto before = bounds(notice);
                 const auto bottom = view->property("contentHeight").toReal() - view->height();
                 QVERIFY(view->setProperty("contentY", bottom));
@@ -4396,15 +4420,9 @@ private:
                 QVERIFY(bounds(view).contains(bounds(importButton)));
                 QCOMPARE(bounds(notice), before);
                 QVERIFY(!before.isEmpty() && pane->boundingRect().contains(before) && before.bottom() <= bounds(view).top());
-                QVERIFY(bounds(manage).left() >= before.right() && bounds(manage).bottom() <= bounds(view).top());
                 saveFixtureImage(w, "signal-service-bottom.png");
-                QTest::mouseClick(w, Qt::LeftButton, {}, manage->mapToScene(manage->boundingRect().center()).toPoint());
-                QTRY_VERIFY(item("generalTab")->property("checked").toBool() && ui.visible("serviceStopButton"));
-            } else if (action == "stop") {
-                QVERIFY(click(w, "signalTab"));
-                QTRY_VERIFY(importButton->isEnabled() && !ui.visible("signalManageService"));
-                QVERIFY(click(w, "signalImport") && click(w, "signalBundleClose"));
                 QVERIFY(click(w, "generalTab"));
+                QTRY_VERIFY(ui.visible("serviceRestartButton"));
             }
         }
         ui.shell.exitApp();
@@ -4438,7 +4456,7 @@ private slots:
         QTRY_COMPARE(ui.stopped.count(), 1);
     }
     void peerManagement() {
-        // 1. Service-managed mode: pair dialog button jumps to General; Reset Identity disabled.
+        // 1. Service-managed mode: pair dialog button jumps to General; Reset Identity recycles the controller.
         {
             Workbench ui("service-controller");
             auto *w = ui.window;
@@ -4453,9 +4471,14 @@ private slots:
             QTRY_VERIFY(!ui.visible("pairDeviceDialog") && ui.visible("settingsDialog"));
             QVERIFY(w->findChild<QQuickItem *>("generalTab")->property("checked").toBool());
             auto *resetBtn = w->findChild<QQuickItem *>("resetIdentityButton");
-            QVERIFY(resetBtn && !resetBtn->isEnabled());
-            QVERIFY(w->findChild<QQuickItem *>("peerManageHint")->property("text").toString().contains("LandRemoteService"));
+            QTRY_VERIFY(resetBtn && resetBtn->isEnabled());
+            QVERIFY(!w->findChild<QQuickItem *>("peerManageHint")->property("text").toString().contains("停止"));
             saveFixtureImage(w, "settings-peers-service.png");
+            QSignalSpy restarted(&b, &Bridge::bridgeRestarted);
+            QVERIFY(click(w, "resetIdentityButton") && click(w, "peerConfirmButton"));
+            QTRY_COMPARE(restarted.count(), 1);
+            QCOMPARE(ui.fixture.operations().count("reset-local-identity"), 1);
+            QTRY_VERIFY(b.controllerAvailable() && b.serviceRunning());
             ui.shell.exitApp();
             QTRY_COMPARE(ui.stopped.count(), 1);
         }
@@ -4508,6 +4531,7 @@ private slots:
         QTest::newRow("dark") << QByteArray("dark");
         QTest::newRow("service") << QByteArray("service-controller");
         QTest::newRow("campus") << QByteArray("campus");
+        QTest::newRow("service-stopped") << QByteArray("v4-service-action-stopped");
         QTest::newRow("service-actions") << QByteArray("v4-service-actions");
         QTest::newRow("service-cancelled") << QByteArray("v4-service-action-cancelled");
         QTest::newRow("service-busy") << QByteArray("v4-service-action-busy");
@@ -4526,7 +4550,7 @@ private slots:
         QTRY_VERIFY(!b.busy() && !b.signalConfig().isEmpty());
         for (auto name : {"signalName","signalNew","signalDelete","signalImport","signalToken"}) {
             auto *field = w->findChild<QQuickItem *>(name);
-            QVERIFY(field && field->isEnabled() == !managed);
+            QVERIFY(field && field->isEnabled());
         }
         QVERIFY(!w->findChild<QQuickItem *>("settingsSaveButton")->isEnabled());
         w->resize(540, 580);
@@ -4536,7 +4560,9 @@ private slots:
             QTRY_VERIFY(iceFieldsInView(w));
             for (auto name : {"signalStunUrls", "signalTurnUrls", "signalTurnUser", "signalTurnPassword", "signalTurnClear"}) {
                 auto *field = w->findChild<QQuickItem *>(name);
-                QVERIFY(field && !field->isEnabled());
+                QVERIFY(field);
+                if (field->objectName() == "signalStunUrls" || field->objectName() == "signalTurnUrls")
+                    QVERIFY(field->isEnabled());
             }
             saveFixtureImage(w, "signal-ice-service.png");
             QVERIFY(click(w, "signalIceToggle"));

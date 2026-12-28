@@ -17,7 +17,7 @@ import (
 )
 
 const pairLifetime = 2 * time.Minute
-const servicePairNotice = "后台服务正在占用信令连接：可选择直连配对，或先在「设置 → 常规与权限」停止服务后使用信令服务器配对。"
+const servicePairNotice = "后台服务正在使用信令连接。请选择局域网或直连配对，同一局域网内只需输入配对码。"
 
 type desktopPairRequest struct {
 	Role       string `json:"role"`

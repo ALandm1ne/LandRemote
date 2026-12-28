@@ -34,7 +34,6 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [CustomMessages]
 english.TaskDesktopIcon=Create a desktop shortcut
 english.TaskAutoStart=Start LandRemote when I sign in to Windows
-english.TaskInstallService=Install and start LandRemoteService for lock-screen, UAC, and Ctrl+Alt+Del host control (optional; single-user PCs only)
 english.LaunchAfterInstall=Launch LandRemote
 english.InvalidQuotedServicePath=Invalid quoted service path.
 english.InvalidServicePath=Invalid service path.
@@ -64,7 +63,6 @@ Name: "{commonappdata}\LandRemote"; Permissions: users-modify; Flags: uninsnever
 [Tasks]
 Name: "desktopicon"; Description: "{cm:TaskDesktopIcon}"
 Name: "autostart"; Description: "{cm:TaskAutoStart}"
-Name: "installservice"; Description: "{cm:TaskInstallService}"; Flags: unchecked
 
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -118,7 +116,7 @@ type
 
 var
   DesktopTaskResetOnUpgrade: Boolean;
-  ServiceWasInstalledBeforeUpgrade, WasRunning, RestoreOnAbort: Boolean;
+  ServiceWasInstalledBeforeUpgrade, RestoreOnAbort: Boolean;
   StateDir, SASJournal, ServiceArgs: String;
   SessionGuard: THandle;
 
@@ -409,7 +407,6 @@ begin
     Result := CustomMessage('ServiceRunningDisabled');
     exit;
   end;
-  WasRunning := True;
   Started := GetTickCount64;
   Code := RunSC('stop', Output);
   if (Code <> 0) and (Code <> 1062) then begin
@@ -435,10 +432,7 @@ end;
 
 function ShouldStartService: Boolean;
 begin
-  if ServiceWasInstalledBeforeUpgrade then
-    Result := WasRunning
-  else
-    Result := not IsSupervisedUpdate and WizardIsTaskSelected('installservice');
+  Result := True;
 end;
 
 procedure ManageService(Action: String);
@@ -515,19 +509,14 @@ begin
     if (not RunUninstallCleanup('--action setup-firewall --app-dir ' +
         QuotedPath(ExpandConstant('{app}')), Code)) or (Code <> 0) then
       Log(Format('LandRemote firewall setup returned %d', [Code]));
-    if ServiceWasInstalledBeforeUpgrade or
-        (not IsSupervisedUpdate and WizardIsTaskSelected('installservice')) then begin
-      ManageService('service-install');
-      if ShouldStartService then begin
-        if ServiceState <> ServiceRunning then
-          RaiseException(FmtMessage(CustomMessage('ServiceActionError'), ['service-start']));
-        { The supervisor checks readiness as the actual interactive user
-          after releasing byte 1. A slow worker must not suppress /RELAUNCH. }
-        if not IsSupervisedUpdate then
-          if not WaitForWorker then
-            Log(CustomMessage('WorkerNotReady'));
-      end;
-    end;
+    ManageService('service-install');
+    if ServiceState <> ServiceRunning then
+      RaiseException(FmtMessage(CustomMessage('ServiceActionError'), ['service-start']));
+    { The supervisor checks readiness as the actual interactive user
+      after releasing byte 1. A slow worker must not suppress /RELAUNCH. }
+    if not IsSupervisedUpdate then
+      if not WaitForWorker then
+        Log(CustomMessage('WorkerNotReady'));
     RestoreOnAbort := False;
     if ShouldSilentRelaunch then begin
       if not ExecAsOriginalUser(ExpandConstant('{app}\landremote-qt.exe'), '',

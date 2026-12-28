@@ -507,6 +507,9 @@ func (m *trayModel) snapshotLocked() trayState {
 	} else {
 		s.allow = m.o.policy.check() == nil
 	}
+	if m.o.disableInboundHost {
+		s.ready, s.allow, s.host = false, false, "需启用系统服务"
+	}
 	if v := m.viewer; v != nil && v.input != nil {
 		s.msg = addDiagnosticLine(s.msg, v.input.diagnosticText())
 	}

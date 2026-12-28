@@ -26,6 +26,9 @@ type WorkerProcess interface {
 	Terminate() error
 }
 
+// CleanExit is consulted only after Done closes. Unknown exits count as crashes.
+type cleanExitWorker interface{ CleanExit() bool }
+
 type WorkerRunner interface {
 	ConsoleSessionID() uint32
 	StartWorker(context.Context, uint32) (WorkerProcess, error)
@@ -174,7 +177,13 @@ func (s Supervisor) Run(ctx context.Context, consoleConnect <-chan struct{}) err
 		case <-retry:
 			retry = nil
 		case <-exited:
+			w, ok := worker.(cleanExitWorker)
 			worker, exited = nil, nil
+			if ok && w.CleanExit() {
+				failures, delay = 0, p.Initial
+				retry = s.after(p.Initial)
+				continue
+			}
 			if s.now().Sub(started) >= p.Healthy {
 				failures, delay = 0, p.Initial
 			}

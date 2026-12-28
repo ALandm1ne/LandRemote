@@ -12,11 +12,13 @@ import (
 type fakeWorker struct {
 	done         chan struct{}
 	graceful     bool
+	clean        bool
 	stopErr      error
 	stuck        bool
 	stops, kills int
 }
 
+func (w *fakeWorker) CleanExit() bool       { return w.clean }
 func (w *fakeWorker) Done() <-chan struct{} { return w.done }
 func (w *fakeWorker) Stop() error {
 	w.stops++
@@ -230,4 +232,39 @@ func TestFailedStartRechecksConsoleAfterBackoff(t *testing.T) {
 	if err := receive(t, done); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestCleanRestartsResetCrashBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := &fakeRunner{starts: make(chan launch), graceful: true}
+		r.id.Store(1)
+		p := DefaultRestartPolicy()
+		p.CrashThreshold = 3
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- (Supervisor{Runner: r, Policy: p}).Run(ctx, nil) }()
+		w := (<-r.starts).w
+		exit := func(clean bool, want time.Duration) {
+			t.Helper()
+			start := time.Now()
+			w.clean = clean
+			close(w.done)
+			w = (<-r.starts).w
+			if got := time.Since(start); got != want {
+				t.Fatalf("clean=%v delay=%v want %v", clean, got, want)
+			}
+		}
+		exit(false, p.Initial)
+		for range 2 * p.CrashThreshold {
+			exit(true, p.Initial)
+		}
+		exit(false, p.Initial)
+		exit(false, 2*p.Initial)
+		exit(false, p.Cooldown)
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	})
 }

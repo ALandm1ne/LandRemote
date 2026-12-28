@@ -26,8 +26,8 @@ const workbenchTimeout = 2500 * time.Millisecond
 type workbenchRequest struct {
 	Version                  int
 	Op                       string
-	Peer                     string
-	Allowed                  *bool
+	Peer                     string  `json:",omitempty"`
+	Allowed                  *bool   `json:",omitempty"`
 	MaintenanceID            string  `json:",omitempty"`
 	ExpectedWorkerID         string  `json:",omitempty"`
 	ExpectedActivityRevision *uint64 `json:",omitempty"`
@@ -48,8 +48,9 @@ type workbenchSnapshot struct {
 }
 
 type workbenchReply struct {
-	Version int
-	Code    string
+	Firewall *firewallHealth `json:",omitempty"`
+	Version  int
+	Code     string
 	workbenchSnapshot
 	Connected, Online bool
 	Maintenance       *MaintenanceStatus `json:",omitempty"`
@@ -141,7 +142,18 @@ func readWorkbench(c workbenchConn, v any, limit uint32, required ...string) err
 	if _, err := io.ReadFull(c, data); err != nil {
 		return err
 	}
-	return decodeSettings(data, v, required...)
+	if err := decodeSettings(data, v, required...); err != nil {
+		return err
+	}
+	if q, ok := v.(*workbenchRequest); ok && workerOperation(q.Op) {
+		_, err := qtFields(data, "Version", "Op")
+		return err
+	}
+	return nil
+}
+
+func workerOperation(op string) bool {
+	return op == "reload-worker" || op == "reset-identity" || op == "repair-firewall"
 }
 
 func serveWorkbenchConn(ctx context.Context, c workbenchConn, r *residentRun, verifyClient func() bool) {
@@ -152,6 +164,22 @@ func serveWorkbenchConn(ctx context.Context, c workbenchConn, r *residentRun, ve
 		return
 	}
 	reply := workbenchReply{Version: 1, Code: "ok"}
+	if workerOperation(q.Op) {
+		if ctx.Err() != nil || !verifyClient() {
+			return
+		}
+		if q.Op == "repair-firewall" {
+			if r.repairFirewall == nil {
+				return
+			}
+			result := r.repairFirewall(ctx)
+			reply.Code, reply.Firewall = result.Code, result.Firewall
+			_ = writeWorkbench(c, reply)
+		} else {
+			serveWorkerReload(c, r, q.Op == "reset-identity")
+		}
+		return
+	}
 	switch q.Op {
 	case "begin-maintenance-v2", "maintenance-status-v2", "abort-maintenance-v2":
 		if ctx.Err() != nil || !verifyClient() {
@@ -213,6 +241,46 @@ func serveWorkbenchConn(ctx context.Context, c workbenchConn, r *residentRun, ve
 	_ = writeWorkbench(c, reply)
 }
 
+func serveWorkerReload(c workbenchConn, r *residentRun, reset bool) {
+	reply := workbenchReply{Version: 1, Code: "busy"}
+	s, a, err := r.maintenanceStatus()
+	if err != nil || s.Active || a.SessionBusy || r.reloadCh == nil {
+		_ = writeWorkbench(c, reply)
+		return
+	}
+	// Close the admission race between the idle snapshot and replacement.
+	admit, err := acquireSessionAdmission(r.dir)
+	if err != nil {
+		_ = writeWorkbench(c, reply)
+		return
+	}
+	defer admit()
+	release, err := acquireExclusiveSessionGuard(r.dir)
+	if err != nil {
+		_ = writeWorkbench(c, reply)
+		return
+	}
+	defer release()
+	s, a, err = r.maintenanceStatus()
+	if err != nil || s.Active || a.SessionBusy {
+		_ = writeWorkbench(c, reply)
+		return
+	}
+	reply.Code = "ok"
+	if reset {
+		if _, err := rendezvous.ReplaceIdentity(r.dir); err != nil {
+			reply.Code = "identity-error"
+			_ = writeWorkbench(c, reply)
+			return
+		}
+		if cleanupReplacedIdentity(r.dir) != nil {
+			reply.Code = "store-error"
+		}
+	}
+	_ = writeWorkbench(c, reply)
+	r.requestReload()
+}
+
 func serveMaintenanceV2(ctx context.Context, c workbenchConn, r *residentRun, q workbenchRequest) {
 	code := "ok"
 	switch q.Op {
@@ -248,7 +316,12 @@ func serveMaintenanceV2(ctx context.Context, c workbenchConn, r *residentRun, q 
 // On success the caller owns the pipe. The handshake is bounded even when
 // a client connects to a stalled or restarting worker.
 func requestWorkbench(parent context.Context, dial workbenchDialer, q workbenchRequest) (workbenchReply, workbenchConn, error) {
-	ctx, cancel := context.WithTimeout(parent, workbenchTimeout)
+	timeout := workbenchTimeout
+	if q.Op == "repair-firewall" || q.Op == "reset-identity" {
+		// COM rule enumeration and large peer stores may outlive a status poll.
+		timeout = 15 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	var reply workbenchReply
 	c, err := dial(ctx)
@@ -262,7 +335,7 @@ func requestWorkbench(parent context.Context, dial workbenchDialer, q workbenchR
 		fields = []string{"Maintenance", "Busy", "ActiveSessions", "SessionBusy", "MaintenanceID", "WorkerID", "ActivityRevision", "AdmissionRevision", "InboundState", "OutboundState", "SuperScreenActive"}
 	} else if maintenanceOperation(q.Op) {
 		fields = []string{"Maintenance", "Busy", "ActiveSessions", "SessionBusy"}
-	} else if q.Op != "open-viewer" {
+	} else if q.Op != "open-viewer" && !workerOperation(q.Op) {
 		fields = []string{"Busy", "ActiveSessions", "SessionBusy", "ControlAllowed", "Host", "Peers", "DeviceID"}
 	}
 	stop := context.AfterFunc(ctx, func() { c.Close() })
@@ -420,6 +493,17 @@ func (w *workbenchBackend) beginMaintenanceV2(ctx context.Context, id string, ex
 func (w *workbenchBackend) abortMaintenanceV2(ctx context.Context, id string) MaintenanceStatus {
 	s, _, _ := w.maintenanceRequestV2(ctx, workbenchRequest{Op: "abort-maintenance-v2", MaintenanceID: id})
 	return s
+}
+
+func (w *workbenchBackend) operate(ctx context.Context, op string) workbenchReply {
+	if w != nil && w.dial != nil && workerOperation(op) {
+		reply, c, err := requestWorkbench(ctx, w.dial, workbenchRequest{Op: op})
+		if err == nil {
+			c.Close()
+			return reply
+		}
+	}
+	return workbenchReply{Code: "service-unavailable"}
 }
 
 func (w *workbenchBackend) observation() *workbenchSnapshot { return w.latest }

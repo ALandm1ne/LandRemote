@@ -246,10 +246,10 @@ func TestDesktopResetLocalIdentity(t *testing.T) {
 	}
 	defer b.Close()
 
-	// Refused while LandRemoteService is running.
+	// Never touch local identity while waiting for the service pipe.
 	refused := peerManageRPC(t, b, `{"v":1,"op":"reset-local-identity"}`)
-	if refused.OK || refused.Code != "service-running" {
-		t.Fatalf("expected service-running refusal, got %+v", refused)
+	if refused.OK || refused.Code != "service-unavailable" {
+		t.Fatalf("expected service-unavailable refusal, got %+v", refused)
 	}
 	if cur, err := rendezvous.LoadExistingIdentity(dir); err != nil || cur.DeviceID != oldID.DeviceID {
 		t.Fatal("identity mutated while service running")
@@ -313,7 +313,7 @@ func TestResetIdentityFailureRecovery(t *testing.T) {
 	if err := os.Mkdir(path, 0700); err != nil {
 		t.Fatal(err)
 	}
-	reply := b.handleResetLocalIdentity()
+	reply := b.handleResetLocalIdentity(t.Context())
 	if reply.OK || reply.Code != "identity-error" || reply.RestartBridge || m.id != id || ctx.Err() == nil {
 		t.Fatal("failed replacement did not retain the old identity", reply.Code)
 	}
@@ -339,7 +339,7 @@ func TestResetIdentityRestartsAfterCleanupError(t *testing.T) {
 	if err := os.WriteFile(openPeerStore(dir).path, []byte("{"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	reply := b.handleResetLocalIdentity()
+	reply := b.handleResetLocalIdentity(t.Context())
 	current, err := rendezvous.LoadExistingIdentity(dir)
 	if err != nil || current.DeviceID == id.DeviceID || current.DeviceID != m.id.DeviceID ||
 		reply.OK || reply.Code != "store-error" || !reply.RestartBridge {
@@ -394,4 +394,28 @@ func TestDesktopPeerManageReadOnlyResident(t *testing.T) {
 	}
 	_ = context.Background()
 	_ = json.Marshal
+}
+
+func TestPeerResetServiceController(t *testing.T) {
+	for _, code := range []string{"ok", "store-error", "busy", "identity-error"} {
+		t.Run(code, func(t *testing.T) {
+			dir := t.TempDir()
+			w := &workbenchBackend{latest: &workbenchSnapshot{}, dial: testWorkerDial(func(op string) workbenchReply {
+				if op != "reset-identity" {
+					t.Errorf("unexpected op %s", op)
+				}
+				return workbenchReply{Code: code}
+			})}
+			m := initTrayModel(t.Context(), residentOptions{dir: dir}, nil, w)
+			b := desktopBridge{dir: dir, worker: w, model: m, serviceStatus: func() (bool, bool) { return true, true }}
+			defer b.Close()
+			done := make(chan struct{})
+			m.viewer = &localViewer{done: done, cancel: func() { m.mu.Lock(); m.viewer = nil; m.mu.Unlock(); close(done) }}
+			got := b.handle(t.Context(), desktopRequest{Op: "reset-local-identity"})
+			recycle := code == "ok" || code == "store-error"
+			if got.Code != code || got.RestartBridge != recycle || (w.latest == nil) != recycle || m.viewer != nil {
+				t.Fatal(got.Code)
+			}
+		})
+	}
 }

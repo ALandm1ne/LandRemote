@@ -9,7 +9,7 @@ import (
 )
 
 const workerStartupFile = "worker-startup-error.json"
-const missingSignalMessage = "尚未配置信令服务器，请先停止服务并在「设置 → 网络与信令」完成配置。"
+const missingSignalMessage = "尚未配置信令服务器，请在「设置 → 网络与信令」完成配置。"
 
 type workerStartupError struct {
 	Version    int       `json:"v"`
@@ -23,12 +23,12 @@ var workerStartupFailures = []struct {
 	cause         error
 	code, message string
 }{
-	{errDirectTLS, "direct-tls", "直连 tcp-tls 监听缺少有效的 direct.crt 或 direct.key 证书文件，请先停止服务并在「设置 → 网络与信令」改为 tcp 或补齐证书。"},
-	{errDirectListen, "direct-listen", "直连本机监听端口启动失败（可能被占用），请先停止服务并在「设置 → 网络与信令」检查监听端口。"},
-	{errSignalSecret, "signal-secret", "后台系统服务无法读取当前信令令牌，请先停止服务并在「设置 → 网络与信令」重新配置。"},
+	{errDirectTLS, "direct-tls", "直连 tcp-tls 监听缺少有效的 direct.crt 或 direct.key 证书文件，请在「设置 → 网络与信令」改为 tcp 或补齐证书。"},
+	{errDirectListen, "direct-listen", "直连本机监听端口启动失败（可能被占用），请在「设置 → 网络与信令」检查监听端口。"},
+	{errSignalSecret, "signal-secret", "后台系统服务无法读取当前信令令牌，请在「设置 → 网络与信令」重新配置。"},
 	{errMissingSignal, "missing-signal", missingSignalMessage},
-	{errSignalConfig, "signal-config", "信令配置无效或无法读取，请先停止服务并在「设置 → 网络与信令」检查配置。"},
-	{nil, "host-start-failed", "后台系统服务无法启动驻留模块，请先停止服务并检查「设置 → 网络与信令」配置。"},
+	{errSignalConfig, "signal-config", "信令配置无效或无法读取，请在「设置 → 网络与信令」检查配置。"},
+	{nil, "host-start-failed", "后台系统服务无法启动驻留模块，请检查「设置 → 网络与信令」配置。"},
 }
 
 func writeWorkerStartupError(dir string, err error) {

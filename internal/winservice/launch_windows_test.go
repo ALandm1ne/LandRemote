@@ -14,27 +14,27 @@ import (
 )
 
 type fakeWinlogonEnv struct {
-	mu                 sync.Mutex
-	consoleID          uint32
-	winlogonPIDs       map[uint32]uint32
-	openHandles        map[windows.Handle]string
-	openTokens         map[windows.Token]string
-	nextHandle         windows.Handle
-	nextToken          windows.Token
-	setSessionCalls    []uint32
-	lastDesktop        string
-	lastCmdLine        string
-	lastFlags          uint32
-	lastWorkDir        string
-	envAllocated       int
-	envDestroyed       int
-	stopSignaled       int
-	terminated         int
-	failAt             string
-	waitCh             chan struct{}
-	createEventName    string
-	autoExitOnStop     bool
-	autoExitOnTerm     bool
+	mu              sync.Mutex
+	consoleID       uint32
+	winlogonPIDs    map[uint32]uint32
+	openHandles     map[windows.Handle]string
+	openTokens      map[windows.Token]string
+	nextHandle      windows.Handle
+	nextToken       windows.Token
+	setSessionCalls []uint32
+	lastDesktop     string
+	lastCmdLine     string
+	lastFlags       uint32
+	lastWorkDir     string
+	envAllocated    int
+	envDestroyed    int
+	stopSignaled    int
+	terminated      int
+	failAt          string
+	waitCh          chan struct{}
+	createEventName string
+	autoExitOnStop  bool
+	autoExitOnTerm  bool
 }
 
 func newFakeWinlogonEnv() *fakeWinlogonEnv {
@@ -189,6 +189,15 @@ func (f *fakeWinlogonEnv) ops() winlogonOps {
 			}
 			return f.allocHandle("worker-proc"), f.allocHandle("worker-thread"), nil
 		},
+		getExitCodeProcess: func(proc windows.Handle, code *uint32) error {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if _, ok := f.openHandles[proc]; !ok {
+				return errors.New("exit queried after close")
+			}
+			*code = uint32(f.terminated)
+			return nil
+		},
 		waitProcess: func(proc windows.Handle) error {
 			f.mu.Lock()
 			ch := f.waitCh
@@ -276,7 +285,7 @@ func TestWinlogonWorkerRunnerLaunchAndGracefulStop(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("worker did not exit after graceful stop")
 	}
-	if env.stopSignaled != 1 || env.terminated != 0 {
+	if !proc.(cleanExitWorker).CleanExit() || env.stopSignaled != 1 || env.terminated != 0 {
 		t.Fatalf("stopSignaled=%d terminated=%d", env.stopSignaled, env.terminated)
 	}
 	// Post-exit Stop/Terminate must be idempotent no-ops.
@@ -309,6 +318,9 @@ func TestWinlogonWorkerRunnerTerminateFallback(t *testing.T) {
 	}
 	select {
 	case <-proc.Done():
+		if proc.(cleanExitWorker).CleanExit() {
+			t.Fatal("forced termination marked clean")
+		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("worker did not exit after Terminate")
 	}

@@ -194,6 +194,7 @@ func TestServiceActionArguments(t *testing.T) {
 	for action, want := range map[string][]string{
 		"install":   {"service-install", "--state-dir", dir, "--allow-temp-sas", "--start-type", "auto", "--start"},
 		"start":     {"service-start"},
+		"restart":   {"service-restart"},
 		"stop":      {"service-stop"},
 		"uninstall": {"service-uninstall", "--state-dir", dir},
 	} {

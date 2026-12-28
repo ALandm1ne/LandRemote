@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 
 	"landremote/internal/diag"
@@ -213,7 +214,7 @@ func parseDesktopRequest(line []byte) (desktopRequest, bool) {
 			return q, false
 		}
 		switch msg.Action {
-		case "install", "start", "stop", "uninstall":
+		case "install", "start", "restart", "stop", "uninstall":
 			return desktopRequest{Version: 1, Op: msg.Op, ServiceAction: msg.Action}, true
 		}
 		return q, false
@@ -553,6 +554,7 @@ func runDesktopBridge(ctx context.Context, o residentOptions, in io.ReadCloser, 
 	defer release()
 	// Endpoints must not appear in UI diagnostics.
 	o.redact = true
+	o.disableInboundHost = !testing.Testing()
 	o.hostControlsAvailable = parentHostControlsAvailable()
 	m, err := newTrayModel(ctx, o)
 	if err != nil {
@@ -709,7 +711,7 @@ func serviceActionAllowed(action string, installed, running bool) bool {
 		return !installed
 	case "start":
 		return installed && !running
-	case "stop":
+	case "stop", "restart":
 		return installed && running
 	case "uninstall":
 		return installed
@@ -723,14 +725,27 @@ func (b *desktopBridge) manageService(ctx context.Context, action string) deskto
 	b.refreshServiceStatus()
 	reply := idleDesktopReply("busy", "请先结束当前远控会话或等待更新完成后再操作后台服务。")
 	reply.ServiceInstalled, reply.ServiceRunning = b.installed, b.running
-	if b.activeSessionForServiceChange() || b.updater.Active() {
+	if b.activeSessionForServiceChange() || b.updater != nil && b.updater.Active() {
 		return reply
 	}
 	if !serviceActionAllowed(action, b.installed, b.running) {
 		reply.Code, reply.Message = "service-state", "系统服务状态已变化，请确认后重试。"
 		return reply
 	}
-	starting := action == "install" || action == "start"
+	if action == "restart" && b.worker != nil {
+		switch b.worker.operate(ctx, "reload-worker").Code {
+		case "ok":
+			b.worker.latest = nil
+			b.signal.pendingReload, b.signal.awaitingWorker = false, true
+			reply.OK, reply.Code, reply.Message = true, "ok", "后台服务正在重新上线…"
+			return reply
+		case "service-unavailable":
+			// Only an unavailable pipe warrants an elevated SCM recovery.
+		default:
+			return reply
+		}
+	}
+	starting := action == "install" || action == "start" || action == "restart" && b.worker == nil
 	if starting && b.model == nil && b.worker == nil && b.residentActive != nil {
 		// This read-only window cannot release another resident's mutex.
 		reply.Message = "请先退出正在驻留的另一个 LandRemote 实例。"
@@ -765,7 +780,7 @@ func (b *desktopBridge) manageService(ctx context.Context, action string) deskto
 		reply.Code, reply.Message = "service-error", "系统服务操作未完成，请确认管理员权限且服务未被系统禁用。"
 	default:
 		reply.OK, reply.Code, reply.Message = true, "ok", "系统服务操作已完成。"
-		if action == "start" {
+		if action == "start" || action == "restart" {
 			clearPriorWorkerStartupError(b.dir, startedAt)
 		} else if action == "stop" || action == "uninstall" {
 			clearWorkerStartupError(b.dir)
@@ -1080,6 +1095,11 @@ func (b *desktopBridge) handle(ctx context.Context, q desktopRequest) desktopRep
 	if b.worker != nil && q.FileManager == nil && q.Op != "quit" && q.Op != "prepare-update" && q.Op != "apply-update" &&
 		q.Op != "set-update-automation" && q.Op != "cancel-update" && q.Op != "cancel-pair" && q.Op != "reset-pair" && q.Op != "reset-local-identity" {
 		workerCode = b.pollWorker(ctx, q.Op)
+		if q.Op == "snapshot" && workerCode == "ok" && b.signal.pendingReload {
+			if b.reloadSignal(ctx) == signalReloading {
+				workerCode = "service-unavailable"
+			}
+		}
 	}
 	refresh := q.Op == "list-audio-outputs"
 	if b.model != nil {
@@ -1134,6 +1154,9 @@ func (b *desktopBridge) handle(ctx context.Context, q desktopRequest) desktopRep
 		reply.Mode = "resident-in-use"
 	}
 	reply.HostObservable, reply.HostManageable = reply.ControllerAvailable, reply.ControllerAvailable
+	if b.model != nil && b.model.o.disableInboundHost {
+		reply.HostManageable = false
+	}
 	if b.worker != nil && b.worker.latest == nil && q.Op != "quit" &&
 		workerCode != "identity-changed" && reply.Code != "identity-changed" {
 		// Qt treats controllerAvailable=false as the end of its viewer.
@@ -1423,7 +1446,7 @@ func (b *desktopBridge) modelReply(snapshot bool, started *qtViewerSession, code
 		msg = s.msg
 	}
 	policy := "unavailable"
-	if m.external != nil || (m.r != nil && !m.r.stopped()) {
+	if !m.o.disableInboundHost && (m.external != nil || (m.r != nil && !m.r.stopped())) {
 		policy = "read-only"
 		if s.allow {
 			policy = "allowed"

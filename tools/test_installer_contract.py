@@ -47,7 +47,7 @@ class InstallerContract(unittest.TestCase):
                           "Result := CustomMessage('ServiceConfigError');", 'exit;',
                           'if ServiceStartType = ServiceDisabled then begin', 'ReleaseSessionGuard;',
                           "Result := CustomMessage('ServiceRunningDisabled');", 'exit;',
-                          'WasRunning := True;', "RunSC('stop'")
+                          "RunSC('stop'")
 
     def test_upgrade_preserves_service_arguments(self):
         paths = CODE.split('function ReadServicePaths', 1)[1].split('function GetTickCount64', 1)[0]
@@ -66,8 +66,7 @@ class InstallerContract(unittest.TestCase):
         prepare = CODE.split('function PrepareToInstall', 1)[1].split('function QuotedPath', 1)[0]
         self.assert_order(prepare, 'State := ServiceState;', 'ServiceWasInstalledBeforeUpgrade := State <> 0;',
                           'if State = 0 then', "ServiceArgs := '';", 'else if not ReadServicePaths',
-                          'if State <> ServiceRunning then exit;', 'WasRunning := True;', "RunSC('stop'")
-        self.assertEqual(CODE.count('WasRunning :='), 1)
+                          'if State <> ServiceRunning then exit;', "RunSC('stop'")
         manage = CODE.split('procedure ManageService', 1)[1].split('function WaitForWorker', 1)[0]
         self.assert_order(manage, "if Action = 'service-install' then begin",
                           'if ServiceWasInstalledBeforeUpgrade then', "Params := Action + ' ' + ServiceArgs",
@@ -81,8 +80,7 @@ class InstallerContract(unittest.TestCase):
         self.assertEqual(manage.count('--start-type'), 1)
         self.assertEqual(manage.count("' --start'"), 1)
         start = CODE.split('function ShouldStartService: Boolean;', 1)[1].split('end;', 1)[0]
-        self.assert_order(' '.join(start.split()), 'if ServiceWasInstalledBeforeUpgrade then Result := WasRunning else',
-                          "Result := not IsSupervisedUpdate and WizardIsTaskSelected('installservice');")
+        self.assertEqual(' '.join(start.split()), 'begin Result := True;')
 
     def test_run_and_autostart(self):
         entries = [line for line in section('Registry') if line.startswith('Root: HKCU;')]
@@ -140,7 +138,7 @@ class InstallerContract(unittest.TestCase):
                           "Result := CustomMessage('ActiveSessionBlocked')")
         self.assertEqual(guard.count("Result := '';"), 1)
 
-    def test_supervised_standalone_uses_existing_lock_and_no_service(self):
+    def test_supervised_standalone_uses_existing_lock_and_installs_service(self):
         guard = CODE.split('function AcquireSessionGuard', 1)[1].split('function PrepareToInstall', 1)[0]
         self.assert_order(guard, 'if IsSupervisedUpdate and not ServiceWasInstalledBeforeUpgrade then',
                           "StateDir := GetEnv('LANDREMOTE_UPDATE_STATE_DIR');",
@@ -148,9 +146,12 @@ class InstallerContract(unittest.TestCase):
                           'not DirExists(StateDir)', 'Creation := OPEN_EXISTING;',
                           'Attributes := FILE_FLAG_OPEN_REPARSE_POINT;', 'end else begin', 'ForceDirectories(')
         post = CODE.split('procedure CurStepChanged', 1)[1].split('procedure DeinitializeSetup', 1)[0]
-        self.assertIn("if ServiceWasInstalledBeforeUpgrade or "
-                      "(not IsSupervisedUpdate and WizardIsTaskSelected('installservice')) then begin",
+        self.assertEqual(post.count("ManageService('service-install')"), 1)
+        self.assertIn("Log(Format('LandRemote firewall setup returned %d', [Code])); "
+                      "ManageService('service-install'); if ServiceState <> ServiceRunning then "
+                      "RaiseException(FmtMessage(CustomMessage('ServiceActionError'), ['service-start']));",
                       ' '.join(post.split()))
+        self.assertNotRegex(post, 'ServiceWasInstalledBeforeUpgrade|ShouldStartService|WizardIsTaskSelected')
 
     def test_guard_before_stop_and_abort_recovery(self):
         prepare = CODE.split('function PrepareToInstall', 1)[1].split('function QuotedPath', 1)[0]
@@ -200,7 +201,7 @@ class InstallerContract(unittest.TestCase):
         post = CODE.split('procedure CurStepChanged', 1)[1].split('procedure DeinitializeSetup', 1)[0]
         self.assertNotRegex(post.split('if not WaitForWorker')[0], 'ShouldSilentRelaunch|WizardSilent')
         self.assert_order(post, 'CurStep = ssPostInstall', 'ReleaseSessionGuard;',
-                          "ManageService('service-install')", 'if ShouldStartService then',
+                          "ManageService('service-install')",
                           'ServiceState <> ServiceRunning', 'RaiseException',
                           'if not IsSupervisedUpdate then', "if not WaitForWorker then", "Log(CustomMessage('WorkerNotReady'))",
                           'RestoreOnAbort := False', 'if ShouldSilentRelaunch then',
@@ -438,14 +439,11 @@ class InstallerContract(unittest.TestCase):
         for option in ('ShowLanguageDialog', 'UsePreviousLanguage', 'UsePreviousTasks'):
             self.assertIn(f'{option}=yes', section('Setup'))
         tasks = section('Tasks')
-        self.assertEqual(len(tasks), 3)
-        self.assertEqual({line.split('"')[1] for line in tasks}, {'desktopicon', 'autostart', 'installservice'})
+        self.assertCountEqual([line.split('"')[1] for line in tasks], ['desktopicon', 'autostart'])
         for line in tasks:
-            name = line.split('"')[1]
-            if name == 'installservice':
-                self.assertIn('flags: unchecked', line.lower())
-            else:
-                self.assertNotIn('unchecked', line.lower())
+            self.assertNotIn('unchecked', line.lower())
+        self.assertNotIn('installservice', ISS.lower())
+        self.assertNotIn('TaskInstallService', (TOOLS / 'installer/Languages/ChineseSimplified.isl').read_text(encoding='utf-8-sig'))
         self.assertEqual({line.split('"')[1] for line in section('Languages')}, {'chinesesimplified', 'english'})
 
     def test_desktop_shortcut_on_silent_upgrade(self):

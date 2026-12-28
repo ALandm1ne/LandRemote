@@ -551,20 +551,25 @@ func runtimeProfiles(cfg rendezvous.ProfileConfig) (string, map[string]bool) {
 }
 
 func (r runtimeSignal) start(ctx context.Context, store *localPeerStore, inbound bool) (signalClient, error) {
+	return r.startRoutes(ctx, store, inbound || r.direct.listen != "", lanDiscoveryEnabled && inbound)
+}
+
+// A controller can discover LAN hosts without advertising or opening an
+// inbound listener. Standalone CLI roles keep their explicit listener policy.
+func (r runtimeSignal) startRoutes(ctx context.Context, store *localPeerStore, listen, lan bool) (signalClient, error) {
 	primary := peerProfile(r.profiles, "")
-	lan := lanDiscoveryEnabled && inbound
 	if !lan && primary.Mode == rendezvous.ModeSignalServer && len(r.profiles.PeerPolicies) == 0 && r.direct.listen == "" && !extendedCandidates(primary) {
 		return rendezvous.StartClient(ctx, r.ClientConfig)
 	}
 	var ln net.Listener
 	var err error
-	if inbound || r.direct.listen != "" {
+	if listen {
 		ln, err = r.listen(store)
 		if err != nil {
 			return nil, err
 		}
 	}
-	if lan && ln == nil {
+	if listen && lan && ln == nil {
 		ln = listenLANCompanion(primary)
 	}
 	c, err := newDirectSignalClient(ctx, r.Identity, store, r.profiles, ln)

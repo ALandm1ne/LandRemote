@@ -6,3 +6,7 @@ package main
 func protectSignalSecret(raw []byte, decrypt bool) ([]byte, error) {
 	return append([]byte(nil), raw...), nil
 }
+
+func protectMachineSignalSecret(raw []byte) ([]byte, error) {
+	return protectSignalSecret(raw, false)
+}

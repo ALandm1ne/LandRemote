@@ -141,7 +141,7 @@ func TestSignalOwnerMatchesDirectory(t *testing.T) {
 		t.Fatal(scope)
 	}
 	b.worker = &workbenchBackend{}
-	if scope, notice := b.signalOwnership(); scope != "service-managed" || !strings.Contains(notice, "LandRemoteService") {
+	if scope, notice := b.signalOwnership(); scope != "service-managed" || notice != "" {
 		t.Fatal(scope)
 	}
 }

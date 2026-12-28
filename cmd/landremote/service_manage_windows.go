@@ -38,12 +38,29 @@ func serviceActionArgs(action, dir string) []string {
 		return []string{"service-install", "--state-dir", dir, "--allow-temp-sas", "--start-type", "auto", "--start"}
 	case "start":
 		return []string{"service-start"}
+	case "restart":
+		return []string{"service-restart"}
 	case "stop":
 		return []string{"service-stop"}
 	case "uninstall":
 		return []string{"service-uninstall", "--state-dir", dir}
 	}
 	return nil
+}
+
+func repairWorkerFirewall(ctx context.Context) desktopReply {
+	return localFirewall.actionWith(ctx, true, func(ctx context.Context) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		exe, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		return withFirewallStore(func(store firewallStore) error {
+			return setupFirewallWithStore(store, filepath.Dir(exe))
+		})
+	})
 }
 
 func elevateServiceAction(ctx context.Context, action, dir string) error {

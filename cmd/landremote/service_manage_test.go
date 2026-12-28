@@ -5,8 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"strings"
 	"testing"
+	"time"
+
+	"landremote/internal/rendezvous"
 )
 
 func TestManageServiceSchema(t *testing.T) {
@@ -16,7 +20,7 @@ func TestManageServiceSchema(t *testing.T) {
 		`{"v":1,"op":"manage-service","action":null}`,
 		`{"v":1,"op":"manage-service","Action":"start"}`,
 		`{"v":1,"op":"manage-service","action":"start","action":"stop"}`,
-		`{"v":1,"op":"manage-service","action":"restart"}`,
+		`{"v":1,"op":"manage-service","action":"invalid"}`,
 		`{"v":1,"op":"manage-service","action":"stop --service-name Other"}`,
 		`{"v":1,"op":"manage-service","action":"install","stateDir":"elsewhere"}`,
 		`{"v":1,"op":"manage-service","action":"start","mode":""}`,
@@ -44,6 +48,7 @@ func TestManageServiceHandoff(t *testing.T) {
 	}{
 		{"install", "install", "absent", "running", nil, "ok", true, true},
 		{"start", "start", "stopped", "running", nil, "ok", true, true},
+		{"restart fallback", "restart", "running", "running", nil, "ok", false, false},
 		{"stop", "stop", "running", "stopped", nil, "ok", false, true},
 		{"uninstall", "uninstall", "running", "absent", nil, "ok", false, true},
 		{"uninstall stopped", "uninstall", "stopped", "absent", nil, "ok", false, false},
@@ -176,5 +181,70 @@ func TestManageServiceReleasesResidentOnce(t *testing.T) {
 	var r desktopReply
 	if err := json.Unmarshal([]byte(out.String()), &r); err != nil || !r.RestartBridge || r.Code != "cancelled" || count != 1 {
 		t.Fatal(err, out.String(), count)
+	}
+}
+
+// Each operation uses a new connection, as it would across a worker reload.
+func testWorkerDial(reply func(string) workbenchReply) workbenchDialer {
+	return func(context.Context) (workbenchConn, error) {
+		client, server := net.Pipe()
+		go func() {
+			defer server.Close()
+			var q workbenchRequest
+			if readWorkbench(server, &q, 1024) != nil {
+				return
+			}
+			r := reply(q.Op)
+			r.Version = 1
+			_ = writeWorkbench(server, r)
+		}()
+		return client, nil
+	}
+}
+
+func TestServiceRestartWorker(t *testing.T) {
+	stubServiceAction(t, func(context.Context, string, string) error { t.Fatal("unexpected elevation"); return nil })
+	for _, code := range []string{"ok", "busy"} {
+		b := desktopBridge{dir: t.TempDir(), serviceStatus: func() (bool, bool) { return true, true }}
+		b.worker = &workbenchBackend{latest: &workbenchSnapshot{}, dial: testWorkerDial(func(op string) workbenchReply {
+			if op != "reload-worker" {
+				t.Errorf("unexpected %s", op)
+			}
+			return workbenchReply{Code: code}
+		})}
+		r := b.manageService(t.Context(), "restart")
+		if r.Code != code || r.RestartBridge || (b.worker.latest == nil) != (code == "ok") {
+			t.Fatal(r.Code)
+		}
+	}
+}
+
+func TestDesktopBridgeControllerOnly(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	route := newRoute(ctx, nil)
+	d := newHostDaemon(nil, nil, route)
+	go runControllerOnly(ctx, d, route)
+	for range 100 {
+		select {
+		case route.in <- rendezvous.RelayMessage{Envelope: rendezvous.Envelope{Kind: rendezvous.KindHello}}:
+		case <-time.After(time.Second):
+			t.Fatal("host route blocked")
+		}
+	}
+	if s := d.Snapshot(); s.Ready || s.Busy {
+		t.Fatal("controller admitted a session")
+	}
+	if _, err := d.BeginMaintenance("update_maintenance"); err != nil {
+		t.Fatal(err)
+	}
+	sharingWait(t, "idle controller maintenance", func() bool { return d.MaintenanceStatus().State == "drained" })
+	m := initTrayModel(ctx, residentOptions{dir: t.TempDir(), disableInboundHost: true}, nil, nil)
+	defer m.close()
+	b := desktopBridge{dir: m.o.dir, model: m, serviceStatus: func() (bool, bool) { return false, false }}
+	defer b.Close()
+	got := b.handle(ctx, desktopRequest{Op: "snapshot"})
+	if !got.ControllerAvailable || got.HostManageable || got.CanDisconnect || got.Host != "需启用系统服务" || got.ControlPolicy != "unavailable" {
+		t.Fatal(got.Host)
 	}
 }

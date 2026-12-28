@@ -80,7 +80,7 @@ func (b *desktopBridge) handlePeerManage(ctx context.Context, q desktopRequest) 
 	case "clear-all-peers":
 		return b.handleClearAllPeers(ctx)
 	case "reset-local-identity":
-		return b.handleResetLocalIdentity()
+		return b.handleResetLocalIdentity(ctx)
 	default:
 		return idleDesktopReply("bad-request", "未知操作")
 	}
@@ -195,10 +195,46 @@ func (b *desktopBridge) disconnectAnyInbound(ctx context.Context) {
 	}
 }
 
-func (b *desktopBridge) handleResetLocalIdentity() desktopReply {
+func (b *desktopBridge) handleResetLocalIdentity(ctx context.Context) desktopReply {
 	b.refreshServiceStatus()
-	if b.worker != nil || b.running || desktopWorker(b.dir) != nil {
-		return b.modelReply(false, nil, "service-running", "请先停止 LandRemoteService 后再重置本机设备身份。")
+	if b.worker != nil {
+		if b.peerManageBusy() {
+			return b.modelReply(false, nil, "busy", "正在进行配对或更新，请稍后再重置本机设备身份。")
+		}
+		wait, cancel := context.WithTimeout(ctx, 3*time.Second)
+		err := b.model.StopOutbound(wait)
+		cancel()
+		// An outbound session can still be busy in the last UI poll after
+		// StopOutbound has released it. Obtain a fresh authoritative check.
+		if err == nil && b.worker.latest != nil && b.worker.latest.SessionBusy && !b.worker.latest.Busy {
+			_ = b.pollWorker(ctx, "snapshot")
+		}
+		if err != nil || b.activeSessionForServiceChange() {
+			return b.modelReply(false, nil, "busy", "请先结束当前远控会话后再重置本机设备身份。")
+		}
+		result := b.worker.operate(ctx, "reset-identity")
+		switch result.Code {
+		case "ok", "store-error":
+			b.worker.latest = nil
+			b.model.mu.Lock()
+			b.model.id = nil
+			b.model.mu.Unlock()
+			msg := "已重置本机设备身份，后台服务正在重新上线…"
+			if result.Code == "store-error" {
+				msg += "部分配对数据未能清除，请检查并清空配对设备。"
+			}
+			reply := b.modelReply(false, nil, result.Code, msg)
+			reply.RestartBridge = true
+			return reply
+		case "busy":
+			return b.modelReply(false, nil, "busy", "后台服务正在处理会话或更新，请稍后再重置本机设备身份。")
+		case "identity-error":
+			return b.modelReply(false, nil, result.Code, "无法重置本机设备身份，请检查目录写入权限。")
+		}
+		return b.modelReply(false, nil, "service-unavailable", "后台服务正在启动，请稍候重试。")
+	}
+	if b.running || desktopWorker(b.dir) != nil {
+		return b.modelReply(false, nil, "service-unavailable", "后台服务正在启动，请稍候重试。")
 	}
 	if b.activeSessionForServiceChange() || (b.updater != nil && b.updater.Active()) {
 		return b.modelReply(false, nil, "busy", "请先结束当前远控会话或等待更新完成后再重置本机设备身份。")
@@ -234,11 +270,21 @@ func (b *desktopBridge) handleResetLocalIdentity() desktopReply {
 	b.model.mu.Lock()
 	b.model.id = newID
 	b.model.mu.Unlock()
-	clearWorkerStartupError(b.dir)
+	code, message := "ok", "已重置本机设备身份，正在重新上线…"
+	if cleanupReplacedIdentity(b.dir) != nil {
+		code, message = "store-error", "本机设备身份已重置，但配对数据未完全清除。请检查写入权限并清空配对设备。"
+	}
+	reply := b.modelReply(false, nil, code, message)
+	reply.RestartBridge = true
+	return reply
+}
+
+func cleanupReplacedIdentity(dir string) error {
+	clearWorkerStartupError(dir)
 
 	// The old identity is gone. Finish independent cleanup even on a store
 	// failure, then recycle the bridge with the new identity in either case.
-	store := openPeerStore(b.dir)
+	store := openPeerStore(dir)
 	peers, cleanupErr := store.List()
 	for _, p := range peers {
 		if _, revErr := store.SetRevoked(p.DeviceID, true, 0); revErr != nil && !errors.Is(revErr, errPeerEpochExhausted) {
@@ -250,11 +296,5 @@ func (b *desktopBridge) handleResetLocalIdentity() desktopReply {
 			cleanupErr = rmErr
 		}
 	}
-	code, message := "ok", "已重置本机设备身份，正在重新上线…"
-	if errors.Join(cleanupErr, clearAllPeerPrefs(b.dir), clearAllSignalPeerPolicies(b.dir)) != nil {
-		code, message = "store-error", "本机设备身份已重置，但配对数据未完全清除。请检查写入权限并清空配对设备。"
-	}
-	reply := b.modelReply(false, nil, code, message)
-	reply.RestartBridge = true
-	return reply
+	return errors.Join(cleanupErr, clearAllPeerPrefs(dir), clearAllSignalPeerPolicies(dir))
 }

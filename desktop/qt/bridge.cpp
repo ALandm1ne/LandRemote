@@ -601,7 +601,7 @@ bool Bridge::finishDiagUpload(const QJsonObject &reply) {
 }
 
 void Bridge::manageService(const QString &actionName) {
-    if (actionName != "install" && actionName != "start" && actionName != "stop" && actionName != "uninstall") return;
+    if (actionName != "install" && actionName != "start" && actionName != "restart") return;
     if (busy() || flushing || !updateEnabled() || diagUploading) {
         emit serviceActionFinished(false, tr("工作台正忙，请稍后重试。"));
         return;
@@ -697,6 +697,13 @@ void Bridge::applySignal(const QJsonObject &reply) {
     }
     if (pending == "snapshot" && !signalInfo.isEmpty()) {
         const auto summary = reply["signal"].toObject();
+        if (summary["scope"] == "service-managed" && summary["restartRequired"].isBool()
+            && !summary["restartRequired"].toBool() && signalInfo.value("restartRequired").toBool()
+            && summary["revision"].toString() == signalInfo.value("revision").toString()) {
+            signalInfo["restartRequired"] = false;
+            signalInfo["notice"] = tr("信令配置已保存，后台服务已自动重载。");
+            emit changed();
+        }
         if ((summary["scope"].isString() && summary["scope"].toString() != signalInfo.value("scope").toString())
             || (summary["editable"].isBool() && summary["editable"].toBool() != signalInfo.value("editable").toBool()))
             getSignalPending = true;
@@ -1132,7 +1139,7 @@ bool Bridge::allowed(const QJsonObject &req) const
         });
     }
     if (op == "clear-all-peers") return controllerAvailable();
-    if (op == "reset-local-identity") return updateEnabled() && backendMode == "resident" && !running;
+    if (op == "reset-local-identity") return canResetIdentity();
     if (maintenanceCommand(op) || diagCommand(op) || signalCommand(op) || op == "manage-service" || op == "list-audio-outputs" || isUpdateRequest(op)) return updateEnabled();
     if (op == "file-manager-list-local") return updateEnabled();
     if (isFileManagerRequest(op)) {
@@ -1180,9 +1187,7 @@ void Bridge::action(QJsonObject req, bool requireInbound)
     const QString op = req.value("op").toString();
     if (flushing || !allowed(req) || (requireInbound && !canDisconnect())) {
         if (isPreference(op)) emit preferenceFinished(op, false);
-        else if (peerManageCommand(op)) emit peerActionFinished(op, false,
-            op == "reset-local-identity" && running ? tr("请先停止 LandRemoteService 后再重置本机设备身份。")
-                                                    : tr("当前无法执行该操作，请稍后重试。"));
+        else if (peerManageCommand(op)) emit peerActionFinished(op, false, tr("当前无法执行该操作，请稍后重试。"));
         return;
     }
     if (busy() && (!isPreference(op) || !queued.isEmpty() || op == "set-close-mode")) {

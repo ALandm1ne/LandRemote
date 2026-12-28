@@ -84,3 +84,20 @@ func TestDesktopBridgeFirewallPeerLease(t *testing.T) {
 	p.expires = time.Now().Add(-time.Second)
 	check(false)
 }
+
+func TestDesktopBridgeWorkerFirewallRepair(t *testing.T) {
+	b := desktopBridge{worker: &workbenchBackend{dial: testWorkerDial(func(op string) workbenchReply {
+		if op != "repair-firewall" {
+			t.Errorf("unexpected op %s", op)
+		}
+		return workbenchReply{Code: "ok", Firewall: &firewallHealth{OK: true, Status: "ok", Summary: "fresh worker health"}}
+	})}}
+	r := b.handleFirewall(t.Context(), true)
+	if !r.OK || r.Firewall == nil || r.Firewall != localFirewall.cached() || r.Firewall.Summary != "fresh worker health" {
+		t.Fatal(r.Code)
+	}
+	b.worker.dial = nil
+	if got := b.handleFirewall(t.Context(), true); got.Code != "service-unavailable" {
+		t.Fatal("unexpected fallback", got.Code)
+	}
+}

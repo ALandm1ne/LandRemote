@@ -126,17 +126,21 @@ func ipNotifications(ctx context.Context) <-chan struct{} {
 }
 
 type residentRun struct {
-	WorkerID   string // immutable after construction (host.mu for zero-value fixtures)
-	host       *HostDaemon
-	tracker    *PeerStatusTracker
-	router     *SignalRouter
-	client     signalClient
-	ctx        context.Context
-	cancel     context.CancelFunc
-	workers    sync.WaitGroup
-	trackerErr chan error
-	closeLog   func()
-	diag       io.Writer
+	dir                string
+	reloadCh           chan struct{}
+	repairFirewall     func(context.Context) desktopReply
+	disableInboundHost bool
+	WorkerID           string // immutable after construction (host.mu for zero-value fixtures)
+	host               *HostDaemon
+	tracker            *PeerStatusTracker
+	router             *SignalRouter
+	client             signalClient
+	ctx                context.Context
+	cancel             context.CancelFunc
+	workers            sync.WaitGroup
+	trackerErr         chan error
+	closeLog           func()
+	diag               io.Writer
 
 	// Protected by router.mu. Each Begin/Abort cycle has its own identity.
 	maintenanceWatch chan struct{}
@@ -147,7 +151,7 @@ func startResident(parent context.Context, o residentOptions, cfg runtimeSignal)
 		return nil, e
 	}
 	store := openPeerStore(o.dir)
-	c, e := cfg.start(context.Background(), store, true)
+	c, e := cfg.startRoutes(context.Background(), store, !o.disableInboundHost, lanDiscoveryEnabled)
 	if e != nil {
 		return nil, e
 	}
@@ -159,7 +163,12 @@ func startResident(parent context.Context, o residentOptions, cfg runtimeSignal)
 	d.status.InboundFirewallOK = localFirewall.cached().inboundOK()
 	t := newPeerStatusTracker(cfg.Identity, store, mux.status)
 	diagOut, closeDiag := openHostDiagLog(hostDiagPath(o.hostLog))
-	r := &residentRun{WorkerID: operationID(), host: d, tracker: t, router: mux, client: c, ctx: ctx, cancel: cancel, trackerErr: make(chan error, 1), closeLog: closeDiag, diag: diagOut}
+	r := &residentRun{
+		dir: o.dir, reloadCh: make(chan struct{}), repairFirewall: repairWorkerFirewall,
+		disableInboundHost: o.disableInboundHost, WorkerID: operationID(),
+		host: d, tracker: t, router: mux, client: c, ctx: ctx, cancel: cancel,
+		trackerErr: make(chan error, 1), closeLog: closeDiag, diag: diagOut,
+	}
 	redact := o.redact || diagOut != nil
 	diag := endpointDiagnostics{out: diagOut, redact: redact}
 	sample := profileSampler(c, "", residentEndpoint, netip.Addr{})
@@ -202,7 +211,7 @@ func startResident(parent context.Context, o residentOptions, cfg runtimeSignal)
 		}
 	})
 	r.workers.Add(4)
-	if diagOut != nil {
+	if diagOut != nil && !o.disableInboundHost {
 		r.workers.Go(r.watchHostTeardown)
 	}
 	go func() { defer r.workers.Done(); mux.Run(ctx) }()
@@ -218,6 +227,10 @@ func startResident(parent context.Context, o residentOptions, cfg runtimeSignal)
 	}()
 	go func() {
 		defer r.workers.Done()
+		if o.disableInboundHost {
+			runControllerOnly(ctx, d, mux.host)
+			return
+		}
 		_ = d.Run(ctx, PairedVideoHostConfig{Sharing: nativeSharing(),
 			Display:        windisplay.NewManager(store.displayJournal().Path),
 			SampleEndpoint: residentEndpoint, Source: "desktop", ControlMode: "desktop", Policy: o.policy,
@@ -234,6 +247,28 @@ func startResident(parent context.Context, o residentOptions, cfg runtimeSignal)
 		})
 	}()
 	return r, nil
+}
+
+// Keep the router draining so status and outbound viewers cannot be blocked
+// by host traffic. No host media, input or session admission loop is started.
+func runControllerOnly(ctx context.Context, d *HostDaemon, route *signalRoute) {
+	defer close(d.done)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-route.in:
+		case <-route.events:
+		case <-d.policyChanged:
+			if d.startRecovery(true) {
+				d.completeMaintenance(DisplayCleanupResult{}, nil, d.finishRecovery())
+			}
+		}
+	}
+}
+
+func (r *residentRun) requestReload() {
+	close(r.reloadCh)
 }
 
 // The service reserves an exit margin after this budget. Leave a diagnostic
@@ -272,6 +307,8 @@ func (r *residentRun) err() error {
 }
 func (r *residentRun) stopped() bool {
 	select {
+	case <-r.reloadCh:
+		return true
 	case <-r.host.done:
 		return true
 	default:
@@ -492,6 +529,9 @@ func (r *residentRun) observation() *workbenchSnapshot {
 		ActiveSessions: n, SessionBusy: n > 0 || p.Busy,
 		local: p, connected: connected,
 	}
+	if r.disableInboundHost {
+		s.Host = "需启用系统服务"
+	}
 	if r.host.id != nil {
 		s.DeviceID = r.host.id.DeviceID
 	}
@@ -511,6 +551,9 @@ func (r *residentRun) command(ctx context.Context, q workbenchRequest) string {
 			return "refresh-failed"
 		}
 	case "set-control":
+		if r.disableInboundHost {
+			return "host-unavailable"
+		}
 		if r.host.SetControlAllowed(ctx, *q.Allowed) != nil || r.host.configuredControlAllowed() != *q.Allowed {
 			return "policy-failed"
 		}

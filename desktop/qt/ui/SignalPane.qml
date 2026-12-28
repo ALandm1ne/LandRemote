@@ -11,7 +11,6 @@ Item {
     readonly property var firewall: bridge.firewallStatus
     property string firewallMessage: ""
     required property bool saving
-    signal manageServiceRequested()
     property alias contentItem: scroll.contentItem
     property alias contentWidth: scroll.contentWidth
     property alias contentHeight: scroll.contentHeight
@@ -329,9 +328,9 @@ Item {
     }
     Rectangle {
         id: noticeBar
-        readonly property bool isInfo: pane.bridge.signalConfig.source === "builtin"
-            && pane.bridge.signalConfig.scope === "user"
+        readonly property bool isInfo: pane.bridge.signalConfig.editable === true
             && !pane.bridge.signalConfig.restartRequired
+            && (pane.bridge.signalConfig.source === "builtin" || pane.bridge.signalConfig.scope === "service-managed")
         width: parent.width
         visible: !!notice.text
         implicitHeight: noticeRow.implicitHeight + 12
@@ -349,13 +348,6 @@ Item {
                 text: pane.bridge.signalConfig.notice || pane.base.notice || ""
                 color: noticeBar.isInfo ? Views.Theme.accentText : Views.Theme.warningText
                 elide: Text.ElideNone
-            }
-            Views.ViewButton {
-                objectName: "signalManageService"
-                visible: pane.bridge.signalConfig.scope === "service-managed"
-                text: qsTr("管理服务")
-                horizontalPadding: 8; implicitHeight: 28
-                onClicked: pane.manageServiceRequested()
             }
         }
     }

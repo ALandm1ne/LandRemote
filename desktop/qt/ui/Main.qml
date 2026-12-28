@@ -43,7 +43,7 @@ ApplicationWindow {
     readonly property bool hasUpdate: ["available", "downloading", "ready"].includes(updateInfo.state) || installing
     readonly property bool startFailed: bridge.mode === "service-controller" && bridge.serviceStartFailed
     readonly property string serviceStatus: startFailed ? qsTr("驻留模块启动失败")
-        : bridge.serviceRunning ? qsTr("系统服务运行中") : qsTr("未运行")
+        : bridge.serviceRunning ? qsTr("系统服务运行中") : qsTr("系统服务未运行")
     readonly property string serviceTone: startFailed ? "danger" : bridge.serviceRunning ? "online" : "neutral"
     color: Views.Theme.canvas
     palette.window: Views.Theme.canvas
@@ -616,6 +616,7 @@ ApplicationWindow {
         id: statusFooter
         Rectangle {
             implicitHeight: status.implicitHeight; color: Views.Theme.sidebar
+            Rectangle { width: parent.width; height: 1; color: Views.Theme.line }
             ColumnLayout {
                 id: status
                 width: parent.width; spacing: 0
@@ -628,7 +629,6 @@ ApplicationWindow {
                     onRevokeRequested: root.bridge.setControlPolicy("read-only")
                     onDisconnectRequested: endInbound.open()
                 }
-                Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Views.Theme.line }
                 RowLayout {
                     id: progressRow
                     readonly property var info: root.bridge.transfer
@@ -655,20 +655,35 @@ ApplicationWindow {
                 }
                 RowLayout {
                     Layout.fillWidth: true
-                    Layout.preferredHeight: 29
+                    Layout.preferredHeight: 30
                     Layout.leftMargin: 16; Layout.rightMargin: 16
                     spacing: 6
                     Views.StatusBadge {
                         objectName: "serviceBadge"
-                        text: root.bridge.serviceRunning ? root.serviceStatus
-                            : root.bridge.ownedHostAvailable ? qsTr("本机驻留中") : qsTr("系统服务未运行")
-                        tone: root.bridge.ownedHostAvailable ? "online" : root.serviceTone
+                        text: root.serviceStatus
+                        tone: root.serviceTone
+                    }
+                    Views.ViewButton {
+                        id: serviceLink
+                        objectName: "serviceWarningLink"
+                        visible: !root.bridge.serviceRunning && root.bridge.updateEnabled && !root.conflict
+                        variant: "quiet"
+                        implicitHeight: 24
+                        horizontalPadding: 6
+                        text: qsTr("恢复系统服务")
+                        contentItem: Views.PlainLabel {
+                            text: serviceLink.text
+                            font.pixelSize: Views.Theme.caption
+                            color: Views.Theme.warning
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                        onClicked: settings.showPage(0)
                     }
                     Views.PlainLabel {
                         objectName: "localHostStatus"
                         visible: root.bridge.hostObservable
                         Layout.minimumWidth: 0
-                        Layout.maximumWidth: firewallLink.visible ? 110 : root.narrow ? 210 : 360
+                        Layout.maximumWidth: firewallLink.visible ? 160 : root.narrow ? 210 : 360
                         elide: Text.ElideRight
                         font.pixelSize: Views.Theme.caption; color: Views.Theme.secondary
                         text: root.bridge.host ? qsTr("· %1").arg(root.bridge.host) : qsTr("· 后台服务")
@@ -692,19 +707,25 @@ ApplicationWindow {
                     }
                     Views.PlainLabel {
                         id: feedback
+                        objectName: "feedback"
                         Layout.fillWidth: true; Layout.minimumWidth: 0
                         font.pixelSize: Views.Theme.caption; color: Views.Theme.secondary
                         horizontalAlignment: Text.AlignRight
-                        text: root.bridge.busy ? qsTr("正在处理请求…")
+                        readonly property string rawText: root.bridge.busy ? qsTr("正在处理请求…")
                             : root.managed ? "" : root.bridge.message
                                 || (root.bridge.canDisconnect ? "" : root.bridge.inboundStatus)
+                        text: rawText.replace(/\r?\n/g, " · ")
+                        maximumLineCount: 1
+                        elide: Text.ElideRight
                         HoverHandler { id: feedbackHover }
                         ToolTip {
-                            visible: feedback.truncated && feedbackHover.hovered
+                            objectName: "feedbackToolTip"
+                            visible: feedbackHover.hovered && (feedback.truncated || feedback.text !== feedback.rawText)
+                            text: feedback.rawText
                             delay: 550
                             width: Math.min(implicitWidth, root.width - 32)
                             contentItem: Views.PlainLabel {
-                                text: feedback.text; wrapMode: Text.Wrap; font.pixelSize: Views.Theme.caption
+                                text: feedback.rawText; wrapMode: Text.Wrap; elide: Text.ElideNone; font.pixelSize: Views.Theme.caption
                             }
                             background: Rectangle {
                                 color: Views.Theme.surface; border.color: Views.Theme.lineStrong; radius: Views.Theme.radius
@@ -852,8 +873,6 @@ ApplicationWindow {
         bridge: root.bridge
         shell: root.shell
         updateController: root
-        serviceStatus: root.serviceStatus
-        serviceTone: root.serviceTone
         onOnUpdatePageChanged: {
             if (!onUpdatePage) {
                 root.updateBlockReason = ""

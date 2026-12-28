@@ -19,6 +19,7 @@ type residentOptions struct {
 	// Local management UI or headless daemon lifetime.
 	hostControlsAvailable          func() bool
 	disableAudio                   bool
+	disableInboundHost             bool
 	headlessDesktop                bool
 	dir                            string
 	direct                         directOptions
@@ -200,6 +201,8 @@ func residentCommand(ctx context.Context, name string, args []string, policy pai
 	fmt.Fprintln(out, "Resident host running; waiting for paired controllers.")
 	select {
 	case <-ctx.Done():
+		return nil
+	case <-r.reloadCh:
 		return nil
 	case <-r.host.done:
 		return r.err()

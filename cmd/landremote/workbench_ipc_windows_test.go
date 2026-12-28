@@ -199,7 +199,7 @@ func newWorkbenchFixture(t *testing.T) *workbenchFixture {
 			}
 		}
 	}()
-	r := &residentRun{host: d, tracker: tr, router: router, client: &rendezvous.Client{}, ctx: ctx}
+	r := &residentRun{dir: dir, reloadCh: make(chan struct{}), host: d, tracker: tr, router: router, client: &rendezvous.Client{}, ctx: ctx}
 	return &workbenchFixture{dir, r, peer, signal, workbenchDial(dir, testPipeUser)}
 }
 func (f *workbenchFixture) listen(t *testing.T, verify pipeVerifier) func() {
@@ -803,5 +803,92 @@ func TestWorkbenchServiceOwnership(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "device-key.json")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("created key")
+	}
+}
+
+func TestWorkbenchWorkerOperations(t *testing.T) {
+	for _, op := range []string{"reload-worker", "reset-identity", "repair-firewall"} {
+		t.Run(op, func(t *testing.T) {
+			f := newWorkbenchFixture(t)
+			w := &workbenchBackend{dial: f.dial}
+			var verified, repairs atomic.Int32
+			f.r.repairFirewall = func(context.Context) desktopReply {
+				repairs.Add(1)
+				return desktopReply{Code: "ok", Firewall: &firewallHealth{OK: true, Status: "ok", Summary: "fixture"}}
+			}
+			ctx := t.Context()
+			stop := f.listen(t, func(windows.Handle) bool { return verified.Add(1) == 1 })
+			if w.operate(ctx, op).Code != "service-unavailable" || verified.Load() != 2 {
+				t.Fatal("console switch accepted")
+			}
+			stop()
+			f.listen(t, testPipeUser)
+			for key, value := range map[string]any{"Peer": "", "Allowed": nil, "MaintenanceID": "", "Path": "other"} {
+				c, err := f.dial(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = c.SetDeadline(time.Now().Add(time.Second))
+				if err := writeWorkbench(c, map[string]any{"Version": 1, "Op": op, key: value}); err != nil {
+					c.Close()
+					t.Fatal(err)
+				}
+				var reply workbenchReply
+				err = readWorkbench(c, &reply, 1<<20)
+				c.Close()
+				if err == nil {
+					t.Fatal("unexpected argument accepted", key)
+				}
+			}
+			if op == "repair-firewall" {
+				got := w.operate(ctx, op)
+				if got.Code != "ok" || got.Firewall == nil || got.Firewall.Summary != "fixture" || repairs.Load() != 1 || f.r.stopped() {
+					t.Fatal("worker repair failed")
+				}
+				return
+			}
+			if w.operate(ctx, op).Code != "busy" {
+				t.Fatal("busy host")
+			}
+			f.r.host.mu.Lock()
+			f.r.host.status.Busy = false
+			f.r.host.mu.Unlock()
+			if _, err := f.r.beginMaintenance(); err != nil {
+				t.Fatal(err)
+			}
+			if w.operate(ctx, op).Code != "busy" {
+				t.Fatal("maintenance active")
+			}
+			f.r.abortMaintenance()
+			for _, lock := range []func(string) (func(), error){acquireSessionLease, acquireMaintenanceAdmissionLock} {
+				release, err := lock(f.dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got := w.operate(ctx, op)
+				release()
+				if got.Code != "busy" || f.r.stopped() {
+					t.Fatal("admission bypassed", got.Code)
+				}
+			}
+			writeWorkerStartupError(f.dir, errSignalConfig)
+			if got := w.operate(ctx, op); got.Code != "ok" {
+				t.Fatal(got.Code)
+			}
+			select {
+			case <-f.r.reloadCh:
+			case <-time.After(time.Second):
+				t.Fatal("no clean exit")
+			}
+			id, err := rendezvous.LoadExistingIdentity(f.dir)
+			if err != nil || (id.DeviceID != f.r.host.id.DeviceID) != (op == "reset-identity") {
+				t.Fatal("unexpected identity", err)
+			}
+			peers, err := openPeerStore(f.dir).List()
+			_, failed := readWorkerStartupError(f.dir)
+			if err != nil || (len(peers) == 0) != (op == "reset-identity") || failed != (op == "reload-worker") {
+				t.Fatal("unexpected cleanup", err)
+			}
+		})
 	}
 }

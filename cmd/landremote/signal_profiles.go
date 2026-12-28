@@ -82,7 +82,7 @@ func storeBoundSecret(dir string, binding [32]byte, token string) (string, error
 	}
 	raw := append(binding[:], token...)
 	defer clear(raw)
-	data, err := protectSignalSecret(raw, false)
+	data, err := protectMachineSignalSecret(raw)
 	if err != nil {
 		return "", errSignalSecret
 	}
@@ -323,7 +323,7 @@ func (b *desktopBridge) signalOwnership() (string, string) {
 	// desktopWorker uses matchingWorker, including canonical state directory
 	// comparison. A running service for a different directory has no authority.
 	if b.worker != nil || desktopWorker(b.dir) != nil {
-		return "service-managed", "当前信令由 LandRemoteService 管理。更改服务配置需管理员权限并重启服务。仍可自检与导出。"
+		return "service-managed", ""
 	}
 	if b.model == nil && b.residentActive != nil {
 		return "external-resident", "另一驻留实例正在管理此配置。请在该实例中修改，仍可在此自检与导出。"
@@ -350,7 +350,7 @@ func (b *desktopBridge) saveSignal(req signalRequest) (signalSettings, error) {
 	if err != nil {
 		return old, err
 	}
-	if _, notice := b.signalOwnership(); notice != "" {
+	if scope, notice := b.signalOwnership(); scope != "user" && scope != "service-managed" {
 		return old, errors.New(notice)
 	}
 	if req.Revision != old.revision {
@@ -465,7 +465,7 @@ func (b *desktopBridge) saveSignal(req signalRequest) (signalSettings, error) {
 	if current.revision != old.revision {
 		return old, errors.New("配置已更改，请重新打开设置后再保存")
 	}
-	if _, notice := b.signalOwnership(); notice != "" {
+	if scope, notice := b.signalOwnership(); scope != "user" && scope != "service-managed" {
 		return old, errors.New(notice)
 	}
 	if err := rendezvous.NewProfileStore(b.dir).Save(cfg); err != nil {

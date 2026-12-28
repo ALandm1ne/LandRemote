@@ -100,10 +100,12 @@ type signalProbeState struct {
 
 type desktopSignal struct {
 	// JSONL commands are serialized. Only the probe publishes concurrently.
-	initial *rendezvous.ProfileConfig
-	mu      sync.Mutex
-	probe   signalProbeState
-	cancel  context.CancelFunc
+	initial        *rendezvous.ProfileConfig
+	pendingReload  bool
+	awaitingWorker bool
+	mu             sync.Mutex
+	probe          signalProbeState
+	cancel         context.CancelFunc
 }
 
 func (s *desktopSignal) snapshot() signalProbeState {
@@ -230,17 +232,23 @@ func (b *desktopBridge) signalSummary(s signalSettings) (signalSummary, string) 
 			}
 		}
 	}
-	if b.signal.initial == nil && s.revision != "" {
+	if (b.signal.initial == nil || b.signal.awaitingWorker && b.worker != nil && b.worker.latest != nil) && s.revision != "" {
+		b.signal.awaitingWorker = false
 		b.signal.initial = &active
 	}
 	restart := false
-	if b.model != nil && scope == "user" && b.signal.initial != nil {
+	editable := scope == "user" || scope == "service-managed"
+	if editable && (b.model != nil || scope == "service-managed") && b.signal.initial != nil {
 		restart = !reflect.DeepEqual(*b.signal.initial, active)
-		if restart {
+		if scope == "service-managed" && b.signal.awaitingWorker {
+			restart, notice = true, signalReloading
+		} else if scope == "service-managed" && (restart || b.signal.pendingReload) {
+			restart, notice = true, signalReloadPending
+		} else if restart {
 			notice = "信令配置已保存。请在会话结束后重启工作台以应用更改。"
 		}
 	}
-	if s.revision != "" && scope == "user" && !restart && p.ID == builtinSignalProfileID && p.TokenRef == "" && notice == "" {
+	if s.revision != "" && editable && !restart && p.ID == builtinSignalProfileID && p.TokenRef == "" && notice == "" {
 		if bp, _, ok := builtinDefaultSignalProfile(); ok && sameSignalDestination(bp, p) {
 			notice = "当前使用内置默认信令（仅限校园网环境）。同一局域网内可直接用配对码配对，已配对设备会自动发现。"
 		}
@@ -252,7 +260,7 @@ func (b *desktopBridge) signalSummary(s signalSettings) (signalSummary, string) 
 	if s.revision == "" {
 		notice = errSignalConfig.Error()
 	}
-	return signalSummary{Revision: s.revision, Scope: scope, Editable: scope == "user" && s.revision != "", Source: s.source,
+	return signalSummary{Revision: s.revision, Scope: scope, Editable: editable && s.revision != "", Source: s.source,
 		DefaultID: s.cfg.DefaultProfileID, EffectiveID: p.ID, EffectiveURL: p.URL, Restart: restart, Probe: b.signal.snapshot()}, notice
 }
 
@@ -274,8 +282,41 @@ func publicSignalProfiles(s signalSettings, summary signalSummary, notice string
 	return cfg
 }
 
-// Signal commands never wait for a worker snapshot and never alter a viewer
-// reservation. The parent treats their replies as metadata only.
+const (
+	signalReloadPending = "信令配置已保存，将在当前会话结束后自动生效。"
+	signalReloading     = "信令配置已保存，后台服务正在重新加载…"
+	signalReloaded      = "信令配置已保存，后台服务已自动重载。"
+)
+
+// Retry deferred saves on the serialized desktop poll, never on a background
+// goroutine racing a viewer reservation or an update.
+func (b *desktopBridge) reloadSignal(ctx context.Context) string {
+	if b.activeSessionForServiceChange() || b.updater != nil && b.updater.Active() {
+		return signalReloadPending
+	}
+	result := b.worker.operate(ctx, "reload-worker")
+	if result.Code == "busy" {
+		return signalReloadPending
+	}
+	b.signal.pendingReload = false
+	b.signal.awaitingWorker = true
+	if b.worker != nil {
+		b.worker.latest = nil
+	}
+	if result.Code != "ok" {
+		return signalReloading
+	}
+	wait, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	for sleepContext(wait, 250*time.Millisecond) {
+		code := b.worker.command(wait, workbenchRequest{Op: "snapshot"})
+		if code == "ok" && (b.model == nil || b.checkWorkerSnapshot(code) == "ok") {
+			return signalReloaded
+		}
+	}
+	return signalReloading
+}
+
 func (b *desktopBridge) handleSignal(ctx context.Context, a signalRequest) desktopReply {
 	reply := idleDesktopReply("ok", "")
 	if a.Op == "cancel-signal-probe" {
@@ -302,9 +343,20 @@ func (b *desktopBridge) handleSignal(ctx context.Context, a signalRequest) deskt
 		}
 	case "set-signal-config", "get-signal-config":
 		if a.Op == "set-signal-config" {
+			// A successful save clears the previous startup diagnostic.
+			_, failed := readWorkerStartupError(b.dir)
 			s, err = b.saveSignal(a)
 			summary, notice = b.signalSummary(s)
-			if err == nil && summary.Restart && summary.Scope == "user" && b.model != nil && b.worker == nil && !b.activeSessionForServiceChange() && (b.updater == nil || !b.updater.Active()) {
+			if err == nil && summary.Scope == "service-managed" {
+				b.signal.pendingReload = summary.Restart || failed
+				if b.signal.pendingReload {
+					notice = b.reloadSignal(ctx)
+					if notice == signalReloaded {
+						summary, _ = b.signalSummary(s)
+					}
+					reply.RestartBridge = b.worker == nil && notice == signalReloading
+				}
+			} else if err == nil && summary.Restart && summary.Scope == "user" && b.model != nil && b.worker == nil && !b.activeSessionForServiceChange() && (b.updater == nil || !b.updater.Active()) {
 				reply.RestartBridge = true
 				notice = "信令配置已保存，正在自动重连…"
 			}

@@ -66,7 +66,7 @@ func cliWithPolicy(ctx context.Context, args []string, policy pairPolicy) error 
 		return residentCommand(ctx, "app", args, policy, os.Stdout)
 	}
 	if len(args) == 0 {
-		return errors.New("usage: landremote selftest [--retry-on-disconnect] | preview [--duration 5s] | picker-check | stream [--source desktop|picker|pattern] [--control | --control-sim] [--peer-ip IP] [--local-ip IP] [--redact] | view | peer-policy [--status | [--allow | --revoke] [--allow-login | --revoke-login]] | signal-config | pair | peers | paired-host | paired-connect | host | watch | resident | paired-stream | paired-view | paired-display-config | host-daemon | paired-status | display-observe | diag export | diag upload | desktop-bridge | service-run | service-install | service-start | service-stop | service-uninstall | service-status | service-wait-ready | app")
+		return errors.New("usage: landremote selftest [--retry-on-disconnect] | preview [--duration 5s] | picker-check | stream [--source desktop|picker|pattern] [--control | --control-sim] [--peer-ip IP] [--local-ip IP] [--redact] | view | peer-policy [--status | [--allow | --revoke] [--allow-login | --revoke-login]] | signal-config | pair | peers | paired-host | paired-connect | host | watch | resident | paired-stream | paired-view | paired-display-config | host-daemon | paired-status | display-observe | diag export | diag upload | desktop-bridge | service-run | service-install | service-start | service-stop | service-restart | service-uninstall | service-status | service-wait-ready | app")
 	}
 	f := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	switch args[0] {
@@ -91,6 +91,13 @@ func cliWithPolicy(ctx context.Context, args []string, policy pairPolicy) error 
 	case "service-install":
 		return serviceInstallCommand(args[1:])
 	case "service-start":
+		return serviceStartCommand(args[1:])
+	case "service-restart":
+		// Keep recovery in a single elevated process so cancelling a second
+		// consent dialog cannot leave the service stopped.
+		if err := serviceStopCommand(args[1:]); err != nil {
+			return err
+		}
 		return serviceStartCommand(args[1:])
 	case "service-stop":
 		return serviceStopCommand(args[1:])

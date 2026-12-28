@@ -10,8 +10,6 @@ Views.KleinDialog {
     required property var bridge
     required property var shell
     required property var updateController
-    required property string serviceStatus
-    required property string serviceTone
     readonly property bool editable: initial !== null && bridge.preferencesAvailable && !saving && !updates.installing && !bridge.serviceBusy
     readonly property bool canSave: editable && !bridge.busy && !(updates.dirty && updates.active) && (!signalPane.dirty || signalPane.valid) && (!diagPane.dirty || diagPane.valid)
     property string draftClose
@@ -41,9 +39,8 @@ Views.KleinDialog {
     readonly property bool peerModal: peerConfirmDialog.visible
     readonly property bool canManageService: editable && !bridge.busy && !dirty
     readonly property bool canManagePeers: editable && !bridge.busy && !dirty && bridge.controllerAvailable
-    readonly property bool canResetIdentity: editable && !bridge.busy && !dirty && bridge.mode === "resident" && !bridge.serviceRunning
+    readonly property bool canResetIdentity: editable && !bridge.busy && !dirty && (bridge.mode === "resident" || bridge.mode === "service-controller")
     property string serviceMessage: ""
-    property bool serviceError: false
     property string peerMessage: ""
     property bool peerError: false
     readonly property bool conflictingModal: unsaved.visible || signalPane.confirming || settingsOutput.popupOpen || serviceModal || peerModal
@@ -269,8 +266,7 @@ Views.KleinDialog {
             settings.cacheResult = message
         }
         function onServiceActionFinished(ok, message) {
-            settings.serviceError = !ok
-            settings.serviceMessage = message
+            settings.serviceMessage = ok ? "" : message
         }
         function onPeerActionFinished(op, ok, message) {
             settings.peerError = !ok
@@ -402,39 +398,34 @@ Views.KleinDialog {
                                 objectName: "serviceStatusBadge"
                                 text: settings.bridge.serviceRunning ? qsTr("运行中")
                                     : settings.bridge.serviceInstalled ? qsTr("已停止") : qsTr("未安装")
-                                tone: settings.serviceTone
+                                tone: settings.bridge.serviceRunning ? "online" : "warning"
                             }
                             Item { Layout.fillWidth: true }
                             ServiceButton {
                                 objectName: "serviceInstallButton"
                                 visible: !settings.bridge.serviceInstalled
-                                serviceAction: "install"; text: qsTr("安装并启用")
+                                serviceAction: "install"; text: qsTr("安装并启动服务"); variant: "primary"
                             }
                             ServiceButton {
                                 objectName: "serviceStartButton"
                                 visible: settings.bridge.serviceInstalled && !settings.bridge.serviceRunning
-                                serviceAction: "start"; text: qsTr("启动服务")
+                                serviceAction: "start"; text: qsTr("启动服务"); variant: "primary"
                             }
                             ServiceButton {
-                                objectName: "serviceStopButton"
+                                objectName: "serviceRestartButton"
                                 visible: settings.bridge.serviceRunning
-                                serviceAction: "stop"; text: qsTr("停止服务")
-                            }
-                            ServiceButton {
-                                objectName: "serviceUninstallButton"
-                                visible: settings.bridge.serviceInstalled
-                                serviceAction: "uninstall"; text: qsTr("卸载"); variant: "danger"
+                                serviceAction: "restart"; text: qsTr("重启服务"); variant: "quiet"
                             }
                         }
                         SettingHint {
                             objectName: "serviceHint"
                             Layout.bottomMargin: 4
-                            color: !settings.bridge.serviceBusy && !settings.dirty && settings.serviceMessage && settings.serviceError
+                            color: !settings.bridge.serviceBusy && !settings.dirty && settings.serviceMessage
                                 ? Views.Theme.danger : Views.Theme.secondary
-                            text: settings.bridge.serviceBusy ? qsTr("正在执行系统服务操作，请在系统弹窗中确认管理员权限…")
+                            text: settings.bridge.serviceBusy ? qsTr("正在处理系统服务请求…")
                                 : settings.dirty ? qsTr("请先应用或取消未保存的更改后再管理系统服务。")
-                                : settings.serviceMessage || (settings.bridge.serviceRunning ? qsTr("服务在后台驻留，支持锁屏和 UAC 远控。")
-                                    : qsTr("退出应用后，本机将停止驻留。"))
+                                : settings.serviceMessage || (settings.bridge.serviceRunning ? qsTr("后台系统服务正常运行，支持锁屏、开机密码与 UAC 远控。")
+                                    : qsTr("被控端需要后台系统服务以支持锁屏、开机密码和管理员窗口操作。"))
                         }
                     }
                     Views.KleinGroup {
@@ -645,7 +636,6 @@ Views.KleinDialog {
                             color: !settings.dirty && settings.peerMessage && settings.peerError
                                 ? Views.Theme.danger : Views.Theme.secondary
                             text: settings.dirty ? qsTr("请先应用或取消未保存的更改后再管理配对与身份。")
-                                : settings.bridge.serviceRunning ? qsTr("请先停止 LandRemoteService 后再重置本机设备身份。")
                                 : settings.peerMessage || qsTr("生成全新的设备密钥并清空全部配对设备（保留信令配置）。重置后所有设备需重新配对。")
                         }
                     }
@@ -665,10 +655,6 @@ Views.KleinDialog {
                 enabled: !unsaved.visible
                 bridge: settings.bridge
                 saving: settings.saving || updates.installing
-                onManageServiceRequested: {
-                    tabs.currentIndex = 0
-                    generalScroll.contentItem.contentY = 0
-                }
             }
             DiagPane {
                 id: diagPane
@@ -732,21 +718,24 @@ Views.KleinDialog {
                 Layout.fillWidth: true; wrapMode: Text.Wrap; elide: Text.ElideNone
                 text: {
                     switch (serviceConfirmDialog.action) {
-                    case "install": return qsTr("仅适用于个人单用户的受信任电脑。启用后支持锁屏和 UAC 远控，界面中的信令配置将变为只读。如需导入信令，请先完成配置。")
-                    case "start": return qsTr("启动后台服务后，信令配置将由服务托管，界面中的配置将变为只读。")
-                    case "stop": return qsTr("停止后台服务后，可在界面直接导入或修改信令配置。退出应用后，本机将不再后台驻留。")
-                    case "uninstall": return qsTr("将停止并卸载 LandRemoteService，不会删除已配对设备与配置文件。")
+                    case "install": return qsTr("将安装并启动后台系统服务，允许已获授权的设备在锁屏时连接本机。")
+                    case "start": return qsTr("将启动后台系统服务，恢复本机的远程访问。")
+                    case "restart": return qsTr("将重新加载后台服务。正在进行的会话或更新会阻止此次重启。")
                     default: return ""
                     }
                 }
             }
-            SettingHint { text: qsTr("点击「确认」后，系统将请求管理员授权。") }
+            SettingHint {
+                text: serviceConfirmDialog.action === "restart"
+                    ? qsTr("仅在无法连接后台服务时请求管理员授权。")
+                    : qsTr("点击「确认」后，系统将请求管理员授权。")
+            }
             RowLayout {
                 Layout.fillWidth: true; spacing: 8
                 Item { Layout.fillWidth: true }
                 Views.ViewButton {
                     objectName: "serviceConfirmButton"; text: qsTr("确认")
-                    variant: serviceConfirmDialog.action === "uninstall" ? "danger" : "primary"
+                    variant: "primary"
                     enabled: settings.canManageService
                     onClicked: {
                         serviceConfirmDialog.close()

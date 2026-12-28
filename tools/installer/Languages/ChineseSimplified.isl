@@ -336,7 +336,6 @@ AddonHostProgramNotFound=在所选文件夹中找不到 %1。%n%n仍要继续吗
 
 TaskDesktopIcon=创建桌面快捷方式
 TaskAutoStart=登录 Windows 时自动启动 LandRemote
-TaskInstallService=安装并启动 LandRemoteService 系统服务（可选，支持锁屏、UAC 与 Ctrl+Alt+Del；仅建议单用户个人电脑启用）
 LaunchAfterInstall=立即启动 LandRemote
 InvalidQuotedServicePath=服务路径的引号不匹配。
 InvalidServicePath=服务路径无效。

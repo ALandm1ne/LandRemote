@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -127,11 +128,12 @@ func TestSignalAsyncDraft(t *testing.T) {
 	b.worker = &workbenchBackend{}
 	defer func() { b.worker = nil }()
 	get := signalCommand(t, &b, signalRequest{Op: "get-signal-config"})
-	if get.Signal.Editable || get.Signal.Scope != "service-managed" {
+	if !get.Signal.Editable || get.Signal.Scope != "service-managed" {
 		t.Fatal("service owner")
 	}
+	cfg.Profiles[0].TokenRef = ""
 	bundle, _ := json.Marshal(cfg)
-	if signalCommand(t, &b, signalRequest{Op: "set-signal-config", Revision: get.Signal.Revision, Bundle: bundle}).OK {
+	if !signalCommand(t, &b, signalRequest{Op: "set-signal-config", Revision: get.Signal.Revision, Bundle: bundle}).OK {
 		t.Fatal("service write")
 	}
 	if !signalCommand(t, &b, signalRequest{Op: "export-signal-config"}).OK {
@@ -202,5 +204,76 @@ func TestSignalRestartNotice(t *testing.T) {
 	saved := signalCommand(t, &b, signalRequest{Op: "set-signal-config", Revision: before.Signal.Revision, Bundle: data})
 	if !saved.OK || !saved.Signal.Restart || saved.SignalConfig.Notice == "" {
 		t.Fatal("missing restart notice")
+	}
+}
+
+func TestSignalServiceReload(t *testing.T) {
+	for _, scenario := range []string{"idle", "active", "busy", "unreachable", "startup-error"} {
+		t.Run(scenario, func(t *testing.T) {
+			dir := t.TempDir()
+			cfg := testSignalConfig()
+			if err := rendezvous.NewProfileStore(dir).Save(cfg); err != nil {
+				t.Fatal(err)
+			}
+			var reloads atomic.Int32
+			id, err := rendezvous.LoadOrCreateIdentity(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := &workbenchBackend{dial: testWorkerDial(func(op string) workbenchReply {
+				switch op {
+				case "reload-worker":
+					if reloads.Add(1) == 1 && scenario == "busy" {
+						return workbenchReply{Code: "busy"}
+					}
+				case "snapshot":
+				default:
+					t.Errorf("unexpected op %s", op)
+				}
+				return workbenchReply{Code: "ok", workbenchSnapshot: workbenchSnapshot{DeviceID: id.DeviceID, Host: "ready", Peers: []PeerStatus{}}}
+			})}
+			b := desktopBridge{dir: dir, worker: w, model: initTrayModel(t.Context(), residentOptions{dir: dir}, id, w)}
+			defer b.Close()
+			if scenario == "active" {
+				b.model.pairing = true
+			}
+			if scenario == "unreachable" {
+				w.dial = nil
+			}
+			r := signalCommand(t, &b, signalRequest{Op: "get-signal-config"})
+			if scenario == "startup-error" {
+				writeWorkerStartupError(dir, errDirectListen)
+			} else {
+				cfg.DefaultProfileID = "work"
+			}
+			raw, _ := json.Marshal(cfg)
+			r = signalCommand(t, &b, signalRequest{Op: "set-signal-config", Revision: r.Signal.Revision, Bundle: raw})
+			if !r.OK || !r.Signal.Editable || r.RestartBridge {
+				t.Fatal(r.Code)
+			}
+			if _, failed := readWorkerStartupError(dir); failed {
+				t.Fatal("startup failure not cleared")
+			}
+			switch scenario {
+			case "unreachable":
+				if r.SignalConfig.Notice != signalReloading {
+					t.Fatal(r.SignalConfig.Notice)
+				}
+				return
+			case "active", "busy":
+				if !r.Signal.Restart || r.SignalConfig.Notice != signalReloadPending || scenario == "active" && reloads.Load() != 0 {
+					t.Fatal(r.SignalConfig.Notice)
+				}
+				b.model.pairing = false
+				r = b.handle(t.Context(), desktopRequest{Op: "snapshot"})
+			default:
+				if r.SignalConfig.Notice != signalReloaded {
+					t.Fatal(r.SignalConfig.Notice)
+				}
+			}
+			if r.Signal.Restart || b.signal.pendingReload || reloads.Load() == 0 {
+				t.Fatal("reload was not acknowledged")
+			}
+		})
 	}
 }

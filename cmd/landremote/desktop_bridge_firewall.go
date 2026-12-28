@@ -43,11 +43,15 @@ var localFirewall = firewallMonitor{inspect: inspectFirewall, elevate: elevateFi
 func (m *firewallMonitor) refresh() *firewallHealth {
 	m.checking.Lock()
 	defer m.checking.Unlock()
-	h := m.inspect()
+	return m.publish(m.inspect())
+}
+
+// The caller holds checking so a pre-repair inspection cannot replace h.
+func (m *firewallMonitor) publish(h firewallHealth) *firewallHealth {
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.last, m.checked = &h, time.Now()
-	m.mu.Unlock()
-	return &h
+	return m.last
 }
 
 func (m *firewallMonitor) cached() *firewallHealth {
@@ -70,10 +74,35 @@ func (m *firewallMonitor) cached() *firewallHealth {
 }
 
 func (b *desktopBridge) handleFirewall(ctx context.Context, repair bool) desktopReply {
-	return localFirewall.action(ctx, repair)
+	if !repair || b.worker == nil {
+		return localFirewall.action(ctx, repair)
+	}
+	result := b.worker.operate(ctx, "repair-firewall")
+	if result.Firewall == nil {
+		reply := idleDesktopReply("service-unavailable", "无法连接后台服务，请稍后重试。")
+		reply.Firewall = localFirewall.cached()
+		return reply
+	}
+	localFirewall.checking.Lock()
+	result.Firewall = localFirewall.publish(*result.Firewall)
+	localFirewall.checking.Unlock()
+	msg := result.Firewall.Summary
+	if result.Code == "ok" {
+		msg = "网络权限已修复"
+	}
+	if result.Code == "firewall-repair-failed" {
+		msg = "未能完成网络权限修复，请检查防火墙策略。"
+	}
+	reply := idleDesktopReply(result.Code, msg)
+	reply.Firewall = result.Firewall
+	return reply
 }
 
 func (m *firewallMonitor) action(ctx context.Context, repair bool) desktopReply {
+	return m.actionWith(ctx, repair, m.elevate)
+}
+
+func (m *firewallMonitor) actionWith(ctx context.Context, repair bool, apply func(context.Context) error) desktopReply {
 	h := m.refresh()
 	reply := func(code, msg string) desktopReply {
 		r := idleDesktopReply(code, msg)
@@ -89,7 +118,7 @@ func (m *firewallMonitor) action(ctx context.Context, repair bool) desktopReply 
 	if !h.Repairable {
 		return reply("firewall-unknown", h.Summary)
 	}
-	err := m.elevate(ctx)
+	err := apply(ctx)
 	if errors.Is(err, errServiceCancelled) {
 		return reply("cancelled", "用户取消了管理员授权")
 	}

@@ -42,6 +42,7 @@ type winlogonOps struct {
 	destroyEnvironment  func(env *uint16) error
 	createProcessAsUser func(token windows.Token, appName, cmdLine, desktop, workDir string, env *uint16, flags uint32) (proc, thread windows.Handle, err error)
 	waitProcess         func(proc windows.Handle) error
+	getExitCodeProcess  func(windows.Handle, *uint32) error
 	terminateProcess    func(proc windows.Handle, exitCode uint32) error
 	closeHandle         func(h windows.Handle) error
 	closeToken          func(t windows.Token) error
@@ -99,6 +100,7 @@ func defaultWinlogonOps() winlogonOps {
 			return nil
 		},
 		createProcessAsUser: createWinlogonProcessAsUser,
+		getExitCodeProcess:  windows.GetExitCodeProcess,
 		waitProcess: func(proc windows.Handle) error {
 			event, err := windows.WaitForSingleObject(proc, windows.INFINITE)
 			if err != nil {
@@ -280,10 +282,17 @@ type winWorkerProcess struct {
 	proc      windows.Handle
 	stopEvent windows.Handle
 	closed    bool
+	cleanExit bool
 	done      chan struct{}
 }
 
 func (p *winWorkerProcess) Done() <-chan struct{} { return p.done }
+
+func (p *winWorkerProcess) CleanExit() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.cleanExit
+}
 
 func (p *winWorkerProcess) Stop() error {
 	p.mu.Lock()
@@ -307,8 +316,10 @@ func (p *winWorkerProcess) Terminate() error {
 }
 
 func (p *winWorkerProcess) watch() {
-	_ = p.ops.waitProcess(p.proc)
+	waitErr := p.ops.waitProcess(p.proc)
 	p.mu.Lock()
+	var code uint32
+	p.cleanExit = waitErr == nil && p.ops.getExitCodeProcess(p.proc, &code) == nil && code == 0
 	p.closed = true
 	proc := p.proc
 	ev := p.stopEvent
