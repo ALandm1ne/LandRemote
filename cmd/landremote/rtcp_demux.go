@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"slices"
+	"sync"
 	"sync/atomic"
 
 	"github.com/pion/interceptor"
@@ -42,16 +43,16 @@ var errRTCPPacket = errors.New("invalid or unexpected RTCP datagram")
 // read is the sole consumer of the Pion stream. Pion still runs its
 // interceptors, but Read (unlike ReadRTCP) preserves packet boundaries,
 // padding and length fields for validation. Closing the peer wakes Read.
-func (d *rtcpDemux) read(ctx context.Context, r rtcpReader, consume func(rtcp.Packet)) {
+func (d *rtcpDemux) read(ctx context.Context, r rtcpReader, workers *sync.WaitGroup, consume func(rtcp.Packet)) {
 	if consume != nil {
 		// The stream owns the mailbox. On EOF/cancel, abandon queued
-		// updates and allow an already running callback to finish without
-		// holding up RTCP shutdown or starting another callback.
+		// updates. The reader can close immediately, but epoch teardown must
+		// join an in-flight callback before resetting or reusing media state.
 		ctx, cancel := context.WithCancel(ctx)
 		defer cancel()
 		queue := make(chan rtcp.Packet, 32)
 		d.feedback = queue
-		go func() {
+		workers.Go(func() {
 			for {
 				select {
 				case <-ctx.Done():
@@ -63,7 +64,7 @@ func (d *rtcpDemux) read(ctx context.Context, r rtcpReader, consume func(rtcp.Pa
 					consume(pkt)
 				}
 			}
-		}()
+		})
 	}
 	buf := make([]byte, maxRTCPBytes+1)
 	for ctx.Err() == nil {

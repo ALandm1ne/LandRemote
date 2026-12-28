@@ -2330,7 +2330,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 							if enc := audioTx.GetParameters().Encodings; len(enc) != 0 {
 								d.ssrc = uint32(enc[0].SSRC)
 							}
-							d.read(epCtx, audioTx, nil)
+							d.read(epCtx, audioTx, epochWorkers, nil)
 						}()
 					}
 					select {
@@ -2357,7 +2357,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 						defer epochWorkers.Done()
 						var seq, mediaSeq uint32
 						d := rtcpDemux{ssrc: videoSSRC, epoch: s.epoch, direction: rtcpToHost, forceKey: &forceKey}
-						d.read(epCtx, sender, func(pkt rtcp.Packet) {
+						d.read(epCtx, sender, epochWorkers, func(pkt rtcp.Packet) {
 							if applyBitratePacket(pkt, &seq, &target) {
 								autoCtrl.SetManual(target.Load() != 0)
 							}
@@ -3774,7 +3774,7 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 			defer epWorkers.Done()
 			var last uint32
 			d := rtcpDemux{ssrc: uint32(videoTrack.SSRC()), epoch: epoch, direction: rtcpToViewer}
-			d.read(epCtx, rx, func(pkt rtcp.Packet) {
+			d.read(epCtx, rx, &epWorkers, func(pkt rtcp.Packet) {
 				if s, ok := readAppliedForFormat(pkt, d.ssrc, &last, format); ok {
 					tsMapper.mu.Lock()
 					tsMapper.activeFPS = s.EffectiveFPS

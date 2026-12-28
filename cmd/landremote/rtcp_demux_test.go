@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"encoding/binary"
 	"io"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/pion/interceptor"
@@ -66,7 +68,7 @@ func TestRTCPDemuxSingleReader(t *testing.T) {
 	old := wire(bitratePacket(ssrc, 1<<32), legacy)
 	r := &rtcpTestReader{packets: [][]byte{old, {0, 0, 0, 0}, wire(pli, demand, bye)}}
 	d.feedback = make(chan rtcp.Packet, 3)
-	d.read(t.Context(), r, nil)
+	d.read(t.Context(), r, nil, nil)
 	if r.reads != 4 || r.overlap.Load() || len(d.feedback) != 3 || !key.Load() || len(d.bye) != 1 || len(d.resize) != 1 {
 		t.Fatalf("reads=%d overlap=%v feedback=%d key=%v", r.reads, r.overlap.Load(), len(d.feedback), key.Load())
 	}
@@ -83,7 +85,7 @@ func TestRTCPDemuxSingleReader(t *testing.T) {
 		defer close(release)
 		reader := &rtcpTestReader{packets: [][]byte{old, wire(pli)}, firstConsumed: started}
 		go func() {
-			blocked.read(t.Context(), reader, func(p rtcp.Packet) {
+			blocked.read(t.Context(), reader, new(sync.WaitGroup), func(p rtcp.Packet) {
 				close(started)
 				<-release
 			})
@@ -97,6 +99,30 @@ func TestRTCPDemuxSingleReader(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("consumer blocked shutdown")
 		}
+	})
+	t.Run("epoch joins feedback before resetting media", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var workers sync.WaitGroup
+			started, release, joined := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			reader := &rtcpTestReader{packets: [][]byte{wire(pli)}, firstConsumed: started}
+			stream := rtcpDemux{ssrc: ssrc, epoch: epoch, direction: rtcpToHost}
+			stream.read(t.Context(), reader, &workers, func(rtcp.Packet) {
+				close(started)
+				<-release
+			})
+			go func() {
+				workers.Wait()
+				close(joined)
+			}()
+			synctest.Wait()
+			select {
+			case <-joined:
+				t.Fatal("epoch finished with feedback still running")
+			default:
+			}
+			close(release)
+			<-joined
+		})
 	})
 	key.Store(false)
 	// Do not drain any soft queue. The newest request must replace the old
