@@ -81,6 +81,10 @@ class InstallerContract(unittest.TestCase):
                           'installedAudioRelease(', 'audioRollbackAllowed(')
 
     def test_audio_floor_guards_stop_restore_and_relaunch(self):
+        managed = installer_source(True).split('[Code]', 1)[1]
+        self.assert_order(managed, "if CurStep = ssPostInstall then begin", "if not CheckAudioInstall('staged')",
+                          "RaiseException(CustomMessage('AudioRecoveryRequired'))", "RunB2Setup('commit')",
+                          "if B2Failed then RaiseException", 'CheckAudioRelaunch;', 'if ShouldSilentRelaunch then')
         verifier = CODE.split('function CheckAudioInstall', 1)[1].split('procedure CheckAudioRelaunch', 1)[0]
         self.assert_order(verifier, "ExtractTemporaryFile('audio-install-check.exe')",
                           "GetSHA256OfFile(Verifier), '{#HostHash}'", "'audio-install-check ' + Phase",

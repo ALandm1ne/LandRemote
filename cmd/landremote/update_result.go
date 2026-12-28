@@ -195,7 +195,7 @@ func (b *desktopBridge) reconcileManagedInstall(ctx context.Context, checked tim
 			reply, err := b.managed.managedMaintenance(ctx)
 			if err == nil {
 				_, err = managedInstallProjection(b.managed.installationID, reply)
-				ready = err == nil
+				ready = err == nil && verifyAudioRecovery(ctx)
 			}
 		}
 		outcome = reconcileOutcome(r, currentAppVersion(), boot, ready)

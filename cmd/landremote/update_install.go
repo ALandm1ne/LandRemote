@@ -475,6 +475,11 @@ func (b *desktopBridge) startUpdate(q desktopRequest) (DesktopUpdateStatus, erro
 		if err != nil {
 			return DesktopUpdateStatus{}, u.rejectApply(err.Error())
 		}
+		// Consume the permit and classify a missing B2 helper before
+		// rechecking the target and recovery package at apply time.
+		if err := verifyAudioUpdatePreflight(u); err != nil {
+			return DesktopUpdateStatus{}, u.rejectApply(err.Error())
+		}
 	}
 	if supervisor == nil && (strings.TrimSpace(defaultUpdatePublicKey) != "" || strings.TrimSpace(defaultUpdateRepo) != "" || strings.TrimSpace(defaultUpdateMirror) != "") {
 		return DesktopUpdateStatus{}, u.rejectApply(updateHelperIncompatible)

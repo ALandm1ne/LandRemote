@@ -309,13 +309,12 @@ func (b *desktopBridge) beginDesktopUpdate(ctx context.Context, q desktopRequest
 		requestID = q.UpdateRequestID
 		if !b.updateNegotiated && (requestID != "" || q.ReleaseID != "" || q.PreflightID != "") {
 			err = negotiationErr
-		} else if b.supervisor == nil {
-			err = verifyAudioUpdatePreflight(b.updater)
-		}
-		if err != nil {
-			break
-		}
-		if q.Op == "prepare-update" {
+		} else if q.Op == "prepare-update" {
+			if b.supervisor == nil {
+				if err = verifyAudioUpdatePreflight(b.updater); err != nil {
+					break
+				}
+			}
 			preflight, err = b.prepareUpdate(ctx, q)
 			result.Applied = err == nil && !preflight.Blocked
 		} else {

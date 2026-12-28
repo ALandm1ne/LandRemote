@@ -75,7 +75,8 @@ func runManagedInvocation(ctx context.Context, p ModeProbe, loc installationLoca
 		}
 		return nil
 	}
-	if p.Role != clientRole || len(args) == 1 && args[0] == "service-status" {
+	audioCommand := len(args) == 1 && args[0] == "host-audio-control" || len(args) == 5 && args[0] == "host-audio-approve"
+	if p.Role != clientRole || audioCommand || len(args) == 1 && args[0] == "service-status" {
 		if mode != ManagedWorker && mode != Maintenance && mode != ManagedClient {
 			return errManagedUnavailable
 		}

@@ -187,6 +187,12 @@ func audioServiceMatches(cmd, dir string, manager bool) bool {
 }
 
 func installedAudioRelease(dir string) audioRelease {
+	return verifyAudioRelease(dir, true)
+}
+
+// B2 stages a new version directory while SCM still points to the old
+// installation. Check the new SCM binding separately after B2 commits.
+func verifyAudioRelease(dir string, installed bool) audioRelease {
 	if !protectedAudioInstallDir(dir, false) {
 		return audioRelease{}
 	}
@@ -199,9 +205,11 @@ func installedAudioRelease(dir string) audioRelease {
 			return audioRelease{}
 		}
 	}
-	svc, err := winservice.QueryServiceStatus(defaultServiceName)
-	if err != nil || svc.Installed && !audioServiceMatches(svc.BinaryPath, dir, images[3] != "-") {
-		return audioRelease{}
+	if installed {
+		svc, err := winservice.QueryServiceStatus(defaultServiceName)
+		if err != nil || svc.Installed && !audioServiceMatches(svc.BinaryPath, dir, images[3] != "-") {
+			return audioRelease{}
+		}
 	}
 	prefix := "LandRemote-recovery-" + images[0] + "-"
 	files, err := os.ReadDir(dir)
@@ -261,6 +269,30 @@ func audioInstallCheck(args []string) error {
 		return errAudioRecovery
 	}
 	switch phase {
+	case "staged":
+		// The protected, versioned directory and its full recovery Setup
+		// must already match before the B2 helper can stop the old service.
+		if args[6] == "-" || !b2ReleaseEnabled() || verifyAudioRelease(dir, false) != target {
+			return errAudioRecovery
+		}
+		if floor == 0 {
+			return nil // First K1 baseline, including a side-by-side legacy migration.
+		}
+		loc, err := audioInstallationLocator()
+		if err != nil || withManagedAudioStore(func(db audioDB) error {
+			f, err := db.floor()
+			if err != nil || f.Dirty || f.MinimumHostCapability != floor {
+				return errAudioRecovery
+			}
+			return nil
+		}) != nil {
+			return errAudioRecovery
+		}
+		service, err := winservice.QueryServiceStatus(defaultServiceName)
+		if err != nil || service.Installed && !audioRollbackAllowed(floor, target, installedAudioRelease(filepath.Dir(loc.Client.Path))) {
+			return errAudioRecovery
+		}
+		return nil
 	case "prepare":
 		// Only a genuinely new install may bootstrap its first recovery
 		// package. Never infer absence from an unreadable protected store.
@@ -325,9 +357,9 @@ func audioUpdateDirectory(ctx context.Context) (string, bool, error) {
 		if err != nil || !status.Capable {
 			return dir, false, errAudioRecovery
 		}
-		// A protocol-v2 helper that understands only legacy service-run
-		// cannot safely restore a B2 manager. Reject it before handoff.
-		if domain, running, err := winupdate.InstalledServiceDomain(); err != nil || domain == "" || !running {
+		// The authenticated exchange above verifies the running manager.
+		// Require its matching protocol instead of probing service-run.
+		if !b2ReleaseEnabled() || winupdate.CheckManagedHelper(ctx, filepath.Join(dir, "landremote-update.exe")) != nil {
 			return dir, false, errAudioRecovery
 		}
 		return dir, true, nil
@@ -354,7 +386,7 @@ func audioUpdatePreflight(u *appUpdater) error {
 	if err != nil || r == nil || !p.RequireSignature {
 		return errAudioRecovery
 	}
-	evidence, err := verifyReleaseEvidence(p, r.Tag, r.Installer, r.Sums, r.Signature)
+	evidence, err := verifyReleaseBundle(p, r.Tag, r.Installer, r.Sums, r.Signature, r.Descriptor)
 	if err != nil || evidence.Expected != expected || evidence.ReleaseID != r.ReleaseID {
 		return errAudioRecovery
 	}

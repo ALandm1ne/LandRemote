@@ -691,8 +691,11 @@ var
   Code: Integer;
 begin
   if CurStep = ssPostInstall then begin
+#ifdef B2Channel
+    if not CheckAudioInstall('staged') then
+      RaiseException(CustomMessage('AudioRecoveryRequired'));
+#else
     CheckAudioRelaunch;
-#ifndef B2Channel
     ReleaseSessionGuard;
 #endif
     if (not RunUninstallCleanup('--action setup-firewall --app-dir ' +
@@ -701,6 +704,7 @@ begin
 #ifdef B2Channel
     B2Failed := not RunB2Setup('commit');
     if B2Failed then RaiseException(CustomMessage('B2Recovery'));
+    CheckAudioRelaunch;
     { The supervisor performs its own interactive probe after the handoff. }
     if not IsSupervisedUpdate and (ServiceState = ServiceRunning) then
       if not ExecAsOriginalUser(ExpandConstant('{app}\b2-setup.exe'), 'wait-ready',

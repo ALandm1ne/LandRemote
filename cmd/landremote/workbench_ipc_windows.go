@@ -306,12 +306,13 @@ func bindWorkbench(ctx context.Context, m *serviceManager, process winservice.Wo
 		cancel()
 		return winmanage.ErrIdentity
 	}
+	authority := newWorkbenchAuthority(w, m.store)
+	m.bindAudio(ctx, w, observed, authority)
 	m.active.Store(w)
 	if observed != m.events.Load() || w.consoleEpoch == 0 {
 		w.gate.Invalidate()
 		return winmanage.ErrIdentity
 	}
-	authority := newWorkbenchAuthority(w, m.store)
 	if err := authority.load(); err != nil {
 		w.gate.Invalidate()
 		cancel()
@@ -362,7 +363,7 @@ func (a *workbenchAuthority) serveWorkbench(ctx context.Context, loc installatio
 		w.join.Go(func() {
 			_ = server.Serve(ctx, cfg, func(ctx context.Context, c *winmanage.Conn) {
 				if ch == manageipc.Worker {
-					a.controlViewPump(ctx, c)
+					w.controlPump(ctx, c, a)
 					return
 				}
 				_ = c.Handle(ctx, a)
@@ -1206,87 +1207,6 @@ func (a *workbenchAuthority) watchViewer() {
 	close(l.done)
 }
 
-func (a *workbenchAuthority) controlViewPump(ctx context.Context, c *winmanage.Conn) {
-	w := a.control
-	defer w.gate.Invalidate()
-	defer a.acked.Store(nil)
-	// Heartbeats run independently of the policy writer. Cancellation of an
-	// in-flight frame tears down the pipe and the worker fences on EOF.
-	_ = w.issuer.Heartbeats(ctx, func(sendCtx context.Context, lease winservice.WorkerLease) error {
-		s, ok := w.gate.heartbeat(lease)
-		if !ok {
-			return winservice.ErrLeaseStopped
-		}
-		frameData := managedViewFrame{ExecutionSnapshot: s}
-		l := a.viewers.active.Load()
-		if l != nil && l.published.Load() {
-			if l.grant.Floor != s.GrantDenyFloor || s.State != executionDisabled || s.Scope != 0 || s.Session != "" {
-				l.closing.Store(true)
-			}
-			frameData.Viewer = &l.grant
-			frameData.Stop = l.closing.Load()
-			frameData.TicketHandle = l.writeHandle.Swap(0)
-		}
-		raw, err := json.Marshal(frameData)
-		if err != nil {
-			return err
-		}
-		var index uint32
-		frame := manageipc.Snapshot{Lease: manageipc.Lease{GrantRevision: &s.GrantRevision, DenyRevision: &s.GrantDenyFloor},
-			SnapshotID: manageipc.NewID(), Index: &index, Count: 1, Data: raw}
-		body, err := json.Marshal(frame)
-		if err != nil {
-			return err
-		}
-		sendCtx, cancel := context.WithTimeout(sendCtx, lease.Deadline-windows.DurationSinceBoot())
-		defer cancel()
-		ack, err := c.Invoke(sendCtx, manageipc.Request{Operation: "state.snapshot", Body: body})
-		if err != nil || ack.Code != "ok" || ack.Phase != frame.SnapshotID || ack.Revision != s.GrantDenyFloor {
-			return winmanage.ErrIdentity
-		}
-		if frameData.Viewer != nil {
-			if len(ack.Body.Page) != 1 || ack.Body.Page[0].ID != l.grant.ID || ack.Body.Page[0].Revision != s.GrantDenyFloor {
-				return winmanage.ErrIdentity
-			}
-			switch ack.Body.Page[0].Status {
-			case "connected":
-				l.connected.Store(true)
-			case "pending", "draining":
-			case "unused", "drained":
-				l.closing.Store(true)
-				if ack.Body.Page[0].Status == "unused" && !l.connected.Load() && !time.Now().Before(l.grant.Expires) {
-					l.released.Store(true)
-				}
-				l.terminal.Store(true)
-			default:
-				return winmanage.ErrIdentity
-			}
-		}
-		a.acked.Store(&lease)
-		return nil
-	})
-	s := w.gate.Snapshot()
-	if s.Scope == 0 || s.Session == "" || ctx.Err() != nil {
-		return
-	}
-	body, err := json.Marshal(manageipc.Lease{GrantRevision: &s.GrantRevision, DenyRevision: &s.GrantDenyFloor})
-	if err != nil {
-		return
-	}
-	ack, err := c.Invoke(ctx, manageipc.Request{Operation: "worker.restrict", OperationID: manageipc.NewID(), TargetSession: s.Session, Body: body})
-	if err == nil && ack.Code == "ok" && ack.Revision == s.GrantDenyFloor {
-		for _, r := range ack.Body.Page {
-			if r.ID == s.Session && r.Revision == s.GrantDenyFloor {
-				w.gate.Acknowledge(s.WorkerEpoch, r.Revision, ReleaseReceipts{
-					InputNeutral: r.Status == "input-neutral", LockKeysRestored: r.Status == "lock-keys-restored",
-					AgentsExited: r.Status == "agents-exited", CheckpointsPaused: r.Status == "checkpoints-paused",
-					AudioDone: r.Status == "audio-done", DisplayReadback: r.Status == "display-readback",
-				})
-			}
-		}
-	}
-}
-
 func runManagedViewWorker(ctx context.Context, loc installationLocator, args []string) (result error) {
 	const prefix = `Global\LandRemote-WorkerStop-`
 	if len(args) != 7 || args[0] != "managed-worker" || args[1] != "--service-epoch" || args[3] != "--worker-epoch" ||
@@ -1351,6 +1271,12 @@ func runManagedViewWorker(ctx context.Context, loc installationLocator, args []s
 		return winmanage.ErrIdentity
 	}
 	defer h.gate.Invalidate()
+	if err := h.bindAudio(ctx, login); err != nil {
+		return err
+	}
+	if h.audio != nil {
+		defer h.audio.close()
+	}
 	endpoint := &managedWorkerEndpoint{workerEndpoint: h, ctx: ctx, loc: loc, console: &console, login: login}
 	defer func() {
 		if endpoint.live != nil {
@@ -1414,7 +1340,7 @@ func (h *managedWorkerEndpoint) Execute(ctx context.Context, c winmanage.Caller,
 	}
 	snapshot, ok := cmd.Body.(manageipc.Snapshot)
 	if !ok {
-		if h.live != nil {
+		if h.live != nil && cmd.Request.Operation == "worker.restrict" {
 			h.live.cancel()
 		}
 		return h.workerEndpoint.Execute(ctx, c, cmd)
@@ -1505,7 +1431,7 @@ func (h *managedWorkerEndpoint) Execute(ctx context.Context, c winmanage.Caller,
 		}
 	default:
 	}
-	r.Body.Page = []manageipc.Projection{{ID: g.ID, Revision: r.Revision, Status: status}}
+	r.Body.Page = append(r.Body.Page, manageipc.Projection{ID: g.ID, Revision: r.Revision, Status: status})
 	return r
 }
 

@@ -427,10 +427,23 @@ func (m *serviceManager) bindWorker(ctx context.Context, process winservice.Work
 		cancel()
 		return winmanage.ErrIdentity
 	}
+	m.bindAudio(ctx, w, observed, nil)
+	m.active.Store(w)
+	if observed != m.events.Load() || w.consoleEpoch == 0 {
+		w.gate.Invalidate()
+		return winmanage.ErrIdentity
+	}
+	w.serve(ctx, m.loc, &m.console)
+	return nil
+}
+
+func (m *serviceManager) bindAudio(ctx context.Context, w *workerControl, observed uint64, a *workbenchAuthority) {
+	user, pid := w.user, w.worker
 	w.audio = newAudioAuthority(ctx, user.UserSID, pid.WorkerEpoch, m.audioStore, func() bool {
 		s := w.gate.Snapshot()
 		return ctx.Err() == nil && w.gate.Persisted() && s.State == executionDisabled && s.Scope == 0 && s.Session == "" &&
 			s.WorkerEpoch == pid.WorkerEpoch && s.Lease.ValidAt(windows.DurationSinceBoot()) &&
+			(a == nil || a.workerReady(s, windows.DurationSinceBoot())) &&
 			!m.writer.latest.Load().BlockSharing && m.events.Load() == observed
 	}, func(r hostAudioPolicyRecord) bool {
 		return consumeHostAudioMigration(user, r)
@@ -455,21 +468,20 @@ func (m *serviceManager) bindWorker(ctx context.Context, process winservice.Work
 			w.admission.Unlock()
 			return nil, manageipc.ErrAccessDenied
 		}
+		if a != nil {
+			a.activity.Add(1)
+		}
 		return func() {
+			if a != nil {
+				defer a.activity.Add(1)
+			}
 			if fence.Close() != nil {
 				w.gate.Invalidate()
-				cancel()
+				w.cancel()
 			}
 			w.admission.Unlock()
 		}, nil
 	}
-	m.active.Store(w)
-	if observed != m.events.Load() || w.consoleEpoch == 0 {
-		w.gate.Invalidate()
-		return winmanage.ErrIdentity
-	}
-	w.serve(ctx, m.loc, &m.console)
-	return nil
 }
 
 func (m *serviceManager) workerExited(out winservice.WorkerExitOutcome) {

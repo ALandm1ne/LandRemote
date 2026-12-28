@@ -212,6 +212,15 @@ func TestManagedUpdatePermit(t *testing.T) {
 					t.Fatal("managed 3010 cleared without independent readiness")
 				}
 				status.RuntimeReady = true
+				previous := verifyAudioRecovery
+				t.Cleanup(func() { verifyAudioRecovery = previous })
+				audioReady := false
+				verifyAudioRecovery = func(context.Context) bool { return audioReady }
+				b.reconcileInstall(t.Context(), true)
+				if u.Snapshot().InstallOutcome != "reboot_required" || b.install.pending == nil {
+					t.Fatal("managed 3010 cleared without verified audio recovery")
+				}
+				audioReady = true
 				b.reconcileInstall(t.Context(), true)
 				if u.Snapshot().InstallOutcome != "installed" || b.install.pending != nil || h.aborts != 0 {
 					t.Fatal("managed 3010 unresolved after confirmed restart")

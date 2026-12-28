@@ -88,7 +88,7 @@ func (w *workerControl) serve(ctx context.Context, loc installationLocator, cons
 		w.join.Go(func() {
 			_ = server.Serve(ctx, cfg, func(ctx context.Context, c *winmanage.Conn) {
 				if ch == manageipc.Worker {
-					w.controlPump(ctx, c)
+					w.controlPump(ctx, c, nil)
 					return
 				}
 				_ = c.Handle(ctx, serviceDispatch{w})
@@ -163,7 +163,12 @@ func (w *workerControl) admit(store *winsecurestore.Store, s ExecutionSnapshot, 
 	return nil
 }
 
-func (w *workerControl) controlPump(ctx context.Context, c *winmanage.Conn) {
+// Use one serialized pump for both worker roles. Viewer receipts and the
+// optional audio capability share a heartbeat, never a revocation receipt.
+func (w *workerControl) controlPump(ctx context.Context, c *winmanage.Conn, a *workbenchAuthority) {
+	if a != nil {
+		defer a.acked.Store(nil)
+	}
 	defer w.gate.Invalidate()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -197,7 +202,24 @@ func (w *workerControl) controlPump(ctx context.Context, c *winmanage.Conn) {
 		if !ok {
 			return winservice.ErrLeaseStopped
 		}
-		raw, err := json.Marshal(s)
+		frameData := managedViewFrame{ExecutionSnapshot: s}
+		var l *managedServiceViewer
+		if a != nil {
+			l = a.viewers.active.Load()
+		}
+		if l != nil && l.published.Load() {
+			if l.grant.Floor != s.GrantDenyFloor || s.State != executionDisabled || s.Scope != 0 || s.Session != "" {
+				l.closing.Store(true)
+			}
+			frameData.Viewer = &l.grant
+			frameData.Stop = l.closing.Load()
+			frameData.TicketHandle = l.writeHandle.Swap(0)
+		}
+		var payload any = s
+		if a != nil {
+			payload = frameData
+		}
+		raw, err := json.Marshal(payload)
 		if err != nil {
 			return err
 		}
@@ -214,6 +236,30 @@ func (w *workerControl) controlPump(ctx context.Context, c *winmanage.Conn) {
 		if err != nil || ack.Code != "ok" || ack.Phase != frame.SnapshotID || ack.Revision != s.GrantDenyFloor {
 			return winmanage.ErrIdentity
 		}
+		if frameData.Viewer != nil {
+			if len(ack.Body.Page) == 0 {
+				return winmanage.ErrIdentity
+			}
+			last := len(ack.Body.Page) - 1
+			view := ack.Body.Page[last]
+			if view.ID != l.grant.ID || view.Revision != s.GrantDenyFloor {
+				return winmanage.ErrIdentity
+			}
+			ack.Body.Page = ack.Body.Page[:last]
+			switch view.Status {
+			case "connected":
+				l.connected.Store(true)
+			case "pending", "draining":
+			case "unused", "drained":
+				l.closing.Store(true)
+				if view.Status == "unused" && !l.connected.Load() && !time.Now().Before(l.grant.Expires) {
+					l.released.Store(true)
+				}
+				l.terminal.Store(true)
+			default:
+				return winmanage.ErrIdentity
+			}
+		}
 		if w.audio != nil {
 			// The old snapshot and response remain wire compatible. A legacy
 			// peer never sees an unknown verb and cannot arm an entitlement.
@@ -222,9 +268,12 @@ func (w *workerControl) controlPump(ctx context.Context, c *winmanage.Conn) {
 				return winmanage.ErrIdentity
 			}
 			audioReady = supported
-			if audioReady {
-				return w.sendAudio(sendCtx, c)
-			}
+		}
+		if a != nil {
+			a.acked.Store(&lease)
+		}
+		if audioReady {
+			return w.sendAudio(sendCtx, c)
 		}
 		return nil
 	})
@@ -489,20 +538,11 @@ func runManagedWorker(ctx context.Context, loc installationLocator, args []strin
 		return winmanage.ErrIdentity
 	}
 	defer h.gate.Invalidate()
-	if winaudio.Available {
-		pid := windows.GetCurrentProcessId()
-		identity := hostConsoleIdentity{SessionID: id, UserSID: login.UserSID, LogonSID: login.LogonSID, AuthenticationID: login.AuthID,
-			WorkerID: pid, WorkerCreated: hostAudioWorkerCreated(id, pid)}
-		if identity.valid() {
-			h.audio = newHostAudioRuntime(identity, func() bool {
-				s := h.gate.Snapshot()
-				return ctx.Err() == nil && s.allows(executeVideo, windows.DurationSinceBoot()) && s.Actor == login.UserSID && s.Desktop == hostaccess.UserDesktop
-			})
-			if !localHostAudio.CompareAndSwap(nil, h.audio) {
-				return winmanage.ErrIdentity
-			}
-			defer h.audio.close()
-		}
+	if err := h.bindAudio(ctx, login); err != nil {
+		return err
+	}
+	if h.audio != nil {
+		defer h.audio.close()
 	}
 	for ctx.Err() == nil {
 		current, err := winservice.ActiveConsoleUser()
@@ -526,6 +566,25 @@ func runManagedWorker(ctx context.Context, loc installationLocator, args []strin
 				return nil
 			}
 			return err
+		}
+	}
+	return nil
+}
+
+func (h *workerEndpoint) bindAudio(ctx context.Context, login winmanage.ConsoleUser) error {
+	id := login.SessionID
+	if winaudio.Available {
+		pid := windows.GetCurrentProcessId()
+		identity := hostConsoleIdentity{SessionID: id, UserSID: login.UserSID, LogonSID: login.LogonSID, AuthenticationID: login.AuthID,
+			WorkerID: pid, WorkerCreated: hostAudioWorkerCreated(id, pid)}
+		if identity.valid() {
+			h.audio = newHostAudioRuntime(identity, func() bool {
+				s := h.gate.Snapshot()
+				return ctx.Err() == nil && s.allows(executeVideo, windows.DurationSinceBoot()) && s.Actor == login.UserSID && s.Desktop == hostaccess.UserDesktop
+			})
+			if !localHostAudio.CompareAndSwap(nil, h.audio) {
+				return winmanage.ErrIdentity
+			}
 		}
 	}
 	return nil

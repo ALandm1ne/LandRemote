@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io/fs"
 	"os"
@@ -454,7 +455,7 @@ func TestHostAudioServiceAuthorization(t *testing.T) {
 	if !w.gate.BindWorker(service, worker) {
 		t.Fatal("cannot bind worker")
 	}
-	dispatch := serviceDispatch{w}
+	dispatch := &workbenchAuthority{serviceDispatch: serviceDispatch{w}}
 	client := winmanage.Caller{ProcessClass: winmanage.ConsoleProcess, UserSID: user.UserSID, LogonSID: user.LogonSID,
 		SessionID: user.SessionID, AuthID: user.AuthID, ConsoleEpoch: w.consoleEpoch, PID: 11, ProcessCreated: 12}
 	admin := client
@@ -567,6 +568,13 @@ func TestHostAudioWorkerAuthorization(t *testing.T) {
 	h.last = winservice.WorkerLease{ServiceEpoch: h.service, WorkerEpoch: h.epoch, IssuedAt: now, Deadline: now + winservice.WorkerLeaseMaxAge}
 	if r := h.Execute(t.Context(), manager, cmd); r.Code != "access-denied" {
 		t.Fatal("worker without audio capability acknowledged snapshot")
+	}
+	h.audio = newHostAudioRuntime(hostConsoleIdentity{}, func() bool { return true })
+	view, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	endpoint := managedWorkerEndpoint{workerEndpoint: &h, live: &managedWorkerViewer{ctx: view, cancel: cancel}}
+	if r := endpoint.Execute(t.Context(), manager, cmd); r.Code != "ok" || r.Phase != "ready" || view.Err() != nil {
+		t.Fatalf("audio snapshot disrupted managed viewer: %+v, viewer: %v", r, view.Err())
 	}
 	h.last = winservice.WorkerLease{}
 	h.audio = newHostAudioRuntime(hostConsoleIdentity{}, func() bool { return true })
