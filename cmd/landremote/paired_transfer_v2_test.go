@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -27,6 +28,14 @@ type fileManagerTestPair struct {
 	grant               atomic.Uint64
 	entered, release    chan struct{}
 	stall               atomic.Bool
+}
+
+func newLoopbackTestPeerConnection() (*webrtc.PeerConnection, error) {
+	var se webrtc.SettingEngine
+	se.SetIncludeLoopbackCandidate(true)
+	se.SetIPFilter(func(ip net.IP) bool { return ip.IsLoopback() })
+	se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
+	return webrtc.NewAPI(webrtc.WithSettingEngine(se)).NewPeerConnection(webrtc.Configuration{})
 }
 
 func newFileManagerTestPair(t *testing.T) *fileManagerTestPair {
@@ -61,11 +70,11 @@ func newFileManagerPairAt(t *testing.T, home string) *fileManagerTestPair {
 	}
 	p.host = newSharingEpoch(t.Context(), backend(p.hostRoot), preferencesFor(t.TempDir(), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), p.grant.Load, true, true, false)
 	p.controller = newSharingEpoch(t.Context(), backend(p.localRoot), preferencesFor(t.TempDir(), "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"), func() uint64 { return 1 }, true, true, true)
-	pc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
+	pc, err := newLoopbackTestPeerConnection()
 	if err != nil {
 		t.Fatal(err)
 	}
-	ph, err := webrtc.NewPeerConnection(webrtc.Configuration{})
+	ph, err := newLoopbackTestPeerConnection()
 	if err != nil {
 		t.Fatal(err)
 	}
