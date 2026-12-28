@@ -473,7 +473,7 @@ ApplicationWindow {
                 readonly property string description: root.updateInfo.checkingInBackground ? qsTr("正在后台复查更新…")
                     : root.installing ? qsTr("正在安装更新…")
                     : downloading ? qsTr("查看下载进度 · %1").arg(text)
-                    : ready ? qsTr("重启以安装更新")
+                    : ready ? qsTr("重启以更新")
                     : root.updateInfo.updateNegotiated && !root.updateInfo.manualDownloadOnly ? qsTr("下载并安装更新") : qsTr("下载更新")
                 visible: root.hasUpdate
                 enabled: visible && root.bridge.updateEnabled && !root.installing && !root.preflightRequestId
@@ -481,7 +481,7 @@ ApplicationWindow {
                 implicitHeight: 30
                 horizontalPadding: compact ? 7 : 9
                 variant: "quiet"
-                text: root.installing ? qsTr("安装中") : ready ? qsTr("重启安装")
+                text: root.installing ? qsTr("安装中") : ready ? qsTr("重启以更新")
                     : downloading ? (root.updateInfo.progress >= 99 ? qsTr("校验中") : root.updateInfo.progress + "%")
                     : qsTr("更新")
                 Accessible.name: description

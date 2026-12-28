@@ -233,7 +233,7 @@ void Shell::syncControls() {
     } else if (phase == "ready") {
         auto version = update.value("latestVersion").toString();
         if (version.startsWith('v', Qt::CaseInsensitive)) version.remove(0, 1);
-        updatesAction->setText(version.isEmpty() ? tr("重启以安装更新") : tr("重启以安装更新 (v%1)").arg(version));
+        updatesAction->setText(version.isEmpty() ? tr("重启以更新") : tr("重启以更新 (v%1)").arg(version));
     } else {
         updatesAction->setText(installing ? tr("正在安装更新…") : tr("检查更新…"));
     }

@@ -73,7 +73,7 @@ ScrollView {
         downloading: [qsTr("下载中"), "brand"], ready: [qsTr("可安装"), "online"],
         authorizing: [qsTr("等待授权"), "warning", qsTr("等待授权，请在 Windows 提示中允许管理员权限。")],
         draining: [qsTr("正在断开会话"), "warning", qsTr("正在断开会话并恢复本机显示器…")],
-        launching: [qsTr("正在重启安装"), "brand", qsTr("正在重启安装，更新完成后即可重新连接。")],
+        launching: [qsTr("正在重启以更新"), "brand", qsTr("正在重启以更新，更新完成后即可重新连接。")],
         applying: [qsTr("安装中"), "warning"], outcome_unknown: [qsTr("待核验"), "warning"],
         error: [qsTr("更新失败"), "danger"]
     })
@@ -326,7 +326,7 @@ ScrollView {
                     onClicked: pane.updateController.cancelUpdateDownload()
                 }
                 Views.ViewButton {
-                    objectName: "applyUpdateBtn"; text: qsTr("重启以安装")
+                    objectName: "applyUpdateBtn"; text: qsTr("重启以更新")
                     variant: pane.saveFirst ? "secondary" : "primary"
                     visible: pane.phase === "ready" && !pane.dirty
                     enabled: pane.canInstall
@@ -348,7 +348,7 @@ ScrollView {
                     : pane.missingIdentity ? qsTr("无法确认更新包的版本标识，请切换到官方更新源后重新检查。")
                     : pane.saveFirst ? qsTr("安装前请先应用或放弃其他设置的改动。")
                     : pane.phase === "available" && pane.boundInstall && !pane.generalDirty
-                        ? [pane.info.message, qsTr("下载并校验后将自动重启安装。")].filter(Boolean).join(" · ")
+                        ? [pane.info.message, qsTr("下载并校验后将自动重启以更新。")].filter(Boolean).join(" · ")
                     : pane.info.message
                 color: pane.blockReason || pane.phase === "error" ? Views.Theme.danger : Views.Theme.secondary
             }

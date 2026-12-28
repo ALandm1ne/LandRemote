@@ -5716,7 +5716,7 @@ private slots:
         QVERIFY(QMetaObject::invokeMethod(w, "requestClose"));
         QTRY_VERIFY(!ui.visible("updateConfirmDialog"));
         QVERIFY(!ui.fixture.operations().contains("apply-update"));
-        QCOMPARE(tray->text(), "重启以安装更新 (v1.3.0)");
+        QCOMPARE(tray->text(), "重启以更新 (v1.3.0)");
         QVERIFY(tray->isEnabled() && !progress->isVisible() && top->isEnabled());
 
         // Neither the tray nor the title bar may apply other drafts implicitly.
@@ -6173,7 +6173,7 @@ private slots:
         }
         if (!scenario.startsWith("update-")) {
             QCOMPARE(settingsPrimaries(window), QStringList{"downloadUpdateBtn"});
-            QCOMPARE(label("updateMessage").contains("下载并校验后将自动重启安装。"), scenario != "unsaved");
+            QCOMPARE(label("updateMessage").contains("下载并校验后将自动重启以更新。"), scenario != "unsaved");
             if (scenario == "ok") saveFixtureImage(window, "synthetic-updates.png");
             QVERIFY(click(window, "downloadUpdateBtn"));
             QVERIFY(!window->property("installAfterDownload").toBool());
@@ -6224,7 +6224,7 @@ private slots:
         if (scenario == "unsaved") {
             QTRY_VERIFY(!window->property("installAfterDownload").toBool());
             QCOMPARE(label("updateMessage"), "安装前请先应用或放弃其他设置的改动。");
-            QCOMPARE(label("applyUpdateBtn"), "重启以安装");
+            QCOMPARE(label("applyUpdateBtn"), "重启以更新");
             QCOMPARE(label("settingsSaveButton"), "应用");
             QCOMPARE(settingsPrimaries(window), QStringList{"settingsSaveCloseButton"});
             QVERIFY(click(window, "settingsSaveButton"));
@@ -6306,7 +6306,7 @@ private slots:
             QVERIFY(!b.busy() && !f.operations().contains("apply-update"));
             QVERIFY(ui.shell.hasActiveSession());
             QCOMPARE(f.operations().count("prepare-update"), 1);
-            QCOMPARE(label("applyUpdateBtn"), "重启以安装");
+            QCOMPARE(label("applyUpdateBtn"), "重启以更新");
             QCOMPARE(settingsPrimaries(window), QStringList{"applyUpdateBtn"});
             QVERIFY(click(window, "applyUpdateBtn"));
             QTRY_COMPARE(preflight.size(), 2);
@@ -6331,7 +6331,7 @@ private slots:
             query.lParam = ENDSESSION_CLOSEAPP;
             qintptr result = 0;
             const QList<QPair<QString, QString>> stages{
-                {"authorizing", "等待授权"}, {"draining", "正在断开会话"}, {"launching", "正在重启安装"}};
+                {"authorizing", "等待授权"}, {"draining", "正在断开会话"}, {"launching", "正在重启以更新"}};
             for (const auto &[phase, status] : stages) {
                 QTRY_COMPARE_WITH_TIMEOUT(b.update()["state"].toString(), phase, 1500);
                 QCOMPARE(label("updateState"), status);
