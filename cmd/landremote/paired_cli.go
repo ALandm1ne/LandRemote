@@ -399,7 +399,7 @@ func startPairedSignal(o residentOptions, id *rendezvous.Identity, store *localP
 		if e != nil {
 			return nil, errSignalConfig
 		}
-		cfg, e := overrideSignalV2(active.V2.ProfileConfigV2, o.signal, o.pin, o.tokenFile != "")
+		cfg, e := overrideSignalV2(effectiveSignalV2(active.V2.ProfileConfigV2), o.signal, o.pin, o.tokenFile != "")
 		if e != nil {
 			active.release()
 			return nil, errSignalConfig

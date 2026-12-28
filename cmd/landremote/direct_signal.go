@@ -331,11 +331,18 @@ func (c *directSignalClient) connect(k directKey, epoch uint64) (*rendezvous.Dir
 	}
 	// Re-read after configured attempts so a concurrently discovered address
 	// can rescue a dial to a previous DHCP lease.
-	if addr := c.hint(k.peer); addr.IsValid() {
+	// A discovered plain TCP endpoint cannot replace a TLS endpoint.
+	if addr := c.hint(k.peer); addr.IsValid() && (len(endpoints) == 0 || endpoints[len(endpoints)-1].Transport != rendezvous.TransportTCPTLS) {
 		ep := rendezvous.DirectEndpointSpec{Transport: rendezvous.TransportTCP, Host: addr.Addr().String(), Port: int(addr.Port())}
 		dc, err := c.dialer.Dial(c.ctx, ep, k.peer, k.session, epoch)
-		if err == nil && c.install(dc) {
+		if err == nil {
+			if !c.install(dc) {
+				return nil, rendezvous.ErrStaleEpoch
+			}
 			return dc, nil
+		}
+		if !rendezvous.CanFallback(err, true) {
+			return nil, err
 		}
 	}
 	return nil, errDirectDial
@@ -623,7 +630,6 @@ func (r runtimeSignal) start(ctx context.Context, store *localPeerStore, inbound
 // A controller can discover LAN hosts without advertising or opening an
 // inbound listener. Standalone CLI roles keep their explicit listener policy.
 func (r runtimeSignal) startRoutes(ctx context.Context, store *localPeerStore, listen, lan bool) (signalClient, error) {
-
 	if r.v2 {
 		return r.startV2(ctx, store, listen)
 	}

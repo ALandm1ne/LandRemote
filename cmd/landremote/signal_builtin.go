@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"sync"
 
@@ -97,4 +98,28 @@ func builtinTokenFor(p rendezvous.SignalProfile) (string, bool) {
 		return "", false
 	}
 	return btok, true
+}
+
+// Keep the committed snapshot intact for rollback and credential bindings.
+// Apply binary defaults only to a separate routing or export projection.
+func effectiveSignalV2(cfg rendezvous.ProfileConfigV2) rendezvous.ProfileConfigV2 {
+	bp, _, ok := builtinDefaultSignalProfile()
+	if !ok {
+		return cfg
+	}
+	for i, p := range cfg.Profiles {
+		if p.ID == bp.ID && p.Mode == bp.Mode && p.TokenRef == "" {
+			cfg.Profiles = slices.Clone(cfg.Profiles)
+			p.URL, p.TLSPolicy = bp.URL, bp.TLSPolicy
+			p.CertPinSHA256, p.TokenRequired = bp.CertPinSHA256, bp.TokenRequired
+			cfg.Profiles[i] = p
+			break
+		}
+	}
+	return cfg
+}
+
+func signalDestinationV1(p rendezvous.SignalProfileV2) rendezvous.SignalProfile {
+	return rendezvous.SignalProfile{ID: p.ID, Mode: p.Mode, URL: p.URL, TLSPolicy: p.TLSPolicy,
+		CertPinSHA256: p.CertPinSHA256, TokenRequired: p.TokenRequired, TokenRef: p.TokenRef}
 }

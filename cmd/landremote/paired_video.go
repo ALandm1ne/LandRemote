@@ -819,26 +819,27 @@ func verifyVideoSDP(ready *rendezvous.VideoReadyV2, payload rendezvous.SDPPayloa
 }
 
 type activeVideoHostEpoch struct {
-	peerVersion rendezvous.AppVersion
-	verified    atomic.Bool
-	peerID      string
-	sessionID   string
-	epoch       uint64
-	pc          *webrtc.PeerConnection
-	closePeer   func()
-	cancel      context.CancelFunc
-	audio       *epochAudioSender
-	workers     sync.WaitGroup
-	track       *videoTrack
-	inputHost   *input.Host
-	inputBound  *atomic.Bool
-	videoPathCh chan rendezvous.PathPayload
-	inputPathCh chan rendezvous.PathPayload
-	done        chan struct{}
-	tearOnce    sync.Once
-	onTearDown  func(reason string)
-	hostInput   *pairedHostInput
-	activeTrack *atomic.Pointer[videoTrack]
+	peerVersion     rendezvous.AppVersion
+	verified        atomic.Bool
+	admissionDenied bool // setup writes before closing done
+	peerID          string
+	sessionID       string
+	epoch           uint64
+	pc              *webrtc.PeerConnection
+	closePeer       func()
+	cancel          context.CancelFunc
+	audio           *epochAudioSender
+	workers         sync.WaitGroup
+	track           *videoTrack
+	inputHost       *input.Host
+	inputBound      *atomic.Bool
+	videoPathCh     chan rendezvous.PathPayload
+	inputPathCh     chan rendezvous.PathPayload
+	done            chan struct{}
+	tearOnce        sync.Once
+	onTearDown      func(reason string)
+	hostInput       *pairedHostInput
+	activeTrack     *atomic.Pointer[videoTrack]
 }
 
 func (e *activeVideoHostEpoch) TearDown(reason string) {
@@ -1470,7 +1471,9 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 			}
 		case <-epochDone:
 			epochDone = nil
-			if activeEp != nil && !activeEp.verified.Load() {
+			if activeEp != nil && activeEp.admissionDenied {
+				reset("admission_denied", byeHostUnavailable)
+			} else if activeEp != nil && !activeEp.verified.Load() {
 				reset("setup_rejected", rendezvous.ByeReconnectTimeout)
 			} else {
 				startGrace()
@@ -2085,15 +2088,12 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					})
 				}
 
-				closeOffer := func() {
+				cancelOffer := func() {
 					if hostIn != nil && epochIH != nil {
 						hostIn.endEpoch(epochIH)
 					}
 					epCancel()
 					closePeer()
-				}
-				cancelOffer := func() {
-					closeOffer()
 					abortOffer()
 				}
 				if err := pc.SetRemoteDescription(hostRemoteOffer(payload.SDP, aTrack != nil)); err != nil {
@@ -2160,8 +2160,11 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					}
 					full := pc.LocalDescription()
 					current, _, checkErr := cfg.Store.CheckAllowed(s.peerID)
-					if checkErr != nil || !sameControllerPair(rec, current) || maintenanceActive() || cfg.Resident.admissionBlocked(dir, s.peerID, s.sessionID) ||
-						full == nil || lEP.checkLocal(full.SDP) != nil || setupCtx.Err() != nil {
+					if checkErr != nil || !sameControllerPair(rec, current) || maintenanceActive() || cfg.Resident.admissionBlocked(dir, s.peerID, s.sessionID) {
+						s.admissionDenied = true
+						return
+					}
+					if full == nil || lEP.checkLocal(full.SDP) != nil || setupCtx.Err() != nil {
 						return
 					}
 					if aTrack != nil {

@@ -174,7 +174,7 @@ func resolveSignalSettings(dir, flagURL, flagPin, flagFile string) (string, stri
 		return "", "", "", errSignalConfig
 	}
 	defer active.release()
-	cfg, err := overrideSignalV2(active.V2.ProfileConfigV2, flagURL, flagPin, strings.TrimSpace(flagFile) != "")
+	cfg, err := overrideSignalV2(effectiveSignalV2(active.V2.ProfileConfigV2), flagURL, flagPin, strings.TrimSpace(flagFile) != "")
 	if err != nil {
 		return "", "", "", errSignalConfig
 	}
@@ -295,6 +295,7 @@ func resolveProfileSettings(cfg rendezvous.ProfileConfig, dir, flagURL, flagPin,
 
 type signalSettings struct {
 	cfg              rendezvous.ProfileConfig
+	v2               *rendezvous.ProfileConfigV2
 	source, revision string
 	legacyFile       string
 	builtinToken     string
@@ -313,7 +314,7 @@ func loadSignalSettings(dir string) (signalSettings, error) {
 		if e != nil || !signalOwnerMatches(v, owner) {
 			return signalSettings{}, errSignalConfig
 		}
-		return signalSettings{source: "profiles-v2"}, nil
+		return signalSettings{source: "profiles-v2", v2: &v.ProfileConfigV2}, nil
 	}
 	cfg := reconcileBuiltinProfile(snap.V1)
 	if snap.State == rendezvous.ConfigStateAbsent {
@@ -690,7 +691,7 @@ func canonicalSignalBinding(owner string, p rendezvous.SignalProfileV2, turn *re
 
 func signalBindingV2(owner string, p rendezvous.SignalProfileV2) [32]byte {
 	if p.TokenBindingVer == rendezvous.BindingVersionV1Raw {
-		return signalBinding(rendezvous.SignalProfile{ID: p.ID, Mode: p.Mode, URL: p.URL, TLSPolicy: p.TLSPolicy, CertPinSHA256: p.CertPinSHA256})
+		return signalBinding(signalDestinationV1(p))
 	}
 	return canonicalSignalBinding(owner, p, nil)
 }
@@ -792,6 +793,11 @@ func prepareSignalCredentials(f signalFiles, owner string, prior rendezvous.Loca
 			p.TokenRef, p.TokenBindingVer = old.TokenRef, old.TokenBindingVer
 			if p.TokenBindingVer == rendezvous.BindingVersionV1Raw {
 				p.URL, p.CertPinSHA256 = old.URL, old.CertPinSHA256
+			}
+		}
+		if p.ID == builtinSignalProfileID && p.Mode == rendezvous.ModeSignalServer && p.TokenRef == "" {
+			if bp, _, ok := builtinDefaultSignalProfile(); ok && !sameSignalDestination(bp, signalDestinationV1(*p)) {
+				return nil, errBuiltinDestination
 			}
 		}
 		for j := range p.ICEServers {

@@ -257,7 +257,9 @@ func (b *desktopBridge) signalSummary(s signalSettings) (signalSummary, string) 
 	if len(p.URL) > 4096 {
 		p.URL = ""
 	}
-	if s.revision == "" {
+	if s.v2 != nil {
+		notice = "当前使用 V2 信令配置，可导出配置。此编辑器仅支持修改 V1 配置。"
+	} else if s.revision == "" {
 		notice = errSignalConfig.Error()
 	}
 	return signalSummary{Revision: s.revision, Scope: scope, Editable: editable && s.revision != "", Source: s.source,
@@ -369,7 +371,9 @@ func (b *desktopBridge) handleSignal(ctx context.Context, a signalRequest) deskt
 	case "export-signal-config":
 		if err == nil {
 			var data []byte
-			if s.source == "legacy" || s.source == "builtin" {
+			if s.v2 != nil {
+				data, err = rendezvous.EncodeBundleV2(effectiveSignalV2(*s.v2))
+			} else if s.source == "legacy" || s.source == "builtin" {
 				data, err = json.MarshalIndent(s.cfg, "", "  ")
 			} else {
 				data, err = rendezvous.NewProfileStore(b.dir).ExportRedacted()

@@ -36,7 +36,7 @@ func (s *candidateSet) iceServers() ([]webrtc.ICEServer, error) {
 				if plan.Runtime == nil || plan.Runtime.owner != plan.OwnerSubject || plan.Profile.ID != a.ProfileID {
 					return nil, ErrEgressUnverified
 				}
-				secret, err = plan.Runtime.readToken(a.ctx, spec.CredentialRef, true, iceBindingV2(plan.OwnerSubject, plan.Profile, spec))
+				secret, err = plan.Runtime.readToken(a.ctx, spec.CredentialRef, true, plan.Runtime.iceBinding(plan.Profile, spec))
 			} else {
 				secret, err = readBoundSecret(s.dir, spec.CredentialRef, iceBinding(s.profileID, spec))
 			}

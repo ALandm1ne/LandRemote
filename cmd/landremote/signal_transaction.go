@@ -420,7 +420,11 @@ func visitSignalSecrets(d signalDisk, owner string, visit func(string, [32]byte)
 				return err
 			}
 		} else if p.TokenRequired {
-			return errSignalSecret
+			// A rotated built-in may now require a different token or none.
+			// No other missing reference can be satisfied by the binary.
+			if bp, _, ok := builtinDefaultSignalProfile(); !ok || p.ID != bp.ID || p.Mode != bp.Mode {
+				return errSignalSecret
+			}
 		}
 		for _, server := range p.ICEServers {
 			if server.CredentialRef != "" {
@@ -562,7 +566,26 @@ func (s signalStore) runtimeSnapshot(ctx context.Context, cold bool) (signalRunt
 }
 
 func (r signalRuntimeSnapshot) token(ctx context.Context, p rendezvous.SignalProfileV2) (string, error) {
+	if token, ok := builtinTokenFor(signalDestinationV1(p)); ok {
+		return token, nil
+	}
 	return r.readToken(ctx, p.TokenRef, p.TokenRequired, signalBindingV2(r.owner, p))
+}
+
+// A binary WSS rotation does not change the TURN destination. Use the
+// verified on-disk binding only for the exact built-in projection, never
+// for an arbitrary URL or pin override.
+func (r signalRuntimeSnapshot) iceBinding(p rendezvous.SignalProfileV2, spec rendezvous.ICEServerSpec) [32]byte {
+	if p.ID == builtinSignalProfileID && p.TokenRef == "" {
+		if bp, _, ok := builtinDefaultSignalProfile(); ok && sameSignalDestination(bp, signalDestinationV1(p)) {
+			for _, saved := range r.V2.Profiles {
+				if saved.ID == p.ID && saved.Mode == p.Mode && saved.TokenRef == "" {
+					return iceBindingV2(r.owner, saved, spec)
+				}
+			}
+		}
+	}
+	return iceBindingV2(r.owner, p, spec)
 }
 
 func (r signalRuntimeSnapshot) readToken(ctx context.Context, ref string, required bool, binding [32]byte) (string, error) {

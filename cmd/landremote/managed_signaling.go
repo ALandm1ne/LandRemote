@@ -240,7 +240,7 @@ func (s *trustedViewSignaling) open(ctx context.Context) (result error) {
 			p.TokenRef, p.TokenRequired = "", false
 			s.profile = p
 		} else {
-			p, ok := singleSignalRoute(active.V2.ProfileConfigV2, s.host)
+			p, ok := singleSignalRoute(effectiveSignalV2(active.V2.ProfileConfigV2), s.host)
 			if !ok {
 				return manageipc.ErrAccessDenied
 			}

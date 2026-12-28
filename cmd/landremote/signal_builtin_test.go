@@ -226,3 +226,69 @@ func TestSignalHotReloadIdleAndBusy(t *testing.T) {
 			savedBusy.OK, savedBusy.Signal.Restart, savedBusy.RestartBridge, savedBusy.SignalConfig.Notice)
 	}
 }
+
+func TestBuiltinSignalV2MigrationAndRotation(t *testing.T) {
+	dir := signalTestDir(t)
+	token, err := rendezvous.RandomHex(32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setBuiltinSignalForTest(t, "wss://initial.example.invalid", "", token)
+	p, _, ok := builtinDefaultSignalProfile()
+	if !ok {
+		t.Fatal("missing built-in profile")
+	}
+	p.AllowedInterfaces = []string{"test*"}
+	p.AllowedCIDRs = []string{"192.0.2.0/24"}
+	p.ICEServers = []rendezvous.ICEServerSpec{{URLs: []string{"turn:example.invalid"}, Username: "test"}}
+	raw, err := rendezvous.EncodeProfileV1(rendezvous.ProfileConfig{Version: 1, DefaultProfileID: p.ID, Profiles: []rendezvous.SignalProfile{p}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	signalTestWrite(t, dir, signalCurrent, raw)
+	migration, err := MigrateSignalV1(raw, nil, MigrationOptions{})
+	if err != nil || len(migration.Differences) != 0 {
+		t.Fatal("unexpected migration change", err, migration.Differences)
+	}
+	store := standaloneSignalStore(dir)
+	turn, err := rendezvous.RandomHex(32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	disk := mustSaveSignal(t, store, signalCommit{Revision: signalDigest(raw), Config: migration.Local.ProfileConfigV2,
+		ICECredentials: map[string]map[int]iceCredentialEdit{p.ID: {0: {Credential: turn}}}})
+	if disk.V2.Profiles[0].TokenRef != "" || strings.Contains(string(disk.raw), token) {
+		t.Fatal("persisted built-in credential")
+	}
+	next, err := rendezvous.RandomHex(32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	url := "wss://rotated.example.invalid"
+	pin := "sha256:" + strings.Repeat("a", 64)
+	setBuiltinSignalForTest(t, url, pin, next)
+	r, err := store.startRuntime(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.release()
+	q := effectiveSignalV2(r.V2.ProfileConfigV2).Profiles[0]
+	got, err := r.token(t.Context(), q)
+	if err != nil || got != next || q.URL != url || q.CertPinSHA256 != pin || r.V2.Profiles[0].URL != p.URL ||
+		len(q.MediaEgress.InterfaceGlobs) != 1 || len(q.MediaEgress.LocalCIDRs) != 1 || len(q.ICEServers) != 1 {
+		t.Fatal("rotation lost the destination, credential or local policy", err)
+	}
+	ice := q.ICEServers[0]
+	if got, err := r.readToken(t.Context(), ice.CredentialRef, true, r.iceBinding(q, ice)); err != nil || got != turn {
+		t.Fatal("rotation broke TURN binding", err)
+	}
+	export := signalCommand(t, &desktopBridge{dir: dir}, signalRequest{Op: "export-signal-config"})
+	if !export.OK || !strings.Contains(export.SignalExport, url) || strings.Contains(export.SignalExport, next) ||
+		strings.Contains(export.SignalExport, ice.CredentialRef) || strings.Contains(export.SignalExport, turn) {
+		t.Fatal("expected rotated, redacted V2 export")
+	}
+	q.URL = "wss://override.example.invalid"
+	if got, err := r.token(t.Context(), q); err == nil || got != "" {
+		t.Fatal("override inherited a built-in credential")
+	}
+}

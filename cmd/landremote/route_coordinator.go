@@ -140,7 +140,7 @@ func (r runtimeSignal) startV2(ctx context.Context, store *localPeerStore, inbou
 	if active.State != rendezvous.ConfigStateConfigured || active.V2.Version != 2 {
 		return nil, errSignalConfig
 	}
-	config, err := overrideSignalV2(active.V2.ProfileConfigV2, r.overrideURL, r.overridePin, r.tokenFile != "")
+	config, err := overrideSignalV2(effectiveSignalV2(active.V2.ProfileConfigV2), r.overrideURL, r.overridePin, r.tokenFile != "")
 	if err != nil {
 		return nil, err
 	}

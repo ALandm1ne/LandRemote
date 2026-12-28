@@ -135,7 +135,7 @@ func (h serviceDispatch) Execute(ctx context.Context, c winmanage.Caller, cmd ma
 		if e != nil || disk.V2.OwnerSubject != owner {
 			return manageipc.Reply{Code: "unavailable"}
 		}
-		public, e := rendezvous.EncodeBundleV2(disk.V2.ProfileConfigV2)
+		public, e := rendezvous.EncodeBundleV2(effectiveSignalV2(disk.V2.ProfileConfigV2))
 		if e != nil {
 			return manageipc.Reply{Code: "unavailable"}
 		}
