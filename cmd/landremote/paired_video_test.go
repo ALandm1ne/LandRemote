@@ -684,6 +684,8 @@ func TestPairedVideoWorkbenchRecovery(t *testing.T) {
 				share, _, _ := loopSharing(t)
 				go d.Run(hctx, PairedVideoHostConfig{
 					Policy: policy, ControlMode: "desktop", Source: "desktop", Display: display, Sharing: share,
+					// Keep reconnects on the simulated monitor even when Windows reports no outputs.
+					superScreen:   &fakeSuperScreen{},
 					AllowLoopback: true, NewPeer: loopbackVideoPeerFactory(),
 					SampleEndpoint: func(context.Context) (endpoint, error) {
 						if offline.Load() {
