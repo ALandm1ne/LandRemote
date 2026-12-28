@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"slices"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -185,7 +186,8 @@ func checkpointFile(f *os.File) (os.FileInfo, error) {
 	if err != nil || !info.Mode().IsRegular() || unsafeLink(info) || !singleLink(f, info) {
 		return nil, ErrPathOutsideRoot
 	}
-	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	token := windows.GetCurrentProcessToken()
+	user, err := token.GetTokenUser()
 	if err != nil {
 		return nil, ErrPermissionDenied
 	}
@@ -194,8 +196,32 @@ func checkpointFile(f *os.File) (os.FileInfo, error) {
 		return nil, ErrPermissionDenied
 	}
 	owner, _, err := sd.Owner()
-	if err != nil || owner == nil || !owner.Equals(user.User.Sid) {
+	if err != nil || owner == nil {
 		return nil, ErrPermissionDenied
 	}
+	if !owner.Equals(user.User.Sid) {
+		defaultOwner, ownerErr := currentTokenOwner(token)
+		if ownerErr != nil || !owner.Equals(defaultOwner) {
+			return nil, ErrPermissionDenied
+		}
+	}
 	return info, nil
+}
+
+func currentTokenOwner(token windows.Token) (*windows.SID, error) {
+	var n uint32
+	err := windows.GetTokenInformation(token, windows.TokenOwner, nil, 0, &n)
+	if err != windows.ERROR_INSUFFICIENT_BUFFER || n < uint32(unsafe.Sizeof((*windows.SID)(nil))) {
+		return nil, err
+	}
+	buf := make([]byte, n)
+	if err := windows.GetTokenInformation(token, windows.TokenOwner, &buf[0], n, &n); err != nil {
+		return nil, err
+	}
+	type tokenOwner struct{ Owner *windows.SID }
+	owner := (*tokenOwner)(unsafe.Pointer(&buf[0])).Owner
+	if owner == nil {
+		return nil, ErrPermissionDenied
+	}
+	return owner.Copy()
 }
