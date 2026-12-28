@@ -54,6 +54,25 @@ Views.KleinDialog {
         if (probeOnEntry && updates.info.autoCheckEffective) bridge.probeUpdateSources(false)
     }
     // Refresh once per dialog session, when General is first visited.
+    property bool cacheClearing: false
+    property string cacheResult: ""
+    function cacheSize(bytes) {
+        if (bytes === undefined) return "—"
+        const units = ["B", "KB", "MB", "GB", "TB"]
+        let i = 0
+        while (bytes >= 1024 && i < units.length - 1) { bytes /= 1024; ++i }
+        return bytes.toFixed(i ? 1 : 0) + " " + units[i]
+    }
+    function loadPage(index) {
+        if (index === 0) {
+            loadOutputs()
+            cacheResult = ""
+            bridge.getCacheInfo()
+        } else if (index === 2) {
+            if (!signalPane.dirty) bridge.getSignalConfig()
+            bridge.getFirewallStatus()
+        } else if (index === 3 && !diagPane.dirty) bridge.getDiagConfig()
+    }
     property bool outputsRequested: false
     function loadOutputs() {
         if (outputsRequested || tabs.currentIndex !== 0) return
@@ -124,8 +143,7 @@ Views.KleinDialog {
         loadDraft()
         signalPane.reset()
         diagPane.reset()
-        if (tabs.currentIndex === 3) bridge.getDiagConfig()
-        loadOutputs()
+        loadPage(tabs.currentIndex)
         generalScroll.contentItem.contentY = 0
         updates.contentItem.contentY = 0
     }
@@ -246,6 +264,10 @@ Views.KleinDialog {
             if (settings.visible && !settings.initial) settings.loadDraft()
         }
         function onPreferenceFinished(op, ok) { settings.saved(op, ok) }
+        function onCacheActionFinished(ok, message) {
+            settings.cacheClearing = false
+            settings.cacheResult = message
+        }
         function onServiceActionFinished(ok, message) {
             settings.serviceError = !ok
             settings.serviceMessage = message
@@ -345,11 +367,7 @@ Views.KleinDialog {
                 SettingsTab { pageIndex: 2; glyph: "globe"; objectName: "signalTab"; text: qsTr("网络与信令") }
                 SettingsTab { pageIndex: 3; glyph: "activity"; objectName: "diagTab"; text: qsTr("诊断日志") }
                 onCurrentIndexChanged: {
-                    if (settings.visible) settings.loadOutputs()
-                    if (currentIndex === 3 && settings.visible && !diagPane.dirty)
-                        settings.bridge.getDiagConfig()
-                    if (currentIndex === 2 && settings.visible && !signalPane.dirty)
-                        settings.bridge.getSignalConfig()
+                    if (settings.visible) settings.loadPage(currentIndex)
                 }
             }
             Rectangle {
@@ -555,6 +573,33 @@ Views.KleinDialog {
                                 checked: settings.draftExperimental
                                 onClicked: settings.draftExperimental = !settings.draftExperimental
                             }
+                        }
+                    }
+                    Views.KleinGroup {
+                        spacing: 4
+                        title: qsTr("存储与缓存")
+                        SettingRow {
+                            Views.PlainLabel { Layout.fillWidth: true; text: qsTr("本地缓存") }
+                            Views.PlainLabel {
+                                objectName: "cacheSizeLabel"
+                                font.family: Views.Theme.monoFontFamily
+                                text: settings.cacheSize(settings.bridge.cacheInfo.totalBytes)
+                            }
+                            Views.ViewButton {
+                                objectName: "clearCacheButton"
+                                text: qsTr("清理缓存")
+                                implicitHeight: 28
+                                enabled: settings.editable && !settings.bridge.busy && !updates.active && !settings.cacheClearing
+                                onClicked: {
+                                    settings.cacheClearing = true
+                                    settings.bridge.clearCache()
+                                }
+                            }
+                        }
+                        SettingHint {
+                            objectName: "cacheHint"
+                            text: settings.cacheResult || settings.bridge.cacheInfo.message
+                                || qsTr("包含更新安装包与临时缓存，保留待安装更新、密钥、配对设备和信令配置。")
                         }
                     }
                     Views.KleinGroup {

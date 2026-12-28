@@ -93,6 +93,7 @@ type winFileFullDirInfo struct {
 }
 
 type uninstallCleanupDeps struct {
+	tempDir          func() string
 	queryServicePID  func(serviceName string) (uint32, error)
 	listProcesses    func() ([]runningProcess, error)
 	knownFolder      func(id *windows.KNOWNFOLDERID) (string, error)
@@ -155,6 +156,7 @@ func (hkcuAutostartRunStore) deleteValue(name string) error {
 
 func defaultUninstallCleanupDeps() uninstallCleanupDeps {
 	return uninstallCleanupDeps{
+		tempDir:         os.TempDir,
 		queryServicePID: queryWindowsServicePID,
 		listProcesses:   enumerateLandRemoteProcesses,
 		knownFolder: func(id *windows.KNOWNFOLDERID) (string, error) {
@@ -204,7 +206,7 @@ func uninstallCleanupCommand(ctx context.Context, args []string, out io.Writer) 
 func uninstallCleanupWithDeps(ctx context.Context, args []string, out io.Writer, deps uninstallCleanupDeps) error {
 	f := flag.NewFlagSet("uninstall-cleanup", flag.ContinueOnError)
 	f.SetOutput(io.Discard)
-	action := f.String("action", "", "check-running | cleanup-autostart | has-data | record-recovery | cleanup-data")
+	action := f.String("action", "", "check-running | setup-firewall | cleanup-firewall | cleanup-autostart | has-data | record-recovery | cleanup-data")
 	appDir := f.String("app-dir", "", "installed application directory")
 	stateDir := f.String("state-dir", "", "machine state directory")
 	sasJournal := f.String("sas-journal", "", "optional SAS policy recovery journal path")
@@ -212,7 +214,7 @@ func uninstallCleanupWithDeps(ctx context.Context, args []string, out io.Writer,
 	ignoreServicePID := f.Bool("ignore-service-pid", false, "ignore only the running LandRemoteService PID and its managed worker")
 	purge := f.Bool("purge", false, "delete local LandRemote data directories")
 	if err := f.Parse(args); err != nil || f.NArg() != 0 {
-		return errors.New("usage: landremote uninstall-cleanup --action <check-running|cleanup-autostart|has-data|record-recovery|cleanup-data> --app-dir DIR [--state-dir DIR] [--sas-journal PATH] [--service-name NAME] [--ignore-service-pid] [--purge]")
+		return errors.New("usage: landremote uninstall-cleanup --action <check-running|setup-firewall|cleanup-firewall|cleanup-autostart|has-data|record-recovery|cleanup-data> --app-dir DIR [--state-dir DIR] [--sas-journal PATH] [--service-name NAME] [--ignore-service-pid] [--purge]")
 	}
 	cleanAppDir, err := normalizeFixedDir(*appDir)
 	if err != nil {
@@ -221,6 +223,13 @@ func uninstallCleanupWithDeps(ctx context.Context, args []string, out io.Writer,
 	switch *action {
 	case "check-running":
 		return runCheckRunning(cleanAppDir, *serviceName, *ignoreServicePID, uint32(os.Getpid()), out, deps)
+	case "setup-firewall", "cleanup-firewall":
+		return withFirewallStore(func(store firewallStore) error {
+			if *action == "setup-firewall" {
+				return setupFirewallWithStore(store, cleanAppDir)
+			}
+			return cleanupFirewallWithStore(store, cleanAppDir)
+		})
 	case "cleanup-autostart":
 		return runCleanupAutostart(cleanAppDir, deps.autostartStore)
 	case "has-data":
@@ -776,19 +785,22 @@ func runCleanupData(ctx context.Context, appDir, explicitStateDir, explicitSASJo
 		}
 	}
 
-	if !purge {
-		if incomplete {
-			return cliExitError{code: uninstallExitPartial, err: errors.New("pending recovery journals could not be fully reconciled")}
-		}
-		return nil
-	}
 	// Fail closed before destructive purge if the pending recovery manifest cannot be
 	// read or decoded, since an unknown custom recovery journal path could be deleted.
 	if manifestErr != nil {
 		return cliExitError{code: uninstallExitPartial, err: fmt.Errorf("pending recovery manifest unreadable: %w", manifestErr)}
 	}
 
-	for _, target := range []string{roots.machineState, roots.roamingData, roots.localData, roots.appLocal} {
+	targets := []string{filepath.Join(roots.localData, "updates"), filepath.Join(roots.localData, "cache")}
+	if purge {
+		targets = []string{roots.machineState, roots.roamingData, roots.localData, roots.appLocal}
+	}
+	if deps.tempDir != nil {
+		if temp, err := normalizeFixedDir(deps.tempDir()); err == nil {
+			targets = append(targets, filepath.Join(temp, "landremote-update"))
+		}
+	}
+	for _, target := range targets {
 		inc, err := purgeTreePinned(target, preservedPaths, out)
 		if err != nil {
 			if out != nil {
@@ -1032,12 +1044,31 @@ func listPinnedDirNames(dirH windows.Handle) ([]string, error) {
 	return names, nil
 }
 
-// purgeTreePinned deletes path strictly through pinned kernel directory handles
+// pinnedTree operates strictly through pinned kernel directory handles
 // with OBJ_DONT_REPARSE, FILE_OPEN_REPARSE_POINT, and no FILE_SHARE_DELETE on
-// pinned directories. Any reparse point at path or inside it is unlinked directly
-// without ever traversing its target. Any path listed in preservedPaths (lowercase
+// pinned directories. During deletion a reparse point is unlinked directly
+// without ever traversing its target. Any path listed in preserved (lowercase
 // cleaned absolute path) is skipped along with its ancestor directories.
+// The same pinned walker serves uninstall, manual cleanup and read-only sizing.
+// Only uninstall may remove identity/configuration data.
+type pinnedTree struct {
+	preserved map[string]bool
+	out       io.Writer
+	cache     *cacheInfo
+	measure   bool
+}
+
+func init() {
+	visitCacheTree = func(path string, clear bool, info *cacheInfo) (bool, error) {
+		return (pinnedTree{cache: info, measure: !clear}).walk(path)
+	}
+}
+
 func purgeTreePinned(path string, preservedPaths map[string]bool, out io.Writer) (bool, error) {
+	return (pinnedTree{preserved: preservedPaths, out: out}).walk(path)
+}
+
+func (tree pinnedTree) walk(path string) (bool, error) {
 	clean, err := normalizeFixedDir(path)
 	if err != nil {
 		return true, err
@@ -1050,17 +1081,32 @@ func purgeTreePinned(path string, preservedPaths map[string]bool, out io.Writer)
 		return true, err
 	}
 	defer closeHandles(pins)
-	return purgeChildPinned(parent, leaf, clean, 0, preservedPaths, out)
+	return tree.child(parent, leaf, clean, 0)
 }
 
-func purgeChildPinned(parent windows.Handle, name, fullPath string, depth int, preservedPaths map[string]bool, out io.Writer) (bool, error) {
+func (tree pinnedTree) child(parent windows.Handle, name, fullPath string, depth int) (bool, error) {
+	preservedPaths, out := tree.preserved, tree.out
+	if tree.cache != nil {
+		switch strings.ToLower(name) {
+		case "device-key.json", "paired-peers.json", "signal-profiles.json", "signal-config.json",
+			"signal-secrets", "ui-prefs.json", "peer_prefs", "sas-policy-journal.json",
+			windisplay.JournalFilename, windisplay.SuperScreenJournalFilename, pendingRecoveryManifestName:
+			return true, nil
+		}
+	}
 	if len(preservedPaths) > 0 && preservedPaths[strings.ToLower(fullPath)] {
 		return true, nil
 	}
 	if depth > uninstallMaxPurgeDepth {
 		return true, fmt.Errorf("exceeded maximum cleanup depth (%d) at %s", uninstallMaxPurgeDepth, name)
 	}
-	h, err := openRelativeForDelete(parent, name, true)
+	var h windows.Handle
+	var err error
+	if tree.measure {
+		h, err = ntOpenRelative(parent, name, windows.FILE_READ_ATTRIBUTES|windows.FILE_LIST_DIRECTORY|windows.SYNCHRONIZE, 0, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE)
+	} else {
+		h, err = openRelativeForDelete(parent, name, true)
+	}
 	if err != nil {
 		if isNotFoundErr(err) {
 			return false, nil
@@ -1077,8 +1123,24 @@ func purgeChildPinned(parent windows.Handle, name, fullPath string, depth int, p
 	// Never traverse reparse points (junctions or symlinks): unlink only the link itself.
 	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 ||
 		info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+		var size int64
+		if tree.cache != nil && info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+			if info.NumberOfLinks != 1 {
+				return true, nil
+			}
+			size = int64(info.FileSizeHigh)<<32 | int64(info.FileSizeLow)
+			tree.cache.TotalBytes += size
+			tree.cache.CleanableBytes += size
+			tree.cache.FileCount++
+		}
+		if tree.measure {
+			return false, nil
+		}
 		if err := markHandleForDelete(h, info.FileAttributes); err != nil {
 			return true, fmt.Errorf("delete %s: %w", name, err)
+		}
+		if tree.cache != nil {
+			tree.cache.FreedBytes += size
 		}
 		return false, nil
 	}
@@ -1098,7 +1160,7 @@ func purgeChildPinned(parent windows.Handle, name, fullPath string, depth int, p
 			incomplete = true
 			continue
 		}
-		childInc, childErr := purgeChildPinned(h, child, childPath, depth+1, preservedPaths, out)
+		childInc, childErr := tree.child(h, child, childPath, depth+1)
 		if childErr != nil {
 			if out != nil {
 				fmt.Fprintf(out, "remove %s/%s: %v\n", name, child, childErr)
@@ -1110,8 +1172,8 @@ func purgeChildPinned(parent windows.Handle, name, fullPath string, depth int, p
 		}
 	}
 
-	if incomplete {
-		return true, nil
+	if incomplete || tree.measure {
+		return incomplete, nil
 	}
 	if err := markHandleForDelete(h, info.FileAttributes); err != nil {
 		return true, fmt.Errorf("remove directory %s: %w", name, err)

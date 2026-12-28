@@ -156,6 +156,7 @@ func startResident(parent context.Context, o residentOptions, cfg runtimeSignal)
 	mux.dir = o.dir
 
 	d := newHostDaemon(cfg.Identity, store, mux.host)
+	d.status.InboundFirewallOK = localFirewall.cached().inboundOK()
 	t := newPeerStatusTracker(cfg.Identity, store, mux.status)
 	diagOut, closeDiag := openHostDiagLog(hostDiagPath(o.hostLog))
 	r := &residentRun{WorkerID: operationID(), host: d, tracker: t, router: mux, client: c, ctx: ctx, cancel: cancel, trackerErr: make(chan error, 1), closeLog: closeDiag, diag: diagOut}
@@ -183,6 +184,23 @@ func startResident(parent context.Context, o residentOptions, cfg runtimeSignal)
 	// This process owns signaling for both local and workbench viewers.
 	w.onAvailable = c.EndpointAvailable
 	d.changes = w.Changes()
+	r.workers.Go(func() {
+		// Publish from the ordinary host snapshot without waiting on COM
+		// or invoking it under the admission lock.
+		tick := time.NewTicker(5 * time.Second)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+				ok := localFirewall.cached().inboundOK()
+				d.mu.Lock()
+				d.status.InboundFirewallOK = ok
+				d.mu.Unlock()
+			}
+		}
+	})
 	r.workers.Add(4)
 	if diagOut != nil {
 		r.workers.Go(r.watchHostTeardown)

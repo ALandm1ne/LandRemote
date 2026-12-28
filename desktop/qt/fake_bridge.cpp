@@ -28,7 +28,7 @@ int main(int argc, char **argv)
         trace.flush();
         if (op == "quit") break;
         QJsonObject reply{{"v", 1}, {"ok", true}, {"code", "ok"}, {"message", ""}};
-        if (op == "snapshot" || op == "list-audio-outputs") {
+        if (op == "snapshot" || op == "list-audio-outputs" || op == "get-cache-info" || op == "get-firewall-status") {
             reply["closeMode"] = "exit";
             reply["themeMode"] = scenario == "diag-dark" ? "dark" : "light";
             reply["devices"] = QJsonArray{};

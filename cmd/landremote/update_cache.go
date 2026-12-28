@@ -921,6 +921,101 @@ func protectedInstallers(records []winupdate.ResultRecord) map[string]bool {
 	return keep
 }
 
+// Hold the mutation lock while checking result records and taking per-entry
+// leases. Never wait for a lease held by a download, ready update or installer.
+func (c *updateCache) scanEntries(ctx context.Context, ready string, clear bool, info *cacheInfo) {
+	unlock, err := c.lock(ctx, 0, true)
+	if err != nil {
+		info.SkippedCount++
+		return
+	}
+	defer unlock()
+	records, readErr := readInstallResults()
+	keep := protectedInstallers(records)
+	if readErr != nil {
+		info.SkippedCount++
+	}
+	skipped := c.visitEntriesLocked(ctx, func(kind, dir string, leased bool) bool {
+		name := filepath.Base(dir)
+		protected := leased || kind == "releases" && (readErr != nil || keep[name] || ready == name)
+		if protected {
+			info.ProtectedCount++
+		}
+		scanCacheEntry(dir, protected, clear, info)
+		return true
+	})
+	info.SkippedCount += skipped
+}
+
+// Caller holds byte zero. Only a successful exclusive lease authorizes
+// deletion. Returning false from visit ends the bounded cleanup pass.
+func (c *updateCache) visitEntriesLocked(ctx context.Context, visit func(kind, dir string, leased bool) bool) (skipped int) {
+	for _, kind := range []string{"releases", "staging"} {
+		root := filepath.Join(c.root, kind)
+		names, err := cacheNames(root, cacheScanLimit)
+		if err != nil {
+			skipped++
+			continue
+		}
+		for _, name := range names {
+			if ctx.Err() != nil {
+				return skipped + 1
+			}
+			if kind == "releases" && !cacheHex(name, 64) || kind == "staging" && !cacheHex(name, 32) {
+				skipped++
+				continue
+			}
+			dir := filepath.Join(root, name)
+			release, err := c.tryLock(cacheLeaseOffset(dir), true)
+			if err != nil && !errors.Is(err, errControlBusy) {
+				skipped++
+				continue
+			}
+			more := visit(kind, dir, err != nil)
+			if err == nil {
+				release()
+			}
+			if !more {
+				return skipped
+			}
+		}
+	}
+	return skipped
+}
+
+func scanCacheEntry(dir string, protected, clear bool, info *cacheInfo) {
+	// An active writer prevents inspectCacheEntry's no-write sharing.
+	// A pinned read can still report the partial size without acquiring
+	// delete access or counting these bytes as cleanable.
+	if protected && visitCacheTree != nil {
+		var measured cacheInfo
+		if partial, err := visitCacheTree(dir, false, &measured); partial || err != nil {
+			info.SkippedCount++
+		}
+		info.TotalBytes += measured.TotalBytes
+		info.FileCount += measured.FileCount
+		return
+	}
+	entry, err := inspectCacheEntry(dir)
+	if err != nil {
+		info.SkippedCount++
+		return
+	}
+	info.TotalBytes += entry.size
+	info.FileCount += len(entry.files)
+	if protected {
+		return
+	}
+	info.CleanableBytes += entry.size
+	if clear {
+		if entry.remove() != nil {
+			info.SkippedCount++
+		} else {
+			info.FreedBytes += entry.size
+		}
+	}
+}
+
 func (c *updateCache) cleanupInstalled(ctx context.Context, records []winupdate.ResultRecord) {
 	if len(protectedInstallers(records)) != 0 {
 		return
@@ -930,39 +1025,31 @@ func (c *updateCache) cleanupInstalled(ctx context.Context, records []winupdate.
 		return
 	}
 	defer unlock()
-	root := filepath.Join(c.root, "releases")
-	names, err := cacheNames(root, cacheScanLimit)
-	if err != nil {
-		return
-	}
 	removed := 0
-	for _, name := range names {
-		if ctx.Err() != nil || removed >= cacheCleanupLimit {
-			return
-		}
-		if !cacheHex(name, 64) {
-			continue
-		}
-		dir := filepath.Join(root, name)
-		release, err := c.tryLock(cacheLeaseOffset(dir), true)
-		if err != nil {
-			continue
+	c.visitEntriesLocked(ctx, func(kind, dir string, leased bool) bool {
+		if leased {
+			return true
 		}
 		e, err := inspectCacheEntry(dir)
-		if err == nil {
-			for file := range e.files {
-				if !validCacheInstaller(file) {
-					continue
-				}
-				version := strings.TrimSuffix(strings.TrimPrefix(file, "LandRemote-Setup-"), "-x64.exe")
-				if order, err := compareSemver(version, currentAppVersion()); err == nil && order <= 0 && e.remove() == nil {
-					removed++
-				}
-				break
-			}
+		if err == nil && e.stale(kind) && e.remove() == nil {
+			removed++
 		}
-		release()
+		return removed < cacheCleanupLimit
+	})
+}
+
+func (e cacheEntry) stale(kind string) bool {
+	if kind == "staging" {
+		return time.Since(e.modified) >= 24*time.Hour
 	}
+	for file := range e.files {
+		if validCacheInstaller(file) {
+			version := strings.TrimSuffix(strings.TrimPrefix(file, "LandRemote-Setup-"), "-x64.exe")
+			order, err := compareSemver(version, currentAppVersion())
+			return err == nil && order <= 0
+		}
+	}
+	return false
 }
 
 // reserve is called only with cache.lock byte zero held. When publishing,
@@ -1014,7 +1101,7 @@ func (c *updateCache) reserve(ctx context.Context, moving string, additional int
 				return err
 			}
 			e, err := inspectCacheEntry(dir)
-			if err == nil && time.Since(e.modified) >= 24*time.Hour && canClean() {
+			if err == nil && e.stale(kind) && canClean() {
 				cleaned++
 				if e.remove() == nil {
 					e.size = 0

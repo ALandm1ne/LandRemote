@@ -19,6 +19,9 @@ class Bridge final : public QObject {
     Q_PROPERTY(QString appCommit READ appCommit NOTIFY changed)
     Q_PROPERTY(bool serviceInstalled READ serviceInstalled NOTIFY changed)
     Q_PROPERTY(bool serviceRunning READ serviceRunning NOTIFY changed)
+    Q_PROPERTY(QVariantMap cacheInfo READ cacheInfo NOTIFY changed)
+    Q_PROPERTY(QVariantMap firewallStatus READ firewallStatus NOTIFY changed)
+    Q_PROPERTY(bool firewallBusy READ firewallBusy NOTIFY changed)
     Q_PROPERTY(bool serviceBusy READ serviceBusy NOTIFY changed)
     Q_PROPERTY(QVariantMap diagConfig READ diagConfig NOTIFY changed)
     Q_PROPERTY(QVariantMap diagState READ diagState NOTIFY changed)
@@ -71,6 +74,13 @@ public:
     QString appCommit() const { return commit; }
     bool serviceInstalled() const { return installed; }
     bool serviceRunning() const { return running; }
+    QVariantMap cacheInfo() const { return cacheData; }
+    QVariantMap firewallStatus() const { return firewallData; }
+    bool firewallBusy() const;
+    Q_INVOKABLE void getCacheInfo();
+    Q_INVOKABLE void clearCache();
+    Q_INVOKABLE void getFirewallStatus();
+    Q_INVOKABLE void repairFirewall();
     bool serviceBusy() const { return pending == "manage-service" || queued.value("op") == "manage-service"; }
     Q_INVOKABLE void manageService(const QString &action);
     QVariantMap signalConfig() const { return signalInfo; }
@@ -194,6 +204,8 @@ public:
     Q_INVOKABLE void setThemeMode(const QString &value);
     Q_INVOKABLE void setHostClipboardAllowed(bool enabled);
 signals:
+    void cacheActionFinished(bool ok, const QString &message);
+    void firewallActionFinished(bool ok, const QString &message);
     void serviceActionFinished(bool ok, const QString &message);
     void peerActionFinished(const QString &op, bool ok, const QString &message);
     void bridgeRestarted();
@@ -269,6 +281,8 @@ private:
     bool diagUploading = false;
     bool finishDiagUpload(const QJsonObject &reply);
     bool applyDiag(const QJsonObject &reply);
+    QVariantMap cacheData, firewallData;
+    bool cachePending = false, firewallPending = false;
     QVariantMap signalInfo, probeInfo;
     QVariantMap pairInfo;
     bool cancelPairPending = false;

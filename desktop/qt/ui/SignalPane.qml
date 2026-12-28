@@ -8,6 +8,8 @@ Item {
     id: pane
     objectName: "signalPane"
     required property var bridge
+    readonly property var firewall: bridge.firewallStatus
+    property string firewallMessage: ""
     required property bool saving
     signal manageServiceRequested()
     property alias contentItem: scroll.contentItem
@@ -274,6 +276,9 @@ Item {
                     || next.scope !== pane.base.scope || next.editable !== pane.base.editable
                     || next.notice !== pane.base.notice)) pane.reset()
         }
+        function onFirewallActionFinished(ok, message) {
+            pane.firewallMessage = !ok && message !== pane.firewall.summary ? message : ""
+        }
         function onSignalOperationFailed(error) {
             pane.probeRequested = false
             pane.exportRequested = false
@@ -378,6 +383,48 @@ Item {
             visible: !pane.current.id && pane.editable
             topPadding: 8
             text: qsTr("新建连接配置，或导入已有配置包。清空列表后将回退到内置默认信令或旧版配置。")
+        }
+        Views.KleinGroup {
+            Layout.topMargin: 6
+            Layout.bottomMargin: 6
+            title: qsTr("Windows 防火墙权限")
+            verticalPadding: 8
+            rowSpacing: 4
+            RowLayout {
+                Layout.fillWidth: true
+                Views.StatusBadge {
+                    objectName: "firewallStatusBadge"
+                    pill: true
+                    tone: pane.firewall.status === "ok" ? "online"
+                        : pane.firewall.status === "blocked_custom" ? "danger" : "warning"
+                    text: pane.bridge.firewallBusy ? qsTr("检测中")
+                        : pane.firewall.status === "ok" ? qsTr("正常")
+                        : pane.firewall.status === "blocked_custom" ? qsTr("策略受限")
+                        : pane.firewall.repairable ? qsTr("待修复") : qsTr("未知")
+                }
+                Item { Layout.fillWidth: true }
+                Views.ViewButton {
+                    objectName: "refreshFirewallButton"
+                    text: qsTr("重新检测")
+                    implicitHeight: 28
+                    enabled: !pane.bridge.firewallBusy && !pane.bridge.busy && !pane.saving
+                    onClicked: pane.bridge.getFirewallStatus()
+                }
+                Views.ViewButton {
+                    objectName: "repairFirewallButton"
+                    text: qsTr("一键修复网络权限")
+                    variant: "primary"
+                    visible: pane.firewall.repairable === true
+                    implicitHeight: 28
+                    enabled: !pane.bridge.firewallBusy && !pane.bridge.busy && !pane.saving
+                    onClicked: pane.bridge.repairFirewall()
+                }
+            }
+            Hint {
+                objectName: "firewallSummaryHint"
+                text: pane.firewall.summary || qsTr("暂时无法检测 Windows 防火墙权限")
+            }
+            Hint { visible: !!text; text: pane.firewallMessage; color: Views.Theme.warningText }
         }
         Row {
             Layout.topMargin: 6

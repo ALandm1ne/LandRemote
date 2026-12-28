@@ -493,13 +493,26 @@ class InstallerContract(unittest.TestCase):
             self.assertRegex(chinese, rf'(?m)^{key}=.*[\u4e00-\u9fff]')
             self.assertIn(f"CustomMessage('{key}')", CODE)
 
+    def test_firewall_lifecycle_is_best_effort(self):
+        post = CODE.split('procedure CurStepChanged', 1)[1].split('procedure DeinitializeSetup', 1)[0]
+        uninstall = CODE.split('procedure CurUninstallStepChanged', 1)[1]
+        self.assert_order(post, 'CurStep = ssPostInstall', '--action setup-firewall',
+                          "ManageService('service-install')", 'ShouldSilentRelaunch')
+        self.assert_order(uninstall, 'CurUninstallStep = usUninstall', 'WaitForAppProcessesExit',
+                          '--action cleanup-autostart', '--action cleanup-firewall', '--action cleanup-data')
+        for block, action in ((post, 'setup'), (uninstall, 'cleanup')):
+            hook = f"if (not RunUninstallCleanup('--action {action}-firewall --app-dir ' + " \
+                   "QuotedPath(ExpandConstant('{app}')), Code)) or (Code <> 0) then " \
+                   f"Log(Format('LandRemote firewall {action} returned %d', [Code]));"
+            self.assertIn(hook, ' '.join(block.split()))
+
     def test_clean_uninstall_checks_running_app_and_purges_safely(self):
         self.assertNotIn('DelTree(', CODE)
         self.assertNotIn('uninsdeletevalue', '\n'.join(section('Registry')))
-        self.assert_order(CODE, 'procedure AbortUninstall', 'if UninstallSilent then', 'Abort',
-                          'else', 'RaiseException(Message);',
-                          'function RunUninstallCleanup', r"Exe := ExpandConstant('{app}\landremote.exe');",
+        self.assert_order(CODE, 'function RunUninstallCleanup', r"Exe := ExpandConstant('{app}\landremote.exe');",
                           "Exec(Exe, 'uninstall-cleanup ' + Params",
+                          'procedure AbortUninstall', 'if UninstallSilent then', 'Abort',
+                          'else', 'RaiseException(Message);',
                           'function CheckAppRunningState', "'--action check-running --app-dir '",
                           "' --ignore-service-pid'", 'if not RunUninstallCleanup(Params, Code) then begin',
                           'Result := UninstallCheckFailed;', 'if Code = 0 then', 'Result := UninstallCheckClear',

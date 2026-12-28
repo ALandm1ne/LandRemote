@@ -104,6 +104,71 @@ func TestPurgeTreePinnedRootJunctionUnlinksOnlyLink(t *testing.T) {
 	}
 }
 
+func TestUninstallCleanupCaches(t *testing.T) {
+	for _, purge := range []bool{false, true} {
+		t.Run(map[bool]string{false: "keep", true: "purge"}[purge], func(t *testing.T) {
+			base := t.TempDir()
+			app, temp := filepath.Join(base, "app"), filepath.Join(base, "temp")
+			deps := uninstallCleanupDeps{
+				tempDir: func() string { return temp },
+				knownFolder: func(id *windows.KNOWNFOLDERID) (string, error) {
+					switch id {
+					case windows.FOLDERID_ProgramData:
+						return filepath.Join(base, "machine"), nil
+					case windows.FOLDERID_RoamingAppData:
+						return filepath.Join(base, "roaming"), nil
+					case windows.FOLDERID_LocalAppData:
+						return filepath.Join(base, "local"), nil
+					}
+					return "", errors.New("unexpected folder")
+				},
+			}
+			roots, err := resolvePurgeRoots(app, "", deps.knownFolder)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cache := []string{filepath.Join(roots.localData, "updates"), filepath.Join(roots.localData, "cache"), filepath.Join(temp, "landremote-update")}
+			for _, path := range cache {
+				putCacheFixture(t, filepath.Join(path, "nested", "data"))
+			}
+			files := []string{filepath.Join(roots.machineState, "device-key.json"), filepath.Join(roots.roamingData, "paired-peers.json"), filepath.Join(roots.localData, "signal-config.json"), filepath.Join(roots.appLocal, "ui-prefs.json")}
+			for _, path := range files {
+				putCacheFixture(t, path)
+			}
+			putCacheFixture(t, filepath.Join(temp, "keep"))
+			args := []string{"--action", "cleanup-data", "--app-dir", app}
+			if purge {
+				args = append(args, "--purge")
+			}
+			if err := uninstallCleanupWithDeps(t.Context(), args, nil, deps); err != nil {
+				t.Fatal(err)
+			}
+			for _, path := range cache {
+				requireCachePath(t, path, false)
+			}
+			for _, path := range files {
+				requireCachePath(t, path, !purge)
+			}
+			requireCachePath(t, filepath.Join(temp, "keep"), true)
+
+			// Even a custom recovery path nested inside a cache survives a
+			// failed reconciliation. Unrelated bytes are still disposable.
+			journal := filepath.Join(cache[2], "custom-sas.json")
+			sibling := filepath.Join(cache[2], "old.exe")
+			putCacheFixture(t, journal)
+			putCacheFixture(t, sibling)
+			deps.reconcileSAS = func(string) error { return errors.New("still pending") }
+			err = uninstallCleanupWithDeps(t.Context(), append(args, "--sas-journal", journal), nil, deps)
+			var partial cliExitError
+			if !errors.As(err, &partial) || partial.code != uninstallExitPartial {
+				t.Fatal(err)
+			}
+			requireCachePath(t, journal, true)
+			requireCachePath(t, sibling, false)
+		})
+	}
+}
+
 func TestPurgeTreePinnedMissingRootIsCleanSuccess(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "does-not-exist", "LandRemote")
 	inc, err := purgeTreePinned(missing, nil, nil)

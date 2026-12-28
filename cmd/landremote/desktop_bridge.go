@@ -76,6 +76,7 @@ type desktopRequest struct {
 	ReadOnly            bool               `json:"readOnly,omitempty"`
 }
 type desktopDevice struct {
+	FirewallBlocked      bool            `json:"firewallBlocked,omitempty"`
 	CanFileManager       bool            `json:"canFileManager"`
 	SuperScreenOnConnect bool            `json:"superScreenOnConnect"`
 	MediaPrefs           peerMediaConfig `json:"mediaPrefs"`
@@ -114,6 +115,8 @@ type qtViewerSession struct {
 }
 
 type desktopReply struct {
+	CacheInfo         *cacheInfo                `json:"cacheInfo,omitempty"`
+	Firewall          *firewallHealth           `json:"firewall,omitempty"`
 	UpdateReceipt     *updateReceipt            `json:"updateReceipt,omitempty"`
 	PairState         *desktopPairState         `json:"pairState,omitempty"`
 	DiagPending       bool                      `json:"diagPending,omitempty"`
@@ -191,6 +194,15 @@ func parseDesktopRequest(line []byte) (desktopRequest, bool) {
 		return q, false
 	}
 	switch header.Op {
+	case "get-cache-info", "clear-cache", "get-firewall-status", "repair-firewall":
+		var msg struct {
+			Version int    `json:"v"`
+			Op      string `json:"op"`
+		}
+		if _, err := qtFields(line, "v", "op"); err != nil || decodeQtJSON(line, &msg) != nil || msg.Version != 1 {
+			return q, false
+		}
+		return desktopRequest{Version: 1, Op: msg.Op}, true
 	case "manage-service":
 		var msg struct {
 			Version int    `json:"v"`
@@ -966,6 +978,12 @@ func (b *desktopBridge) handle(ctx context.Context, q desktopRequest) desktopRep
 	if b.updater == nil {
 		b.updater = newAppUpdater(ctx, b.dir)
 	}
+	if q.Op == "get-cache-info" || q.Op == "clear-cache" {
+		return b.handleCache(ctx, q.Op == "clear-cache")
+	}
+	if q.Op == "get-firewall-status" || q.Op == "repair-firewall" {
+		return b.handleFirewall(ctx, q.Op == "repair-firewall")
+	}
 	if q.Op == "manage-service" {
 		return b.manageService(ctx, q.ServiceAction)
 	}
@@ -1146,6 +1164,7 @@ func (b *desktopBridge) handle(ctx context.Context, q desktopRequest) desktopRep
 		settings, _ := loadSignalSettings(b.dir)
 		summary, _ := b.signalSummary(settings)
 		reply.Signal = &summary
+		reply.Firewall = localFirewall.cached()
 	}
 	reply.AppVersion, reply.AppCommit = currentAppVersion(), currentAppCommit()
 	reply.ServiceInstalled, reply.ServiceRunning = b.installed, b.running
@@ -1415,7 +1434,8 @@ func (b *desktopBridge) modelReply(snapshot bool, started *qtViewerSession, code
 	if v := m.viewer; v != nil && v.sharing != nil && v.verified {
 		progress = v.sharing.status()
 	}
-	for _, row := range residents.Devices {
+	for i, row := range residents.Devices {
+		p := s.peers[i]
 		prefs, _, _ := preferencesFor(m.o.dir, row.DeviceID).snapshot()
 		canSend := false
 		if v := m.viewer; v != nil && v.peer == row.DeviceID && v.sharing != nil && v.verified {
@@ -1427,7 +1447,12 @@ func (b *desktopBridge) modelReply(snapshot bool, started *qtViewerSession, code
 			code, msg = "setting-failed", err.Error()
 		}
 		display, displayErr := loadPeerDisplayConfig(m.o.dir, row.DeviceID)
-		devices = append(devices, desktopDevice{statusDevice: row, SuperScreenOnConnect: displayErr == nil && display.SuperScreenOnConnect, MediaPrefs: media, ClipboardSync: prefs.Clipboard, FileTransfer: prefs.Files, CanSendFiles: canSend})
+		devices = append(devices, desktopDevice{
+			statusDevice:         row,
+			FirewallBlocked:      p.Online && p.UpdatedAt != 0 && p.InboundFirewallOK != nil && !*p.InboundFirewallOK,
+			SuperScreenOnConnect: displayErr == nil && display.SuperScreenOnConnect,
+			MediaPrefs:           media, ClipboardSync: prefs.Clipboard, FileTransfer: prefs.Files, CanSendFiles: canSend,
+		})
 	}
 	return desktopReply{PairState: b.pairSnapshotLocked(), ViewerSession: viewerSession, Transfer: progress, Version: 1, OK: code == "ok", Code: code, AudioMuted: m.audioMuted.Load(), Devices: devices, Host: s.host, Message: msg, CanDisconnect: s.busy, ControlPolicy: policy}
 }

@@ -492,12 +492,29 @@ begin
   end;
 end;
 
+function RunUninstallCleanup(const Params: String; var Code: Integer): Boolean;
+var
+  Exe: String;
+begin
+  Code := -1;
+  Exe := ExpandConstant('{app}\landremote.exe');
+  if not FileExists(Exe) then begin
+    Result := False;
+    exit;
+  end;
+  Result := Exec(Exe, 'uninstall-cleanup ' + Params, ExpandConstant('{app}'),
+    SW_HIDE, ewWaitUntilTerminated, Code);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   Code: Integer;
 begin
   if CurStep = ssPostInstall then begin
     ReleaseSessionGuard;
+    if (not RunUninstallCleanup('--action setup-firewall --app-dir ' +
+        QuotedPath(ExpandConstant('{app}')), Code)) or (Code <> 0) then
+      Log(Format('LandRemote firewall setup returned %d', [Code]));
     if ServiceWasInstalledBeforeUpgrade or
         (not IsSupervisedUpdate and WizardIsTaskSelected('installservice')) then begin
       ManageService('service-install');
@@ -536,20 +553,6 @@ begin
     Abort
   else
     RaiseException(Message);
-end;
-
-function RunUninstallCleanup(const Params: String; var Code: Integer): Boolean;
-var
-  Exe: String;
-begin
-  Code := -1;
-  Exe := ExpandConstant('{app}\landremote.exe');
-  if not FileExists(Exe) then begin
-    Result := False;
-    exit;
-  end;
-  Result := Exec(Exe, 'uninstall-cleanup ' + Params, ExpandConstant('{app}'),
-    SW_HIDE, ewWaitUntilTerminated, Code);
 end;
 
 function CheckAppRunningState(IgnoreServicePID: Boolean): Integer;
@@ -693,6 +696,9 @@ begin
       if not RunUninstallCleanup('--action cleanup-autostart --app-dir ' +
           QuotedPath(ExpandConstant('{app}')), Code) or (Code <> 0) then
         Log(Format('LandRemote autostart cleanup returned %d', [Code]));
+      if (not RunUninstallCleanup('--action cleanup-firewall --app-dir ' +
+          QuotedPath(ExpandConstant('{app}')), Code)) or (Code <> 0) then
+        Log(Format('LandRemote firewall cleanup returned %d', [Code]));
       Params := '--action cleanup-data --app-dir ' + QuotedPath(ExpandConstant('{app}')) +
         ' --state-dir ' + QuotedPath(StateDir);
       if SASJournal <> '' then

@@ -532,6 +532,17 @@ Pane {
                             onClicked: page.fileManagerRequested()
                         }
                     }
+                    PlainLabel {
+                        objectName: "peerFirewallWarning"
+                        visible: !!page.device && page.device.firewallBlocked === true
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                        Layout.bottomMargin: 10
+                        font.pixelSize: Theme.caption
+                        wrapMode: Text.Wrap
+                        color: Theme.warning
+                        text: qsTr("对端 Windows 防火墙可能拦截入站连接，请在被控端「设置 → 网络与信令」中修复网络权限。")
+                    }
                 KleinGroup {
                     title: qsTr("连接偏好")
                     Layout.minimumWidth: 0

@@ -2594,6 +2594,12 @@ private slots:
         auto *apply = w->findChild<QQuickItem *>("settingsSaveButton");
         QVERIFY(settings && output && apply);
         QTRY_COMPARE(ui.fixture.operations().count("list-audio-outputs"), 1);
+        QTRY_COMPARE(ui.fixture.operations().count("get-cache-info"), 1);
+        QVERIFY(ui.visible("cacheSizeLabel") && ui.visible("cacheHint"));
+        QSignalSpy cleared(&b, &Bridge::cacheActionFinished);
+        QVERIFY(click(w, "clearCacheButton"));
+        QTRY_COMPARE(cleared.count(), 1);
+        QCOMPARE(ui.fixture.operations().count("clear-cache"), 1);
         auto choose = [](QObject *selector, const QVariant &id) {
             return QMetaObject::invokeMethod(selector, "chosen", Q_ARG(QVariant, id));
         };
@@ -3450,6 +3456,7 @@ private slots:
         auto *repo = w->findChild<QQuickItem *>("updateRepoInput");
         repo->setProperty("text", "draft/keep");
         settings->trigger();
+        QTRY_COMPARE(ui.fixture.operations().count("get-cache-info"), 2);
         updates->trigger();
         QCOMPARE(repo->property("text").toString(), "draft/keep");
         QVERIFY(ui.visible("updateRepoInput"));
@@ -3630,6 +3637,7 @@ private slots:
         QCOMPARE(trayStatus->text(), "本机屏幕共享中 · 仅观看");
         emit shell.settingsRequested();
         auto *settings = window->findChild<QObject *>("settingsDialog"); QVERIFY(settings); QTRY_VERIFY(settings->property("visible").toBool());
+        QTRY_COMPARE(f.operations().count("get-cache-info"), 1);
         auto *audio = window->findChild<QObject *>("toggleAudioMute");
         QVERIFY(audio && audio->property("enabled").toBool());
         QVERIFY(QMetaObject::invokeMethod(audio, "clicked"));
@@ -3651,7 +3659,7 @@ private slots:
         QCOMPARE(b.devices()[0].toMap()["phase"].toString(), "connected"); // unrelated outbound viewer
         QSignalSpy done(&b, &Bridge::shutdownComplete);
         QCOMPARE(b.closeMode(), "hide"); window->close(); QTRY_COMPARE(done.count(), 1); // unavailable tray overrides hide
-        QVERIFY(!window->isVisible()); QCOMPARE(f.operations(), QStringList({"snapshot", "set-super-screen-on-connect", "start", "reveal", "set-control", "list-audio-outputs", "set-audio-mute", "set-control", "disconnect", "quit"}));
+        QVERIFY(!window->isVisible()); QCOMPARE(f.operations(), QStringList({"snapshot", "set-super-screen-on-connect", "start", "reveal", "set-control", "list-audio-outputs", "get-cache-info", "set-audio-mute", "set-control", "disconnect", "quit"}));
         QCOMPARE(f.trace().count("\"mode\":\"read-only\""), 1); QCOMPARE(f.trace().count("\"mode\":\"allowed\""), 1);
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
     }
@@ -4167,6 +4175,12 @@ private slots:
         QVERIFY(click(w, "signalTab"));
         QTRY_VERIFY(!b.busy() && pane->property("editable").toBool());
         QVERIFY(item("signalTab")->property("checked").toBool());
+        QTRY_VERIFY(ui.fixture.operations().contains("get-firewall-status"));
+        QVERIFY(ui.visible("firewallStatusBadge") && ui.visible("firewallSummaryHint"));
+        QTRY_VERIFY(!b.firewallBusy());
+        QVERIFY(click(w, "refreshFirewallButton"));
+        QTRY_COMPARE(ui.fixture.operations().count("get-firewall-status"), 2);
+        QTRY_VERIFY(!b.firewallBusy());
         QVERIFY(!pane->property("dirty").toBool());
         QVERIFY(!QJsonDocument::fromVariant(b.signalConfig()).toJson().contains("unexpected-secret"));
         saveFixtureImage(w, "signal-light.png");
@@ -4676,7 +4690,7 @@ private slots:
         QVERIFY(!ui.visible("settingsDialog") && !ui.visible("unsavedChangesDialog"));
         QVERIFY(prompts.isEmpty());
         for (const auto &operation : ui.fixture.operations())
-            QVERIFY(operation == "snapshot" || operation == "list-audio-outputs");
+            QVERIFY(operation == "snapshot" || operation == "list-audio-outputs" || operation == "get-cache-info");
 
         QVERIFY(click(w, "openSettings"));
         QVERIFY(!settings->property("dirty").toBool());

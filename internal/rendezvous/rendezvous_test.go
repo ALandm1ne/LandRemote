@@ -344,6 +344,28 @@ func TestRelayAndReconnectAfterServerRestart(t *testing.T) {
 	}
 }
 
+func TestOptionalInboundFirewallStatus(t *testing.T) {
+	host, _ := NewEphemeralIdentity()
+	ctrl, _ := NewEphemeralIdentity()
+	now := time.Now()
+	p := HostStatusPayload{UpdatedAt: now.Unix()}
+	raw, _ := json.Marshal(p)
+	if bytes.Contains(raw, []byte("inbound_firewall_ok")) {
+		t.Fatal("unknown must be omitted")
+	}
+	for _, ok := range []bool{false, true} {
+		p.InboundFirewallOK = &ok
+		s, err := SignHostStatus(host, ctrl.Public, "status", 1, p, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := OpenHostStatus(ctrl, host.Public, s, now)
+		if err != nil || got.InboundFirewallOK == nil || *got.InboundFirewallOK != ok {
+			t.Fatalf("firewall status lost: %v", err)
+		}
+	}
+}
+
 func TestSealedHostStatus(t *testing.T) {
 	host, _ := NewEphemeralIdentity()
 	ctrl, _ := NewEphemeralIdentity()

@@ -20,15 +20,16 @@ import (
 
 type StatusReqPayload struct{}
 type HostStatusPayload struct {
-	Ready         bool   `json:"ready"`
-	Busy          bool   `json:"busy"`
-	ActivePeer    string `json:"active_peer,omitempty"`
-	LANIP         string `json:"lan_ip,omitempty"`
-	Hostname      string `json:"hostname,omitempty"`
-	ControlMode   string `json:"control_mode,omitempty"`
-	SessionState  string `json:"session_state,omitempty"`
-	ServiceBacked bool   `json:"service_backed,omitempty"`
-	UpdatedAt     int64  `json:"updated_at"`
+	InboundFirewallOK *bool  `json:"inbound_firewall_ok,omitempty"`
+	Ready             bool   `json:"ready"`
+	Busy              bool   `json:"busy"`
+	ActivePeer        string `json:"active_peer,omitempty"`
+	LANIP             string `json:"lan_ip,omitempty"`
+	Hostname          string `json:"hostname,omitempty"`
+	ControlMode       string `json:"control_mode,omitempty"`
+	SessionState      string `json:"session_state,omitempty"`
+	ServiceBacked     bool   `json:"service_backed,omitempty"`
+	UpdatedAt         int64  `json:"updated_at"`
 }
 
 type sealedStatus struct {

@@ -667,9 +667,28 @@ ApplicationWindow {
                     Views.PlainLabel {
                         objectName: "localHostStatus"
                         visible: root.bridge.hostObservable
-                        Layout.maximumWidth: root.narrow ? 210 : 360
+                        Layout.minimumWidth: 0
+                        Layout.maximumWidth: firewallLink.visible ? 110 : root.narrow ? 210 : 360
+                        elide: Text.ElideRight
                         font.pixelSize: Views.Theme.caption; color: Views.Theme.secondary
                         text: root.bridge.host ? qsTr("· %1").arg(root.bridge.host) : qsTr("· 后台服务")
+                    }
+                    Views.ViewButton {
+                        id: firewallLink
+                        objectName: "firewallWarningLink"
+                        readonly property string status: root.bridge.firewallStatus.status || ""
+                        visible: status === "blocked_auto" || status === "missing_allow" || status === "blocked_custom"
+                        variant: "quiet"
+                        implicitHeight: 24
+                        horizontalPadding: 6
+                        text: status === "blocked_custom" ? qsTr("防火墙策略受限 · 查看") : qsTr("防火墙可能拦截入站 · 去修复")
+                        contentItem: Views.PlainLabel {
+                            text: firewallLink.text
+                            font.pixelSize: Views.Theme.caption
+                            color: Views.Theme.warning
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                        onClicked: settings.showPage(2)
                     }
                     Views.PlainLabel {
                         id: feedback

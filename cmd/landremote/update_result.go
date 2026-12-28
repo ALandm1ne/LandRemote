@@ -193,7 +193,14 @@ func (b *desktopBridge) reconcileInstall(ctx context.Context, explicit bool) {
 	}
 	cache := u.cache
 	u.mu.Unlock()
-	if cache != nil && err == nil && (outcome == "installed" || outcome == "") {
-		cache.cleanupInstalled(ctx, records)
+	if err == nil && (outcome == "installed" || outcome == "") {
+		if u.Active() {
+			c.retryResults = true
+			return
+		}
+		if cache != nil {
+			cache.cleanupInstalled(ctx, records)
+		}
+		collectLegacyCache()
 	}
 }

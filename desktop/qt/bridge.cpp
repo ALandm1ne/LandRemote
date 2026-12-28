@@ -110,8 +110,16 @@ bool validFileManagerReply(const QJsonObject &reply) {
     return true;
 }
 
+bool firewallCommand(const QString &op) {
+    return op == "get-firewall-status" || op == "repair-firewall";
+}
+
+bool maintenanceCommand(const QString &op) {
+    return firewallCommand(op) || op == "get-cache-info" || op == "clear-cache";
+}
+
 bool backgroundRequest(const QString &op) {
-    return op == "snapshot" || op == "list-audio-outputs" || op == "signal-probe-status";
+    return op == "get-cache-info" || op == "snapshot" || op == "list-audio-outputs" || op == "signal-probe-status";
 }
 
 // Rebuild every nested object. Never forward a QVariant subtree from an
@@ -603,6 +611,39 @@ void Bridge::manageService(const QString &actionName) {
     action(std::move(req));
 }
 
+bool Bridge::firewallBusy() const {
+    return firewallPending || firewallCommand(pending) || firewallCommand(queued.value("op").toString());
+}
+
+void Bridge::getCacheInfo() {
+    if (pending == "get-cache-info") return;
+    cachePending = !pending.isEmpty() || busy();
+    if (!cachePending) action(request("get-cache-info"));
+}
+
+void Bridge::clearCache() {
+    if (!updateEnabled() || busy() || flushing) {
+        emit cacheActionFinished(false, tr("工作台正忙，请稍后重试。"));
+        return;
+    }
+    action(request("clear-cache"));
+}
+
+void Bridge::getFirewallStatus() {
+    if (firewallCommand(pending)) return;
+    firewallPending = !pending.isEmpty() || busy();
+    if (firewallPending) emit changed();
+    else action(request("get-firewall-status"));
+}
+
+void Bridge::repairFirewall() {
+    if (!updateEnabled() || busy() || firewallBusy() || flushing) {
+        emit firewallActionFinished(false, tr("工作台正忙，请稍后重试。"));
+        return;
+    }
+    action(request("repair-firewall"));
+}
+
 void Bridge::getSignalConfig() {
     if (busy()) { getSignalPending = true; return; }
     getSignalPending = false;
@@ -1092,7 +1133,7 @@ bool Bridge::allowed(const QJsonObject &req) const
     }
     if (op == "clear-all-peers") return controllerAvailable();
     if (op == "reset-local-identity") return updateEnabled() && backendMode == "resident" && !running;
-    if (diagCommand(op) || signalCommand(op) || op == "manage-service" || op == "list-audio-outputs" || isUpdateRequest(op)) return updateEnabled();
+    if (maintenanceCommand(op) || diagCommand(op) || signalCommand(op) || op == "manage-service" || op == "list-audio-outputs" || isUpdateRequest(op)) return updateEnabled();
     if (op == "file-manager-list-local") return updateEnabled();
     if (isFileManagerRequest(op)) {
         const auto id = req["deviceId"].toString();
@@ -1170,7 +1211,7 @@ void Bridge::dispatchNext()
         bool requireInbound = false;
         if (!stopId.isEmpty() && stopId == viewerId) {
             const auto op = queued.value("op").toString();
-            if (!isPreference(op) && !signalCommand(op) && !diagCommand(op) && op != "manage-service")
+            if (!isPreference(op) && !signalCommand(op) && !diagCommand(op) && !maintenanceCommand(op) && op != "manage-service")
                 rejectUpdate(std::exchange(queued, {}), "cancelled");
             writeRequest(request("stop-viewer"));
             return;
@@ -1247,7 +1288,7 @@ void Bridge::writeRequest(QJsonObject req)
     const auto sent = child.write(line);
     if (diagCommand(pending) || signalCommand(pending) || pairCommand(pending) || pending == "set-update-config") line.fill(0);
     if (sent != line.size()) { fail(tr("无法向本地服务发送请求。")); return; }
-    deadline.start(pending == "manage-service" ? 90000 : pending == "snapshot" ? std::min(timeout, 8000) : timeout);
+    deadline.start((pending == "manage-service" || pending == "repair-firewall") ? 90000 : pending == "snapshot" ? std::min(timeout, 8000) : timeout);
     if (pending != "snapshot" && pending != "signal-probe-status") emit changed();
 }
 
@@ -1268,7 +1309,7 @@ void Bridge::readReply()
     const auto reply = doc.object();
     const auto info = reply["update"].toObject();
     const bool serviceRequest = pending == "manage-service";
-    const bool metadata = serviceRequest || diagCommand(pending) || signalCommand(pending) || reply["code"] == "bad-request";
+    const bool metadata = serviceRequest || maintenanceCommand(pending) || diagCommand(pending) || signalCommand(pending) || reply["code"] == "bad-request";
     const auto nextUpdate = metadata || (!reply.contains("update") && !schemaOffered) ? updateInfo
         : updateSnapshot(info, reply["appVersion"].toString(version), configSecret);
     if (lf != buffer.size() - 1 || !doc.isObject() || reply["v"] != 1 || !reply["ok"].isBool()
@@ -1307,6 +1348,10 @@ void Bridge::readReply()
     deadline.stop();
     const QString finished = std::exchange(pending, {});
     const auto submitted = std::exchange(activeUpdate, {});
+    if (finished == "clear-cache")
+        emit cacheActionFinished(reply["ok"].toBool(), reply["message"].toString());
+    if (firewallCommand(finished))
+        emit firewallActionFinished(reply["ok"].toBool(), reply["message"].toString());
     if (serviceRequest) {
         const bool restart = reply["restartBridge"].toBool();
         if (restart) recycleBridge();
@@ -1372,6 +1417,10 @@ void Bridge::readReply()
         getDiagConfig();
     if (!failed && !stopping && pending.isEmpty() && std::exchange(getSignalPending, false))
         getSignalConfig();
+    if (!failed && !stopping && pending.isEmpty() && std::exchange(firewallPending, false))
+        getFirewallStatus();
+    if (!failed && !stopping && pending.isEmpty() && std::exchange(cachePending, false))
+        getCacheInfo();
     if (!failed && !stopping && pending.isEmpty() && std::exchange(outputRefreshPending_, false))
         listAudioOutputs();
     if (!failed && !stopping) {
@@ -1457,6 +1506,31 @@ bool Bridge::applyReply(const QJsonObject &reply, bool committing, const QVarian
 {
     if (!validPreferences(reply) || !validFileManagerReply(reply)) return false;
     if (reply.contains("restartBridge") && !reply["restartBridge"].isBool()) return false;
+    if (reply["firewall"].isObject()) {
+        const auto h = reply["firewall"].toObject();
+        if (!oneOf(h["status"], {"ok", "blocked_auto", "blocked_custom", "missing_allow", "unknown"})
+            || !h["summary"].isString() || !h["ok"].isBool() || !h["repairable"].isBool()) return false;
+        QStringList profiles;
+        for (const auto &profile : h["activeProfiles"].toArray())
+            if (oneOf(profile, {"domain", "private", "public"})) profiles.append(profile.toString());
+        const QVariantMap next{{"status", h["status"].toString()}, {"summary", h["summary"].toString()},
+            {"ok", h["ok"].toBool()}, {"repairable", h["repairable"].toBool()}, {"activeProfiles", profiles}};
+        if (next != firewallData) { firewallData = next; emit changed(); }
+    }
+    if (maintenanceCommand(pending)) {
+        if (reply["cacheInfo"].isObject()) {
+            const auto info = reply["cacheInfo"].toObject();
+            QVariantMap next;
+            for (auto key : {"totalBytes", "cleanableBytes", "fileCount", "protectedCount", "freedBytes", "skippedCount"}) {
+                if (info[key].toInteger(-1) < 0) return false;
+                next[key] = info[key].toInteger();
+            }
+            next["message"] = info["message"].toString();
+            cacheData = next;
+        }
+        emit changed();
+        return true;
+    }
     if (pending == "manage-service") {
         if (!reply["message"].isString() || (reply.contains("restartBridge") && !reply["restartBridge"].isBool()))
             return false;
@@ -1543,11 +1617,11 @@ bool Bridge::applyReply(const QJsonObject &reply, bool committing, const QVarian
         const auto id = item.value("deviceId").toString();
         if (id.isEmpty() || ids.contains(id) || !item.value("name").isString() || !item.value("phase").isString()) return false;
         ids.insert(id);
-        for (auto key : {"clipboardSync", "fileTransfer", "canSendFiles", "canFileManager", "superScreenOnConnect"})
+        for (auto key : {"clipboardSync", "fileTransfer", "canSendFiles", "canFileManager", "firewallBlocked", "superScreenOnConnect"})
             if (item.contains(key) && !item.value(key).isBool()) return false;
         auto prefs = item.contains("mediaPrefs") ? item["mediaPrefs"].toObject() : media::defaults();
         if (!media::validDesktopPrefs(prefs) || !media::mergeVideoPrefs(prefs, item)) return false;
-        next.append(QVariantMap{{"superScreenOnConnect",item.value("superScreenOnConnect").toBool()}, {"mediaPrefs", prefs.toVariantMap()}, {"clipboardSync", item.value("clipboardSync").toBool(true)},
+        next.append(QVariantMap{{"firewallBlocked", item["firewallBlocked"].toBool()}, {"superScreenOnConnect",item.value("superScreenOnConnect").toBool()}, {"mediaPrefs", prefs.toVariantMap()}, {"clipboardSync", item.value("clipboardSync").toBool(true)},
             {"fileTransfer", item.value("fileTransfer").toBool(true)}, {"canSendFiles", item.value("canSendFiles").toBool(false)},
             {"canFileManager", item.value("canFileManager").toBool(false)}, {"deviceId", id},
             {"name", item.value("name").toString()}, {"phase", item.value("phase").toString()}});
@@ -1622,6 +1696,8 @@ void Bridge::fail(const QString &message)
     transferInfo.clear(); fileManagerInfo.clear(); fileManagerQueue.clear(); hostText.clear(); statusText = message;
     if (!rows.isEmpty()) { rows.clear(); emit devicesChanged(); }
     emit changed();
+    if (op == "clear-cache") emit cacheActionFinished(false, message);
+    if (firewallCommand(op)) emit firewallActionFinished(false, message);
     if (managing) emit serviceActionFinished(false, message);
     if (peerManageCommand(op)) emit peerActionFinished(op, false, message);
     if (isPreference(op)) emit preferenceFinished(op, false);
@@ -1688,7 +1764,9 @@ void Bridge::shutdown()
     resetUpdateSession("cancelled");
     configSecret.clear();
     if (deferredClose.isEmpty() && queued.value("op") == "set-close-mode") deferredClose = queued;
-    const bool wasIdle = pending.isEmpty();
+    // A background size read can finish ahead of quit on the serial pipe.
+    // It has no user intent to commit or cancel during shutdown.
+    const bool canSendQuit = pending.isEmpty() || pending == "get-cache-info";
     pending.clear();
     queued = {};
     fileManagerInfo.clear();
@@ -1699,7 +1777,7 @@ void Bridge::shutdown()
     // device actions are replayed, and no further replies are consumed as state.
     if (!failed && recycle != Recycle::Closing && child.state() == QProcess::Running) {
         if (!deferredClose.isEmpty()) child.write(QJsonDocument(deferredClose).toJson(QJsonDocument::Compact) + '\n');
-        else if (wasIdle) child.write(QJsonDocument(request("quit")).toJson(QJsonDocument::Compact) + '\n');
+        else if (canSendQuit) child.write(QJsonDocument(request("quit")).toJson(QJsonDocument::Compact) + '\n');
     }
     child.closeWriteChannel();
     if (!reap.isActive() && !forced) reap.start(int(grace.remainingTime()));
