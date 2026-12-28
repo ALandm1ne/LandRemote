@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"net"
 	"net/netip"
@@ -93,13 +94,55 @@ func (l lanListener) Accept() (net.Conn, error) {
 	}
 }
 
+func companionFilter(p rendezvous.SignalProfile, rows []adapterCandidate) func(netip.Addr) bool {
+	f, err := profileFilter(p)
+	var prefixes []netip.Prefix
+	if err == nil {
+		for _, row := range rows {
+			if row.IP.Is4() && !row.Loopback && !row.IP.IsLoopback() && row.prefix > 0 && row.prefix <= 32 && f.Evaluate(row.Candidate).Allow {
+				prefixes = append(prefixes, netip.PrefixFrom(row.IP, row.prefix).Masked())
+			}
+		}
+	}
+	allowed := lanAddressFilter(p)
+	return func(ip netip.Addr) bool {
+		if !ip.Is4() || !allowed(ip) {
+			return false
+		}
+		if testing.Testing() && ip.IsLoopback() {
+			return true
+		}
+		for _, prefix := range prefixes {
+			if !prefix.Contains(ip) {
+				continue
+			}
+			// /31 point-to-point links and host routes have no reserved endpoints.
+			if prefix.Bits() >= 31 {
+				return true
+			}
+			addr := ip.As4()
+			mask := ^uint32(0) >> prefix.Bits()
+			host := binary.BigEndian.Uint32(addr[:]) & mask
+			if host != 0 && host != mask {
+				return true
+			}
+		}
+		return false
+	}
+}
+
 func listenLANCompanion(p rendezvous.SignalProfile) net.Listener {
+	// adapterCandidates returns preferred unicast addresses on up adapters.
+	var rows []adapterCandidate
+	if !testing.Testing() {
+		rows, _ = adapterCandidates() // fail closed without a matching prefix
+	}
 	for _, port := range []int{51270, 0} {
 		if testing.Testing() && port != 0 {
 			continue
 		}
-		if ln, err := net.Listen("tcp", lanListenAddr(port)); err == nil {
-			return lanListener{ln, lanAddressFilter(p)}
+		if ln, err := net.Listen("tcp4", lanListenAddr(port)); err == nil {
+			return lanListener{ln, companionFilter(p, rows)}
 		}
 	}
 	return nil

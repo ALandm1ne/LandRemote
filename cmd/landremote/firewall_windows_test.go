@@ -10,6 +10,8 @@ import (
 )
 
 type fakeFirewall struct {
+	blockAll                       int32
+	blockErr                       error
 	rules                          []firewallRule
 	active, disabled, defaultAllow int32
 	listErr                        error
@@ -19,6 +21,9 @@ type fakeFirewall struct {
 
 func (s *fakeFirewall) CurrentProfileTypes() (int32, error)   { return s.active, nil }
 func (s *fakeFirewall) FirewallEnabled(p int32) (bool, error) { return s.disabled&p == 0, nil }
+func (s *fakeFirewall) BlockAllInboundTraffic(p int32) (bool, error) {
+	return s.blockAll&p != 0, s.blockErr
+}
 func (s *fakeFirewall) DefaultInboundAction(p int32) (int32, error) {
 	if s.defaultAllow&p != 0 {
 		return fwActionAllow, nil
@@ -218,5 +223,25 @@ func TestFirewallCOMReadOnly(t *testing.T) {
 	}
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestFirewallBlockAllInboundTraffic(t *testing.T) {
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "landremote.exe")
+	for _, rules := range [][]firewallRule{nil, managedFirewallRules(dir)} {
+		s := &fakeFirewall{active: 6, blockAll: 4, rules: rules}
+		h := inspectFirewallHealthWithStore(s, exe)
+		if h.OK || h.Repairable || h.Status != "blocked_custom" || !strings.Contains(h.Summary, "阻止所有传入连接") {
+			t.Fatal(h)
+		}
+		s.disabled = 4
+		if h := inspectFirewallHealthWithStore(s, exe); h.Status == "blocked_custom" {
+			t.Fatal(h)
+		}
+		s.blockErr = errors.New("policy query failed")
+		if h := inspectFirewallHealthWithStore(s, exe); h.Status != "unknown" {
+			t.Fatal(h)
+		}
 	}
 }

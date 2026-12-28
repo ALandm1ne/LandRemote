@@ -77,7 +77,7 @@ func TestLANDiscoveryPairCodeOnly(t *testing.T) {
 func TestLANDiscoveryRuntime(t *testing.T) {
 	setBuiltinSignalForTest(t, "", "", "")
 	t.Setenv("LANDREMOTE_SIGNAL_URL", "")
-	for name, url := range map[string]string{"pure": "", "offline-WSS": "wss://127.0.0.1:1"} {
+	for name, url := range map[string]string{"pure": "", "offline-WSS": "wss://127.0.0.1:1", "controller-only": ""} {
 		t.Run(name, func(t *testing.T) {
 			enableTestLAN(t)
 			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
@@ -90,11 +90,18 @@ func TestLANDiscoveryRuntime(t *testing.T) {
 				if err != nil || plan.URL != url {
 					t.Fatal("cannot resolve resident", err)
 				}
-				c, err := plan.start(ctx, store, true)
+				listen := name != "controller-only" || id == host
+				c, err := plan.startRoutes(ctx, store, listen, true)
 				if err != nil {
 					t.Fatal(err)
 				}
 				t.Cleanup(c.Close)
+				if !listen {
+					direct := c.(*directSignalClient)
+					if direct.listener != nil || direct.lan.Port != 0 {
+						t.Fatal("controller opened an inbound port")
+					}
+				}
 				if !c.Connected() {
 					t.Fatal("listener unavailable")
 				}
@@ -227,5 +234,29 @@ func TestLANDiscoveryPolicyAndExpiry(t *testing.T) {
 	c.UpdateLANHint(peer, netip.MustParseAddrPort("127.0.0.1:1234"))
 	if c.hint(peer).IsValid() {
 		t.Fatal("revoked hint stored")
+	}
+}
+
+func TestLANDiscoveryCompanionSubnet(t *testing.T) {
+	p := rendezvous.SignalProfile{}
+	row := adapterCandidate{Candidate: rendezvous.Candidate{IP: netip.MustParseAddr("10.195.18.5"), Physical: true, Interface: "Ethernet"}, prefix: 20}
+	allow := companionFilter(p, []adapterCandidate{row})
+	for ip, want := range map[string]bool{
+		"10.195.31.254": true, "10.195.16.1": true, "10.170.18.6": false,
+		"10.195.32.1": false, "10.195.16.0": false, "10.195.31.255": false,
+		"127.0.0.1": true, "fd00::1": false,
+	} {
+		if allow(netip.MustParseAddr(ip)) != want {
+			t.Errorf("%s: want %v", ip, want)
+		}
+	}
+	peer := netip.MustParseAddr("10.195.18.4")
+	row.prefix = 31
+	if !companionFilter(p, []adapterCandidate{row})(peer) {
+		t.Fatal("point-to-point peer rejected")
+	}
+	row.Loopback = true
+	if companionFilter(p, []adapterCandidate{row})(peer) || companionFilter(p, nil)(peer) {
+		t.Fatal("no eligible interface")
 	}
 }

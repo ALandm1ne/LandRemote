@@ -41,6 +41,7 @@ type firewallRule struct {
 type firewallStore interface {
 	CurrentProfileTypes() (int32, error)
 	FirewallEnabled(int32) (bool, error)
+	BlockAllInboundTraffic(int32) (bool, error)
 	DefaultInboundAction(int32) (int32, error)
 	ListRules() ([]firewallRule, error)
 	AddRule(firewallRule) error
@@ -189,7 +190,7 @@ func inspectFirewallHealthWithStore(store firewallStore, exePath string) firewal
 	exePath = filepath.Clean(exePath)
 	h := firewallHealth{Status: "ok", OK: true, Summary: "入站网络权限正常"}
 	var rules []firewallRule
-	var blocked, custom, missing bool
+	var blockAll, blocked, custom, missing bool
 	for i, name := range []string{"domain", "private", "public"} {
 		bit := int32(1) << i
 		if mask&bit == 0 {
@@ -201,6 +202,14 @@ func inspectFirewallHealthWithStore(store firewallStore, exePath string) firewal
 			return unknownFirewall()
 		}
 		if !enabled {
+			continue
+		}
+		all, err := store.BlockAllInboundTraffic(bit)
+		if err != nil {
+			return unknownFirewall()
+		}
+		if all {
+			blockAll = true
 			continue
 		}
 		if rules == nil {
@@ -232,10 +241,12 @@ func inspectFirewallHealthWithStore(store firewallStore, exePath string) firewal
 		}
 	}
 	switch {
+	case blockAll:
+		h.Status, h.Summary = "blocked_custom", "Windows 防火墙已开启「阻止所有传入连接」，请在 Windows 防火墙设置中关闭该选项。"
 	case custom:
 		h.Status, h.Summary = "blocked_custom", "检测到自定义防火墙阻止策略，无法自动清除，请在 Windows 防火墙高级设置中放行 landremote.exe。"
 	case blocked:
-		h.Status, h.Summary, h.Repairable = "blocked_auto", "Windows 防火墙已阻止入站连接，可通过管理员授权修复。", true
+		h.Status, h.Summary, h.Repairable = "blocked_auto", "Windows 防火墙已阻止入站连接，可在此修复网络权限。", true
 	case missing:
 		h.Status, h.Summary, h.Repairable = "missing_allow", "当前网络配置缺少入站放行规则，可能导致其他设备无法连入。", true
 	}
@@ -391,6 +402,11 @@ func (s nativeFirewall) CurrentProfileTypes() (int32, error) { return s.policy.n
 func (s nativeFirewall) FirewallEnabled(profile int32) (bool, error) {
 	var v int16
 	err := s.policy.call(8, uintptr(profile), uintptr(unsafe.Pointer(&v)))
+	return v != 0, err
+}
+func (s nativeFirewall) BlockAllInboundTraffic(profile int32) (bool, error) {
+	var v int16
+	err := s.policy.call(12, uintptr(profile), uintptr(unsafe.Pointer(&v)))
 	return v != 0, err
 }
 func (s nativeFirewall) DefaultInboundAction(profile int32) (int32, error) {
