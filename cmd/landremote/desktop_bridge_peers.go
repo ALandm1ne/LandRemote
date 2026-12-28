@@ -127,7 +127,8 @@ func (b *desktopBridge) disconnectMatchingInbound(ctx context.Context, id, role 
 	waitCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	if b.worker != nil {
-		if role == rendezvous.RoleController && b.worker.latest != nil && b.worker.latest.Busy {
+		s := b.worker.latest
+		if role == rendezvous.RoleController && s != nil && s.Busy && id != "" && s.ActivePeerID == id {
 			_ = b.worker.command(waitCtx, workbenchRequest{Op: "disconnect"})
 		}
 		return
@@ -219,31 +220,41 @@ func (b *desktopBridge) handleResetLocalIdentity() desktopReply {
 	if r != nil {
 		r.close()
 	}
-	store := openPeerStore(b.dir)
-	peers, err := store.List()
-	if err != nil {
-		return b.modelReply(false, nil, "store-error", "无法读取已配对设备列表。")
-	}
-	for _, p := range peers {
-		if _, revErr := store.SetRevoked(p.DeviceID, true, 0); revErr != nil && !errors.Is(revErr, errPeerEpochExhausted) {
-			return b.modelReply(false, nil, "store-error", "无法撤销全部设备信任状态，请重试。")
-		}
-	}
-	for _, p := range peers {
-		if _, rmErr := store.Remove(p.DeviceID); rmErr != nil && !errors.Is(rmErr, rendezvous.ErrPeerUnknown) {
-			return b.modelReply(false, nil, "store-error", "无法移除已配对设备记录，请重试。")
-		}
-	}
-	_ = clearAllPeerPrefs(b.dir)
-	_ = clearAllSignalPeerPolicies(b.dir)
 	newID, err := rendezvous.ReplaceIdentity(b.dir)
 	if err != nil {
+		if r != nil {
+			defer func() {
+				b.model.mu.Lock()
+				defer b.model.mu.Unlock()
+				b.model.start()
+			}()
+		}
 		return b.modelReply(false, nil, "identity-error", "无法重置本机设备身份，请检查目录写入权限。")
 	}
 	b.model.mu.Lock()
 	b.model.id = newID
 	b.model.mu.Unlock()
-	reply := b.modelReply(false, nil, "ok", "已重置本机设备身份，正在重新上线…")
+	clearWorkerStartupError(b.dir)
+
+	// The old identity is gone. Finish independent cleanup even on a store
+	// failure, then recycle the bridge with the new identity in either case.
+	store := openPeerStore(b.dir)
+	peers, cleanupErr := store.List()
+	for _, p := range peers {
+		if _, revErr := store.SetRevoked(p.DeviceID, true, 0); revErr != nil && !errors.Is(revErr, errPeerEpochExhausted) {
+			cleanupErr = revErr
+		}
+	}
+	for _, p := range peers {
+		if _, rmErr := store.Remove(p.DeviceID); rmErr != nil && !errors.Is(rmErr, rendezvous.ErrPeerUnknown) {
+			cleanupErr = rmErr
+		}
+	}
+	code, message := "ok", "已重置本机设备身份，正在重新上线…"
+	if errors.Join(cleanupErr, clearAllPeerPrefs(b.dir), clearAllSignalPeerPolicies(b.dir)) != nil {
+		code, message = "store-error", "本机设备身份已重置，但配对数据未完全清除。请检查写入权限并清空配对设备。"
+	}
+	reply := b.modelReply(false, nil, code, message)
 	reply.RestartBridge = true
 	return reply
 }

@@ -708,9 +708,16 @@ func TestWorkbenchServiceController(t *testing.T) {
 		}
 	}
 	unavailable(call("snapshot"))
+	activeID := strings.Repeat("ab", 32)
+	f.r.host.mu.Lock()
+	f.r.host.activePeerID = activeID
+	f.r.host.mu.Unlock()
 	stop := f.listen(t, testPipeUser)
 	if r := call("snapshot"); !r.OK || !r.ServiceRunning || !r.ControllerAvailable || !r.HostManageable || !r.HostObservable || !r.CanDisconnect || r.Host == "" || len(r.Devices) != 1 || r.Devices[0].Phase != "ready" {
 		t.Fatal(r)
+	}
+	if b.worker.latest.ActivePeerID != activeID {
+		t.Fatal("worker snapshot lost the full inbound peer ID")
 	}
 	if r := call("refresh"); !r.OK || r.Devices[0].Name != "refreshed" {
 		t.Fatal(r)

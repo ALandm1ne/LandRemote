@@ -40,6 +40,7 @@ type workbenchSnapshot struct {
 	ActiveSessions       int
 	SessionBusy          bool
 	DeviceID             string
+	ActivePeerID         string `json:"activePeerId,omitempty"`
 	// Only used by the native resident UI.
 	local      rendezvous.HostStatusPayload
 	connected  bool

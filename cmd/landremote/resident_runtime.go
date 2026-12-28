@@ -469,6 +469,7 @@ func (r *residentRun) observation() *workbenchSnapshot {
 	n := int(localSessions.Load())
 	s := &workbenchSnapshot{
 		Peers: peers, Host: residentTrayLabel(p, connected), Busy: p.Busy,
+		ActivePeerID:   r.host.ActivePeerID(),
 		ControlAllowed: r.host.configuredControlAllowed(),
 		ActiveSessions: n, SessionBusy: n > 0 || p.Busy,
 		local: p, connected: connected,

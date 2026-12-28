@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -277,6 +278,104 @@ func TestDesktopResetLocalIdentity(t *testing.T) {
 	}
 	if afterCfg, err := rendezvous.NewProfileStore(dir).Load(); err != nil || len(afterCfg.Profiles) != 2 {
 		t.Fatalf("signaling profiles lost after identity reset: err=%v", err)
+	}
+}
+
+func TestResetIdentityFailureRecovery(t *testing.T) {
+	dir := t.TempDir()
+	id, err := rendezvous.LoadOrCreateIdentity(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := seedPairedHost(t, dir, "Alpha")
+	store := openPeerStore(dir)
+	p := directProfile(localListener(t).Addr())
+	cfg := rendezvous.ProfileConfig{Version: 1, DefaultProfileID: p.ID, Profiles: []rendezvous.SignalProfile{p}}
+	if err := rendezvous.NewProfileStore(dir).Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+	m := initTrayModel(t.Context(), residentOptions{dir: dir}, id, nil)
+	defer m.close()
+	b := &desktopBridge{dir: dir, model: m}
+	client, err := newDirectSignalClient(t.Context(), id, store, cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	m.r = &residentRun{host: &HostDaemon{id: id}, client: client, tracker: &PeerStatusTracker{}, cancel: cancel}
+
+	// Make the atomic replacement fail without changing directory permissions.
+	path := filepath.Join(dir, "device-key.json")
+	if err := os.Rename(path, path+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	reply := b.handleResetLocalIdentity()
+	if reply.OK || reply.Code != "identity-error" || reply.RestartBridge || m.id != id || ctx.Err() == nil {
+		t.Fatal("failed replacement did not retain the old identity", reply.Code)
+	}
+	// CGO-disabled builds reject native startup, but must still attempt it.
+	if m.r == nil && (requireMedia() == nil || !m.startFailed) {
+		t.Fatal("resident was not restarted")
+	}
+	if rec, err := store.Get(peer.DeviceID); err != nil || rec.IsRevoked() {
+		t.Fatal("peer lost before replacement", err)
+	}
+}
+
+func TestResetIdentityRestartsAfterCleanupError(t *testing.T) {
+	dir := t.TempDir()
+	id, err := rendezvous.LoadOrCreateIdentity(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := initTrayModel(t.Context(), residentOptions{dir: dir}, id, nil)
+	defer m.close()
+	b := &desktopBridge{dir: dir, model: m}
+	writeWorkerStartupError(dir, errDirectTLS)
+	if err := os.WriteFile(openPeerStore(dir).path, []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	reply := b.handleResetLocalIdentity()
+	current, err := rendezvous.LoadExistingIdentity(dir)
+	if err != nil || current.DeviceID == id.DeviceID || current.DeviceID != m.id.DeviceID ||
+		reply.OK || reply.Code != "store-error" || !reply.RestartBridge {
+		t.Fatal("identity changed without recovery", reply.Code, err)
+	}
+	if _, ok := readWorkerStartupError(dir); ok {
+		t.Fatal("stale failure survived reset")
+	}
+}
+
+func TestDisconnectMatchingInboundWorker(t *testing.T) {
+	id := strings.Repeat("ab", 32)
+	other := id[:62] + "cd"
+	calls := make(chan string, 4)
+	w := &workbenchBackend{dial: func(context.Context) (workbenchConn, error) {
+		client, server := net.Pipe()
+		go func() {
+			defer server.Close()
+			var q workbenchRequest
+			_ = readWorkbench(server, &q, 4096)
+			calls <- q.Op
+		}()
+		return client, nil
+	}}
+	b := desktopBridge{worker: w}
+	for _, s := range []*workbenchSnapshot{nil, {Busy: true}, {ActivePeerID: id}, {Busy: true, ActivePeerID: other}} {
+		w.latest = s
+		b.disconnectMatchingInbound(t.Context(), id, rendezvous.RoleController)
+	}
+	if len(calls) != 0 {
+		t.Fatal("disconnected an unrelated session")
+	}
+	w.latest = &workbenchSnapshot{Busy: true, ActivePeerID: id}
+	b.disconnectMatchingInbound(t.Context(), id, rendezvous.RoleController)
+	if len(calls) != 1 || <-calls != "disconnect" {
+		t.Fatal("matching controller was not disconnected")
 	}
 }
 
