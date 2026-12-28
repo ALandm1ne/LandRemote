@@ -12,12 +12,13 @@ import (
 )
 
 type Prefs struct {
-	ExperimentalFeatures bool          `json:"experimentalFeatures"`
-	Media                MediaPrefs    `json:"media"`
-	Viewport             ViewportPrefs `json:"viewport"`
-	Audio                AudioPrefs    `json:"audio"`
-	Display              DisplayPrefs  `json:"display"`
-	Transfer             TransferPrefs `json:"transfer"`
+	ViewerShortcuts      ViewerShortcuts `json:"viewerShortcuts"`
+	ExperimentalFeatures bool            `json:"experimentalFeatures"`
+	Media                MediaPrefs      `json:"media"`
+	Viewport             ViewportPrefs   `json:"viewport"`
+	Audio                AudioPrefs      `json:"audio"`
+	Display              DisplayPrefs    `json:"display"`
+	Transfer             TransferPrefs   `json:"transfer"`
 }
 
 type MediaPrefs struct {
@@ -89,11 +90,12 @@ type TransferPrefs struct {
 // False and zero are meaningful settings, so Normalize never infers omission.
 func Defaults() Prefs {
 	return Prefs{
-		Media:    MediaPrefs{QualityPreset: "auto", Codec: "auto", EncoderMode: "auto"},
-		Viewport: ViewportPrefs{ScaleMode: ScaleFit, DefaultWindowed: true, RememberWindowBounds: true},
-		Audio:    AudioPrefs{Volume: 100, JitterMode: "balanced", OpusBitrateKbps: 128},
-		Display:  DisplayPrefs{ResolutionMode: "keep", DPIMode: "keep", RestoreOnDisconnect: true},
-		Transfer: TransferPrefs{ConflictPolicy: "rename", ClipboardSync: true, FileDropEnabled: true},
+		ViewerShortcuts: DefaultViewerShortcuts(),
+		Media:           MediaPrefs{QualityPreset: "auto", Codec: "auto", EncoderMode: "auto"},
+		Viewport:        ViewportPrefs{ScaleMode: ScaleFit, DefaultWindowed: true, RememberWindowBounds: true},
+		Audio:           AudioPrefs{Volume: 100, JitterMode: "balanced", OpusBitrateKbps: 128},
+		Display:         DisplayPrefs{ResolutionMode: "keep", DPIMode: "keep", RestoreOnDisconnect: true},
+		Transfer:        TransferPrefs{ConflictPolicy: "rename", ClipboardSync: true, FileDropEnabled: true},
 	}
 }
 
@@ -158,6 +160,7 @@ func (d *DisplayPrefs) normalize() {
 // Normalize makes a complete preference set safe to consume. Invalid display
 // requests fall back to keeping the host's current settings.
 func (p *Prefs) Normalize() {
+	p.ViewerShortcuts.repair()
 	m := &p.Media
 	switch m.QualityPreset {
 	case "auto", "low", "balanced", "high", "custom":
@@ -219,6 +222,9 @@ func (p *Prefs) Normalize() {
 // Validate rejects noncanonical settings for callers that must not silently
 // change user requests (including the legacy import path).
 func (p Prefs) Validate() error {
+	if err := p.ViewerShortcuts.Validate(); err != nil {
+		return err
+	}
 	n := p
 	n.Normalize()
 	switch {

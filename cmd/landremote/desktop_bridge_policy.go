@@ -251,7 +251,7 @@ func (b *desktopBridge) handleManaged(ctx context.Context, q desktopRequest) (re
 		reply.PairState = m.pollPair(ctx)
 		reply.Firewall = localFirewall.cached()
 		reply.Signal = &signalSummary{Scope: "service", Source: "managed"}
-	case q.Op == "set-theme-mode" || q.Op == "set-close-mode" || q.Op == "set-hud-visible" || q.Op == "set-experimental-features" || q.Op == "set-audio-output" || q.Op == "set-audio-volume" || q.Op == "list-audio-outputs":
+	case q.Op == "set-viewer-shortcuts" || q.Op == "set-theme-mode" || q.Op == "set-close-mode" || q.Op == "set-hud-visible" || q.Op == "set-experimental-features" || q.Op == "set-audio-output" || q.Op == "set-audio-volume" || q.Op == "list-audio-outputs":
 		if _, err := b.handleUIPreference(q); err != nil {
 			return idleDesktopReply("setting-failed", "无法保存用户偏好")
 		}

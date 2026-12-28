@@ -14,6 +14,90 @@ ScrollView {
     readonly property var sharing: bridge.hostAudio
     readonly property bool canShare: !!sharing.capable && !!sharing.canElevate
         && sharing.state !== "closing" && !bridge.hostAudioPending && bridge.hostAudioWritable
+    property string recording: ""
+    property string shortcutError: ""
+    property var remembered: ({})
+    function resetRecording() {
+        recording = ""
+        shortcutError = ""
+        remembered = Object.assign({}, bridge.defaultViewerShortcuts())
+    }
+    function editShortcut(action, chord) {
+        const values = form.draftShortcuts
+        if (chord !== "disabled" && Object.keys(values).some(k => k !== action && values[k] === chord)) {
+            shortcutError = qsTr("此组合键已用于其他操作，请选择不同的组合键。")
+            return false
+        }
+        if (chord === "disabled") remembered[action] = values[action]
+        const next = Object.assign({}, values)
+        next[action] = chord
+        form.draftShortcuts = next
+        recording = ""
+        shortcutError = ""
+        return true
+    }
+    component ShortcutRow: RowLayout {
+        id: row
+        required property string action
+        required property string label
+        readonly property string chord: pane.form.draftShortcuts[action]
+        readonly property bool listening: pane.recording === action
+        Layout.fillWidth: true
+        Layout.preferredHeight: 42
+        enabled: pane.form.editable
+        Views.PlainLabel {
+            Layout.fillWidth: true
+            Layout.minimumWidth: 0
+            text: row.label
+        }
+        Views.ViewButton {
+            id: recorder
+            objectName: "recordShortcut_" + row.action
+            Layout.preferredWidth: Math.max(160, implicitWidth)
+            Layout.minimumWidth: 0
+            horizontalPadding: 6
+            selected: row.listening
+            text: row.listening ? qsTr("请按下组合键…") : row.chord === "disabled" ? qsTr("已禁用") : row.chord
+            font.family: Views.Theme.monoFontFamily
+            Accessible.name: row.label + " " + text
+            onClicked: {
+                pane.shortcutError = ""
+                pane.recording = row.listening ? "" : row.action
+                forceActiveFocus()
+            }
+            onActiveFocusChanged: if (!activeFocus && row.listening) {
+                pane.recording = ""
+                pane.shortcutError = ""
+            }
+            Keys.onShortcutOverride: event => { if (row.listening) event.accepted = true }
+            Keys.onPressed: event => {
+                if (!row.listening) return
+                event.accepted = true
+                if (event.isAutoRepeat) return
+                if (event.key === Qt.Key_Escape) {
+                    pane.recording = ""
+                    pane.shortcutError = ""
+                    return
+                }
+                if ([Qt.Key_Control, Qt.Key_Alt, Qt.Key_Shift, Qt.Key_Meta].includes(event.key)) return
+                const chord = pane.bridge.recordViewerChord(event.key, event.modifiers)
+                if (!chord) {
+                    pane.shortcutError = qsTr("请按修饰键和字母、数字、功能键或导航键。不能使用 Ctrl+Alt+Delete。")
+                    return
+                }
+                pane.editShortcut(row.action, chord)
+            }
+        }
+        Views.KleinSwitch {
+            objectName: "enableShortcut_" + row.action
+            Accessible.name: qsTr("启用") + row.label
+            checked: row.chord !== "disabled"
+            onToggled: {
+                if (!pane.editShortcut(row.action, checked ? pane.remembered[row.action] : "disabled"))
+                    checked = Qt.binding(() => row.chord !== "disabled")
+            }
+        }
+    }
     property string confirmation: ""
     readonly property string consentScope: canShare && sharing.processAvailable
         ? sharing.workerInstance + "/" + sharing.generation : ""
@@ -313,10 +397,35 @@ ScrollView {
         }
         Views.KleinGroup {
             title: qsTr("远控快捷键")
+            caption: qsTr("点击组合键开始录制，按 Esc 取消。禁用后，按键将直接发送到远端。")
+            ShortcutRow { action: "fullscreen"; label: qsTr("进入 / 退出全屏") }
+            Rule {}
+            ShortcutRow { action: "mute"; label: qsTr("切换远端静音") }
+            Rule {}
+            ShortcutRow { action: "sas"; label: qsTr("发送 Ctrl+Alt+Del") }
+            Rule {}
             RowLayout {
-                Layout.fillWidth: true; Layout.preferredHeight: 42
-                Views.PlainLabel { Layout.fillWidth: true; text: qsTr("切换全屏") }
-                Views.PlainLabel { text: "Ctrl+Alt+F"; font.family: Views.Theme.monoFontFamily; color: Views.Theme.secondary }
+                Layout.fillWidth: true
+                Layout.minimumHeight: 42
+                Views.PlainLabel {
+                    objectName: "shortcutError"
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    color: Views.Theme.danger
+                    font.pixelSize: Views.Theme.caption
+                    text: pane.shortcutError
+                    wrapMode: Text.Wrap
+                }
+                Views.ViewButton {
+                    objectName: "resetViewerShortcuts"
+                    text: qsTr("恢复默认")
+                    variant: "quiet"
+                    enabled: pane.form.editable
+                    onClicked: {
+                        pane.resetRecording()
+                        pane.form.draftShortcuts = pane.bridge.defaultViewerShortcuts()
+                    }
+                }
             }
         }
     }

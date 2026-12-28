@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"landremote/internal/diag"
+	"landremote/internal/prefs"
 	"landremote/internal/transfer"
 )
 
@@ -24,6 +25,7 @@ import (
 // read-only status pipe, it is NOT a public control listener. No cache, lease or
 // new signaling connection is created for each poll.
 type desktopRequest struct {
+	shortcuts       prefs.ViewerShortcuts
 	ServiceAction   string `json:"-"`
 	launch          *qtViewerLaunch
 	viewportEdit    *qtViewportEdit
@@ -83,8 +85,9 @@ func (d desktopDevice) MarshalJSON() ([]byte, error) {
 }
 
 type desktopReply struct {
-	CacheInfo *cacheInfo      `json:"cacheInfo,omitempty"`
-	Firewall  *firewallHealth `json:"firewall,omitempty"`
+	ViewerShortcuts prefs.ViewerShortcuts `json:"viewerShortcuts"`
+	CacheInfo       *cacheInfo            `json:"cacheInfo,omitempty"`
+	Firewall        *firewallHealth       `json:"firewall,omitempty"`
 	desktopPolicyStatus
 	ViewportState     *qtViewportStateMsg       `json:"viewportState,omitempty"`
 	UpdateReceipt     *updateReceipt            `json:"updateReceipt,omitempty"`
@@ -141,7 +144,7 @@ type desktopReply struct {
 }
 
 func idleDesktopReply(code, msg string) desktopReply {
-	return desktopReply{AudioOutputs: []audioOutput{}, AudioOutputState: audioOutputState{Status: "unsupported"}, Mode: "resident-in-use", HostClipboardAllowed: true, ThemeMode: "light", AudioVolume: 100, HudVisible: true, Version: 1, OK: code == "ok", Code: code, Devices: []desktopDevice{}, Host: "离线", Message: msg, ControlPolicy: "unavailable", CloseMode: "exit"}
+	return desktopReply{ViewerShortcuts: prefs.DefaultViewerShortcuts(), AudioOutputs: []audioOutput{}, AudioOutputState: audioOutputState{Status: "unsupported"}, Mode: "resident-in-use", HostClipboardAllowed: true, ThemeMode: "light", AudioVolume: 100, HudVisible: true, Version: 1, OK: code == "ok", Code: code, Devices: []desktopDevice{}, Host: "离线", Message: msg, ControlPolicy: "unavailable", CloseMode: "exit"}
 }
 
 func parseDesktopRequest(line []byte) (desktopRequest, bool) {
@@ -198,7 +201,7 @@ func parseDesktopRequest(line []byte) (desktopRequest, bool) {
 		return parseSignalRequest(line)
 	case "snapshot", "set-update-automation", "set-update-config", "prepare-update", "apply-update", "probe-update-sources", "download-update", "cancel-update", "check-update":
 		return parseDesktopUpdate(line, header.Op)
-	case "list-audio-outputs", "set-audio-output", "set-host-clipboard-allowed", "set-super-screen-on-connect", "set-media-prefs", "set-audio-volume", "set-hud-visible", "set-experimental-features", "set-theme-mode", "set-close-mode":
+	case "list-audio-outputs", "set-audio-output", "set-host-clipboard-allowed", "set-super-screen-on-connect", "set-media-prefs", "set-audio-volume", "set-hud-visible", "set-experimental-features", "set-viewer-shortcuts", "set-theme-mode", "set-close-mode":
 		return parseDesktopSettings(line, header.Op)
 	}
 	wire := struct {
@@ -271,6 +274,22 @@ func parseDesktopSettings(line []byte, op string) (desktopRequest, bool) {
 			return q, false
 		}
 		q.Enabled = *msg.Enabled
+	case "set-viewer-shortcuts":
+		type wireShortcuts prefs.ViewerShortcuts
+		var msg struct {
+			envelope
+			Shortcuts wireShortcuts `json:"viewerShortcuts"`
+		}
+		fields, err := qtFields(line, "v", "op", "viewerShortcuts")
+		if err != nil {
+			return q, false
+		}
+		if _, err := qtFields(fields["viewerShortcuts"], "fullscreen", "mute", "sas"); err != nil ||
+			decodeSettings(line, &msg, "viewerShortcuts") != nil || msg.Version != 1 {
+			return q, false
+		}
+		q.shortcuts = prefs.ViewerShortcuts(msg.Shortcuts)
+		return q, q.shortcuts.Validate() == nil
 	case "set-theme-mode", "set-close-mode":
 		var msg struct {
 			envelope
@@ -339,6 +358,10 @@ func serveDesktopRequests(ctx context.Context, in io.ReadCloser, out io.Writer, 
 		if valid {
 			q.launch = launch
 			reply = handle(q)
+		} else if q.Op == "set-viewer-shortcuts" {
+			if err := q.shortcuts.Validate(); err != nil {
+				reply.Message = err.Error()
+			}
 		}
 		frame, err := json.Marshal(reply)
 		if err != nil {
@@ -646,6 +669,11 @@ func (b *desktopBridge) handleUIPreference(q desktopRequest) (bool, error) {
 	switch q.Op {
 	case "set-host-clipboard-allowed":
 		return true, setHostClipboardAllowed(b.dir, q.Enabled)
+	case "set-viewer-shortcuts":
+		if err := q.shortcuts.Validate(); err != nil {
+			return true, err
+		}
+		return true, b.updateUI(func(c *controllerUIConfig) { c.ViewerShortcuts = q.shortcuts })
 	case "set-theme-mode":
 		return true, b.updateUI(func(c *controllerUIConfig) { c.ThemeMode = q.Mode })
 	case "set-close-mode":
@@ -663,6 +691,7 @@ func (b *desktopBridge) handleUIPreference(q desktopRequest) (bool, error) {
 func (b *desktopBridge) readUI(reply *desktopReply) error {
 	ui, uiErr := loadControllerUIConfig(b.dir)
 	reply.ThemeMode, reply.CloseModeConfigured = ui.ThemeMode, ui.CloseModeConfigured
+	reply.ViewerShortcuts = ui.ViewerShortcuts
 	reply.ExperimentalFeatures = ui.ExperimentalFeatures
 	reply.HudVisible = ui.HudVisible
 	b.readAudioOutputs(reply, ui)

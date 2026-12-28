@@ -1058,6 +1058,19 @@ private slots:
         QCOMPARE(started.size(),1);
         auto *viewer = workbench->property("viewer").value<QQuickWindow *>();
         QVERIFY(viewer && viewer->isVisible() && !viewer->transientParent());
+        auto *controller = viewer->findChild<RemoteViewerController *>();
+        auto *button = viewer->findChild<QQuickItem *>("fullscreenButton");
+        QVERIFY(controller && button);
+        QCOMPARE(button->property("hint").toString(), "Ctrl+Alt+F");
+        auto custom = b.defaultViewerShortcuts();
+        custom["fullscreen"] = "Ctrl+Shift+F11";
+        custom["mute"] = "disabled";
+        QTRY_VERIFY(!b.busy());
+        b.setViewerShortcuts(custom);
+        QTRY_COMPARE(controller->shortcuts(), custom);
+        QCOMPARE(button->property("hint").toString(), "Ctrl+Shift+F11");
+        auto *mute = viewer->findChild<QQuickItem *>("audioMenuMute");
+        QVERIFY(mute && mute->property("hint").toString().isEmpty());
         viewer->close();
         QTRY_COMPARE(ended.size(),1);
         QVERIFY(workbench->isVisible());
@@ -1396,6 +1409,14 @@ private slots:
         QTRY_VERIFY(!client->localUiActive() && !window->property("popupActive").toBool());
         QVERIFY(!quick->isVisible());
         QTest::keyClick(window,Qt::Key_F,Qt::ControlModifier | Qt::AltModifier);
+        QTRY_COMPARE(window->geometry(),normalGeometry);
+        auto custom = client->shortcuts();
+        custom["fullscreen"] = "Ctrl+Shift+F11";
+        window->setProperty("viewerShortcuts", custom);
+        QTRY_COMPARE(client->shortcuts(), custom);
+        QTest::keyClick(window, Qt::Key_F11, Qt::ControlModifier | Qt::ShiftModifier);
+        QTRY_COMPARE(window->visibility(), QWindow::FullScreen);
+        QTest::keyClick(window, Qt::Key_F11, Qt::ControlModifier | Qt::ShiftModifier);
         QTRY_COMPARE(window->geometry(),normalGeometry);
         QVERIFY(click(window,"maximizeButton"));
         QTRY_COMPARE(window->visibility(),QWindow::Maximized);
@@ -2932,6 +2953,55 @@ private slots:
         }
     }
 
+    void viewerShortcuts() {
+        Workbench ui("media");
+        auto *w = ui.window;
+        auto &b = ui.bridge;
+        QVERIFY(w);
+        QTRY_VERIFY(b.available());
+        const auto defaults = b.defaultViewerShortcuts();
+        QCOMPARE(b.viewerShortcuts(), defaults);
+        QVERIFY(click(w, "openSettings"));
+        QVERIFY(click(w, "mediaTab"));
+        auto *pane = w->findChild<QQuickItem *>("mediaInteractPane");
+        auto *apply = w->findChild<QQuickItem *>("settingsSaveButton");
+        auto *settings = w->findChild<QObject *>("settingsDialog");
+        QVERIFY(pane && apply && settings);
+        auto *scroll = pane->property("contentItem").value<QQuickItem *>();
+        QVERIFY(scroll);
+        QTRY_VERIFY(scroll->property("contentHeight").toReal() > scroll->height());
+        scroll->setProperty("contentY", scroll->property("contentHeight").toReal() - scroll->height());
+        QTRY_VERIFY(!b.busy());
+        saveFixtureImage(w, "shortcuts.png");
+        QVERIFY(click(w, "recordShortcut_fullscreen"));
+        QTest::keyClick(w, Qt::Key_F);
+        QVERIFY(!pane->property("shortcutError").toString().isEmpty());
+        QTest::keyClick(w, Qt::Key_Escape);
+        QVERIFY(ui.visible("settingsDialog") && !settings->property("dirty").toBool());
+        QVERIFY(click(w, "recordShortcut_fullscreen"));
+        QTest::keyClick(w, Qt::Key_M, Qt::ControlModifier | Qt::AltModifier);
+        QVERIFY(pane->property("shortcutError").toString().contains("其他操作"));
+        QVERIFY(!apply->isEnabled());
+        QTest::keyClick(w, Qt::Key_F11, Qt::ControlModifier | Qt::ShiftModifier);
+        QVERIFY(click(w, "enableShortcut_mute"));
+        QCOMPARE(b.viewerShortcuts(), defaults);
+        QTRY_VERIFY(apply->isEnabled());
+        QVERIFY(click(w, "settingsSaveButton"));
+        QTRY_COMPARE(b.viewerShortcuts()["fullscreen"].toString(), "Ctrl+Shift+F11");
+        QCOMPARE(b.viewerShortcuts()["mute"].toString(), "disabled");
+        QTRY_VERIFY(!settings->property("dirty").toBool());
+        QVERIFY(click(w, "resetViewerShortcuts"));
+        QTRY_VERIFY(apply->isEnabled());
+        QVERIFY(click(w, "settingsSaveButton"));
+        QTRY_COMPARE(b.viewerShortcuts(), defaults);
+        QTRY_VERIFY(!b.busy());
+        QVERIFY(click(w, "enableShortcut_sas"));
+        QVERIFY(click(w, "settingsDoneButton"));
+        QCOMPARE(b.viewerShortcuts(), defaults);
+        ui.shell.exitApp();
+        QTRY_COMPARE(ui.stopped.count(), 1);
+    }
+
     void audioOutputPreferences() {
         hostAudioControls(); // part of the existing qt_shell_protocol CTest selection
         Workbench ui("media");
@@ -3189,6 +3259,16 @@ private slots:
                 capture(w, "settings-light-narrow");
                 QVERIFY(click(w, "mediaTab"));
                 capture(w, "settings-light-media-narrow");
+                auto captureShortcuts = [&](const QString &name) {
+                    auto *pane = w->findChild<QQuickItem *>("mediaInteractPane");
+                    QVERIFY(pane);
+                    auto *scroll = pane->property("contentItem").value<QQuickItem *>();
+                    QVERIFY(scroll);
+                    scroll->setProperty("contentY", scroll->property("contentHeight").toReal() - scroll->height());
+                    capture(w, name);
+                    scroll->setProperty("contentY", 0);
+                };
+                captureShortcuts("shortcuts-light-narrow");
                 QVERIFY(click(w, "generalTab"));
                 w->resize(960, 640);
                 capture(w, "settings-light-general");
@@ -3198,6 +3278,7 @@ private slots:
                 capture(w, "settings-dark-general");
                 QVERIFY(click(w, "mediaTab"));
                 capture(w, "settings-dark-media");
+                captureShortcuts("shortcuts-dark");
                 QVERIFY(click(w, "updateTab"));
                 QVERIFY(click(w, "updateSourceToggle"));
                 capture(w, "settings-dark-update");

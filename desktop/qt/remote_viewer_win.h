@@ -21,6 +21,7 @@ class RemoteViewerWin final : public QAbstractNativeEventFilter {
 public:
     explicit RemoteViewerWin(QQuickWindow *window, QQuickItem *canvas = nullptr);
     ~RemoteViewerWin();
+    void setShortcuts(const ShortcutMap &map) { route_.bindings = map; }
     void setCapture(bool enable);
     void refreshHook();
     void setCanvasCursor(bool enable);

@@ -23,7 +23,7 @@ add_subdirectory(../decoder decoder)
 add_library(desktop_shell STATIC bridge.cpp bridge.h shell.cpp shell.h
     desktop_instance_win.cpp desktop_instance_win.h
     frameless_win.cpp frameless_win.h theme_reveal_overlay.cpp theme_reveal_overlay.h
-    remote_viewer_controller.cpp remote_viewer_win.cpp viewer_pipe_client.cpp viewer_surface.cpp)
+    remote_viewer_controller.cpp remote_viewer_win.cpp viewer_shortcuts.cpp viewer_pipe_client.cpp viewer_surface.cpp)
 qt_add_resources(desktop_shell viewer_chrome
     PREFIX "/desktop" FILES ui/ViewerChrome.qml)
 target_include_directories(desktop_shell PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

@@ -14,7 +14,7 @@ Views.KleinDialog {
     required property string serviceTone
     readonly property bool editable: initial !== null && bridge.preferencesAvailable && !saving && !updates.installing && !bridge.serviceBusy
     readonly property bool canGrantControl: !bridge.approvalPending && !updateController.accessBlocked
-    readonly property bool canSave: editable && !bridge.busy && !(updates.dirty && updates.active) && (!signalPane.dirty || signalPane.valid) && (!diagPane.dirty || diagPane.valid)
+    readonly property bool canSave: editable && !mediaPane.recording && !mediaPane.shortcutError && !bridge.busy && !(updates.dirty && updates.active) && (!signalPane.dirty || signalPane.valid) && (!diagPane.dirty || diagPane.valid)
     property string draftClose
     property string draftPolicy
     property bool draftExperimental
@@ -23,6 +23,7 @@ Views.KleinDialog {
     property bool draftMuted
     property bool draftDark
     property bool draftHostClipboard
+    property var draftShortcuts: bridge.defaultViewerShortcuts()
     property var viewportBase: ({})
     property var draftViewport: ({})
     readonly property var viewportPatch: {
@@ -54,6 +55,7 @@ Views.KleinDialog {
     property var initial: null
     readonly property var draft: ({
         "set-close-mode": draftClose,
+        "set-viewer-shortcuts": JSON.stringify(draftShortcuts),
         "set-theme-mode": draftDark ? "dark" : "light",
         "set-host-clipboard-allowed": draftHostClipboard,
         "viewport.update": JSON.stringify(viewportPatch),
@@ -118,7 +120,7 @@ Views.KleinDialog {
     width: Math.min(680, parent.width - 32)
     height: Math.min(560, parent.height - 32)
     padding: 1; topPadding: 2
-    closePolicy: dirty || saving || confirmingUpdate || signalPane.confirming || serviceModal || peerModal ? Popup.NoAutoClose : Popup.CloseOnEscape | Popup.CloseOnPressOutside
+    closePolicy: mediaPane.recording || dirty || saving || confirmingUpdate || signalPane.confirming || serviceModal || peerModal ? Popup.NoAutoClose : Popup.CloseOnEscape | Popup.CloseOnPressOutside
     Overlay.modal: Rectangle {
         color: Views.Theme.scrim
         // Qt 6.8 filters presses on the dimmer before its children receive them.
@@ -128,7 +130,7 @@ Views.KleinDialog {
             parent: settings.background
             x: -settings.x; y: -settings.y
             width: settings.parent.width; height: settings.parent.height
-            enabled: settings.opened && settings.dirty && !settings.saving && !settings.conflictingModal && !settings.confirmingUpdate
+            enabled: settings.opened && !mediaPane.recording && settings.dirty && !settings.saving && !settings.conflictingModal && !settings.confirmingUpdate
             containmentMask: QtObject {
                 function contains(p: point): bool {
                     return !settings.background.contains(backdrop.mapToItem(settings.background, p))
@@ -160,6 +162,8 @@ Views.KleinDialog {
         draftHud = bridge.hudVisible
         draftExperimental = bridge.experimentalFeatures
         draftMuted = bridge.audioMuted
+        draftShortcuts = bridge.viewerShortcuts
+        mediaPane.resetRecording()
         draftDark = bridge.themeMode === "dark"
         draftHostClipboard = bridge.hostClipboardAllowed
         draftOutput = bridge.audioOutputDeviceId
@@ -206,7 +210,7 @@ Views.KleinDialog {
     }
     Shortcut {
         sequence: "Escape"
-        enabled: settings.opened && settings.dirty && !settings.saving && !settings.conflictingModal && !settings.confirmingUpdate
+        enabled: settings.opened && !mediaPane.recording && settings.dirty && !settings.saving && !settings.conflictingModal && !settings.confirmingUpdate
         onActivated: settings.done()
     }
 
@@ -234,6 +238,7 @@ Views.KleinDialog {
             const value = draft[pending]
             switch (pending) {
             case "set-close-mode": bridge.setCloseMode(value); break
+            case "set-viewer-shortcuts": bridge.setViewerShortcuts(draftShortcuts); break
             case "set-theme-mode": bridge.setThemeMode(value); break
             case "set-host-clipboard-allowed": bridge.setHostClipboardAllowed(value); break
             case "viewport.update": bridge.setViewportPrefs(viewportBase.revision, viewportPatch); break
@@ -265,6 +270,11 @@ Views.KleinDialog {
         if (op === "viewport.update" && !ok && bridge.viewportState.result === "conflict") {
             resetViewportDraft()
             saveError = qsTr("远控窗口设置已更改，已载入最新值。请重新编辑。")
+            return
+        }
+        if (op === "set-viewer-shortcuts" && (!ok || Object.keys(draftShortcuts).some(key =>
+                bridge.viewerShortcuts[key] !== draftShortcuts[key]))) {
+            saveError = qsTr("远控快捷键未保存，请检查组合键是否有效且没有重复。")
             return
         }
         if (!ok || (op === "set-audio-output" && bridge.audioOutputDeviceId !== draftOutput)

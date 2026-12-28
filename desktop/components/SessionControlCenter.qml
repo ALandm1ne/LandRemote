@@ -10,6 +10,7 @@ Popup {
     property string sessionId: ""
     property string deviceName: ""
     property var actions: []
+    property var viewerShortcuts: ({})
     property bool fileManagerAvailable: false
     property QtObject viewport: null
     property Item returnFocusTo: null
@@ -38,6 +39,11 @@ Popup {
     component SessionAction: ViewButton {
         required property var modelData
         objectName: "sessionAction." + modelData.id
+        readonly property string chord: panel.viewerShortcuts[modelData.id] || ""
+        Accessible.description: chord === "disabled" ? "" : chord
+        ToolTip.visible: hovered && Accessible.description.length > 0
+        ToolTip.delay: 300
+        ToolTip.text: Accessible.description
         Layout.fillWidth: true
         implicitHeight: 38
         text: modelData.label || qsTr("未命名操作")

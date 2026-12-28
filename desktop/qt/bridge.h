@@ -52,6 +52,7 @@ class Bridge final : public QObject {
     Q_PROPERTY(QString message READ message NOTIFY changed)
     Q_PROPERTY(QString closeMode READ closeMode NOTIFY changed)
     Q_PROPERTY(bool closeModeConfigured READ closeModeConfigured NOTIFY changed)
+    Q_PROPERTY(QVariantMap viewerShortcuts READ viewerShortcuts NOTIFY changed)
     Q_PROPERTY(QString themeMode READ themeMode NOTIFY changed)
     Q_PROPERTY(bool hostClipboardAllowed READ hostClipboardAllowed NOTIFY stateChanged)
     Q_PROPERTY(QString audioOutputDeviceId READ audioOutputDeviceId NOTIFY changed)
@@ -186,6 +187,10 @@ public:
     QString message() const { return statusText; }
     QString closeMode() const { return mode; }
     bool closeModeConfigured() const { return configured; }
+    QVariantMap viewerShortcuts() const { return shortcuts_; }
+    Q_INVOKABLE QVariantMap defaultViewerShortcuts() const;
+    Q_INVOKABLE QString recordViewerChord(int key, int modifiers) const;
+    Q_INVOKABLE void setViewerShortcuts(const QVariantMap &values);
     QString themeMode() const { return theme; }
     bool hostClipboardAllowed() const { return hostClipboardAllowed_; }
     QString audioOutputDeviceId() const { return outputId_; }
@@ -356,6 +361,7 @@ private:
     bool hostClipboardAllowed_ = true;
     bool muted = false;
     QString hostText, statusText = tr("正在启动本地服务…"), mode = QStringLiteral("exit");
+    QVariantMap shortcuts_;
     QString theme = QStringLiteral("light");
     bool configured = false, prefsReady = false;
     QString policy = QStringLiteral("unavailable");

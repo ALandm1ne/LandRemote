@@ -201,6 +201,7 @@ ApplicationWindow {
         id: viewerFactory
         RemoteViewerWindow {
             id: viewerWindow
+            viewerShortcuts: root.bridge.viewerShortcuts
             globalOutputId: root.bridge.audioOutputDeviceId
             fileManagerAvailable: !!root.bridge.fileManager.available
                 && root.bridge.fileManager.deviceId === descriptor.deviceId

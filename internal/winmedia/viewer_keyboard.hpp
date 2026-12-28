@@ -21,22 +21,35 @@ inline Shortcut panShortcut(UINT vk) {
     default: return Shortcut::none;
     }
 }
-inline Shortcut shortcut(UINT vk, HotkeyMods m, bool audioEnabled = false, bool bitrateHotkeys = true) {
+struct ShortcutBinding {
+    UINT key = 0; // zero is disabled
+    HotkeyMods mods{};
+    bool matches(UINT vk, HotkeyMods m) const {
+        return key && key == vk && mods.ctrl == m.ctrl && mods.alt == m.alt &&
+               mods.shift == m.shift && mods.win == m.win;
+    }
+};
+struct ShortcutMap {
+    ShortcutBinding fullscreen{'F', {true, true, false, false}};
+    ShortcutBinding mute{'M', {true, true, false, false}};
+    ShortcutBinding sas{VK_END, {true, true, false, false}};
+};
+inline Shortcut shortcut(UINT vk, HotkeyMods m, bool audioEnabled = false, bool bitrateHotkeys = true,
+                         const ShortcutMap &bindings = {}) {
+    if (!(m.ctrl || m.alt || m.shift || m.win) || (vk == VK_DELETE && m.ctrl && m.alt))
+        return Shortcut::none;
+    if (bindings.fullscreen.matches(vk, m)) return Shortcut::fullscreen;
+    if (bindings.mute.matches(vk, m)) return audioEnabled ? Shortcut::mute : Shortcut::none;
+    if (bindings.sas.matches(vk, m)) return Shortcut::sas;
     if (!m.ctrl || !m.alt || m.shift || m.win)
         return Shortcut::none;
     switch (vk) {
-    case 'M':
-        return audioEnabled ? Shortcut::mute : Shortcut::none;
-    case 'F':
-        return Shortcut::fullscreen;
     case VK_OEM_PLUS:
         return bitrateHotkeys ? Shortcut::increase : Shortcut::none;
     case VK_OEM_MINUS:
         return bitrateHotkeys ? Shortcut::decrease : Shortcut::none;
     case '0':
         return bitrateHotkeys ? Shortcut::automatic : Shortcut::none;
-    case VK_END:
-        return Shortcut::sas;
     default:
         return Shortcut::none;
     }
@@ -71,6 +84,7 @@ class KeyboardRoute {
     }
 
   public:
+    ShortcutMap bindings;
     void reset() {
         slots = {};
         held = {};
@@ -135,8 +149,11 @@ class KeyboardRoute {
         auto m =
             hotkeyModsFromKeys(held[VK_LCONTROL], held[VK_RCONTROL], held[VK_LMENU], held[VK_RMENU], false,
                                held[VK_LSHIFT] || held[VK_RSHIFT], held[VK_LWIN] || held[VK_RWIN]);
-        auto cmd = shortcut(k.vk, m, audioEnabled, bitrateHotkeys);
-        if (panHotkeys && m.ctrl && m.alt && !m.shift && !m.win && cmd == Shortcut::none)
+        // AltGr synthesizes left Ctrl. Never mistake that for a Ctrl-only binding.
+        const bool altGr = held[VK_RMENU] && !held[VK_LMENU] && !held[VK_RCONTROL];
+        auto cmd = altGr ? Shortcut::none : shortcut(k.vk, m, audioEnabled, bitrateHotkeys, bindings);
+        if (panHotkeys && m.ctrl && m.alt && !m.shift && !m.win && cmd == Shortcut::none &&
+            !bindings.mute.matches(k.vk, m))
             cmd = panShortcut(k.vk);
         if (cmd != Shortcut::none) {
             releaseMods(emit);

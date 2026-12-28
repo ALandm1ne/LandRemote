@@ -323,6 +323,26 @@ private slots:
         for (auto vk : {VK_LCONTROL, VK_RMENU, VK_HOME}) QVERIFY(key(vk, true));
         QCOMPARE(actions.size(), 1u);
         QCOMPARE(remote.back(), VK_HOME);
+
+        route.reset();
+        remote.clear();
+        route.bindings.fullscreen = {VK_LEFT, {true, true, false, false}};
+        route.bindings.sas = {};
+        for (auto vk : {VK_LCONTROL, VK_LMENU, VK_LEFT, VK_LEFT}) QVERIFY(key(vk, true));
+        QCOMPARE(actions.back(), Shortcut::fullscreen);
+        QCOMPARE(remote, std::vector<int>({VK_LCONTROL,VK_LMENU,-VK_LCONTROL,-VK_LMENU}));
+        for (auto vk : {VK_LEFT, VK_LCONTROL, VK_LMENU}) QVERIFY(key(vk, false));
+        QCOMPARE(remote.size(), 4u);
+        for (auto vk : {VK_LCONTROL, VK_LMENU, VK_END}) QVERIFY(key(vk, true));
+        QCOMPARE(remote.back(), VK_END);
+        QVERIFY(key(VK_END, false));
+        route.bindings.sas = {VK_DELETE, {true, true, false, false}};
+        QVERIFY(!key(VK_DELETE, true));
+        QCOMPARE(actions.size(), 2u);
+        c.setShortcuts({{"fullscreen","Ctrl+Alt+Delete"},{"mute","disabled"},{"sas","disabled"}});
+        QCOMPARE(c.shortcuts()["fullscreen"].toString(), "Ctrl+Alt+F");
+        c.setShortcuts({{"fullscreen","Win+Home"},{"mute","Win+Home"},{"sas","disabled"}});
+        QCOMPARE(c.shortcuts()["mute"].toString(), "Ctrl+Alt+M");
     }
 
     void fullscreenPan_data()

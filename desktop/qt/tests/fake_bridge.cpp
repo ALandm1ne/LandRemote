@@ -535,6 +535,7 @@ int main(int argc, char **argv)
     const bool workbench = scenario == "workbench" || scenario == "dark" || scenario.startsWith("matrix");
     const bool showcase = workbench || scenario == "managed" || managedMirror;
     QString phase = scenario == "b2-viewer" ? "unknown" : "ready", mode = "hide", policy = "allowed";
+    QJsonObject shortcuts;
     QString theme = scenario == "dark" ? "dark" : "light";
     bool configured = scenario == "empty" || scenario == "denied-start";
     bool superScreenOnConnect = false;
@@ -673,7 +674,7 @@ int main(int argc, char **argv)
             if (target != "read-only" && target != "allowed") return 7;
             policy = target; // does not start, disconnect or renegotiate the synthetic session
         }
-        const bool sharedPreference = op == "set-close-mode" || op == "set-theme-mode"
+        const bool sharedPreference = op == "set-viewer-shortcuts" || op == "set-close-mode" || op == "set-theme-mode"
             || op == "set-audio-output" || op == "set-audio-volume" || op == "set-experimental-features" || op == "set-hud-visible" || op == "set-host-clipboard-allowed";
         if (sharedPreference && req.size() != 3) return 7;
         const bool clipboardFailure = op == "set-host-clipboard-allowed" && rejectClipboard;
@@ -688,6 +689,7 @@ int main(int argc, char **argv)
             configured = choice != "ask";
             if (configured) mode = choice;
         }
+        if (op == "set-viewer-shortcuts") shortcuts = req.value("viewerShortcuts").toObject();
         if (op == "set-theme-mode") {
             theme = req.value("mode").toString();
             if (theme != "light" && theme != "dark") return 7;
@@ -793,6 +795,7 @@ int main(int argc, char **argv)
                 reply["update"] = update;
             }
             protocol.publish(req, reply, scenario);
+            if (!shortcuts.isEmpty()) reply["viewerShortcuts"] = shortcuts;
             reply["themeMode"] = theme;
             reply["closeModeConfigured"] = configured;
             reply["audioOutputDeviceId"] = outputId;

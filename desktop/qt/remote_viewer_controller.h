@@ -15,6 +15,7 @@ bool validAudioRoute(const QJsonObject &route);
 
 class RemoteViewerController : public QObject {
     Q_OBJECT
+    Q_PROPERTY(QVariantMap shortcuts READ shortcuts WRITE setShortcuts NOTIFY shortcutsChanged)
     Q_PROPERTY(QVariantMap session READ session NOTIFY changed)
     Q_PROPERTY(QVariantMap display READ display NOTIFY changed)
     Q_PROPERTY(bool superScreenSupported READ superScreenSupported NOTIFY changed)
@@ -55,6 +56,8 @@ class RemoteViewerController : public QObject {
 public:
     explicit RemoteViewerController(QObject *parent = nullptr);
     ~RemoteViewerController();
+    QVariantMap shortcuts() const { return shortcuts_; }
+    void setShortcuts(const QVariantMap &values);
     static void registerTypes();
     Q_INVOKABLE bool open(QQuickWindow *window, landremote::render::D3D11SurfaceItem *surface, QVariantMap descriptor);
     Q_INVOKABLE void closeSession(bool forUpdate = false);
@@ -139,6 +142,7 @@ signals:
     void viewportChanged();
     void viewportSettingsChanged();
     void monitorChanged();
+    void shortcutsChanged();
     void localUiChanged();
     void closeRequested();
     void revealRequested();
@@ -192,6 +196,8 @@ private:
     QPointer<QQuickWindow> window_;
     QPointer<landremote::render::D3D11SurfaceItem> surface_;
     std::optional<QPointF> dropPoint_;
+    QVariantMap shortcuts_;
+    ShortcutMap bindings_;
     std::unique_ptr<RemoteViewerWin> win_;
     void installDecoder(Microsoft::WRL::ComPtr<ID3D11Device> device);
     void startPipe(Microsoft::WRL::ComPtr<ID3D11Device> device = {});

@@ -30,11 +30,12 @@ func TestResolveExplicitZerosAndInheritance(t *testing.T) {
 	}
 	p := ResolveForPeer(g, o)
 	want := Prefs{
-		Media:    MediaPrefs{QualityPreset: "high", Codec: "hevc", EncoderMode: "hardware"},
-		Viewport: ViewportPrefs{ScaleMode: ScaleFit},
-		Audio:    AudioPrefs{JitterMode: "balanced"},
-		Display:  DisplayPrefs{ResolutionMode: "keep", DPIMode: "keep", DPIByResolution: map[string]int{}},
-		Transfer: TransferPrefs{ConflictPolicy: "overwrite"},
+		ViewerShortcuts: DefaultViewerShortcuts(),
+		Media:           MediaPrefs{QualityPreset: "high", Codec: "hevc", EncoderMode: "hardware"},
+		Viewport:        ViewportPrefs{ScaleMode: ScaleFit},
+		Audio:           AudioPrefs{JitterMode: "balanced"},
+		Display:         DisplayPrefs{ResolutionMode: "keep", DPIMode: "keep", DPIByResolution: map[string]int{}},
+		Transfer:        TransferPrefs{ConflictPolicy: "overwrite"},
 	}
 	if !reflect.DeepEqual(p, want) {
 		t.Fatalf("got %+v, want %+v", p, want)

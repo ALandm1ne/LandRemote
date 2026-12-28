@@ -1,4 +1,5 @@
 #include "bridge.h"
+#include "viewer_shortcuts.h"
 #include "media_prefs.h"
 #include "remote_viewer_controller.h"
 #include <QClipboard>
@@ -308,7 +309,7 @@ bool oneOf(const QJsonValue &value, std::initializer_list<const char *> names) {
         [&value](const char *name) { return value == name; });
 }
 bool isSharedPreference(const QString &op) {
-    return op == "viewport.update" || op == "set-audio-output" || op == "set-theme-mode" || op == "set-close-mode" || op == "set-audio-volume"
+    return op == "set-viewer-shortcuts" || op == "viewport.update" || op == "set-audio-output" || op == "set-theme-mode" || op == "set-close-mode" || op == "set-audio-volume"
         || op == "set-experimental-features" || op == "set-hud-visible" || op == "set-host-clipboard-allowed";
 }
 bool isPreference(const QString &op) {
@@ -507,6 +508,7 @@ bool commitsUpdate(const QJsonObject &reply, const QString &op) {
 Bridge::Bridge(QObject *parent, int requestTimeoutMs, int shutdownTimeoutMs)
     : QObject(parent), updateInfo(updateSnapshot({}, version)), timeout(requestTimeoutMs)
 {
+    shortcuts_ = viewer::defaultShortcuts();
     RemoteViewerController::registerTypes();
     poll.setInterval(2000);
     audioFollowUp.setInterval(600);
@@ -1391,6 +1393,18 @@ void Bridge::publishFileManagerResult(const QJsonObject &reply, const QString &f
 void Bridge::setCloseMode(const QString &value) {
     auto req = request("set-close-mode"); req.insert("mode", value); action(req);
 }
+QVariantMap Bridge::defaultViewerShortcuts() const { return viewer::defaultShortcuts(); }
+
+QString Bridge::recordViewerChord(int key, int modifiers) const {
+    return viewer::recordChord(key, Qt::KeyboardModifiers::fromInt(modifiers));
+}
+
+void Bridge::setViewerShortcuts(const QVariantMap &values) {
+    auto req = request("set-viewer-shortcuts");
+    req.insert("viewerShortcuts", QJsonObject::fromVariantMap(values));
+    action(req);
+}
+
 void Bridge::setThemeMode(const QString &value) {
     auto req = request("set-theme-mode"); req.insert("mode", value); action(req);
 }
@@ -1443,6 +1457,10 @@ bool Bridge::allowed(const QJsonObject &req) const
         }
         const auto value = req.value("mode");
         if (op == "set-close-mode") return value == "hide" || value == "exit" || value == "ask";
+        if (op == "set-viewer-shortcuts") {
+            ShortcutMap map;
+            return viewer::parseShortcuts(req["viewerShortcuts"].toObject().toVariantMap(), map);
+        }
         if (op == "set-theme-mode") return value == "light" || value == "dark";
         return true;
     }
@@ -1789,6 +1807,12 @@ bool Bridge::applyAppInfo(const QJsonObject &reply, const QVariantMap &nextUpdat
     const bool nextRunning = reply["serviceRunning"].toBool();
     const auto nextMode = reply["closeMode"].toString(mode);
     const bool nextConfigured = reply["closeModeConfigured"].toBool(configured);
+    auto nextShortcuts = shortcuts_;
+    if (reply.contains("viewerShortcuts")) {
+        ShortcutMap map;
+        nextShortcuts = reply["viewerShortcuts"].toObject().toVariantMap();
+        if (!viewer::parseShortcuts(nextShortcuts, map)) nextShortcuts = viewer::defaultShortcuts();
+    }
     const auto nextTheme = reply["themeMode"].toString(theme);
     const int nextVolume = reply["audioVolume"].toInt(volume_);
     const bool nextExperimental = reply["experimentalFeatures"].toBool(experimentalFeatures_);
@@ -1798,7 +1822,7 @@ bool Bridge::applyAppInfo(const QJsonObject &reply, const QVariantMap &nextUpdat
     const bool outputChanged = applyAudioOutput(reply);
     const bool notify = outputChanged || commit != nextCommit || installed != nextInstalled
         || running != nextRunning || updateInfo != nextUpdate || mode != nextMode || configured != nextConfigured
-        || theme != nextTheme || volume_ != nextVolume || hudVisible_ != nextHud || prefsReady != ready
+        || shortcuts_ != nextShortcuts || theme != nextTheme || volume_ != nextVolume || hudVisible_ != nextHud || prefsReady != ready
         || experimentalFeatures_ != nextExperimental || hostClipboardAllowed_ != nextHostClipboard;
     commit = nextCommit;
     installed = nextInstalled;
@@ -1808,6 +1832,7 @@ bool Bridge::applyAppInfo(const QJsonObject &reply, const QVariantMap &nextUpdat
     updateInfo = nextUpdate;
     mode = nextMode;
     configured = nextConfigured;
+    shortcuts_ = nextShortcuts;
     theme = nextTheme;
     volume_ = nextVolume;
     experimentalFeatures_ = nextExperimental;

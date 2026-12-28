@@ -1,4 +1,5 @@
 #include "remote_viewer_controller.h"
+#include "viewer_shortcuts.h"
 #include "viewer_surface.h"
 #include "frameless_win.h"
 #include <QtQml/qqml.h>
@@ -70,6 +71,7 @@ void RemoteViewerController::registerTypes()
 
 RemoteViewerController::RemoteViewerController(QObject *parent) : QObject(parent)
 {
+    shortcuts_ = defaultShortcuts();
     const auto settings = RemoteViewerWin::viewerSettings();
     mode_ = parseMode(settings.value(scaleModeKey).toString()).value_or(ScaleMode::Fit);
     edgePanEnabled_ = settings.value(edgePanKey).toString() == "1";
@@ -114,6 +116,17 @@ RemoteViewerController::RemoteViewerController(QObject *parent) : QObject(parent
 
 RemoteViewerController::~RemoteViewerController() { closeSession(); }
 
+void RemoteViewerController::setShortcuts(const QVariantMap &values)
+{
+    ShortcutMap next;
+    const auto canonical = parseShortcuts(values, next) ? values : defaultShortcuts();
+    if (shortcuts_ == canonical) return;
+    shortcuts_ = canonical;
+    bindings_ = next;
+    if (win_) win_->setShortcuts(bindings_);
+    emit shortcutsChanged();
+}
+
 void RemoteViewerController::syncTheme()
 {
     if (window_ && window_->handle() && QGuiApplication::platformName() == "windows")
@@ -126,7 +139,7 @@ bool RemoteViewerController::eventFilter(QObject *watched, QEvent *event)
         static_cast<QDynamicPropertyChangeEvent *>(event)->propertyName() == "_lrWorkspacePending")
         workspaceChanged(window_->property("_lrWorkspacePending").toBool());
     if (watched == window_ && (event->type() == QEvent::KeyPress || event->type() == QEvent::KeyRelease)
-        && !localUi_ && (!win_ || !win_->capturing())) {
+        && (!win_ || !win_->capturing())) {
         auto *e = static_cast<QKeyEvent *>(event);
         const auto cmd = qtPanKey(e->key());
         const bool down = event->type() == QEvent::KeyPress;
@@ -134,7 +147,23 @@ bool RemoteViewerController::eventFilter(QObject *watched, QEvent *event)
         const auto mask = e->modifiers() & ~Qt::KeypadModifier;
         const bool altGr = (GetKeyState(VK_RMENU) & 0x8000) && !(GetKeyState(VK_LMENU) & 0x8000)
                            && !(GetKeyState(VK_RCONTROL) & 0x8000);
-        if (cmd != Shortcut::none && ((!down && heldPan_ == cmd) ||
+        // Before the first frame and in read-only sessions the hook is idle.
+        // Resolve the same bindings before falling through to 1:1 panning.
+        if (down && !altGr && win_) {
+            const auto key = virtualKey(e->key());
+            const auto mods = modifiers(mask);
+            const auto action = shortcut(key, mods, win_->audioAvailable, false, bindings_);
+            // Returning to windowed mode can put the pointer over the
+            // title bar. Fullscreen remains a window command in that case.
+            if (localUi_ && (action != Shortcut::fullscreen || window_->property("popupActive").toBool()))
+                return false;
+            if (action != Shortcut::none) {
+                if (!e->isAutoRepeat()) win_->shortcutAction(action);
+                return true;
+            }
+            if (bindings_.mute.matches(key, mods)) return false;
+        }
+        if (!localUi_ && cmd != Shortcut::none && ((!down && heldPan_ == cmd) ||
             (mask == (Qt::ControlModifier | Qt::AltModifier) && !altGr))) {
             if (!e->isAutoRepeat()) panKey(cmd, down);
             return true;
@@ -209,6 +238,7 @@ bool RemoteViewerController::open(QQuickWindow *w, render::D3D11SurfaceItem *sur
     sceneLost_ = connect(w, &QQuickWindow::sceneGraphInvalidated, this,
                          &RemoteViewerController::sceneInvalidated, Qt::QueuedConnection);
     win_ = std::make_unique<RemoteViewerWin>(w, surface);
+    win_->setShortcuts(bindings_);
     w->installEventFilter(this);
     Frameless::attach(w);
     syncTheme();

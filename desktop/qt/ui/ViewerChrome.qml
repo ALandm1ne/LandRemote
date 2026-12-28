@@ -21,6 +21,15 @@ Item {
     readonly property real captionEnd: quickSettingsButton.x
     readonly property rect maximizeButtonRect: Qt.rect(windowButtons.x + maximize.x, 0, maximize.width, maximize.height)
 
+    component ShortcutButton: Views.ViewButton {
+        required property string actionKey
+        readonly property string hint: client.shortcuts[actionKey] === "disabled" ? "" : client.shortcuts[actionKey]
+        Accessible.description: hint
+        ToolTip.visible: hovered && hint.length > 0
+        ToolTip.delay: 300
+        ToolTip.text: hint
+    }
+
     function openMenu(next) {
         if (!root.titleBarVisible) return
         next.open()
@@ -339,7 +348,8 @@ Item {
                         Layout.bottomMargin: 6
                         spacing: 6
                         MenuHeading { objectName: "controlCenterHeading"; text: qsTr("控制中心") }
-                        Views.ViewButton {
+                        ShortcutButton {
+                            actionKey: "fullscreen"
                             id: fullscreenButton
                             objectName: "fullscreenButton"
                             horizontalPadding: 10; implicitHeight: 30
@@ -471,7 +481,9 @@ Item {
             Divider { Layout.topMargin: 10; Layout.bottomMargin: 10 }
             RowLayout {
                 Layout.fillWidth: true
-                Views.ViewButton {
+                ShortcutButton {
+                    actionKey: "sas"
+                    objectName: "sasButton"
                     visible: root.canControl
                     text: "Ctrl+Alt+Del"
                     onClicked: {
@@ -562,7 +574,8 @@ Item {
         MenuCaption { visible: !client.session.audioAvailable; text: qsTr("当前会话未启用音频") }
         RowLayout {
             Layout.fillWidth: true; spacing: 12
-            Views.ViewButton {
+            ShortcutButton {
+                actionKey: "mute"
                 objectName: "audioMenuMute"; enabled: !!client.session.audioAvailable
                 text: client.session.audioMuted ? qsTr("取消静音") : qsTr("静音")
                 selected: !!client.session.audioMuted

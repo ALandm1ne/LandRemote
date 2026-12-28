@@ -7,6 +7,7 @@ import "../components" as Views
 Window {
     id: viewer
     required property var descriptor
+    property var viewerShortcuts: ({})
     signal finished(bool userClose)
     signal fileManagerRequested()
     property bool fileManagerAvailable: false
@@ -68,6 +69,7 @@ Window {
     RemoteViewerController {
         id: controller
         objectName: "viewerController"
+        shortcuts: viewer.viewerShortcuts
         localUiActive: chrome.localUiActive
         onRevealRequested: {
             if (viewer.visibility === Window.Minimized) viewer.showNormal()
@@ -152,13 +154,6 @@ Window {
                 controller.zoomAt(current * Math.pow(1.15, e.angleDelta.y / 120), anchor)
             }
         }
-    }
-    Shortcut {
-        sequence: "Ctrl+Alt+F"
-        context: Qt.WindowShortcut
-        autoRepeat: false
-        enabled: viewer.active
-        onActivated: controller.toggleFullscreen()
     }
     DropArea {
         id: dropZone

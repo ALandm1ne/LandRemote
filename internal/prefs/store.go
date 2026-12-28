@@ -106,6 +106,11 @@ func checkFields(object map[string]any, schema reflect.Type) error {
 		if field == nil {
 			return fmt.Errorf("prefs: unsupported field %q", key)
 		}
+		// Malformed shortcut values are repaired independently on read.
+		// Still reject unknown action names on an editable snapshot.
+		if schema == reflect.TypeFor[ViewerShortcuts]() || (field == reflect.TypeFor[ViewerShortcuts]() && value == nil) {
+			continue
+		}
 		// v1 used an explicit null endpoint to resume global inheritance.
 		if value == nil && !(schema == reflect.TypeFor[AudioOverride]() && key == "outputDeviceId") {
 			return ErrCorrupt

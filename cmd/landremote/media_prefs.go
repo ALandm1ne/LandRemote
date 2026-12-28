@@ -63,19 +63,20 @@ func validatePeerMediaConfig(c peerMediaConfig) error {
 }
 
 type controllerUIConfig struct {
-	ExperimentalFeatures bool    `json:"experimentalFeatures"`
-	AudioOutputDeviceID  string  `json:"audioOutputDeviceId,omitempty"`
-	ThemeMode            string  `json:"themeMode,omitempty"`
-	CloseModeConfigured  bool    `json:"closeModeConfigured,omitempty"`
-	AudioVolume          int     `json:"audioVolume"`
-	HudVisible           bool    `json:"hudVisible"`
-	HudExpanded          bool    `json:"hudExpanded"`
-	HudPosX              float64 `json:"hudPosX"`
-	HudPosY              float64 `json:"hudPosY"`
+	ViewerShortcuts      prefs.ViewerShortcuts `json:"viewerShortcuts"`
+	ExperimentalFeatures bool                  `json:"experimentalFeatures"`
+	AudioOutputDeviceID  string                `json:"audioOutputDeviceId,omitempty"`
+	ThemeMode            string                `json:"themeMode,omitempty"`
+	CloseModeConfigured  bool                  `json:"closeModeConfigured,omitempty"`
+	AudioVolume          int                   `json:"audioVolume"`
+	HudVisible           bool                  `json:"hudVisible"`
+	HudExpanded          bool                  `json:"hudExpanded"`
+	HudPosX              float64               `json:"hudPosX"`
+	HudPosY              float64               `json:"hudPosY"`
 }
 
 func defaultControllerUIConfig() controllerUIConfig {
-	return controllerUIConfig{ThemeMode: "light", AudioVolume: 100, HudVisible: true, HudPosX: -1, HudPosY: -1}
+	return controllerUIConfig{ViewerShortcuts: prefs.DefaultViewerShortcuts(), ThemeMode: "light", AudioVolume: 100, HudVisible: true, HudPosX: -1, HudPosY: -1}
 }
 func validateControllerUI(c controllerUIConfig) error {
 	if !validOutputID(c.AudioOutputDeviceID) {
@@ -226,6 +227,7 @@ func (s *lockedPrefs) readUI() (controllerUIConfig, error) {
 		c.ThemeMode = "light"
 	}
 	c.HudVisible, c.HudExpanded, c.HudPosX, c.HudPosY = shell.HudVisible, shell.HudExpanded, shell.HudPosX, shell.HudPosY
+	c.ViewerShortcuts = global.ViewerShortcuts
 	c.ExperimentalFeatures = global.ExperimentalFeatures
 	c.AudioVolume, c.AudioOutputDeviceID = global.Audio.Volume, global.Audio.OutputDeviceID
 	return c, validateControllerUI(c)
@@ -254,6 +256,10 @@ func controllerUISettings(dir string, replacement *controllerUIConfig, edit func
 		var c controllerUIConfig
 		if replacement != nil {
 			c = *replacement
+			// Older callers replace only the settings known to them.
+			if c.ViewerShortcuts == (prefs.ViewerShortcuts{}) {
+				c.ViewerShortcuts = s.config.Global.ViewerShortcuts
+			}
 		} else {
 			current, err := s.readUI()
 			if err != nil {
@@ -276,7 +282,10 @@ func controllerUISettings(dir string, replacement *controllerUIConfig, edit func
 		}
 		// Persist audio before stripping the only legacy copy from the shell.
 		a := &s.config.Global.Audio
-		if s.missing || replacement != nil || a.Volume != c.AudioVolume || a.OutputDeviceID != c.AudioOutputDeviceID || s.config.Global.ExperimentalFeatures != c.ExperimentalFeatures {
+		if s.missing || replacement != nil || s.config.Global.ViewerShortcuts != c.ViewerShortcuts ||
+			a.Volume != c.AudioVolume || a.OutputDeviceID != c.AudioOutputDeviceID ||
+			s.config.Global.ExperimentalFeatures != c.ExperimentalFeatures {
+			s.config.Global.ViewerShortcuts = c.ViewerShortcuts
 			s.config.Global.ExperimentalFeatures = c.ExperimentalFeatures
 			a.Volume, a.OutputDeviceID = c.AudioVolume, c.AudioOutputDeviceID
 			if err := s.store.Save(s.config); err != nil {
