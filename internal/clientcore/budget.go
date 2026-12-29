@@ -37,6 +37,11 @@ func IntersectBudget(hardware, policy, approved, negotiated DecodeLimits) (Decod
 		return DecodeBudget{}, ErrBudget
 	}
 	b := media.ProductBudget()
+	// A portrait endpoint can describe explicit height limits above the
+	// product's short edge. Choose the orientation after intersecting every
+	// layer so no per-axis hardware or policy constraint is transposed.
+	shortEdge := b.MaxHeight
+	b.MaxHeight = b.MaxWidth
 	limit := func(dst *uint32, v uint32) {
 		if v != 0 {
 			*dst = min(*dst, v)
@@ -54,6 +59,9 @@ func IntersectBudget(hardware, policy, approved, negotiated DecodeLimits) (Decod
 		if l.MaxMemoryBytes != 0 {
 			b.MaxMemoryBytes = min(b.MaxMemoryBytes, l.MaxMemoryBytes)
 		}
+	}
+	if b.MaxWidth > shortEdge {
+		b.MaxHeight = min(b.MaxHeight, shortEdge)
 	}
 	if b.MaxProfile < 100 || b.MaxLevel < 10 || b.MaxWidth < 2 || b.MaxHeight < 2 {
 		return DecodeBudget{}, ErrBudget

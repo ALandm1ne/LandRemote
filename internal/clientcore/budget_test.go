@@ -56,6 +56,23 @@ func TestBudgetFailsClosed(t *testing.T) {
 	}
 }
 
+func TestIntersectBudgetPortrait(t *testing.T) {
+	hw := budgetTestHardware()
+	hw.MaxWidth, hw.MaxHeight = 1260, 2800
+	b, err := IntersectBudget(hw, DecodeLimits{}, DecodeLimits{}, DecodeLimits{})
+	if err != nil || b.MaxWidth != 1260 || b.MaxHeight != 2800 {
+		t.Fatalf("portrait budget %+v, %v", b, err)
+	}
+	for i := range 3 {
+		var layers [3]DecodeLimits
+		layers[i] = DecodeLimits{MaxHeight: 1850}
+		b, err = IntersectBudget(hw, layers[0], layers[1], layers[2])
+		if err != nil || b.MaxWidth != 1260 || b.MaxHeight != 1850 {
+			t.Errorf("layer %d: %+v, %v", i, b, err)
+		}
+	}
+}
+
 func TestPairGenerationDowngrade(t *testing.T) {
 	var history CapabilityHistory
 	pair := PairGeneration{Peer: "host", PairedAt: 100, RevokedEpoch: 1}
