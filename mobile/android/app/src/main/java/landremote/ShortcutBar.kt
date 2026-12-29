@@ -14,6 +14,15 @@ data class ShortcutItem(
     val command: String = combo,
 ) : Serializable
 
+/** Fixed settings actions. Never read a system action or confirmation from the shortcut catalog. */
+internal enum class SystemAction(val label: String, val combo: String) {
+    DESKTOP("显示桌面", "Win+D"),
+    TASK_VIEW("任务视图", "Win+Tab"),
+    SWITCH_APP("切换应用", "Alt+Tab"),
+    SCREENSHOT("区域截图", "Win+Shift+S"),
+    LOCK("锁定电脑", "Win+L"),
+}
+
 /** Sticky modifiers never send a down until the entire action has passed validation. */
 class ShortcutBar {
     private val armed = linkedSetOf<String>()
@@ -51,7 +60,17 @@ class ShortcutBar {
                 (pending + usage).toList()
             }
         }
-        if (!allowed(keys)) return emptyList()
+        return edges(keys)
+    }
+
+    internal fun systemAction(action: SystemAction, lockConfirmed: Boolean = false): List<KeyboardMapper.Edge> {
+        cancel()
+        val keys = resolve(action.combo.split('+')) ?: return emptyList()
+        return edges(keys, action == SystemAction.LOCK && lockConfirmed)
+    }
+
+    private fun edges(keys: List<Int>, confirmedLock: Boolean = false): List<KeyboardMapper.Edge> {
+        if (!allowed(keys, confirmedLock)) return emptyList()
         return keys.map { KeyboardMapper.Edge(it, true) } +
             keys.asReversed().map { KeyboardMapper.Edge(it, false) }
     }
@@ -124,9 +143,10 @@ class ShortcutBar {
         )
 
         // Check HID usages, including aliases, before emitting any modifier.
-        private fun allowed(keys: List<Int>) =
+        private fun allowed(keys: List<Int>, confirmedLock: Boolean = false) =
             keys.size in 1..4 && keys.distinct().size == keys.size && KeyboardMapper.safeChord(keys) &&
-                (WIN !in keys || keys.toSet() in desktopChords)
+                (WIN !in keys || keys.toSet() in desktopChords ||
+                    confirmedLock && keys == listOf(WIN, pcKeys.getValue("L")))
 
         internal fun ordered(names: List<String>) = names.sortedBy { it !in modifiers }
 

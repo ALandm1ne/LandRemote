@@ -1,5 +1,6 @@
 package landremote
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -16,6 +17,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.dialog
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -77,7 +79,9 @@ internal fun SessionChrome(session: DesktopSession, model: ViewerModel, rotate: 
                 }
             }
         }
-        if (session.panel == Panel.ACTIONS || session.panel == Panel.GUIDE) {
+        if (state.confirmingLock && session.owner != null) {
+            LockConfirmation(session.owner)
+        } else if (session.panel == Panel.ACTIONS || session.panel == Panel.GUIDE) {
             BoxWithConstraints(Modifier.fillMaxSize()) {
                 val wide = maxWidth > maxHeight
                 val guide = session.panel == Panel.GUIDE
@@ -94,7 +98,7 @@ internal fun SessionChrome(session: DesktopSession, model: ViewerModel, rotate: 
                             verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             when {
                                 guide -> GestureGuide(session, dismiss)
-                                session.page == SettingsPage.HOME -> Actions(session, rotate, exit, dismiss)
+                                session.page == SettingsPage.HOME -> Actions(session, state, rotate, exit, dismiss)
                                 else -> {
                                     val quality = session.page == SettingsPage.QUALITY
                                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -160,7 +164,7 @@ private fun EdgeHandle(session: DesktopSession, state: ControlUi) {
 }
 
 @Composable
-private fun Actions(session: DesktopSession, rotate: () -> Unit, exit: () -> Unit, dismiss: () -> Unit) {
+private fun Actions(session: DesktopSession, state: ControlUi, rotate: () -> Unit, exit: () -> Unit, dismiss: () -> Unit) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text(if (session.watch) "仅观看" else "普通桌面", Modifier.weight(1f),
             style = MaterialTheme.typography.titleMedium, color = palette.secondary)
@@ -204,6 +208,20 @@ private fun Actions(session: DesktopSession, rotate: () -> Unit, exit: () -> Uni
         Text("本次连接未请求控制权限。要操作电脑，请退出后选择「进入桌面」。", color = palette.onSurfaceVariant)
         return
     }
+    if (!session.watch) {
+        HorizontalDivider(color = palette.outline)
+        Text("系统快捷操作", color = palette.secondary, style = MaterialTheme.typography.titleMedium)
+        for (line in SystemAction.entries.chunked(2)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                for (action in line) {
+                    Box(Modifier.weight(1f)) {
+                        CardAction(action.label, enabled = state.systemActionsReady, danger = action == SystemAction.LOCK,
+                            shortcut = action.combo) { session.owner.systemAction(action) }
+                    }
+                }
+            }
+        }
+    }
     HorizontalDivider(color = palette.outline)
     val prefs = session.prefs
     Row(Modifier.fillMaxWidth().clip(chip).background(Color(0xFF243351)).padding(3.dp)) {
@@ -222,15 +240,42 @@ private fun Actions(session: DesktopSession, rotate: () -> Unit, exit: () -> Uni
 }
 
 @Composable
-internal fun CardAction(label: String, enabled: Boolean = true, danger: Boolean = false, onClick: () -> Unit) {
+private fun LockConfirmation(owner: ControlCoordinator) {
+    // A separate Android window would take focus away from the secure viewer and end the session.
+    BackHandler(onBack = owner::cancelLock)
+    Surface(Modifier.fillMaxSize().semantics { dialog() }, color = Color.Black.copy(alpha = .55f)) {
+        Box(Modifier.padding(16.dp), contentAlignment = Alignment.Center) {
+            Surface(Modifier.widthIn(max = 360.dp), shape = RoundedCornerShape(20.dp)) {
+                Column(Modifier.verticalScroll(rememberScrollState()).padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("锁定电脑", style = MaterialTheme.typography.titleLarge)
+                    Text("确定锁定被控电脑？锁定后移动端控制将暂停。")
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                        TextButton(onClick = owner::cancelLock) { Text("取消", color = palette.secondary) }
+                        TextButton(onClick = owner::confirmLock) { Text("确认锁定", color = palette.error) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun CardAction(
+    label: String, enabled: Boolean = true, danger: Boolean = false, shortcut: String? = null, onClick: () -> Unit,
+) {
     Box(Modifier.fillMaxWidth().clip(chip).background(Color.White.copy(alpha = .08f))
         .clickable(enabled = enabled, onClick = onClick).heightIn(min = 46.dp).padding(horizontal = 4.dp),
         contentAlignment = Alignment.Center) {
-        Text(label, fontSize = 14.sp, color = when {
-            !enabled -> palette.outline
-            danger -> palette.error
-            else -> Color.White
-        })
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(label, fontSize = 14.sp, color = when {
+                !enabled -> palette.outline
+                danger -> palette.error
+                else -> Color.White
+            })
+            if (shortcut != null) Text(shortcut, style = MaterialTheme.typography.labelSmall,
+                color = if (enabled) palette.onSurfaceVariant else palette.outline)
+        }
     }
 }
 

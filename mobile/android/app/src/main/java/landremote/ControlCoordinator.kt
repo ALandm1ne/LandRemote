@@ -13,6 +13,8 @@ data class ControlUi(
     val dragArmed: Boolean = false,
     val armedKeys: Set<String> = emptySet(),
     val editor: LocalEditor? = null,
+    val systemActionsReady: Boolean = false,
+    val confirmingLock: Boolean = false,
 )
 
 internal const val UNSUPPORTED_CONTROL = "被控端版本不支持安全控制，请升级 Windows 被控端"
@@ -46,6 +48,8 @@ class ControlCoordinator(
     private var wheelX = 0.0
     private var wheelY = 0.0
     private var blocked = false
+    private var settingsDrawer = false
+    private var confirmingLock = false
     val pinching get() = pinchView != null
     private val keyboard = KeyboardMapper()
     private val shortcuts = ShortcutBar()
@@ -249,14 +253,14 @@ class ControlCoordinator(
         update()
     }
 
-    private fun ready(now: Long): Boolean {
+    private fun ready(now: Long, systemAction: Boolean = false): Boolean {
         val frame = shown ?: return false
         return !retired && !paused && !displayPending && configAtRequest == null && !blocked && !pinching && phase == "active" &&
-            lease != null && gate.mayAct(token, frame.id.auSeq, now)
+            settingsDrawer == systemAction && lease != null && gate.mayAct(token, frame.id.auSeq, now)
     }
 
-    private fun current(): PresentationId? {
-        if (retired || !foreground() || !ready(clock())) return null
+    private fun current(systemAction: Boolean = false): PresentationId? {
+        if (retired || !foreground() || !ready(clock(), systemAction)) return null
         return shown?.id
     }
 
@@ -278,13 +282,14 @@ class ControlCoordinator(
         if (!retired) pause(true, keepPinch && pinching)
     }
 
-    fun setLocalInput(enabled: Boolean, mode: InputMode) {
+    fun setLocalInput(enabled: Boolean, mode: InputMode, settingsDrawer: Boolean = false) {
         if (retired) return
         blocked = !enabled
+        this.settingsDrawer = settingsDrawer
         if (touch.mode != mode) previousAnchor = null
         touch.mode = mode
         pause(true)
-        if (blocked) closeEditor()
+        if (blocked || settingsDrawer) closeEditor()
     }
 
     private fun resetPointers(keepPinch: Boolean = false) {
@@ -370,7 +375,7 @@ class ControlCoordinator(
 
     fun touch(action: TouchMapper.Action, fingers: List<TouchMapper.Finger>, atMs: Long, device: Int) {
         if (action == TouchMapper.Action.CANCEL) return cancel()
-        if (retired || blocked || editor != null) return
+        if (retired || blocked || settingsDrawer || editor != null) return
         // Pinch is local. While the surface is being relaid out, only the original
         // gesture can continue, and it cannot issue any remote edges.
         val local = pinchView
@@ -487,8 +492,34 @@ class ControlCoordinator(
     fun shortcut(name: String) {
         if (editor != null || keyboard.hasHolders || dragStart != null || dragging || heldButton != 0) return
         val id = current() ?: return
-        shortcuts.press(name).forEach { port.sendInputEvent2(InputEvent2(id, it.usage, it.down)) }
+        sendChord(id, shortcuts.press(name))
+    }
+
+    private fun sendChord(id: PresentationId, edges: List<KeyboardMapper.Edge>) {
+        edges.forEach { port.sendInputEvent2(InputEvent2(id, it.usage, it.down)) }
         update()
+    }
+
+    internal fun systemAction(action: SystemAction) {
+        if (confirmingLock) return
+        val id = current(systemAction = true) ?: return
+        if (action == SystemAction.LOCK) {
+            confirmingLock = true
+            update()
+        } else sendChord(id, shortcuts.systemAction(action))
+    }
+
+    internal fun cancelLock() {
+        confirmingLock = false
+        update()
+    }
+
+    internal fun confirmLock() {
+        if (!confirmingLock) return
+        confirmingLock = false
+        // Consume the prompt once and recheck the current frame and foreground grant at confirmation.
+        val id = current(systemAction = true) ?: return update()
+        sendChord(id, shortcuts.systemAction(SystemAction.LOCK, lockConfirmed = true))
     }
 
     fun openEditor() {
@@ -547,7 +578,10 @@ class ControlCoordinator(
     }
 
     private fun update() {
-        val active = ready(clock())
+        val now = clock()
+        val active = ready(now)
+        val systemActionsReady = ready(now, systemAction = true)
+        if (!systemActionsReady) confirmingLock = false
         val status = when {
             retired -> "已停止控制"
             notice == UNKNOWN_TEXT -> notice
@@ -566,6 +600,7 @@ class ControlCoordinator(
             status = status, inputReady = active, textEnabled = active && textEnabled && editor == null,
             textBusy = editor != null, positioned = touch.anchor != null, dragArmed = dragStart != null,
             armedKeys = shortcuts.selected, editor = editor?.takeIf { it.editing },
+            systemActionsReady = systemActionsReady, confirmingLock = confirmingLock,
         )
         if (next != ui) {
             ui = next

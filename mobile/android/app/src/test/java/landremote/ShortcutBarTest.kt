@@ -27,11 +27,30 @@ class ShortcutBarTest {
         bar.press("Alt")
         bar.cancel()
         assertTrue(bar.selected.isEmpty())
-        for (name in listOf("Win+R", "Ctrl+Alt+Del", "SAS", "CapsLock", "Delete")) {
+        for (name in listOf("Win+R", "Win+L", "Ctrl+Alt+Del", "SAS", "Reboot", "Shutdown", "CapsLock", "Delete")) {
             bar.press("Ctrl")
             assertTrue(bar.press(name).isEmpty())
             assertTrue(bar.selected.isEmpty())
         }
+    }
+
+    @Test fun systemActionsUseOnlyFixedChordsWithOneExplicitLockException() {
+        val chords = listOf(
+            listOf(0xe3, 0x07), listOf(0xe3, 0x2b), listOf(0xe2, 0x2b),
+            listOf(0xe3, 0xe1, 0x16), listOf(0xe3, 0x0f),
+        )
+        assertEquals(listOf("Win+D", "Win+Tab", "Alt+Tab", "Win+Shift+S", "Win+L"),
+            SystemAction.entries.map { it.combo })
+        for ((action, usages) in SystemAction.entries.zip(chords)) {
+            bar.press("Ctrl")
+            val edges = bar.systemAction(action, lockConfirmed = action == SystemAction.LOCK)
+            assertEquals(usages.map { KeyboardMapper.Edge(it, true) } +
+                usages.asReversed().map { KeyboardMapper.Edge(it, false) }, edges)
+            assertTrue(bar.selected.isEmpty())
+        }
+        assertTrue(bar.systemAction(SystemAction.LOCK).isEmpty())
+        assertTrue(bar.press("Win+L").isEmpty())
+        assertTrue(bar.press("Ctrl+Alt+Del").isEmpty())
     }
 
     private fun chord(name: String, vararg usages: Int) {
