@@ -6,6 +6,9 @@ enum Palette {
     static let surface = Color(red: 26/255, green: 27/255, blue: 30/255)
     static let blue = Color(red: 52/255, green: 101/255, blue: 232/255)
     static let accent = Color(red: 138/255, green: 176/255, blue: 1)
+    static let text = Color(red: 245/255, green: 245/255, blue: 247/255)
+    static let muted = Color(red: 154/255, green: 159/255, blue: 168/255)
+    static let warning = Color(red: 1, green: 123/255, blue: 132/255)
 }
 
 @main struct LandRemoteApp: App {
@@ -14,6 +17,7 @@ enum Palette {
             Workbench()
                 .preferredColorScheme(.dark)
                 .tint(Palette.blue)
+                .environment(\.locale, Locale(identifier: "zh-Hans"))
         }
     }
 }
@@ -23,84 +27,89 @@ private enum DevicePanel: Identifiable, Equatable {
 
     var id: String {
         switch self {
-        case .pair: return "Pair Device"
-        case .signal: return "Signal Server"
-        case .rename: return "Rename Device"
+        case .pair: return "配对电脑"
+        case .signal: return "信令设置"
+        case .rename: return "重命名电脑"
         }
     }
-}
-
-private extension Notification.Name {
-    static let peerChanged = Notification.Name("LandRemote.peerChanged")
 }
 
 @MainActor private final class Devices: ObservableObject {
     @Published var panel: DevicePanel?
     @Published private(set) var directory: PeerList?
-    @Published private(set) var verification: PairResult?
+    @Published private(set) var summary: SignalSummary?
     @Published private(set) var failure: SessionFailure?
     @Published private(set) var notice: String?
     @Published private(set) var request: ManagementRequest?
     private var pairing = false
+    private var cancelled = false
+    private var refreshAfterClose = false
+    private var suspended = true
 
     func open(_ panel: DevicePanel) {
         failure = nil
         notice = nil
-        verification = nil
         self.panel = panel
+        if panel == .signal { run(.getSignalConfig) }
     }
 
-    func run(_ command: ControllerCommand, profile: String = "") {
-        guard request == nil else { return }
+    func resume() {
+        suspended = false
+        if request == nil { run(.listPeers) } else { refreshAfterClose = true }
+    }
+
+    func run(_ command: ControllerCommand, network: NetworkConfig? = nil) {
+        guard !suspended, request == nil else { return }
         let current = ManagementRequest()
         request = current
+        cancelled = false
         failure = nil
-        let changedID: String?
+        // Capture only the public result message, never the submitted secrets.
         let message: String
         switch command {
-        case .revokePeer(let id):
-            changedID = id
-            message = "Access revoked."
-        case .upsertPeer(let peer):
-            changedID = peer.deviceID
-            message = "Device renamed."
-        default:
-            changedID = nil
-            message = "Signal server saved."
+        case .pair:
+            pairing = true
+            message = "配对成功，请核对安全码。"
+        case .confirmPair: message = "已确认安全码。"
+        case .revokePeer: message = "已撤销配对。"
+        case .upsertPeer: message = "已保存名称。"
+        case .configureSignal, .importSignalConfig: message = "信令配置已更新。"
+        default: message = ""
         }
-        if case .pair = command { pairing = true }
-        current.start(command, profile: profile) { [weak self] result in
-            // A committed revocation still applies to viewers in other windows
-            // when this window loses focus before Go returns.
-            if case .success(.success) = result, let changedID {
-                NotificationCenter.default.post(name: .peerChanged, object: changedID)
-            }
+        current.start(command, network: network) { [weak self] result in
             guard let self, self.request === current else { return }
             self.request = nil
             self.pairing = false
+            if case .failure(.retirement) = result {
+                self.failure = .retirement
+                return
+            }
+            guard !self.suspended else { return }
+            if self.cancelled || self.refreshAfterClose {
+                self.refreshAfterClose = false
+                self.run(.listPeers)
+                return
+            }
             switch result {
-            case .success(.peers(let list)):
-                self.directory = list
-            case .success(.paired(let pair)):
-                self.verification = pair
-                self.directory = nil
-            case .success(.success):
-                self.panel = nil
-                self.verification = nil
+            case .success(.peers(let list)): self.directory = list
+            case .success(.signal(let summary)): self.summary = summary
+            case .success(.success), .success(.paired):
                 self.notice = message
-                if changedID != nil {
-                    self.directory = nil
+                if self.panel == .signal {
+                    self.summary = nil
+                    self.run(.getSignalConfig)
+                } else {
+                    self.panel = nil
                     self.run(.listPeers)
                 }
-            case .success(.status):
-                self.failure = .rejected
+            case .success: self.failure = .rejected
             case .failure(let error):
                 self.notice = nil
                 self.failure = error
                 if error == .locked || error == .noSecrets || error == .storage {
                     self.directory = nil
                     self.panel = nil
-                    self.verification = nil
+                    self.summary = nil
                 }
             }
         }
@@ -108,27 +117,22 @@ private extension Notification.Name {
 
     func pathChanged() {
         guard pairing else { return }
-        cancelPanel()
-        failure = .pairFailed
+        cancelPanel(revokeNetwork: true)
+        notice = SessionFailure.network.rawValue
     }
 
-    func confirmMatch() {
-        verification = nil
+    func cancelPanel(revokeNetwork: Bool = false) {
+        cancelled = true
+        request?.cancel(revokeNetwork: revokeNetwork)
         panel = nil
-        run(.listPeers)
-    }
-
-    func cancelPanel() {
-        request?.cancel()
-        request = nil
-        panel = nil
-        verification = nil
         notice = nil
-        pairing = false
+        summary = nil
     }
 
     func suspend() {
-        cancelPanel()
+        suspended = true
+        refreshAfterClose = false
+        cancelPanel(revokeNetwork: pairing)
         directory = nil
         failure = nil
     }
@@ -141,181 +145,170 @@ private struct Workbench: View {
     @StateObject private var devices = Devices()
 
     var body: some View {
-        Group {
-            if size == .regular {
-                NavigationSplitView {
-                    connection
-                        .padding()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                        .background(Palette.canvas)
-                        .navigationTitle("LandRemote")
-                } detail: {
-                    viewer
-                        .navigationTitle("Desktop")
-                        .navigationBarTitleDisplayMode(.inline)
-                }
-                .navigationSplitViewStyle(.balanced)
-            } else {
-                NavigationStack {
-                    viewer
-                        .navigationTitle("LandRemote")
-                        .navigationBarTitleDisplayMode(.inline)
-                }
+        VStack(spacing: 0) {
+            HStack {
+                if owner.busy && owner.status != "正在查看" { ProgressView().controlSize(.small) }
+                Text(owner.status).foregroundStyle(Palette.text)
+                Spacer()
+                Label(owner.path.label, systemImage: owner.path.permitsLAN ? "network" : "network.slash")
+                    .foregroundStyle(owner.path.permitsLAN ? Palette.accent : Palette.muted)
             }
+            .font(.subheadline).padding(.horizontal).padding(.vertical, 10)
+            ZStack {
+                if !owner.busy { navigation }
+                // This representable never moves between navigation containers.
+                RemoteSurface(owner: owner)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .allowsHitTesting(owner.busy)
+                    .accessibilityHidden(!owner.busy)
+            }
+            .clipped()
+            ActionBar(owner: owner).padding(.horizontal, 12).padding(.vertical, 8)
         }
-        .onAppear { owner.change(phase) }
+        .background(Palette.canvas)
+        .onAppear {
+            // Cancel immediately on the main actor, even if SwiftUI coalesces
+            // multiple path updates or suspends before the next body pass.
+            owner.pathInvalidated = { [weak devices] in devices?.pathChanged() }
+            owner.suspended = { [weak devices] in devices?.suspend() }
+            owner.change(phase)
+        }
         .onChange(of: phase) { owner.change($0) }
         .onChange(of: owner.active) { active in
-            if active { devices.run(.listPeers) } else { devices.suspend() }
+            if active && !owner.retiring && !owner.busy { devices.resume() }
         }
-        .onChange(of: owner.path) { _ in devices.pathChanged() }
         .onChange(of: owner.retiring) { retiring in
-            if !retiring && owner.active { devices.run(.listPeers) }
+            if !retiring && owner.active { devices.resume() }
         }
-        .onReceive(NotificationCenter.default.publisher(for: .peerChanged)) { note in
-            if let id = note.object as? String, id == owner.peer, owner.busy {
-                owner.disconnect("Pairing changed. Review the updated device list.")
-            } else if owner.active && !owner.busy && !owner.retiring && devices.panel == nil {
-                devices.run(.listPeers)
-            }
-        }
-        .onDisappear { devices.suspend(); owner.change(.inactive) }
+        .onDisappear { owner.change(.inactive) }
         .sheet(item: $devices.panel) { panel in
             DeviceSheet(panel: panel, devices: devices, owner: owner)
         }
     }
 
+    @ViewBuilder private var navigation: some View {
+        if size == .regular {
+            NavigationSplitView {
+                connection.navigationTitle("LandRemote")
+            } detail: {
+                VStack(spacing: 12) {
+                    Image(systemName: "desktopcomputer").font(.system(size: 48)).foregroundStyle(Palette.accent)
+                    Text("在侧栏选择电脑，只读查看桌面。")
+                    Text("键盘、触控和剪贴板内容不会发送到电脑。").font(.footnote)
+                }
+                .foregroundStyle(Palette.muted)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Palette.canvas)
+            }
+            .navigationSplitViewStyle(.balanced)
+        } else {
+            NavigationStack { connection.navigationTitle("LandRemote").navigationBarTitleDisplayMode(.inline) }
+        }
+    }
+
     private var connection: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 14) {
                 HStack {
-                    Text("Paired devices").font(.headline)
+                    Text("我的电脑").font(.headline)
                     Spacer()
                     if devices.request != nil { ProgressView().controlSize(.small) }
                     Button { devices.run(.listPeers) } label: {
                         Image(systemName: "arrow.clockwise").frame(width: 44, height: 44)
                     }
-                    .foregroundStyle(Palette.accent)
-                    .accessibilityLabel("Refresh devices")
+                    .accessibilityLabel("刷新设备列表")
                 }
                 if let failure = devices.failure {
-                    Label(failure.rawValue, systemImage: failure == .locked ? "lock.fill" : "exclamationmark.triangle")
-                        .font(.subheadline).foregroundStyle(.orange)
-                        .fixedSize(horizontal: false, vertical: true)
+                    Text(failure.rawValue).foregroundStyle(Palette.warning)
                 } else if let notice = devices.notice {
-                    Text(notice).font(.subheadline).foregroundStyle(Palette.accent)
+                    Text(notice).foregroundStyle(Palette.accent)
                 }
                 if let list = devices.directory {
-                    Text("This device · \(list.deviceID.prefix(12))").font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
+                    Text("本机 · \(list.deviceID.prefix(12))").font(.caption.monospaced()).foregroundStyle(Palette.muted)
                     HStack {
-                        Button("Pair Device") { devices.open(.pair) }
-                            .buttonStyle(.borderedProminent)
+                        Button("配对电脑") { devices.open(.pair) }
+                            .buttonStyle(.borderedProminent).tint(Palette.blue)
                             .disabled(!owner.path.permitsLAN)
-                        Button("Signal Server") { devices.open(.signal) }
-                            .buttonStyle(.bordered).tint(Palette.accent)
+                        Button("信令设置") { devices.open(.signal) }.buttonStyle(.bordered)
                     }
                     .controlSize(.large)
-                    if list.peers.isEmpty { Text("No paired devices").foregroundStyle(.secondary) }
+                    if list.peers.isEmpty { Text("暂无已配对的电脑").foregroundStyle(Palette.muted) }
                     ForEach(list.peers, id: \.deviceID) { peer in
                         Divider()
-                        peerRow(peer)
+                        peerRow(peer, code: list.pendingSAS[peer.deviceID])
                     }
                 }
                 Divider()
-                DisclosureGroup("Viewing options") {
-                    TextField("Profile ID (optional)", text: $owner.profile)
-                    Toggle("Prefer 60 fps", isOn: $owner.prefer60)
-                }
-                .tint(Palette.accent)
-                Text(condition)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                Toggle("优先使用每秒 60 帧", isOn: $owner.prefer60)
+                Text(condition).font(.footnote).foregroundStyle(Palette.muted)
             }
-            .textFieldStyle(.roundedBorder)
-            .textInputAutocapitalization(.never)
-            .autocorrectionDisabled()
+            .foregroundStyle(Palette.text).tint(Palette.accent)
             .disabled(!owner.active || owner.busy || owner.retiring || devices.request != nil)
             .padding(16)
-            .background(Palette.surface, in: RoundedRectangle(cornerRadius: 12))
+            .background(Palette.surface, in: RoundedRectangle(cornerRadius: 16))
+            .padding(12)
         }
-        .scrollDismissesKeyboard(.interactively)
+        .background(Palette.canvas)
     }
 
-    private func peerRow(_ peer: PeerRecord) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+    private func peerRow(_ peer: PeerRecord, code: String?) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(peer.label.flatMap { $0.isEmpty ? nil : $0 } ?? "Computer")
+                    Text(peer.label.flatMap { $0.isEmpty ? nil : $0 } ?? "Windows 电脑")
                         .font(.subheadline.weight(.semibold)).lineLimit(1)
-                    Text("\(peer.deviceID.prefix(12)) · \(peer.revoked ? "Revoked" : "Paired")")
-                        .font(.caption.monospaced())
-                        .foregroundStyle(peer.revoked ? Color.orange : .secondary)
+                    Text("主机 · \(peer.deviceID.prefix(12))").font(.caption.monospaced()).foregroundStyle(Palette.muted)
                 }
                 Spacer()
                 if !peer.revoked {
                     Button { devices.open(.rename(peer)) } label: {
                         Image(systemName: "pencil").frame(width: 44, height: 44)
                     }
-                    .foregroundStyle(Palette.accent)
-                    .accessibilityLabel("Rename device")
+                    .accessibilityLabel("重命名电脑").disabled(code != nil)
                 }
             }
-            if !peer.revoked {
+            if peer.revoked {
+                Text("配对已撤销").foregroundStyle(Palette.warning)
+            } else if let code {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("与电脑上的六位安全码逐位核对。如有不同，请撤销配对。").font(.footnote)
+                    Text(code).font(.largeTitle.monospaced().weight(.semibold))
+                        .foregroundStyle(Palette.accent).privacySensitive()
+                        .accessibilityLabel(code.map { String($0) }.joined(separator: " "))
+                    Button("确认安全码一致") { devices.run(.confirmPair(peer.deviceID)) }
+                        .buttonStyle(.borderedProminent).controlSize(.large).tint(Palette.blue)
+                    revoke(peer)
+                }
+                .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+                .background(Palette.canvas, in: RoundedRectangle(cornerRadius: 12))
+            } else {
                 HStack {
-                    Button("Connect read-only") {
+                    Button("只读连接") {
                         owner.peer = peer.deviceID
                         owner.connect()
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.borderedProminent).controlSize(.large).tint(Palette.blue)
                     .disabled(!owner.path.permitsLAN || owner.fps == 0)
                     Spacer(minLength: 4)
-                    Button("Revoke", role: .destructive) { devices.run(.revokePeer(peer.deviceID)) }
-                        .frame(minHeight: 44)
+                    revoke(peer)
                 }
-                .font(.subheadline)
             }
+        }
+    }
+
+    private func revoke(_ peer: PeerRecord) -> some View {
+        Button(role: .destructive) {
+            devices.run(.revokePeer(peer.deviceID))
+        } label: {
+            Text("撤销配对").foregroundStyle(Palette.warning).frame(minHeight: 44)
         }
     }
 
     private var condition: String {
-        if owner.fps == 0 { return "Paused for cooling." }
-        if !owner.path.permitsLAN { return "Join an unmetered Wi-Fi or Ethernet network to view." }
-        if owner.prefer60 && owner.fps < 60 { return "30 fps until power and network conditions have been stable for one minute." }
-        return "\(owner.fps) fps ceiling · H.264 · Local network"
-    }
-
-    private var viewer: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                if owner.busy && owner.status != "Viewing" { ProgressView().controlSize(.small) }
-                Text(owner.status)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(owner.busy ? Palette.accent : .secondary)
-                Spacer()
-            }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 10)
-            ZStack {
-                RemoteSurface(owner: owner)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                if !owner.busy && !owner.editing {
-                    if size == .regular {
-                        Text("Choose a paired device in the sidebar.").foregroundStyle(.secondary)
-                    } else {
-                        connection.padding(.horizontal)
-                    }
-                }
-            }
-            .clipped()
-        }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            ActionBar(owner: owner)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-        }
-        .background(Palette.canvas)
+        if owner.fps == 0 { return "设备过热，已暂停。" }
+        if !owner.path.permitsLAN { return "请连接非计费的无线或有线局域网。离线时仍可管理配对和信令配置。" }
+        if owner.prefer60 && owner.fps < 60 { return "网络和电源状态稳定一分钟后，才会尝试每秒 60 帧。" }
+        return "最高每秒 \(owner.fps) 帧 · H.264 · 局域网"
     }
 }
 
@@ -328,49 +321,52 @@ private struct DeviceSheet: View {
     @State private var url = ""
     @State private var certPin = ""
     @State private var name = ""
+    @State private var bundle = ""
+    @State private var importToken = ""
+    @State private var clearToken = false
+
+    private func clearFields() {
+        credential = ""
+        hostHint = ""
+        url = ""
+        certPin = ""
+        bundle = ""
+        importToken = ""
+        clearToken = false
+    }
+
+    private func submit(_ command: ControllerCommand) {
+        clearFields()
+        devices.run(command, network: owner.path.snapshot)
+    }
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    if let pair = devices.verification {
-                        Text("Compare all six SAS digits with the host \(pair.peerID.prefix(12)).")
-                        Text(pair.sas).font(.largeTitle.monospaced().weight(.semibold))
-                            .foregroundStyle(Palette.accent).privacySensitive()
-                        Text("The device is already paired. Revoke access if the numbers differ.")
-                            .font(.subheadline).foregroundStyle(.secondary)
-                        Button("Codes match") { devices.confirmMatch() }.buttonStyle(.borderedProminent)
-                        Button("Mismatch · Revoke", role: .destructive) { devices.run(.revokePeer(pair.peerID)) }
-                            .frame(minHeight: 44)
-                    } else if case .rename(let peer) = panel {
-                        TextField("Device name", text: $name)
-                            .onAppear { name = peer.label ?? "" }
-                        Button("Save Name") { devices.run(.upsertPeer(peer.renamed(name))) }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(name.unicodeScalars.count > 64 || name == (peer.label ?? ""))
-                    } else if panel == .pair {
-                        SecureField("Pairing code", text: $credential).privacySensitive()
-                        TextField("Host ID or host:port (optional)", text: $hostHint)
-                        Button("Pair Device") {
-                            devices.run(.pair(code: credential, hostHint: hostHint), profile: owner.profile)
-                            credential = ""
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(credential.isEmpty || !owner.path.permitsLAN)
-                    } else {
-                        TextField("wss://signal.example.com", text: $url).keyboardType(.URL)
-                        TextField("SHA-256 certificate pin (optional)", text: $certPin)
-                        SecureField("Token (optional)", text: $credential).privacySensitive()
-                        Text("A blank token clears the saved token.").font(.footnote).foregroundStyle(.secondary)
-                        Button("Save Server") {
-                            devices.run(.configureSignal(url: url, certPin: certPin, token: credential))
-                            credential = ""
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(url.isEmpty)
+                    if let failure = devices.failure {
+                        Text(failure.rawValue).foregroundStyle(Palette.warning)
+                    } else if let notice = devices.notice {
+                        Text(notice).foregroundStyle(Palette.accent)
                     }
                     if devices.request != nil { ProgressView() }
-                    if let failure = devices.failure { Text(failure.rawValue).foregroundStyle(.orange) }
+                    switch panel {
+                    case .rename(let peer):
+                        TextField("电脑名称", text: $name).onAppear { name = peer.label ?? "" }
+                        Button("保存名称") { submit(.upsertPeer(peer.renamed(name))) }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(name.unicodeScalars.count > 64 || name == (peer.label ?? ""))
+                    case .pair:
+                        SecureField("配对码", text: $credential).privacySensitive()
+                        TextField("一次性直连地址（可选，主机:端口）", text: $hostHint)
+                        Text("例如 192.168.1.10:9000。此地址仅用于本次配对，之后查看桌面仍需在“信令设置”中配置连接地址。")
+                            .font(.footnote).foregroundStyle(Palette.muted)
+                        Button("开始配对") { submit(.pair(code: credential, hostHint: hostHint)) }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(credential.isEmpty || !owner.path.permitsLAN)
+                    case .signal:
+                        signalSettings
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(20)
@@ -381,22 +377,62 @@ private struct DeviceSheet: View {
                 .disabled(!owner.active || owner.busy || owner.retiring || devices.request != nil)
             }
             .background(Palette.canvas)
-            .navigationTitle(devices.verification == nil ? panel.id : "Verify SAS")
+            .navigationTitle(panel.id)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { devices.cancelPanel() }
-                        .foregroundStyle(Palette.accent)
-                        .disabled(devices.verification != nil || devices.request != nil)
+                    Button("取消") {
+                        clearFields()
+                        devices.cancelPanel()
+                    }.foregroundStyle(Palette.accent)
                 }
             }
         }
-        .interactiveDismissDisabled(devices.request != nil || devices.verification != nil)
-        .onDisappear {
-            credential = ""
-            hostHint = ""
-            url = ""
-            certPin = ""
+        .interactiveDismissDisabled(devices.request != nil)
+        .onChange(of: owner.active) { if !$0 { clearFields() } }
+        .onDisappear { clearFields() }
+    }
+
+    @ViewBuilder private var signalSettings: some View {
+        if let current = devices.summary {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("当前配置").font(.headline)
+                LabeledContent("来源", value: current.source == "custom" ? "自定义" :
+                               current.source == "builtin" ? "内置" : "未配置")
+                LabeledContent("地址", value: current.url.isEmpty ? "未设置" : current.url)
+                LabeledContent("指纹", value: current.certPin.isEmpty ? "未设置" : current.certPin)
+                LabeledContent("令牌状态", value: current.hasToken ? "已设置" : "未设置")
+            }
+            .font(.subheadline).padding().background(Palette.surface, in: RoundedRectangle(cornerRadius: 12))
         }
+        Text("手动配置").font(.headline)
+        TextField("地址（wss://、tcp:// 或 tcp-tls://）", text: $url).keyboardType(.URL)
+        TextField("SHA-256 证书指纹（可选）", text: $certPin)
+        SecureField("令牌（可选）", text: $credential).privacySensitive()
+        Text("仅 wss:// 支持令牌。手动保存时，留空会清除原令牌。tcp:// 不支持证书指纹。")
+            .font(.footnote).foregroundStyle(Palette.muted)
+        HStack {
+            Button("保存") { submit(.configureSignal(url: url, certPin: certPin, token: credential)) }
+                .buttonStyle(.borderedProminent).disabled(url.isEmpty)
+            Button("恢复默认 / 清除", role: .destructive) {
+                submit(.configureSignal(url: "", certPin: "", token: ""))
+            }.buttonStyle(.bordered)
+        }
+        Divider()
+        Text("导入电脑端的脱敏 JSON").font(.headline)
+        TextEditor(text: $bundle)
+            .font(.body.monospaced()).frame(minHeight: 128)
+            .scrollContentBackground(.hidden).background(Palette.surface, in: RoundedRectangle(cornerRadius: 10))
+            .privacySensitive().accessibilityLabel("粘贴脱敏配置")
+        SecureField("导入令牌（可选）", text: $importToken).privacySensitive().disabled(clearToken)
+        Toggle("同时清除已保存令牌", isOn: $clearToken)
+            .onChange(of: clearToken) { if $0 { importToken = "" } }
+        Text("留空且未选择清除时，只有地址和指纹均未变化才会保留原令牌。")
+            .font(.footnote).foregroundStyle(Palette.muted)
+        Button("导入配置") {
+            let token: String? = clearToken ? "" : (importToken.isEmpty ? nil : importToken)
+            submit(.importSignalConfig(bundle: bundle, token: token))
+        }
+        .buttonStyle(.borderedProminent).disabled(bundle.isEmpty)
     }
 }

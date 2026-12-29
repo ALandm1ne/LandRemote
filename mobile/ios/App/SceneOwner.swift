@@ -23,13 +23,14 @@ import LandRemoteCore
     @Published private(set) var busy = false
     @Published private(set) var retiring = false
     @Published private(set) var active = false
-    @Published private(set) var status = "Ready to view"
+    @Published private(set) var status = "准备就绪"
     @Published private(set) var path = NetworkStatus()
     @Published private(set) var fps: UInt32 = 30
     @Published var prefer60 = false { didSet { refresh() } }
     @Published var editing = false { didSet { neutralize() } }
     @Published var peer = ""
-    @Published var profile = ""
+    var pathInvalidated: (() -> Void)?
+    var suspended: (() -> Void)?
 
     override init() {
         super.init()
@@ -38,7 +39,10 @@ import LandRemoteCore
         curtain.accessibilityViewIsModal = true
         monitor = NetworkObserver { [weak self] next in
             guard let self, next != self.path else { return }
-            if self.busy { self.disconnect("Network changed. Reconnect on an unmetered LAN.") }
+            if self.path.snapshot != next.snapshot {
+                self.pathInvalidated?()
+                if self.busy { self.disconnect(SessionFailure.network.rawValue, revokeNetwork: true) }
+            }
             self.path = next
             self.thermal = ThermalBudget()
             self.refresh()
@@ -59,7 +63,7 @@ import LandRemoteCore
     }
 
     func attach(_ view: RemoteCanvas) {
-        if let canvas, canvas !== view, busy { disconnect("Viewer replaced. Reconnect to continue.") }
+        if let canvas, canvas !== view, busy { disconnect("查看窗口已更换，请重新连接。") }
         canvas = view
         reconcile()
     }
@@ -108,12 +112,13 @@ import LandRemoteCore
             curtain.frame = window.bounds
             window.addSubview(curtain)
         }
+        if active { suspended?() }
         active = false
         editing = false
         timer?.invalidate()
         timer = nil
         thermal = ThermalBudget()
-        disconnect("Session ended. Reconnect when ready.")
+        disconnect("会话已结束，请重新连接。")
     }
 
     private func refresh() {
@@ -121,10 +126,10 @@ import LandRemoteCore
         if fps != next { fps = next }
         guard let session else { return }
         if session.video.expired() {
-            disconnect("No fresh presentation. Reconnect to continue.")
+            disconnect("画面更新超时，请重新连接。")
         } else if next < session.video.limits.maxFPS {
             // M1 rejects set_budget during streaming. Stop before renegotiation.
-            disconnect(next == 0 ? "Paused for cooling." : "Power limit changed. Reconnect at 30 fps.")
+            disconnect(next == 0 ? "设备过热，已暂停。" : "功耗限制已变化，请以每秒 30 帧重新连接。")
         }
     }
 
@@ -135,19 +140,41 @@ import LandRemoteCore
 
     func connect() {
         refresh()
-        guard canConnect, let canvas, surface < .max else { return }
-        guard Self.lease == nil else { status = "Another window is using the viewer."; return }
-        canvas.window?.endEditing(true)
-        guard let layer = canvas.start() else { status = SessionFailure.hardware.rawValue; return }
+        guard canConnect, let network = path.snapshot, surface < .max else { return }
+        guard Self.lease == nil else { status = "其他窗口正在使用查看器。"; return }
+        canvas?.window?.endEditing(true)
         Self.lease = id
         surface += 1
-        let video = VideoSink(layer: layer, surface: surface, fps: fps)
-        let next = ControllerSession(video: video, owner: self)
-        session = next
-        started = false
+        let ticket = surface
+        let ceiling = fps
         busy = true
-        status = "Connecting…"
-        next.connect(peer: peer.trimmingCharacters(in: .whitespacesAndNewlines), profile: profile)
+        started = false
+        status = "正在验证硬件解码能力…"
+        DispatchQueue.global(qos: .userInitiated).async { [self] in
+            let limits = DecodeSelection.select(ceiling: ceiling) { candidate in
+                LRVideoDecoderBridge.probe(width: candidate.width, codedHeight: candidate.codedHeight,
+                                           fps: candidate.fps)
+            }
+            DispatchQueue.main.async {
+                guard self.surface == ticket, self.busy else {
+                    if Self.lease == self.id { Self.lease = nil }
+                    self.retiring = false
+                    return
+                }
+                guard self.active, self.path.snapshot == network, let limits,
+                      limits.maxFPS <= self.fps, let layer = self.canvas?.start() else {
+                    Self.lease = nil
+                    self.busy = false
+                    self.status = SessionFailure.hardware.rawValue
+                    return
+                }
+                let video = VideoSink(layer: layer, surface: ticket, limits: limits)
+                let next = ControllerSession(video: video, owner: self)
+                self.session = next
+                self.status = "正在连接…"
+                next.connect(peer: self.peer, network: network)
+            }
+        }
     }
 
     func neutralize() {
@@ -185,7 +212,7 @@ import LandRemoteCore
         guard visible(video), let canvas else { return }
         canvas.commit(config.visiblePixels) { [weak self, weak video, weak canvas] in
             guard let self, let video, let canvas, self.visible(video), canvas.uncovered else { return }
-            if !self.started || self.status != "Viewing" { self.status = "Viewing" }
+            if !self.started || self.status != "正在查看" { self.status = "正在查看" }
             self.started = true
             ready()
         }
@@ -194,7 +221,7 @@ import LandRemoteCore
     func update(_ client: ControllerSession, state: ControllerStatus) {
         guard client === session else { return }
         if state.state == "closed" || state.state == "closing" || (started && state.state == "idle") {
-            disconnect("Session ended.")
+            disconnect("会话已结束。")
         } else if state.state != "idle" {
             started = true
         }
@@ -205,16 +232,23 @@ import LandRemoteCore
         disconnect(error.rawValue)
     }
 
-    func disconnect(_ reason: String = "Disconnected") {
+    func disconnect(_ reason: String = "已断开连接", revokeNetwork: Bool = false) {
         neutralize()
         editing = false
-        guard let current = session else { return }
-        session = nil
+        guard busy else { return }
+        canvas?.coverSurface()
         canvas?.clearSurface()
         busy = false
         retiring = true
         status = reason
-        current.close { [self] in
+        // A cancelled probe retains its lease until all trial sessions drain.
+        guard let current = session else { return }
+        session = nil
+        current.close(revokeNetwork: revokeNetwork) { [self] retired in
+            guard retired else {
+                status = SessionFailure.retirement.rawValue
+                return
+            }
             if Self.lease == id { Self.lease = nil }
             retiring = false
         }

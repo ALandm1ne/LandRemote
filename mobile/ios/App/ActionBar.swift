@@ -10,7 +10,7 @@ struct ActionBar: View {
         VStack(spacing: 6) {
             if owner.editing && owner.active { DraftBar(owner: owner) }
             HStack(spacing: 8) {
-                Label("Read-only", systemImage: "lock.fill")
+                Label("只读", systemImage: "lock.fill")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(Palette.accent)
                     .lineLimit(1)
@@ -21,7 +21,7 @@ struct ActionBar: View {
                     Image(systemName: owner.editing ? "keyboard.chevron.compact.down" : "keyboard")
                         .frame(minWidth: 44, minHeight: 44)
                 }
-                .accessibilityLabel("Toggle local editor")
+                .accessibilityLabel("打开或关闭本地草稿")
                 .keyboardShortcut("k", modifiers: .command)
                 .disabled(!owner.active)
                 Button(role: .destructive) {
@@ -29,22 +29,22 @@ struct ActionBar: View {
                 } label: {
                     Image(systemName: "xmark.circle.fill").frame(minWidth: 44, minHeight: 44)
                 }
-                .accessibilityLabel("Disconnect")
+                .accessibilityLabel("断开连接")
                 .keyboardShortcut("d", modifiers: [.command, .shift])
                 .disabled(!owner.busy)
             }
             .buttonStyle(.plain)
             .font(.title3)
             if size == .regular {
-                Text("⌘K  Local editor     ⇧⌘D  Disconnect")
+                Text("⌘K  本地草稿     ⇧⌘D  断开连接")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Palette.muted)
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 6)
         .frame(maxWidth: 540)
-        .background(Color(red: 20/255, green: 22/255, blue: 26/255).opacity(0.9),
+        .background(Palette.surface,
                     in: RoundedRectangle(cornerRadius: 14))
         .overlay(RoundedRectangle(cornerRadius: 14).stroke(.white.opacity(0.12)))
     }
@@ -56,20 +56,20 @@ private struct DraftBar: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("Local draft only. Closing clears the draft.").font(.caption).foregroundStyle(.secondary)
+            Text("草稿仅保存在本机，关闭后清空。").font(.caption).foregroundStyle(Palette.muted)
             DraftField(editor: $editor)
                 .frame(height: 60)
                 .privacySensitive()
             HStack {
-                Button("Done") {
+                Button("完成") {
                     editor.done()
                     owner.editing = false
                 }
                 .frame(minWidth: 44, minHeight: 44)
                 Spacer()
-                Text(editor.marked ? "Composing" : "\(editor.text.utf16.count) / 64")
+                Text(editor.marked ? "正在输入" : "\(editor.text.utf16.count) / 64")
                     .font(.caption.monospacedDigit())
-                Button("Send") {
+                Button("发送") {
                     _ = editor.freezeForSend()
                 }
                 .frame(minWidth: 44, minHeight: 44)
@@ -117,7 +117,7 @@ private struct DraftField: UIViewRepresentable {
         view.backgroundColor = .secondarySystemBackground
         view.layer.cornerRadius = 8
         view.delegate = view
-        view.accessibilityLabel = "Local draft"
+        view.accessibilityLabel = "本地草稿"
         view.autocorrectionType = .no
         view.smartQuotesType = .no
         view.smartDashesType = .no

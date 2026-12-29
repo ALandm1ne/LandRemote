@@ -11,7 +11,8 @@ extension VideoConfig {
     /// intersected budget again before allocating a native decoder.
     func decoder(for layer: CAMetalLayer, budget b: DecodeBudget,
                  limits: DecodeLimits) -> LRVideoDecoderBridge? {
-        guard codec == "h264", framing == "annexb", tier.isEmpty,
+        guard limits.verified, limits.maxProfile == 100, limits.maxLevel == 52,
+              codec == "h264", framing == "annexb", tier.isEmpty,
               ["baseline", "main", "high"].contains(profile),
               level >= 10, level <= Int(b.maxLevel), chroma == "4:2:0", bitDepth == 8,
               primaries == "bt709", transfer == "bt709", matrix == "bt709",
@@ -22,7 +23,7 @@ extension VideoConfig {
               b.maxDPB <= limits.maxDPB, b.maxRefs <= limits.maxRefs,
               b.maxMemoryBytes <= limits.maxMemoryBytes,
               visibleW > 0, visibleH > 0, visibleW <= b.maxWidth, visibleH <= b.maxHeight,
-              codedW % 16 == 0, codedH % 16 == 0, codedW - visibleW < 16, codedH - visibleH < 16,
+              codedW <= 3840, codedH <= 2160, codedW % 16 == 0, codedH % 16 == 0, codedW - visibleW < 16, codedH - visibleH < 16,
               (visibleX | visibleY | visibleW | visibleH) & 1 == 0,
               UInt64(codedW) * UInt64(codedH) * 3 + UInt64(maxAU) <= b.maxMemoryBytes else {
             return nil

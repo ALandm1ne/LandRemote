@@ -122,13 +122,12 @@ public enum WireCodec {
 }
 
 /// Check key uniqueness and lexical values before Foundation can coerce them.
-/// Only the peer list and budget replies contain a second level of records.
 private struct RecordScanner {
     let bytes: [UInt8]
     var index = 0
 
-    mutating func check(keys: Set<String>) throws {
-        try record(keys: keys)
+    mutating func check(keys: Set<String>, optional: Set<String> = []) throws {
+        try record(keys: keys.union(optional), optional: optional)
         skipSpace()
         guard index == bytes.count else { throw WireError.invalidRecord }
     }
@@ -149,6 +148,10 @@ private struct RecordScanner {
             skipSpace()
             if key == "peers" {
                 try peerArray()
+            } else if key == "pending_sas" {
+                try pendingCodes()
+            } else if key == "signal" {
+                try record(keys: Set(SignalSummary.CodingKeys.allCases.map(\.stringValue)))
             } else if key == "budget" {
                 try record(keys: Set(DecodeBudget.CodingKeys.allCases.map(\.stringValue)))
             } else if index < bytes.count && bytes[index] == 0x22 {
@@ -170,6 +173,28 @@ private struct RecordScanner {
         } while consumeComma()
         guard remaining.isSubset(of: optional) else { throw WireError.invalidRecord }
         try expect(0x7d) // }
+    }
+
+    private mutating func pendingCodes() throws {
+        try expect(0x7b)
+        skipSpace()
+        var ids = Set<String>()
+        if index < bytes.count && bytes[index] != 0x7d {
+            repeat {
+                skipSpace()
+                let id = try JSONDecoder().decode(String.self, from: Data(quoted()))
+                guard validDeviceID(id), ids.insert(id).inserted else { throw WireError.invalidRecord }
+                skipSpace()
+                try expect(0x3a)
+                skipSpace()
+                let code = try quoted().dropFirst().dropLast()
+                guard code.count == 6, code.allSatisfy({ (48...57).contains($0) }) else {
+                    throw WireError.invalidRecord
+                }
+                skipSpace()
+            } while consumeComma()
+        }
+        try expect(0x7d)
     }
 
     private mutating func peerArray() throws {
@@ -419,7 +444,7 @@ public struct ControllerStatus: WireRecord, Equatable {
 
     public func validate() throws {
         // status() also forwards the intermediate states of clientcore.Session.
-        let states = ["idle", "authorizing", "negotiating", "connecting", "connected", "await_idr",
+        let states = ["idle", "managing", "authorizing", "negotiating", "connecting", "connected", "await_idr",
                       "configuring", "await_present", "streaming", "closing", "closed"]
         guard ok, readOnly, states.contains(state), validProfile(profile) else {
             throw WireError.invalidRecord
@@ -474,11 +499,93 @@ public struct PeerRecord: Codable, Equatable, Sendable {
     }
 }
 
+public struct NetworkConfig: Codable, Sendable, Equatable {
+    public let generation: UInt64
+    public let interface: String
+    public let addresses: [String]
+
+    public init(generation: UInt64, interface: String, addresses: [String]) {
+        self.generation = generation
+        self.interface = interface
+        self.addresses = addresses
+    }
+}
+
+public struct SignalSummary: Codable, Sendable, Equatable {
+    public let source, url, certPin: String
+    public let hasToken: Bool
+
+    public enum CodingKeys: String, CodingKey, CaseIterable {
+        case source, url, certPin = "cert_pin", hasToken = "has_token"
+    }
+
+    public init(source: String, url: String, certPin: String, hasToken: Bool) {
+        self.source = source
+        self.url = url
+        self.certPin = certPin
+        self.hasToken = hasToken
+    }
+}
+
+private func validToken(_ token: String) -> Bool {
+    token.utf8.count <= 4096 && token.trimmingCharacters(in: .whitespacesAndNewlines) == token &&
+        !token.unicodeScalars.contains { $0.properties.generalCategory == .control }
+}
+
+private func validDirectAddress(_ address: String) -> Bool {
+    guard let colon = address.lastIndex(of: ":") else { return false }
+    let raw = address[address.index(after: colon)...]
+    guard let port = UInt16(raw), port > 0, String(port) == raw else { return false }
+    let host = String(address[..<colon])
+    if host.hasPrefix("["), host.hasSuffix("]") {
+        return IPLiteral.v6(String(host.dropFirst().dropLast())) != nil
+    }
+    if IPLiteral.v4(host) != nil { return true }
+    let name = host.hasSuffix(".") ? String(host.dropLast()) : host
+    guard (1...253).contains(name.utf8.count) else { return false }
+    let labels = name.split(separator: ".", omittingEmptySubsequences: false)
+    return labels.allSatisfy { label in
+        (1...63).contains(label.count) && label.first != "-" && label.last != "-" &&
+            label.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
+    } && !labels.allSatisfy { label in
+        label.allSatisfy(\.isNumber) ||
+            (label.lowercased().hasPrefix("0x") && label.dropFirst(2).allSatisfy(\.isHexDigit))
+    }
+}
+
+private func validSignal(_ url: String, pin: String, token: String) -> Bool {
+    guard url.utf8.count <= 2048, validToken(token),
+          url.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil,
+          pin.utf8.count <= 102 else { return false }
+    if !pin.isEmpty {
+        let hex = (pin.lowercased().hasPrefix("sha256:") ? String(pin.dropFirst(7)) : pin)
+            .replacingOccurrences(of: ":", with: "")
+        guard hex.utf8.count == 64, hex.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return false }
+    }
+    if url.isEmpty { return pin.isEmpty && token.isEmpty }
+    if url.hasPrefix("tcp://") || url.hasPrefix("tcp-tls://") {
+        let tls = url.hasPrefix("tcp-tls://")
+        return token.isEmpty && (tls || pin.isEmpty) && validDirectAddress(String(url.dropFirst(tls ? 10 : 6)))
+    }
+    guard url.hasPrefix("wss://"), let parts = URLComponents(string: url) else { return false }
+    return parts.host?.isEmpty == false && parts.user == nil && parts.password == nil &&
+        parts.query == nil && parts.fragment == nil
+}
+
 public struct PeerList: Decodable, Equatable, Sendable {
     public let deviceID: String
     public let peers: [PeerRecord]
 
-    enum CodingKeys: String, CodingKey { case deviceID = "device_id", peers }
+    public let pendingSAS: [String: String]
+
+    enum CodingKeys: String, CodingKey { case deviceID = "device_id", peers, pendingSAS = "pending_sas" }
+
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        deviceID = try fields.decode(String.self, forKey: .deviceID)
+        peers = try fields.decode([PeerRecord].self, forKey: .peers)
+        pendingSAS = fields.contains(.pendingSAS) ? try fields.decode([String: String].self, forKey: .pendingSAS) : [:]
+    }
 }
 
 public struct PairResult: Decodable, Equatable, Sendable {
@@ -492,10 +599,19 @@ public enum ControllerReply: Equatable, Sendable {
     case status(ControllerStatus)
     case peers(PeerList)
     case paired(PairResult)
+    case signal(SignalSummary)
+    case budget(DecodeBudget)
 }
 
 /// Never forward an unrecognized error payload or a platform diagnostic to the UI.
 public enum ControllerFailure: String, Error {
+    case sasUnconfirmed = "sas_unconfirmed"
+    case unverifiedBudget = "unverified_budget"
+    case notReady = "not_ready"
+    case invalidPresent = "invalid_present"
+    case sessionFailed = "session_failed"
+    case networkUnavailable = "network_unavailable"
+    case retirementFailed = "retirement_failed"
     case storeLocked = "store_locked"
     case secretStoreUnavailable = "secret_store_unavailable"
     case peerRevoked = "peer_revoked"
@@ -512,6 +628,10 @@ public enum ControllerFailure: String, Error {
 /// The public command surface never submits input to a remote machine.
 public enum ControllerCommand: Encodable, Sendable {
     case status
+    case setNetwork(NetworkConfig?)
+    case getSignalConfig
+    case importSignalConfig(bundle: String, token: String?)
+    case confirmPair(String)
     case setBudget(DecodeLimits)
     case setProfile(String)
     case connect(String)
@@ -524,7 +644,7 @@ public enum ControllerCommand: Encodable, Sendable {
     case pair(code: String, hostHint: String)
 
     private enum CodingKeys: String, CodingKey {
-        case command, budget, profile, peer, present, url, certPin = "cert_pin", token
+        case command, network, bundle, budget, profile, peer, present, url, certPin = "cert_pin", token
         case peerID = "peer_id", code, hostHint = "host_hint"
     }
 
@@ -539,6 +659,31 @@ public enum ControllerCommand: Encodable, Sendable {
         switch self {
         case .status:
             try object.encode("status", forKey: .command)
+        case .setNetwork(let network):
+            try object.encode("set_network", forKey: .command)
+            if let network {
+                guard network.generation > 0, !network.addresses.isEmpty,
+                      NetworkSnapshot.eligible(network.interface, up: true, loopback: false),
+                      NetworkSnapshot.normalize(network.addresses).count == network.addresses.count else {
+                    throw WireError.invalidCommand
+                }
+                try object.encode(network, forKey: .network)
+            } else {
+                try object.encodeNil(forKey: .network)
+            }
+        case .getSignalConfig:
+            try object.encode("get_signal_config", forKey: .command)
+        case .importSignalConfig(let bundle, let token):
+            guard !bundle.isEmpty, bundle.utf8.count <= WireCodec.maxJSON, validToken(token ?? "") else {
+                throw WireError.invalidCommand
+            }
+            try object.encode("import_signal_config", forKey: .command)
+            try object.encode(bundle, forKey: .bundle)
+            try object.encodeIfPresent(token, forKey: .token)
+        case .confirmPair(let id):
+            guard validDeviceID(id) else { throw WireError.invalidCommand }
+            try object.encode("confirm_pair", forKey: .command)
+            try object.encode(id, forKey: .peerID)
         case .setBudget(let budget):
             try budget.validate()
             try object.encode("set_budget", forKey: .command)
@@ -558,10 +703,7 @@ public enum ControllerCommand: Encodable, Sendable {
             try object.encode("submit_present", forKey: .command)
             try object.encode(receipt, forKey: .present)
         case .configureSignal(let url, let certPin, let token):
-            guard url.utf8.count <= 2048, let parts = URLComponents(string: url),
-                  parts.scheme == "wss", parts.host?.isEmpty == false,
-                  parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil,
-                  certPin.utf8.count <= 102, token.utf8.count <= 4096 else { throw WireError.invalidCommand }
+            guard validSignal(url, pin: certPin, token: token) else { throw WireError.invalidCommand }
             try object.encode("configure_signal", forKey: .command)
             try object.encode(url, forKey: .url)
             try object.encode(certPin, forKey: .certPin)
@@ -577,7 +719,8 @@ public enum ControllerCommand: Encodable, Sendable {
             try object.encode("revoke_peer", forKey: .command)
             try object.encode(peerID, forKey: .peerID)
         case .pair(let code, let hostHint):
-            guard !code.isEmpty, code.utf8.count <= 64, hostHint.utf8.count <= 260 else {
+            guard !code.isEmpty, code.utf8.count <= 64, hostHint.utf8.count <= 260,
+                  hostHint.isEmpty || validDeviceID(hostHint) || validDirectAddress(hostHint) else {
                 throw WireError.invalidCommand
             }
             try object.encode("pair", forKey: .command)
@@ -587,6 +730,7 @@ public enum ControllerCommand: Encodable, Sendable {
     }
 
     private struct ResultHeader: Decodable { let ok: Bool; let error: String? }
+    private struct SignalReply: Decodable { let signal: SignalSummary }
     private struct BudgetReply: Decodable { let budget: DecodeBudget }
 
     public func decodeResponse(_ text: String) throws -> ControllerReply {
@@ -610,11 +754,22 @@ public enum ControllerCommand: Encodable, Sendable {
         case .status:
             return .status(try WireCodec.decode(ControllerStatus.self, from: data))
         case .listPeers:
-            try scanner.check(keys: ["ok", "device_id", "peers"])
+            try scanner.check(keys: ["ok", "device_id", "peers"], optional: ["pending_sas"])
             let list = try decoder.decode(PeerList.self, from: data)
             guard validDeviceID(list.deviceID), list.peers.allSatisfy({ $0.valid && $0.deviceID != list.deviceID }),
                   Set(list.peers.map(\.deviceID)).count == list.peers.count else { throw WireError.invalidRecord }
+            let active = Set(list.peers.filter { !$0.revoked }.map(\.deviceID))
+            guard active.isSuperset(of: list.pendingSAS.keys) else { throw WireError.invalidRecord }
             return .peers(list)
+        case .getSignalConfig:
+            try scanner.check(keys: ["ok", "signal"])
+            let signal = try decoder.decode(SignalReply.self, from: data).signal
+            guard ["none", "builtin", "custom"].contains(signal.source),
+                  (signal.source == "none") == signal.url.isEmpty,
+                  validSignal(signal.url, pin: signal.certPin, token: signal.hasToken ? "present" : "") else {
+                throw WireError.invalidRecord
+            }
+            return .signal(signal)
         case .pair:
             try scanner.check(keys: ["ok", "peer_id", "sas"])
             let paired = try decoder.decode(PairResult.self, from: data)
@@ -623,8 +778,9 @@ public enum ControllerCommand: Encodable, Sendable {
             return .paired(paired)
         case .setBudget:
             try scanner.check(keys: ["ok", "budget"])
-            try decoder.decode(BudgetReply.self, from: data).budget.validate()
-            return .success
+            let budget = try decoder.decode(BudgetReply.self, from: data).budget
+            try budget.validate()
+            return .budget(budget)
         default:
             try scanner.check(keys: ["ok"])
             return .success

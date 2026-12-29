@@ -35,6 +35,7 @@ final class RemoteCanvas: UIView {
     init(owner: SceneOwner) {
         self.owner = owner
         super.init(frame: .zero)
+        accessibilityLabel = "远程桌面，只读查看"
         isMultipleTouchEnabled = true
         clipsToBounds = true
         keyboardLayoutGuide.followsUndockedKeyboard = true
@@ -72,6 +73,7 @@ final class RemoteCanvas: UIView {
         output.isOpaque = true
         output.backgroundColor = UIColor.black.cgColor
         layer.insertSublayer(output, at: 0)
+        isAccessibilityElement = true
         metal = output
         applyLayout()
         return metal
@@ -82,6 +84,7 @@ final class RemoteCanvas: UIView {
         cancelReveal()
         metal?.removeFromSuperlayer()
         metal = nil
+        isAccessibilityElement = false
         cover.isHidden = true
     }
 
@@ -120,7 +123,7 @@ final class RemoteCanvas: UIView {
         guard region != metal.frame || size != metal.drawableSize || scale != metal.contentsScale ||
               excluded != holes else { return }
         guard size.width > 0, size.height > 0, revision < .max else {
-            owner?.disconnect("Viewer unavailable.")
+            owner?.disconnect("无法显示远程画面。")
             return
         }
         revision += 1
