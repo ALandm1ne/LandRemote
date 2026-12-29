@@ -23,10 +23,12 @@ import (
 	"landremote/internal/input"
 	"landremote/internal/input/inputtest"
 	"landremote/internal/inputwire"
+	"landremote/internal/media"
 	"landremote/internal/rendezvous"
 	"landremote/internal/transfer"
 	"landremote/internal/winaudio"
 	"landremote/internal/windisplay"
+	"landremote/internal/wininput"
 	"landremote/internal/winmedia"
 )
 
@@ -101,11 +103,16 @@ func newVideoPeerForCodec(
 // a fresh input.Host and tears down the previous one fail-closed (ReleaseAll)
 // before the next epoch can bind.
 type pairedHostInput struct {
-	dev      input.Device
-	memory   *inputtest.Memory
-	policy   pairPolicy
-	log      winmedia.LogFunc
-	observed func(byte, error)
+	scope          rendezvous.MobileScope
+	mobile         *mobileGeneration
+	textLimit      input.TextLimit
+	geometry       media.SourceGeometry
+	observedSource time.Time
+	dev            input.Device
+	memory         *inputtest.Memory
+	policy         pairPolicy
+	log            winmedia.LogFunc
+	observed       func(byte, error)
 
 	mu       sync.Mutex
 	active   *input.Host
@@ -563,45 +570,46 @@ var wrapLoopbackSource func(captureSource) captureSource
 var superScreenDisconnectGrace = 8 * time.Second
 
 type PairedVideoHostConfig struct {
-	LocalEncodeCaps *rendezvous.VideoEndpointCaps
-	EncoderMode     string // "software" restricts negotiation to the H.264 software path.
-	superScreen     superScreenController
-	Display         *windisplay.Manager
-	Sharing         *sharingBackend
-	DisableAudio    bool
-	AudioPolicy     HostAudioAuthorizer
-	AudioCapture    captureAudio
-	headlessDesktop bool
-	RunSource       captureSource
-	Identity        *rendezvous.Identity
-	Store           *localPeerStore
-	Client          signalTransport
-	LocalIP         netip.Addr
-	SampleEndpoint  func(context.Context) (endpoint, error)
-	NewPeer         func(endpoint, ...func(*webrtc.API)) (*webrtc.PeerConnection, func(), error)
-	Source          string // "desktop", "picker" or "pattern"
-	ControlMode     string // "", "sim", or "desktop"
-	Policy          pairPolicy
-	LiveDevice      func() input.Device
-	Fixture         *videoFixture
-	AllowLoopback   bool
-	Redact          bool
-	ExitOnPeerClose bool
-	ReconnectGrace  time.Duration
-	Resident        *HostDaemon
-	ControlAllowed  func() bool
-	SendSAS         func(context.Context) error
-	OnSessionState  func(peer string)
-	SetupTimeout    time.Duration
-	PolicyPoll      time.Duration
-	Out             io.Writer
-	OnVerified      func(epoch uint64, peerID string, p videoPath)
-	OnSourceStart   func()
-	OnSourceStop    func()
-	OnHostInput     func(*pairedHostInput)
-	OnTearDown      func(reason string)
-	OnRejected      func(reason string)
-	Now             func() time.Time
+	CertifyTextTarget wininput.TargetCertification
+	LocalEncodeCaps   *rendezvous.VideoEndpointCaps
+	EncoderMode       string // "software" restricts negotiation to the H.264 software path.
+	superScreen       superScreenController
+	Display           *windisplay.Manager
+	Sharing           *sharingBackend
+	DisableAudio      bool
+	AudioPolicy       HostAudioAuthorizer
+	AudioCapture      captureAudio
+	headlessDesktop   bool
+	RunSource         captureSource
+	Identity          *rendezvous.Identity
+	Store             *localPeerStore
+	Client            signalTransport
+	LocalIP           netip.Addr
+	SampleEndpoint    func(context.Context) (endpoint, error)
+	NewPeer           func(endpoint, ...func(*webrtc.API)) (*webrtc.PeerConnection, func(), error)
+	Source            string // "desktop", "picker" or "pattern"
+	ControlMode       string // "", "sim", or "desktop"
+	Policy            pairPolicy
+	LiveDevice        func() input.Device
+	Fixture           *videoFixture
+	AllowLoopback     bool
+	Redact            bool
+	ExitOnPeerClose   bool
+	ReconnectGrace    time.Duration
+	Resident          *HostDaemon
+	ControlAllowed    func() bool
+	SendSAS           func(context.Context) error
+	OnSessionState    func(peer string)
+	SetupTimeout      time.Duration
+	PolicyPoll        time.Duration
+	Out               io.Writer
+	OnVerified        func(epoch uint64, peerID string, p videoPath)
+	OnSourceStart     func()
+	OnSourceStop      func()
+	OnHostInput       func(*pairedHostInput)
+	OnTearDown        func(reason string)
+	OnRejected        func(reason string)
+	Now               func() time.Time
 }
 
 type sourceFormatKey struct {
@@ -1068,11 +1076,20 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					},
 					Revoked: hostIn.isRevoked,
 				}
+				if hostIn.scope.OrdinaryOnly {
+					ctl.AllowLoginDesktop = func() bool { return false }
+					ctl.SelectedGeometry = hostIn.selectedGeometry
+					ctl.ObserveSource = hostIn.observeSource
+					ctl.Geometry = hostIn.frameGeometry
+				}
 				if cfg.Fixture != nil {
 					// Pattern geometry is authoritative for the memory device only.
 					ctl.Issue = func() (winmedia.FrameTag, bool) {
 						if hostIn.needsSelection() {
 							_ = hostIn.selected(*cfg.Fixture.testRect, input.CursorSeparate)
+						}
+						if hostIn.scope.OrdinaryOnly {
+							hostIn.observeSource()
 						}
 						return hostIn.issue()
 					}
@@ -1178,6 +1195,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 	var sessionEpoch uint64
 	// HELLOs can interleave before the first offer reserves the host.
 	type helloCapabilities struct {
+		hello       rendezvous.VideoHello
 		audio       *sessionAudio
 		peerVersion rendezvous.AppVersion
 		session     string
@@ -1269,7 +1287,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 			}
 		}
 		desktopReady := desktop == hostOrdinaryDesktop ||
-			(desktop == hostLoginScreen && loginPolicyAllowed() && cfg.ControlMode != "" && cfg.Source == "desktop")
+			((sessionInput==nil||!sessionInput.scope.OrdinaryOnly)&&desktop == hostLoginScreen && loginPolicyAllowed() && cfg.ControlMode != "" && cfg.Source == "desktop")
 		if d == nil {
 			return desktopReady
 		}
@@ -1619,7 +1637,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					}
 					if env.Attempt != videoBaselineAttempt && env.Epoch == sessionEpoch {
 						var retry rendezvous.VideoHello
-						if json.Unmarshal(env.Payload, &retry) == nil && retry.Video {
+						if rendezvous.DecodeVideoLeg(env.Payload, &retry) == nil && retry.Video {
 							narrowAudio(retry.Audio)
 						}
 					}
@@ -1639,7 +1657,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					continue
 				}
 				var hp rendezvous.VideoHello
-				if json.Unmarshal(env.Payload, &hp) != nil || !hp.Video {
+				if rendezvous.DecodeVideoLeg(env.Payload, &hp) != nil || !hp.Video {
 					reject("bad_hello")
 					continue
 				}
@@ -1657,6 +1675,10 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 						sendBye(msg.From, env.SessionID, env.Epoch, rendezvous.ByeRevoked)
 						continue
 					}
+					if !sameMobileHello(hp, previous.hello) {
+						reject("mobile_scope_changed")
+						continue
+					}
 					hp = agreedVideoCapabilities(hp, previous.ready)
 					// Retries retain the original signed session metadata.
 					hp.AppVersion = previous.peerVersion
@@ -1670,9 +1692,9 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 				if hp.ReadOnly {
 					mode = ""
 				}
-				displayOn := hp.Display && mode == "desktop" && cfg.Source == "desktop" && cfg.Display != nil
+				displayOn := !hp.HasMobileFields() && hp.Display && mode == "desktop" && cfg.Source == "desktop" && cfg.Display != nil
 				features := peerFeatures{}
-				if mode != "" && cfg.Sharing != nil {
+				if !hp.HasMobileFields() && mode != "" && cfg.Sharing != nil {
 					features = peerFeatures{hp.Clipboard, hp.FileTransfer}
 				}
 				version := cfg.Sharing.clipboardVersion(features.Clipboard && hp.ClipboardVersion == clipboardwire.Version2)
@@ -1697,7 +1719,12 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 						}
 					}
 				}
-				hellos[msg.From] = helloCapabilities{audio: scope, peerVersion: hp.AppVersion, session: env.SessionID, pair: rec, ready: ready, baseline: baseline, helloDigest: digest}
+				if hp.HasMobileFields() && (cfg.Resident != nil && cfg.Resident.execution != nil || cfg.desktopState() != hostOrdinaryDesktop || mobileReady(hp, &ready) != nil) {
+					reject("mobile_scope_unavailable")
+					sendBye(msg.From, env.SessionID, env.Epoch, rendezvous.ByeModeMismatch)
+					continue
+				}
+				hellos[msg.From] = helloCapabilities{hello: hp, audio: scope, peerVersion: hp.AppVersion, session: env.SessionID, pair: rec, ready: ready, baseline: baseline, helloDigest: digest}
 				if c := coordinatorFor(cfg.Client); c != nil && baseline != nil {
 					if a := c.active(directKey{msg.From, env.SessionID}); a != nil && a.RouteGen == msg.RouteGen {
 						a.Session.mu.Lock()
@@ -1800,7 +1827,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					continue
 				}
 				var payload rendezvous.SDPPayload
-				if json.Unmarshal(env.Payload, &payload) != nil || payload.SDP == "" {
+				if rendezvous.DecodeVideoLeg(env.Payload, &payload) != nil || payload.SDP == "" {
 					reject("empty_sdp")
 					continue
 				}
@@ -1845,6 +1872,12 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 				}
 				if payload.ControlMode != mode || sessionID == "" && mode != "" && allowedMode() != mode {
 					reject("mode_mismatch")
+					refuse(env, rendezvous.ByeModeMismatch)
+					continue
+				}
+				mobileScope, scopeErr := mobileAnswer(hello.hello, hello.ready, payload)
+				if scopeErr != nil || sessionInput != nil && sessionInput.scope != mobileScope || mobileScope.OrdinaryOnly && (cfg.desktopState() != hostOrdinaryDesktop || cfg.Resident != nil && cfg.Resident.execution != nil) {
+					reject("invalid_mobile_scope")
 					refuse(env, rendezvous.ByeModeMismatch)
 					continue
 				}
@@ -1910,6 +1943,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 						continue
 					}
 					sessionInput.sendSAS, sessionInput.now = cfg.SendSAS, cfg.Now
+					sessionInput.scope = mobileScope
 					sessionInput.configureAccess(cfg, rec)
 					if hello.ready.Display && mode == "desktop" {
 						h := sessionInput
@@ -1982,6 +2016,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 				}
 				var inputBound atomic.Bool
 				var epochIH *input.Host
+				var generation *mobileGeneration
 				inputOpenCh := make(chan *webrtc.DataChannel, 1)
 				epFail := make(chan error, 1)
 				failEp := func(e error) {
@@ -2063,8 +2098,12 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 						}
 						d.OnMessage(func(m webrtc.DataChannelMessage) {
 							err := hostIn.dispatch(epochIH, inputBound.Load() && mediaAuthorized(localEP), m)
+							if err != nil && mobileScope.OrdinaryOnly {
+								inputBound.Store(false)
+								failEp(err)
+							}
 							if len(m.Data) > 0 {
-								if m.Data[0] == inputwire.MsgSAS {
+								if !mobileScope.OrdinaryOnly && m.Data[0] == inputwire.MsgSAS {
 									logLine(sasDispatchResult(err))
 								}
 								if hostIn.observed != nil {
@@ -2171,7 +2210,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 						aTrack.confirmBindingSDP(pc.RemoteDescription(), full)
 					}
 					ansEnv, err := rendezvous.SignEnvelope(cfg.Identity, s.peerID, rendezvous.KindAnswer, s.sessionID, s.epoch, env.Attempt,
-						rendezvous.SDPPayload{SDP: full.SDP, ControlMode: mode, VideoV2: (*rendezvous.VideoSDPV2)(hello.ready.VideoV2)}, cfg.Now())
+						rendezvous.SDPPayload{SDP: full.SDP, ControlMode: mode, Caps: mobileScope.Caps(), VideoV2: (*rendezvous.VideoSDPV2)(hello.ready.VideoV2)}, cfg.Now())
 					if err != nil || cfg.Client.SendRelay(s.peerID, ansEnv) != nil {
 						return
 					}
@@ -2250,7 +2289,15 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 						if !activateMedia(lEP) {
 							return
 						}
-						hostIn.activateEpoch(s.inputHost)
+						if mobileScope.OrdinaryOnly {
+							generation = hostIn.newMobileGeneration(epCtx, cfg, s.epoch, d.Send, func() bool { return epCtx.Err() == nil && s.inputBound.Load() && mediaAuthorized(lEP) })
+							if generation == nil {
+								reject("mobile_quarantined")
+								return
+							}
+							defer generation.revoke()
+						}
+						hostIn.activateWithMobile(s.inputHost, generation)
 						if !mediaAuthorized(lEP) {
 							return
 						}
@@ -2357,6 +2404,10 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 						defer epochWorkers.Done()
 						var seq, mediaSeq uint32
 						d := rtcpDemux{ssrc: videoSSRC, epoch: s.epoch, direction: rtcpToHost, forceKey: &forceKey}
+						if generation != nil {
+							d.probe = make(chan rtcp.Packet, 8)
+							epochWorkers.Go(func() { generation.run(epCtx, hostIn, d.probe, videoSSRC, pc.WriteRTCP, failEp) })
+						}
 						d.read(epCtx, sender, epochWorkers, func(pkt rtcp.Packet) {
 							if applyBitratePacket(pkt, &seq, &target) {
 								autoCtrl.SetManual(target.Load() != 0)
@@ -2596,7 +2647,7 @@ func negotiateVideo(ctx context.Context, cfg *PairedVideoControllerConfig, rec r
 					return empty, parseHostVideoEnd(env.Payload)
 				case rendezvous.KindReady:
 					var ready rendezvous.VideoReady
-					if env.Epoch != helloEpoch || helloEpoch > 1 && env.Attempt != attempt || json.Unmarshal(env.Payload, &ready) != nil || !validControlMode(ready.ControlMode) {
+					if env.Epoch != helloEpoch || helloEpoch > 1 && env.Attempt != attempt || rendezvous.DecodeVideoLeg(env.Payload, &ready) != nil || !validControlMode(ready.ControlMode) {
 						continue
 					}
 					timer.Stop()
@@ -3440,7 +3491,7 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 						continue
 					}
 					var sp rendezvous.SDPPayload
-					if json.Unmarshal(env.Payload, &sp) != nil || sp.SDP == "" {
+					if rendezvous.DecodeVideoLeg(env.Payload, &sp) != nil || sp.SDP == "" {
 						continue
 					}
 					if controlMode == "" && strings.Contains("\n"+sp.SDP, "\nm=application ") {
@@ -3788,6 +3839,9 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 		var epochVI *viewerInput
 		if vInput != nil && inputDC != nil {
 			epochVI = newViewerInput(inputDC, func() bool { return epCtx.Err() == nil && mediaAuthorized(localEP) })
+			if cfg.Fixture != nil && cfg.Fixture.mobileChannel != nil {
+				cfg.Fixture.mobileChannel(inputDC)
+			}
 			epochVI.transportEpoch = epoch
 			vInput.Attach(epochVI, failEp)
 			epWorkers.Add(1)

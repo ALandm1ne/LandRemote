@@ -90,6 +90,8 @@ type VideoHelloPayload struct {
 	Video               bool          `json:"video"`
 	Audio               bool          `json:"audio,omitempty"`
 	VideoV2             *VideoHelloV2 `json:"video_v2,omitempty"`
+	FrameGeometryV1     bool          `json:"frame_geometry_v1,omitempty"`
+	SourceLeaseV1       bool          `json:"source_lease_v1,omitempty"`
 }
 
 // VideoReadyPayload carries the host's authoritative control mode ("" | "sim" | "desktop").
@@ -102,6 +104,8 @@ type VideoReadyPayload struct {
 	Audio               bool          `json:"audio,omitempty"`
 	ControlMode         string        `json:"control_mode,omitempty"`
 	VideoV2             *VideoReadyV2 `json:"video_v2,omitempty"`
+	FrameGeometryV1     bool          `json:"frame_geometry_v1,omitempty"`
+	SourceLeaseV1       bool          `json:"source_lease_v1,omitempty"`
 }
 
 // PathPayload carries the observed ICE endpoints (legacy host pairs omit all v2 fields) for

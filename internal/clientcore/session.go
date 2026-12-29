@@ -27,11 +27,16 @@ const (
 	Closed       State = "closed"
 )
 
+// Signaling epochs are scoped to a random session ID. The host expects HELLO
+// at 1. This runtime starts a new session for every reconnect.
+const wireEpoch uint64 = 1
+
 type Session struct {
+	control          *control
 	runtime          *Runtime
 	req              Request
 	id               string
-	epoch            uint64
+	epoch            uint64 // local decoder/receipt generation, never sent to the host
 	ctx              context.Context
 	cancel           context.CancelFunc
 	replay           *rendezvous.ReplayGuard
@@ -61,8 +66,14 @@ func (s *Session) transition(state State) error {
 
 func (s *Session) run() {
 	defer close(s.workerDone)
+	if s.control != nil {
+		s.emit(ControlEvent{Event: "control_state", Phase: "disabled"})
+	}
 	err := s.connect()
 	s.finish(err)
+	if s.control != nil {
+		s.control.publishTerminal(err)
+	}
 	if err := s.req.Sink.Close(); err != nil {
 		s.fail(err)
 	}
@@ -87,7 +98,7 @@ func (s *Session) send(ctx context.Context, kind string, payload any) error {
 	if kind == rendezvous.KindOffer {
 		attempt = 1
 	}
-	env, err := rendezvous.SignEnvelope(p.Identity, s.req.PeerID, kind, s.id, s.epoch, attempt, payload, p.Clock.Now())
+	env, err := rendezvous.SignEnvelope(p.Identity, s.req.PeerID, kind, s.id, wireEpoch, attempt, payload, p.Clock.Now())
 	if err != nil {
 		return err
 	}
@@ -116,10 +127,10 @@ func (s *Session) verify(msg rendezvous.RelayMessage, pub ed25519.PublicKey) err
 	if err := s.replay.CheckNonce(msg.From, s.id, env.Nonce, now); err != nil {
 		return err
 	}
-	if env.Kind == rendezvous.KindBye && env.Epoch >= s.epoch {
+	if env.Kind == rendezvous.KindBye && env.Epoch >= wireEpoch {
 		return ErrClosed
 	}
-	if env.Epoch != s.epoch {
+	if env.Epoch != wireEpoch {
 		return rendezvous.ErrStaleEpoch
 	}
 	return nil
@@ -145,7 +156,13 @@ func (s *Session) exchange(ctx context.Context, pub ed25519.PublicKey, kind stri
 			if err := s.verify(msg, pub); err != nil {
 				return err
 			}
-			if e.Kind != want || json.Unmarshal(e.Payload, dst) != nil {
+			if e.Kind != want || s.control != nil && ((want == rendezvous.KindAnswer && e.Attempt != 1) || (want != rendezvous.KindAnswer && e.Attempt != 0)) {
+				return ErrNegotiation
+			}
+			if s.control != nil && (want == rendezvous.KindReady || want == rendezvous.KindAnswer) {
+				return rendezvous.DecodeVideoLeg(e.Payload, dst)
+			}
+			if json.Unmarshal(e.Payload, dst) != nil {
 				return ErrNegotiation
 			}
 			return nil
@@ -165,13 +182,16 @@ func (s *Session) connect() error {
 	if err != nil {
 		return err
 	}
-	if !policy.LocalEndpoint.IsPrivate() || policy.Mode != LegacyLAN && policy.Mode != Configured ||
+	if !policy.LocalEndpoint.IsPrivate() && !localOnly(policy) || policy.Mode != LegacyLAN && policy.Mode != Configured ||
 		policy.ProfileID != s.req.ProfileID || policy.Mode == Configured && (policy.ProfileID == "" || policy.CandidateFilter == nil) {
 		return ErrNegotiation
 	}
-	caps, _, err := s.req.Sink.Capabilities(ctx)
+	caps, render, err := s.req.Sink.Capabilities(ctx)
 	if err != nil {
 		return err
+	}
+	if s.control != nil && render != s.req.PresentAttestationCaps {
+		return ErrAttestation
 	}
 	if !caps.Codecs["h264"].NV12 || caps.MaxWidth == 0 || caps.MaxHeight == 0 || caps.MaxFPS == 0 || caps.MaxDPB == 0 {
 		return ErrBudget
@@ -189,6 +209,9 @@ func (s *Session) connect() error {
 		return err
 	}
 	hello := ReadOnlyHello()
+	if s.control != nil {
+		hello = controlHello()
+	}
 	f := rendezvous.BaselineH264VideoFormat()
 	f.MaxWidth, f.MaxHeight, f.MaxFPS, f.MaxAU, f.Level = b.MaxWidth, b.MaxHeight, b.MaxFPS, b.MaxAU, int(b.MaxLevel)
 	hello.VideoV2 = &rendezvous.VideoHelloV2{PreferredCodec: f.Codec, Formats: []rendezvous.VideoFormat{f}}
@@ -199,7 +222,13 @@ func (s *Session) connect() error {
 	if err = s.exchange(ctx, pub, rendezvous.KindHello, hello, rendezvous.KindReady, &ready); err != nil {
 		return err
 	}
-	if !readOnlyReady(ready) {
+	var scope rendezvous.MobileScope
+	if s.control != nil {
+		scope, err = controlReady(hello, ready)
+		if err != nil {
+			return err
+		}
+	} else if !readOnlyReady(ready) {
 		return ErrReadOnly
 	}
 	if v := ready.VideoV2; v != nil {
@@ -210,15 +239,20 @@ func (s *Session) connect() error {
 		b.MaxWidth, b.MaxHeight, b.MaxFPS, b.MaxAU, b.MaxLevel = f.MaxWidth, f.MaxHeight, f.MaxFPS, f.MaxAU, uint32(f.Level)
 	}
 	pair := PairGeneration{rec.DeviceID, rec.PairedAt, rec.RevokedEpoch}
-	if err = s.runtime.history.Observe(pair, Capabilities{VideoV2: ready.VideoV2 != nil, FrameProof: ready.VideoV2 != nil && f.FrameProof, OrdinaryOnly: ready.DesktopScope == DesktopScopeOrdinaryOnly}); err != nil {
-		return err
+	if s.control == nil {
+		if err = s.runtime.history.Observe(pair, Capabilities{VideoV2: ready.VideoV2 != nil, FrameProof: ready.VideoV2 != nil && f.FrameProof, OrdinaryOnly: ready.DesktopScope == DesktopScopeOrdinaryOnly}); err != nil {
+			return err
+		}
 	}
 	if err = s.transition(Connecting); err != nil {
 		return err
 	}
-	peer, release, err := p.Factory.Open(ctx, ApprovedConnectionContext{PeerID: rec.DeviceID, SessionID: s.id, Epoch: s.epoch, Policy: policy, LocalEndpoint: policy.LocalEndpoint, SelectedFormat: f})
+	peer, release, err := p.Factory.Open(ctx, ApprovedConnectionContext{PeerID: rec.DeviceID, SessionID: s.id, Epoch: wireEpoch, Policy: policy, LocalEndpoint: policy.LocalEndpoint, SelectedFormat: f, Control: s.control != nil})
 	if release != nil {
 		defer release()
+		if s.control != nil {
+			defer s.control.fence()
+		}
 	}
 	if err != nil {
 		return err
@@ -230,7 +264,7 @@ func (s *Session) connect() error {
 	if err != nil {
 		return err
 	}
-	if err = ValidateVideoOnlySDP(offer); err != nil {
+	if err = validateSDP(offer, s.control != nil); err != nil {
 		return err
 	}
 	if _, _, err = s.checkPair(&rec); err != nil {
@@ -238,15 +272,28 @@ func (s *Session) connect() error {
 	}
 	var answer rendezvous.SDPPayload
 	request := rendezvous.SDPPayload{SDP: offer, VideoV2: (*rendezvous.VideoSDPV2)(ready.VideoV2)}
+	if s.control != nil {
+		request.ControlMode = "desktop"
+		request.Caps = scope.Caps()
+	}
 	if err = s.exchange(ctx, pub, rendezvous.KindOffer, request, rendezvous.KindAnswer, &answer); err != nil {
 		return err
 	}
-	if answer.ControlMode != "" || ValidateVideoOnlySDP(answer.SDP) != nil || rendezvous.VerifyVideoSDPAgreement(ready.VideoV2, answer.VideoV2) != nil {
-		return ErrNegotiation
-	}
-	for _, enabled := range answer.Caps {
-		if enabled {
-			return ErrReadOnly
+	if s.control != nil {
+		if err = controlAgreement(hello, ready, request, answer, scope); err != nil {
+			return err
+		}
+		if err = s.runtime.controlHistory.Observe(pair, controlCapabilities(scope)); err != nil {
+			return err
+		}
+	} else {
+		if answer.ControlMode != "" || ValidateVideoOnlySDP(answer.SDP) != nil || rendezvous.VerifyVideoSDPAgreement(ready.VideoV2, answer.VideoV2) != nil {
+			return ErrNegotiation
+		}
+		for _, enabled := range answer.Caps {
+			if enabled {
+				return ErrReadOnly
+			}
 		}
 	}
 	path, err := peer.ApplyAnswer(ctx, answer.SDP)
@@ -266,6 +313,25 @@ func (s *Session) connect() error {
 	if _, _, err = s.checkPair(&rec); err != nil {
 		return err
 	}
+	if s.control != nil {
+		ip, ok := peer.(InputPeer)
+		if !ok || ip.WaitInput(ctx) != nil || !ip.InputBound() {
+			return ErrNegotiation
+		}
+		var proof rendezvous.PathPayload
+		if err = s.exchange(ctx, pub, rendezvous.KindInputPath, path, rendezvous.KindInputPath, &proof); err != nil {
+			return err
+		}
+		if !matchingInputPath(ip, remote, proof) {
+			return ErrNegotiation
+		}
+		if _, _, err = s.checkPair(&rec); err != nil {
+			return err
+		}
+		if err = s.control.bind(ip, scope.Text); err != nil {
+			return err
+		}
+	}
 	cancel()
 	return s.stream(peer, b, pub)
 }
@@ -281,10 +347,17 @@ func withinOffer(chosen, offer rendezvous.VideoFormat) bool {
 	return chosen == offer
 }
 
+// Loopback is opt-in and confined to one local address. It must never
+// provide a fallback for an unavailable LAN or a path onto another network.
+func localOnly(p NetworkPolicySnapshot) bool {
+	return p.Mode == Configured && p.ProfileID != "" && p.CandidateFilter != nil && p.LocalEndpoint.IsLoopback()
+}
+
 func allowedPath(p NetworkPolicySnapshot, path rendezvous.PathPayload) bool {
 	a, err := netip.ParseAddrPort(path.Local)
 	b, err2 := netip.ParseAddrPort(path.Remote)
-	return err == nil && err2 == nil && a.Port() != 0 && b.Port() != 0 && a.Addr() == p.LocalEndpoint && b.Addr().IsPrivate() &&
+	approved := a.Addr().IsPrivate() && b.Addr().IsPrivate() || localOnly(p) && b.Addr() == p.LocalEndpoint
+	return err == nil && err2 == nil && a.Port() != 0 && b.Port() != 0 && a.Addr() == p.LocalEndpoint && approved &&
 		a.Addr().BitLen() == b.Addr().BitLen() && path.Version == 0 && path.LocalType == "" && path.RemoteType == "" && path.Transport == "" &&
 		(p.CandidateFilter == nil || p.CandidateFilter(a) && p.CandidateFilter(b))
 }

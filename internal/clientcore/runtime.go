@@ -6,6 +6,7 @@ import (
 	"math"
 	"sync"
 
+	"landremote/internal/media"
 	"landremote/internal/rendezvous"
 )
 
@@ -18,21 +19,26 @@ var (
 )
 
 type Request struct {
+	ReadOnly                   bool
+	ControlMode                string
+	PresentAttestationCaps     media.PresentAttestationCaps
+	OnControl                  func(ControlEvent)
 	PeerID, ProfileID          string
 	Hardware, Policy, Approved DecodeLimits
 	Sink                       VideoSink
 }
 
-// Lock order is Runtime -> Session -> epoch -> Presentation -> input.
-// Epoch and input state are owned by the session worker. No port call,
-// wait or callback runs under an application lock.
+// Lock order is Runtime -> Session -> control -> Presentation.
+// Native callbacks always run unlocked. Control serializes admission
+// and bounded binary writes on the session's private channel.
 type Runtime struct {
-	mu      sync.Mutex
-	ports   Ports
-	history CapabilityHistory
-	epoch   uint64
-	current *Session
-	closed  bool
+	mu                        sync.Mutex
+	ports                     Ports
+	history, controlHistory   CapabilityHistory
+	presentFloor, editorFloor uint64
+	generation                uint64
+	current                   *Session
+	closed                    bool
 }
 
 func NewRuntime(ports Ports) *Runtime {
@@ -42,11 +48,13 @@ func NewRuntime(ports Ports) *Runtime {
 	return &Runtime{ports: ports}
 }
 
-// Start reserves a single epoch before starting any I/O. The returned
-// session reports asynchronous failures through Wait. A reconnect always
-// uses a fresh session ID, sink, authenticated path and epoch.
+// Start reserves a new local generation before starting any I/O. A reconnect
+// has its own session ID, decoder lifetime and authenticated path.
 func (r *Runtime) Start(parent context.Context, req Request) (*Session, error) {
 	if err := parent.Err(); err != nil {
+		return nil, err
+	}
+	if err := req.normalizeMode(); err != nil {
 		return nil, err
 	}
 	p := r.ports
@@ -69,15 +77,17 @@ func (r *Runtime) Start(parent context.Context, req Request) (*Session, error) {
 		r.mu.Unlock()
 		return nil, ErrBusy
 	}
-	// Reserve one further epoch for the terminal BYE.
-	if r.epoch >= math.MaxUint64-1 {
+	if r.generation == math.MaxUint64 {
 		r.mu.Unlock()
 		return nil, ErrRetired
 	}
-	r.epoch++
-	s := &Session{runtime: r, req: req, id: id, epoch: r.epoch, state: Authorizing,
+	r.generation++
+	s := &Session{runtime: r, req: req, id: id, epoch: r.generation, state: Authorizing,
 		replay: rendezvous.NewReplayGuard(), done: make(chan struct{}), workerDone: make(chan struct{})}
 	s.ctx, s.cancel = context.WithCancel(parent)
+	if !req.ReadOnly {
+		s.control = newControl(s, r.presentFloor, r.editorFloor)
+	}
 	r.current = s
 	r.mu.Unlock()
 	context.AfterFunc(s.ctx, func() { s.BeginClose() })

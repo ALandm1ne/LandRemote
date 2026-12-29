@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -39,13 +40,15 @@ type device struct {
 	Since int64  `json:"since"`
 }
 type reply struct {
-	Network string   `json:"network,omitempty"`
-	Status  string   `json:"status"`
-	Local   string   `json:"local,omitempty"`
-	Peers   []device `json:"peers,omitempty"`
-	Peer    *device  `json:"peer,omitempty"`
-	SAS     string   `json:"sas,omitempty"`
-	Message string   `json:"message,omitempty"`
+	Network           string   `json:"network,omitempty"`
+	Status            string   `json:"status"`
+	Local             string   `json:"local,omitempty"`
+	Peers             []device `json:"peers,omitempty"`
+	Peer              *device  `json:"peer,omitempty"`
+	SAS               string   `json:"sas,omitempty"`
+	Message           string   `json:"message,omitempty"`
+	BuiltinSignal     bool     `json:"builtinSignal,omitempty"`
+	BuiltinSignalHost string   `json:"builtinSignalHost,omitempty"`
 }
 
 func display(p rv.PeerRecord) device {
@@ -75,7 +78,6 @@ func pair(ctx context.Context, id *rv.Identity, q request) (rv.PairResult, error
 	if len([]rune(label)) > 64 || strings.IndexFunc(label, unicode.IsControl) >= 0 {
 		return none, errors.New("本机名称最多 64 个字符，不能包含控制字符。")
 	}
-	addr := strings.TrimSpace(q.Address)
 	links, err := inventory(ctx)
 	if err != nil && !testing.Testing() {
 		return none, connectionError(err, q.Mode)
@@ -83,6 +85,7 @@ func pair(ctx context.Context, id *rv.Identity, q request) (rv.PairResult, error
 	policy := macPolicy{links: links}
 	switch q.Mode {
 	case "direct":
+		addr := strings.TrimSpace(q.Address)
 		if !strings.Contains(addr, ":") {
 			found, err := discover(ctx, links, addr, code)
 			if err != nil {
@@ -100,16 +103,12 @@ func pair(ctx context.Context, id *rv.Identity, q request) (rv.PairResult, error
 		}
 		return result, nil
 	case "wss":
-		if !rv.ValidSignalURL(addr) {
-			return none, errors.New("请填写完整的 wss:// 信令地址，不能包含凭据或查询参数。")
+		cfg, err := pairingSignalConfig(q)
+		if err != nil {
+			return none, err
 		}
-		pin := strings.TrimSpace(q.Pin)
-		if pin != "" {
-			if _, err := rv.NormalizePin(pin); err != nil {
-				return none, errors.New("证书指纹格式不正确，需要 SHA-256。")
-			}
-		}
-		result, err := rv.RunPairController(ctx, rv.ClientConfig{DialPolicy: policy, URL: addr, Identity: id, CertPin: pin, Token: strings.TrimSpace(q.Token)}, code, label)
+		cfg.DialPolicy, cfg.Identity = policy, id
+		result, err := rv.RunPairController(ctx, cfg, code, label)
 		if err != nil {
 			return none, connectionError(err, q.Mode)
 		}
@@ -218,6 +217,12 @@ func serve(ctx context.Context, dir string, in io.Reader, out io.Writer) {
 	}
 	unlock()
 	r := reply{Network: networkSummary(ctx), Status: "ready", Local: rv.ShortID(id.DeviceID)}
+	if cfg, ok := builtinSignalConfig(); ok {
+		r.BuiltinSignal = true
+		if u, err := url.Parse(cfg.URL); err == nil {
+			r.BuiltinSignalHost = u.Host
+		}
+	}
 	for _, p := range records {
 		if p.Role == rv.RoleHost && !p.IsRevoked() {
 			r.Peers = append(r.Peers, display(p))

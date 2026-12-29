@@ -12,6 +12,7 @@ import (
 	"landremote/internal/hostaccess"
 	"landremote/internal/input"
 	"landremote/internal/inputwire"
+	"landremote/internal/media"
 	"landremote/internal/rendezvous"
 	"landremote/internal/winmedia"
 )
@@ -113,10 +114,10 @@ func (h *pairedHostInput) invalidateLocked() {
 		a.state.Revision++
 		a.exhausted = a.state.Revision == 0
 	}
-	a.evidence = hostaccess.Evidence{}
 	if h.active != nil {
 		h.releaseInputLocked(h.active, false)
 	}
+	a.evidence = hostaccess.Evidence{}
 	h.inputTarget.Store(uint32(hostaccess.Unknown))
 }
 
@@ -127,6 +128,9 @@ func (h *pairedHostInput) releaseInputLocked(ih *input.Host, disconnect bool) {
 	if h.access.execution != nil && ih == h.active {
 		h.access.neutralizing.Store(true)
 		defer h.access.neutralizing.Store(false)
+	}
+	if h.mobile != nil && ih == h.active && (disconnect || h.access.evidence.Revision != 0 || h.revoked || h.access.peerLost || h.access.capturePaused) {
+		h.mobile.revoke()
 	}
 	if disconnect {
 		ih.Disconnect()
@@ -166,7 +170,7 @@ func (h *pairedHostInput) observeLocked() string {
 	grant := hostaccess.Grant{
 		Binding: hostaccess.Binding{Peer: a.peer, Viewer: a.viewer, Session: session},
 		Paired:  !a.peerLost, OrdinaryInput: allowed && !h.revoked,
-		UnattendedLogin: available && row.loginAllowed() && !h.revoked,
+		UnattendedLogin: !h.scope.OrdinaryOnly && available && row.loginAllowed() && !h.revoked,
 	}
 	if a.lastDesktop != desktop || a.state.Grant != grant || policyChanged {
 		if policyChanged || a.lastDesktop != desktop || a.state.Grant.Binding.Session != session ||
@@ -204,7 +208,7 @@ func (h *pairedHostInput) observeManagedLocked() string {
 	}
 	grant := hostaccess.Grant{
 		Binding: hostaccess.Binding{Peer: a.peer, Viewer: a.viewer, Session: s.Session},
-		Paired:  !a.peerLost, OrdinaryInput: !h.revoked, UnattendedLogin: !h.revoked && s.Login,
+		Paired:  !a.peerLost, OrdinaryInput: !h.revoked, UnattendedLogin: !h.scope.OrdinaryOnly && !h.revoked && s.Login,
 	}
 	if a.lastDesktop != desktop || a.state.Grant != grant || a.state.LocalDenyFloor != s.GrantDenyFloor {
 		if a.lastDesktop != desktop || h.revoked {
@@ -259,6 +263,12 @@ func (h *pairedHostInput) installGrantLocked() {
 		GrantDenyFloor: a.state.GrantDenyFloor,
 	}
 	if a.allows(e) {
+		if h.scope.OrdinaryOnly {
+			if h.mobile == nil || a.execution != nil || a.state.Desktop != hostaccess.UserDesktop || !h.geometry.Valid() || h.mobile.execution.Closed() || h.active.EnableMobile(h.mobile.execution) != nil {
+				return
+			}
+			h.mobile.source.observe(h.geometry, h.observedSource)
+		}
 		h.active.SelectCapture(h.rect, h.owner)
 		h.active.Grant()
 		a.evidence = e
@@ -266,16 +276,19 @@ func (h *pairedHostInput) installGrantLocked() {
 	}
 }
 
-func (h *pairedHostInput) activateEpoch(ih *input.Host) {
+func (h *pairedHostInput) activateEpoch(ih *input.Host) { h.activateWithMobile(ih, nil) }
+func (h *pairedHostInput) activateWithMobile(ih *input.Host, m *mobileGeneration) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.active != nil {
 		h.releaseInputLocked(h.active, true)
 		h.rememberLocked(h.active)
 	}
+	h.mobile = nil
 	h.active = ih
 	h.access.viewer = rand.Text()
 	h.observeLocked()
+	h.mobile = m
 	h.installGrantLocked()
 }
 
@@ -289,6 +302,7 @@ func (h *pairedHostInput) endEpoch(ih *input.Host) {
 	if h.active == ih {
 		h.rememberLocked(ih)
 		h.active = nil
+		h.mobile = nil
 		h.access.viewer = ""
 		h.access.state.Grant.Binding.Viewer = ""
 		h.invalidateLocked()
@@ -305,6 +319,9 @@ func (h *pairedHostInput) needsSelection() bool {
 }
 
 func (h *pairedHostInput) loginInputAllowed() bool {
+	if h.scope.OrdinaryOnly {
+		return false
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.observeLocked()
@@ -346,6 +363,12 @@ func (h *pairedHostInput) selected(r input.Rect, owner input.CursorOwner) error 
 }
 
 func (h *pairedHostInput) selectedDesktop(captured hostaccess.Desktop, r input.Rect, owner input.CursorOwner) error {
+	if h.scope.OrdinaryOnly {
+		return h.selectedGeometry(captured, r, owner, input.Rect{Width: r.Width, Height: r.Height}, int(r.X+r.Width), int(r.Y+r.Height))
+	}
+	return h.selectCapture(captured, r, owner, media.SourceGeometry{})
+}
+func (h *pairedHostInput) selectCapture(captured hostaccess.Desktop, r input.Rect, owner input.CursorOwner, g media.SourceGeometry) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.observeLocked()
@@ -355,6 +378,13 @@ func (h *pairedHostInput) selectedDesktop(captured hostaccess.Desktop, r input.R
 	if h.topologySwitching != nil || captured != h.access.state.Desktop || captured != hostaccess.UserDesktop &&
 		(captured != hostaccess.LoginScreen || !h.access.state.Grant.UnattendedLogin) {
 		return winmedia.ErrOrdinaryDesktopUnavailable
+	}
+	if h.scope.OrdinaryOnly {
+		g.SourceRevision, g.DisplayRevision = h.geometry.SourceRevision+1, h.geometry.DisplayRevision+1
+		if !g.Valid() || captured != hostaccess.UserDesktop {
+			return winmedia.ErrOrdinaryDesktopUnavailable
+		}
+		h.geometry, h.observedSource = g, h.now()
 	}
 	h.rect, h.owner, h.hasRect = r, owner, true
 	h.access.capturePaused = false
@@ -403,6 +433,16 @@ func (h *pairedHostInput) issue() (winmedia.FrameTag, bool) {
 		return winmedia.FrameTag{}, false
 	}
 	f, ok := h.active.IssueFrame()
+	if ok && h.scope.OrdinaryOnly {
+		m := h.mobile
+		if m == nil || m.execution.Closed() || m.source.reply(m.now(), 1).State != media.LeaseRunning {
+			return winmedia.FrameTag{}, false
+		}
+		m.inputEpoch.Store(f.Epoch)
+		if m.text != nil {
+			m.focus.Associate(m.now(), f.Epoch, f.Serial)
+		}
+	}
 	return winmedia.FrameTag(f), ok
 }
 
@@ -416,10 +456,33 @@ func (h *pairedHostInput) inputActivity() time.Time {
 func (h *pairedHostInput) dispatch(ih *input.Host, bound bool, m webrtc.DataChannelMessage) error {
 	h.mu.Lock()
 	if !bound || ih == nil || ih != h.active {
+		if ih != nil && ih == h.active && h.mobile != nil {
+			h.mobile.revoke()
+		}
 		h.mu.Unlock()
 		return inputwire.ErrRoute
 	}
 	h.observeLocked()
+	if h.scope.OrdinaryOnly {
+		gen := h.mobile
+		view := len(m.Data) > 0 && m.Data[0] == inputwire.MsgView
+		allowed := h.access.execution == nil && h.access.state.Desktop == hostaccess.UserDesktop && !h.revoked && !h.access.peerLost && (view || h.access.allows(h.access.evidence))
+		h.mu.Unlock()
+		if gen == nil {
+			return input.ErrPaused
+		}
+		if !allowed {
+			gen.revoke()
+			return input.ErrPaused
+		}
+		err := gen.dispatch(ih, m)
+		if err != nil {
+			gen.revoke()
+		} else if m.Data[0] == inputwire.MsgInput {
+			h.lastInputNano.Store(time.Now().UnixNano())
+		}
+		return err
+	}
 	if len(m.Data) != 0 && m.Data[0] == inputwire.MsgSAS {
 		send, err := h.authorizeSASLocked(ih, m)
 		h.mu.Unlock()

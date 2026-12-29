@@ -47,10 +47,17 @@ func nativeRecords(actions []Action) []nativeInput {
 
 // Only the host's explicit interactive desktop-control path constructs this
 // backend. Neither package initialization nor any test resolves this syscall.
-func NewSendInput() *SendInputDevice {
+func NewSendInput() *SendInputDevice { return newOrdinaryDevice(OrdinaryDesktopActive) }
+
+// A mobile device can never acquire the Winlogon worker, including during
+// release retries after the original session grant has gone away.
+func NewMobileSendInput(logon string) *SendInputDevice {
+	return newOrdinaryDevice(func() bool { return MobileDesktopActive(logon) })
+}
+func newOrdinaryDevice(ordinary func() bool) *SendInputDevice {
 	procSendInput := user32.NewProc("SendInput")
 	state := user32.NewProc("GetKeyState")
-	return ordinarySendInput(OrdinaryDesktopActive, func(in []nativeInput) uintptr {
+	return ordinarySendInput(ordinary, func(in []nativeInput) uintptr {
 		sent, _, _ := procSendInput.Call(uintptr(len(in)), uintptr(unsafe.Pointer(&in[0])), unsafe.Sizeof(in[0]))
 		runtime.KeepAlive(in)
 		return sent

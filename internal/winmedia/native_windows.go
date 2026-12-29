@@ -700,6 +700,14 @@ func (c *capture) selected() (bool, error) {
 	hr := C.lr_poll_pick(c.p, &state)
 	return pickerResult(int(state), int32(hr))
 }
+func (c *capture) physicalPrimary() (input.Rect, bool) {
+	var w, h C.int
+	if C.lr_capture_item_size(c.p, &w, &h) != 0 || w <= 0 || h <= 0 {
+		return input.Rect{}, false
+	}
+	// The primary monitor's physical desktop origin is (0,0).
+	return input.Rect{Width: int32(w), Height: int32(h)}, true
+}
 func (c *capture) geometry() (input.Rect, bool) {
 	var x, y, w, h C.int32_t
 	var verified C.int

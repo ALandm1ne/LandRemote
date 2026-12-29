@@ -47,6 +47,9 @@ func (s *Session) finish(err error) {
 	s.presentation.close()
 	sendBye := s.helloSent
 	s.mu.Unlock()
+	if s.control != nil {
+		s.control.fence()
+	}
 	start := time.Now()
 	s.cancel()
 	go s.drain(start, sendBye)
@@ -59,7 +62,7 @@ func (s *Session) drain(start time.Time, sendBye bool) {
 		go func() {
 			defer close(sent)
 			p := s.runtime.ports
-			env, err := rendezvous.SignEnvelope(p.Identity, s.req.PeerID, rendezvous.KindBye, s.id, s.epoch+1, 0,
+			env, err := rendezvous.SignEnvelope(p.Identity, s.req.PeerID, rendezvous.KindBye, s.id, wireEpoch+1, 0,
 				rendezvous.ByePayload{Reason: rendezvous.ByeLocalClose}, p.Clock.Now())
 			if err == nil && ctx.Err() == nil {
 				_ = p.Signal.SendRelayContext(ctx, s.req.PeerID, env)
@@ -88,6 +91,10 @@ func (s *Session) drain(start time.Time, sendBye bool) {
 		// Never reuse the transport while a non-cooperative worker survives.
 		if !joined {
 			r.closed = true
+		}
+		if s.control != nil && joined {
+			r.presentFloor = s.control.presentFloor
+			r.editorFloor = s.control.editorFloor
 		}
 		r.current = nil
 	}

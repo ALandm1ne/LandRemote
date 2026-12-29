@@ -2,9 +2,17 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev/phase2-mobile]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      build_channel:
+        description: Signal defaults for manual builds
+        required: false
+        type: choice
+        default: oss
+        options: [oss, beta]
 
 permissions:
   contents: read
@@ -19,7 +27,26 @@ jobs:
         with:
           go-version-file: go.mod
       - run: desktop/macos/test.sh
-      - run: desktop/macos/build.sh build/macos
+      - name: Build macOS app
+        env:
+          LANDREMOTE_SIGNAL_URL: ${{ github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.build_channel == 'beta') && secrets.BETA_SIGNAL_URL || '' }}
+          LANDREMOTE_SIGNAL_CERT_PIN: ${{ github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.build_channel == 'beta') && secrets.BETA_SIGNAL_CERT_PIN || '' }}
+          LANDREMOTE_SIGNAL_TOKEN: ${{ github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.build_channel == 'beta') && secrets.BETA_SIGNAL_TOKEN || '' }}
+        run: desktop/macos/build.sh build/macos
+      - name: Package macOS app
+        run: |
+          set -euo pipefail
+          mkdir -p build/macos-artifact
+          ditto -c -k --sequesterRsrc --keepParent build/macos/LandRemote.app build/macos-artifact/LandRemote-macOS-arm64.zip
+          cd build/macos-artifact
+          shasum -a 256 LandRemote-macOS-arm64.zip > SHA256SUMS.txt
+          shasum -a 256 -c SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64-app
+          path: build/macos-artifact/
+          if-no-files-found: error
+          retention-days: 14
 
   windows:
     runs-on: windows-latest

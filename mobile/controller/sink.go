@@ -15,6 +15,8 @@ var errFrame = errors.New("controller: invalid or stale viewer frame")
 
 type videoSink struct {
 	owner    *Client
+	control  bool
+	render   media.PresentAttestationCaps
 	hardware clientcore.DecodeLimits
 	events   chan clientcore.ViewerEvent
 	// Guarded by owner.mu. Each session gets a distinct sink and event queue.
@@ -29,7 +31,7 @@ func newSink(c *Client, h clientcore.DecodeLimits) *videoSink {
 func (s *videoSink) Capabilities(ctx context.Context) (media.DecodeCaps, media.PresentAttestationCaps, error) {
 	h := s.hardware
 	return media.DecodeCaps{Codecs: map[string]media.CodecCaps{"h264": {NV12: h.Verified}},
-		MaxWidth: h.MaxWidth, MaxHeight: h.MaxHeight, MaxFPS: h.MaxFPS, MaxDPB: h.MaxDPB}, media.PresentAttestationCaps{}, ctx.Err()
+		MaxWidth: h.MaxWidth, MaxHeight: h.MaxHeight, MaxFPS: h.MaxFPS, MaxDPB: h.MaxDPB}, s.render, ctx.Err()
 }
 
 func (s *videoSink) Events() <-chan clientcore.ViewerEvent { return s.events }
@@ -115,15 +117,56 @@ func (s *videoSink) Submit(au media.AccessUnit) error {
 	}
 }
 
-// SendViewerFrame accepts exactly one native-to-Go packet. Only ACK and
-// Present2 are enabled. The borrowed input never escapes this call.
+// SendViewerFrame accepts one packet. The borrowed bytes never escape.
 func (c *Client) SendViewerFrame(frame []byte) error {
-	h, err := viewerwire.ReadHeader(bytes.NewReader(frame), viewerwire.ViewerToCore, viewerwire.Capabilities{Version: 2})
+	session := c.controlSession()
+	caps := viewerwire.Capabilities{Version: 2}
+	if session != nil {
+		caps.Extensions = map[viewerwire.Kind]bool{viewerwire.KindPresent3: true, viewerwire.KindMappedPointer: true, viewerwire.KindInputEvent2: true}
+	}
+	h, err := viewerwire.ReadHeader(bytes.NewReader(frame), viewerwire.ViewerToCore, caps)
 	if err != nil || int(h.PayloadLen) != len(frame)-viewerwire.HeaderSize {
+		if session != nil {
+			session.RejectInput()
+		}
 		return errFrame
 	}
 	body := frame[viewerwire.HeaderSize:]
 	switch h.Kind {
+	case viewerwire.KindPresent3:
+		r, err := viewerwire.DecodePresent3(body)
+		if err != nil {
+			return errFrame
+		}
+		if !r.Shown || !r.Active {
+			c.mu.Lock()
+			current := c.sink != nil && c.sink.config.Epoch == r.Epoch && c.sink.config.ConfigID == r.ConfigID
+			c.mu.Unlock()
+			if !current {
+				return errFrame
+			}
+			return session.ClearInput()
+		}
+		return c.post(clientcore.ViewerEvent{Present3: &r})
+	case viewerwire.KindMappedPointer:
+		p, err := viewerwire.DecodeMappedPointer(body)
+		if err != nil {
+			session.RejectInput()
+			return errFrame
+		}
+		return session.Pointer(p)
+	case viewerwire.KindInputEvent2:
+		k, err := viewerwire.DecodeInputEvent2(body)
+		if err != nil {
+			session.RejectInput()
+			return errFrame
+		}
+		return session.Key(k)
+	case viewerwire.KindClearInput:
+		if session == nil || viewerwire.ValidateClearInput(body) != nil {
+			return errFrame
+		}
+		return session.ClearInput()
 	case viewerwire.KindConfigAck:
 		ack, err := viewerwire.DecodeConfigAck(body)
 		if err != nil {
@@ -152,7 +195,11 @@ func (c *Client) post(event clientcore.ViewerEvent) error {
 		if s.acked || a.Epoch != s.config.Epoch || a.ConfigID != s.config.ConfigID {
 			return errFrame
 		}
-	} else if p := event.Present; p == nil || !s.acked || p.Epoch != s.config.Epoch || p.ConfigID != s.config.ConfigID {
+	} else if p := event.Present3; p != nil {
+		if !s.control || !s.acked || p.Epoch != s.config.Epoch || p.ConfigID != s.config.ConfigID {
+			return errFrame
+		}
+	} else if p := event.Present; s.control || p == nil || !s.acked || p.Epoch != s.config.Epoch || p.ConfigID != s.config.ConfigID {
 		return errFrame
 	}
 	select {

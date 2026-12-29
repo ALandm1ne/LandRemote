@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"landremote/internal/hostaccess"
 	"landremote/internal/input"
+	"landremote/internal/media"
 	"math"
 	"math/bits"
 	"sync/atomic"
@@ -303,6 +304,11 @@ type SourceControl struct {
 	// SelectedDesktop, when non-nil, attests the exact captured desktop kind
 	// (UserDesktop or LoginScreen). When nil, only UserDesktop is eligible.
 	SelectedDesktop func(hostaccess.Desktop, input.Rect, input.CursorOwner) error
+	// Mobile capture publishes both the encoded picture and the verified
+	// physical primary monitor. Geometry is immutable for each receipt epoch.
+	SelectedGeometry func(hostaccess.Desktop, input.Rect, input.CursorOwner, input.Rect, int, int) error
+	ObserveSource    func()
+	Geometry         func(FrameTag) (media.SourceGeometry, bool)
 	// AllowLoginDesktop explicitly opts into capturing LoginScreen (Winlogon)
 	// when unattended login is authorized. Nil or false keeps ordinary-only mode.
 	AllowLoginDesktop func() bool

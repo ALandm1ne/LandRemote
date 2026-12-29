@@ -27,6 +27,57 @@ func (v inheritedViewer) Accept() (net.Conn, error) { return v.Conn, nil }
 func (v inheritedViewer) Addr() net.Addr            { return v.LocalAddr() }
 func (v inheritedViewer) Close() error              { return nil }
 
+func viewerSignalProfiles(peer string) rv.ProfileConfig {
+	p, _, ok := builtinDefaultSignalProfile()
+	if !ok {
+		return rv.ProfileConfig{}
+	}
+	// This in-memory direct route only uses discovered endpoints. Keeping it
+	// as the default makes WaitConnected independent of server availability.
+	// Subscribe to the server only for the selected, already paired host.
+	lan := rv.SignalProfile{ID: "lan", Mode: rv.ModeDirectEndpoint}
+	return rv.ProfileConfig{
+		Version:          1,
+		DefaultProfileID: lan.ID,
+		Profiles:         []rv.SignalProfile{lan, p},
+		PeerPolicies:     map[string]rv.PeerConnectPolicy{peer: {BoundProfileID: p.ID}},
+	}
+}
+
+func startViewerRoutes(ctx context.Context, id *rv.Identity, store *localPeerStore, peer string) (signalClient, *directSignalClient, error) {
+	profiles := viewerSignalProfiles(peer)
+	if len(profiles.Profiles) != 0 {
+		// startRoutes binds the built-in token to its exact destination and
+		// starts the server asynchronously. The viewer owns LAN discovery.
+		r := runtimeSignal{ClientConfig: rv.ClientConfig{Identity: id}, profiles: profiles}
+		if client, err := r.startRoutes(ctx, store, false, false); err == nil {
+			if multi, ok := client.(*multiSignalClient); ok {
+				return multi, multi.directSignalClient, nil
+			}
+			client.Close()
+		}
+	}
+	direct, err := newDirectSignalClient(ctx, id, store, rv.ProfileConfig{}, nil)
+	return direct, direct, err
+}
+
+func waitViewerDiscovery(ctx context.Context, changes, presence <-chan struct{}, online func() bool) error {
+	initial := time.NewTimer(14 * time.Second)
+	defer initial.Stop()
+	for presence == nil || !online() {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-changes:
+			return nil
+		case <-presence:
+		case <-initial.C:
+			return errors.New("discovery")
+		}
+	}
+	return nil
+}
+
 // Keep the transport alive and probe even while the status connection is
 // healthy. Direct endpoints are hints, never a substitute for authentication.
 func startViewerDiscovery(c *directSignalClient, rec rv.PeerRecord) <-chan struct{} {
@@ -96,11 +147,12 @@ func sampleLANPeer(ip netip.Addr) (endpoint, error) {
 // Serialized across watcher and negotiation. Withdraw the previous route
 // even when only the host's DHCP address or listening port changed.
 type lanSampler struct {
-	mu      sync.Mutex
-	last    netip.AddrPort
-	hint    func() netip.AddrPort
-	resolve func(netip.Addr) (endpoint, error)
-	refresh func()
+	mu       sync.Mutex
+	last     netip.AddrPort
+	hint     func() netip.AddrPort
+	resolve  func(netip.Addr) (endpoint, error)
+	refresh  func()
+	fallback endpointSampler
 }
 
 func (s *lanSampler) sample(ctx context.Context) (endpoint, error) {
@@ -118,10 +170,28 @@ func (s *lanSampler) sample(ctx context.Context) (endpoint, error) {
 	}
 	ep, err := s.resolve(addr.Addr())
 	if err != nil {
+		if s.fallback != nil {
+			return s.fallback(ctx)
+		}
 		s.refresh()
 		return endpoint{}, errDirectDial
 	}
 	return ep, nil
+}
+
+// A host on another subnet need not have a multicast hint. Use the same
+// approved local media candidates as a server-backed desktop session.
+func viewerServerSampler(profile rv.SignalProfile) endpointSampler {
+	return func(ctx context.Context) (endpoint, error) {
+		if err := ctx.Err(); err != nil {
+			return endpoint{}, err
+		}
+		rows, err := adapterCandidates()
+		if err != nil {
+			return endpoint{}, err
+		}
+		return approvedEndpoint(profile, rows, netip.Addr{})
+	}
 }
 
 type connectBudget struct {
@@ -192,14 +262,20 @@ func viewerSession(ctx context.Context, dir, peer string, readOnly bool, rate ui
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	client, err := newDirectSignalClient(ctx, id, store, rv.ProfileConfig{}, nil)
+	client, direct, err := startViewerRoutes(ctx, id, store, peer)
 	if err != nil {
 		return errors.New("signal")
 	}
 	defer client.Close()
-	changes := startViewerDiscovery(client, rec)
-	refresh := func() { pulse(client.rebind); client.lan.ProbeNow() }
-	sampler := lanSampler{hint: func() netip.AddrPort { return client.hint(peer) }, resolve: sampleLANPeer, refresh: refresh}
+	changes := startViewerDiscovery(direct, rec)
+	refresh := func() { pulse(direct.rebind); direct.lan.ProbeNow() }
+	sampler := lanSampler{hint: func() netip.AddrPort { return direct.hint(peer) }, resolve: sampleLANPeer, refresh: refresh}
+	var presence <-chan struct{}
+	if p := direct.signalProfile(peer); p.Mode == rv.ModeSignalServer {
+		sampler.fallback = viewerServerSampler(p)
+		presence = direct.PresenceChanged()
+		client.Watch(peer)
+	}
 	// Only this outgoing viewer is subscribed. Drain auxiliary event queues
 	// so long-running discovery cannot block delivery of session messages.
 	mux := newSignalRouter(ctx, client)
@@ -262,14 +338,11 @@ func viewerSession(ctx context.Context, dir, peer string, readOnly bool, rate ui
 	var budget connectBudget
 	defer budget.clear()
 	budget.arm(30*time.Second, stopView)
-	initial := time.NewTimer(14 * time.Second)
-	defer initial.Stop()
-	select {
-	case <-viewCtx.Done():
-		return nil
-	case <-changes:
-	case <-initial.C:
-		return errors.New("discovery")
+	if err := waitViewerDiscovery(viewCtx, changes, presence, func() bool { return client.PeerOnline(peer) }); err != nil {
+		if viewCtx.Err() != nil {
+			return nil
+		}
+		return err
 	}
 	cfg := PairedVideoControllerConfig{BindMedia: quality.bind, Identity: id, Store: store, PeerID: peer, Client: route,
 		DisableAudio: true, Visible: true, CaptureKeyboard: !readOnly, ReadOnly: readOnly, Redact: true,
@@ -279,14 +352,14 @@ func viewerSession(ctx context.Context, dir, peer string, readOnly bool, rate ui
 		refresh()
 		// A dead TCP connection may still be cached. The next signed offer
 		// must use the latest LAN hint and the current v0.3.1 dial policy.
-		client.mu.Lock()
+		direct.mu.Lock()
 		var old []*rv.DirectConn
-		for k, dc := range client.conns {
+		for k, dc := range direct.conns {
 			if k.peer == peer {
 				old = append(old, dc)
 			}
 		}
-		client.mu.Unlock()
+		direct.mu.Unlock()
 		for _, dc := range old {
 			dc.Close()
 		}
