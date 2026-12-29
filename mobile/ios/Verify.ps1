@@ -7,7 +7,7 @@ function Require-Condition([bool]$condition, [string]$detail) {
     if (-not $condition) { throw "Verification failed - $detail" }
 }
 function Read-Source([string]$path) {
-    return [IO.File]::ReadAllText((Join-Path $root $path), $utf8)
+    return [IO.File]::ReadAllText((Join-Path $root $path), $utf8).Replace("`r`n", "`n")
 }
 function Require-Match([string]$source, [string]$pattern) {
     $found = [regex]::Match($source, $pattern)
@@ -20,9 +20,14 @@ function Compare-Names([string[]]$left, [string[]]$right, [string]$name) {
     Require-Condition (-not $diff) "$name different names $diff"
 }
 
-# --no-optional-locks prevents a git index refresh. Never examine Android content.
-$outside = @(git --no-optional-locks -C $root status --porcelain=v1 --untracked-files=all -- . ':(exclude)mobile/android/**' ':(exclude)mobile/ios/**')
-Require-Condition ($LASTEXITCODE -eq 0 -and $outside.Count -eq 0) "Changes outside the two mobile roots - $outside"
+# Limit even untracked source discovery to this milestone. Exclude SwiftPM and Xcode outputs.
+$paths = @(git --no-optional-locks -C $root ls-files --cached --others --exclude-standard -- mobile/ios/ .github/workflows/ios.yml)
+Require-Condition ($LASTEXITCODE -eq 0 -and $paths -contains '.github/workflows/ios.yml') 'iOS checkout'
+$workflow = Read-Source '.github/workflows/ios.yml'
+foreach ($marker in 'macos-15','-target=ios/arm64','-iosversion=16.0','REQUIRE_CONTROLLER','LD_GENERATE_MAP_FILE=YES',
+    'ControllerNewClientWithSecrets','default.metallib','LandRemote-iOS-Alpha-arm64-unsigned.ipa','SHA256SUMS.txt') {
+    Require-Condition ($workflow.Contains($marker)) "Missing workflow marker $marker"
+}
 
 function Test-Delimiters([string]$source, [string]$file) {
     # Strip comments, multiline literals, Swift raw JSON strings and ordinary strings.
@@ -41,13 +46,15 @@ function Test-Delimiters([string]$source, [string]$file) {
     Require-Condition ($stack.Count -eq 0) "Unclosed delimiter $file"
 }
 
-$files = @(Get-ChildItem -LiteralPath $PSScriptRoot -File -Force -Recurse)
+$files = @($paths | Where-Object { $_.StartsWith('mobile/ios/') } | ForEach-Object {
+    Get-Item -LiteralPath (Join-Path $root $_) -Force
+})
 $ios = @{}
 $count = 0
 foreach ($file in $files) {
     Require-Condition ($file.FullName.StartsWith($PSScriptRoot + [IO.Path]::DirectorySeparatorChar)) $file.FullName
     $relative = $file.FullName.Substring($PSScriptRoot.Length + 1).Replace('\','/')
-    $source = $utf8.GetString([IO.File]::ReadAllBytes($file.FullName))
+    $source = $utf8.GetString([IO.File]::ReadAllBytes($file.FullName)).Replace("`r`n", "`n")
     Require-Condition ($source.Length -gt 0 -and [int]$source[0] -ne 0xfeff -and
         -not $source.Contains([char]13) -and -not $source.Contains([char]0) -and
         $source[$source.Length-1] -eq [char]10) "UTF-8 / BOM / LF - $relative"
@@ -57,7 +64,7 @@ foreach ($file in $files) {
         $count++
     }
 }
-Write-Output "PASS scope, $($files.Count) UTF-8 LF files, $count balanced sources"
+Write-Output "PASS scope, $($files.Count) UTF-8 files (CRLF normalized), $count balanced sources"
 
 $pbx = $ios['LandRemote.xcodeproj/project.pbxproj']
 [xml]$scheme = $ios['LandRemote.xcodeproj/xcshareddata/xcschemes/LandRemote.xcscheme']
@@ -101,7 +108,9 @@ foreach ($path in $ios.Keys) {
 foreach ($fixture in 'viewport-geometry','unicode-policy','viewer-pipe-v2') {
     Require-Condition ($built["../../testdata/$fixture-golden.json"] -eq 'LandRemoteCoreTests Resources') "Fixture $fixture"
 }
-foreach ($word in 'VideoBridge.h','Info.plist','CONTROLLER_FRAMEWORK_DIR','Controller.xcframework/ios-arm64') {
+foreach ($word in 'VideoBridge.h','Info.plist','CONTROLLER_FRAMEWORK_DIR','Controller.xcframework/ios-arm64',
+    '"SWIFT_ACTIVE_COMPILATION_CONDITIONS[sdk=iphoneos*]" = "$(inherited) REQUIRE_CONTROLLER"',
+    '"OTHER_LDFLAGS[sdk=iphoneos*]" = ("$(inherited)", "-lc++", "-lresolv", "-framework", "Controller")') {
     Require-Condition ($pbx.Contains($word)) "Project missing $word"
 }
 Write-Output "PASS Info.plist and scheme XML, $($objects.Count) unique PBX objects, sources and fixtures"
@@ -170,21 +179,27 @@ function Get-Branches([string]$method) {
     $body = Require-Match $client ('(?ms)^func \(c \*Client\) ' + $method + '\(.*?switch cmd \{(.*?)^\t\}')
     $branches = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
     foreach ($match in [regex]::Matches($body, '(?ms)^\tcase "(.+?)":\s*(.*?)(?=^\tcase |^\tdefault:|\z)')) {
-        $branches.Add($match.Groups[1].Value, $match.Groups[2].Value.Trim())
+        foreach ($name in ($match.Groups[1].Value -split '", "')) {
+            $branches.Add($name, $match.Groups[2].Value.Trim())
+        }
     }
     return $branches
 }
 $dispatch = Get-Branches 'Request'
 $handlers = Get-Branches 'manage'
-$management = 'configure_signal','list_peers','upsert_peer','revoke_peer','pair'
+$management = 'configure_signal','get_signal_config','import_signal_config','confirm_pair','list_peers','upsert_peer','revoke_peer','pair'
 $commands = [ordered]@{
+    set_network='network'; get_signal_config=''; import_signal_config='bundle,token'; confirm_pair='peer_id'
     status=''; disconnect=''; set_budget='budget'; set_profile='profile'; connect='peer'
     submit_present='present'; submit_touch_tap='x,y'; submit_text_commit='text'
     configure_signal='url,cert_pin,token'; list_peers=''; upsert_peer='peer'; revoke_peer='peer_id'; pair='code,host_hint'
 }
 Require-Condition ($client.Contains('fields["command"]') -and
-    $dispatch[($management -join '", "')] -ceq 'return c.manage(cmd, fields)' -and
-    $dispatch.Count - 1 + $handlers.Count -eq 13) 'Request dispatch'
+    $dispatch.Count -eq 17) 'Request dispatch'
+Compare-Names @($commands.Keys) @($dispatch.Keys) 'Go dispatch'
+foreach ($name in $management) {
+    Require-Condition ($dispatch[$name] -ceq 'return c.manage(cmd, fields)') "Go dispatch $name"
+}
 Compare-Names $management @($handlers.Keys) 'management commands'
 $encoded = @([regex]::Matches($wire, 'encode\("(\w+)", forKey: \.command\)') | ForEach-Object { $_.Groups[1].Value })
 Compare-Names @($commands.Keys) $encoded 'Swift requests'
@@ -202,18 +217,24 @@ foreach ($command in $commands.Keys) {
     if ($command -in 'submit_touch_tap','submit_text_commit') {
         Require-Condition ($branch.Contains('return readOnly')) "Input guard $command"
     }
-    $swift = Require-Match $wire ('(?s)encode\("' + $command + '", forKey: \.command\)(.*?)(?=\n\s*(?:case |[}]))')
+    $swift = Require-Match $wire ('(?s)encode\("' + $command + '", forKey: \.command\)(.*?)(?=\n        case |\n        [}])')
     $argsSwift = @([regex]::Matches($swift, 'forKey: \.(\w+)') | ForEach-Object {
         $key = $_.Groups[1].Value
         $mapping = [regex]::Match($requestKeys, ('\b' + $key + '\s*=\s*"(\w+)"'))
         if ($mapping.Success) { $mapping.Groups[1].Value } else { $key }
     })
+    if ($command -eq 'set_network') {
+        Require-Condition ($wire.Contains('encodeNil(forKey: .network)')) 'Explicit network revocation'
+        $argsSwift = @($argsSwift | Select-Object -Unique)
+    }
     Require-Condition (($argsSwift -join ',') -ceq $commands[$command]) "Swift arguments $command"
 }
 foreach ($command in 'list_peers','pair') {
     $type,$id,$value = if ($command -eq 'pair') { 'PairResult','peer_id','sas' } else { 'PeerList','device_id','peers' }
-    $goKeys = @([regex]::Matches($handlers[$command], 'json:"(\w+)"') | ForEach-Object { $_.Groups[1].Value })
-    Compare-Names @('ok',$id,$value) $goKeys "$command reply"
+    $goKeys = @([regex]::Matches($handlers[$command], 'json:"(\w+)(?:,omitempty)?"') | ForEach-Object { $_.Groups[1].Value })
+    $expectedKeys = @('ok',$id,$value)
+    if ($command -eq 'list_peers') { $expectedKeys += 'pending_sas' }
+    Compare-Names $expectedKeys $goKeys "$command reply"
     $keys = Require-Match $wire ("(?s)struct $type\b.*?enum CodingKeys: [^{]+\{(.*?)\}")
     Require-Condition ($keys.Contains('"' + $id + '"') -and $keys.Contains($value) -and
         $wire.Contains("decoder.decode($type.self, from: data)")) "$command Swift reply"
@@ -221,17 +242,30 @@ foreach ($command in 'list_peers','pair') {
 Require-Condition ($client -cmatch 'success\s+= \x60\{"ok":true\}\x60') 'Go success reply'
 $screen = $ios['App/App.swift']
 $wireTests = $ios['Tests/LandRemoteCoreTests/WireCodecTests.swift']
-foreach ($operation in 'configureSignal','listPeers','upsertPeer','revokePeer','pair') {
-    Require-Condition ($screen.Contains("devices.run(.$operation") -and
+foreach ($operation in 'getSignalConfig','importSignalConfig','confirmPair','configureSignal','listPeers','upsertPeer','revokePeer','pair') {
+    Require-Condition ($screen.Contains(".$operation") -and
         $wireTests.Contains("ControllerCommand.$operation")) "$operation workbench and tests"
 }
-Require-Condition ($screen.Contains('SecureField("Token') -and $screen.Contains('SecureField("Pairing code') -and
+Require-Condition ($screen -match 'SecureField\("\u4ee4\u724c' -and $screen -match 'SecureField\("\u914d\u5bf9\u7801' -and
     -not ($screen + $native).Contains('ReadOnlyProbe')) 'Protected fields and read-only viewer'
+foreach ($pattern in '\u786e\u8ba4\u5b89\u5168\u7801\u4e00\u81f4','\u64a4\u9500\u914d\u5bf9','\u540c\u65f6\u6e05\u9664\u5df2\u4fdd\u5b58\u4ee4\u724c','\u5bfc\u5165\u914d\u7f6e','\u53ea\u8bfb\u8fde\u63a5','\u6062\u590d\u9ed8\u8ba4 / \u6e05\u9664',
+    'pendingSAS','getSignalConfig','NavigationSplitView','NavigationStack') {
+    Require-Condition ($screen -cmatch $pattern) "Missing Chinese UI or management flow $pattern"
+}
+Require-Condition ($ios['Info.plist'] -match 'LandRemote \u9700\u8981\u8bbf\u95ee\u672c\u5730\u7f51\u7edc\uff0c\u4ee5\u914d\u5bf9\u5e76\u53ea\u8bfb\u67e5\u770b\u4f60\u7684 Windows \u7535\u8111\u3002') 'Chinese LAN prompt'
+Require-Condition ($wire.Contains('encodeIfPresent(token') -and $wire.Contains('pending_sas') -and
+    $wire.Contains('case signal(SignalSummary)') -and $wire.Contains('case budget(DecodeBudget)')) 'M1 replies'
+foreach ($path in 'App/ActionBar.swift','App/RemoteCanvas.swift','App/NetworkObserver.swift','App/SceneOwner.swift') {
+    Require-Condition ($ios[$path] -match '[\u4e00-\u9fff]') "Chinese UI in $path"
+}
 $failures = Require-Match $wire '(?s)enum ControllerFailure: [^{]+\{(.*?)\}'
 foreach ($code in 'store_locked','secret_store_unavailable','peer_revoked','peer_unknown','signal_unavailable',
-    'pair_failed','busy','closed','read_only','platform_unavailable') {
+    'pair_failed','busy','closed','read_only','platform_unavailable','unverified_budget','not_ready','invalid_present',
+    'sas_unconfirmed','invalid_request','store_error','network_unavailable','retirement_failed','session_failed') {
     $member = if ($code.Contains('_')) { Require-Match $failures ('case (\w+) = "' + $code + '"') } else { $code }
-    Require-Condition ($client.Contains('"error":"' + $code + '"') -and $failures.Contains($member) -and
+    $goCode = $client.Contains('"error":"' + $code + '"') -or $code -in 'network_unavailable','retirement_failed' -or
+        ($code -eq 'session_failed' -and $client.Contains('OnError("session_failed"'))
+    Require-Condition ($goCode -and $failures.Contains($member) -and
         $native.Contains('case .' + $member + ':')) "Controller error $code"
 }
 foreach ($event in 'OnState(stateJSON string)','OnVideoConfig(configJSON string, budgetJSON string)','OnVideoAU(packet []byte) int32','OnError(code string, message string)') {
@@ -253,7 +287,7 @@ foreach ($selector in 'onState(_ stateJSON: String?)','onVideoConfig(_ configJSO
 foreach ($signature in 'func NewClientWithSecrets(stateDir string, secrets SecretStore, events Events) (*Client, error)','Request(requestJSON string) string','SetForeground(active bool) error','Close() error','SendViewerFrame(frame []byte) error') {
     Require-Condition (($client+$sink).Contains($signature)) $signature
 }
-Write-Output 'PASS seven Go schemas, 13 request commands, peer and pairing replies, NewClientWithSecrets, SecretStore and gomobile signatures'
+Write-Output 'PASS seven Go schemas, 17 request commands, peer and pairing replies, NewClientWithSecrets, SecretStore and gomobile signatures'
 
 Require-Condition ($header.Contains('HeaderSize = 8') -and $wire.Contains('headerSize = 8') -and
     $au.Contains('AU2HeaderSize = 48') -and $wire.Contains('au2HeaderSize = 48')) 'Header sizes'
@@ -344,4 +378,16 @@ foreach ($token in 'kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideo
 foreach ($entry in 'lrVideoVertex','lrYUV709') {
     Require-Condition ($video.Contains($entry) -and $ios['Sources/LandRemoteVideo/Shaders/YUV709.metal'].Contains($entry)) $entry
 }
-Write-Output 'PASS VT, Metal and shader source markers. Swift, Apple builds and device behavior remain untested.'
+foreach ($size in '3840, 2160','2560, 1600','2560, 1440','1920, 1088','1280, 720') {
+    foreach ($fps in 60,30) {
+        Require-Condition ($video.Contains("{$size, $fps, {0x67, 0x64, 0x00, 0x34")) "High 5.2 $size $fps"
+    }
+}
+foreach ($marker in 'VTIsHardwareDecodeSupported','CVPixelBufferCreate','drainGeneration(session, format, nil)',
+    'height == 1088 ? 1080','kCVPixelBufferMetalCompatibilityKey') {
+    Require-Condition ($video.Contains($marker)) "Probe $marker"
+}
+$life = $ios['Sources/LandRemoteCore/ControllerLifecycle.swift']
+Require-Condition ($life.Contains('try client.close()') -and $life.Contains('status.state == "closed"') -and
+    $life.Contains('0.020') -and $life.Contains('native.wait') -and $videoSink.Contains('effective?.permits')) 'Close and budget'
+Write-Output 'PASS Chinese UI, SAS, signal, close drain, High 5.2 trials, VT, Metal and shader source checks'

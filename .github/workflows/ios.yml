@@ -1,0 +1,176 @@
+name: iOS Alpha CI
+
+on:
+  push:
+    branches: [main, dev/phase2-mobile]
+    paths:
+      - 'mobile/ios/**'
+      - 'mobile/controller/**'
+      - 'internal/clientcore/**'
+      - 'internal/media/**'
+      - 'internal/rendezvous/**'
+      - 'internal/viewerwire/**'
+      - 'internal/inputwire/**'
+      - 'internal/input/**'
+      - 'internal/hid/**'
+      - 'testdata/**'
+      - 'go.mod'
+      - 'go.sum'
+      - '.github/workflows/ios.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'mobile/ios/**'
+      - 'mobile/controller/**'
+      - 'internal/clientcore/**'
+      - 'internal/media/**'
+      - 'internal/rendezvous/**'
+      - 'internal/viewerwire/**'
+      - 'internal/inputwire/**'
+      - 'internal/input/**'
+      - 'internal/hid/**'
+      - 'testdata/**'
+      - 'go.mod'
+      - 'go.sum'
+      - '.github/workflows/ios.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ios:
+    runs-on: macos-15
+    timeout-minutes: 35
+    env:
+      MOBILE_VERSION: v0.0.0-20261210021432-8278c22f72ca
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check selected Xcode and SDK
+        run: |
+          set -euo pipefail
+          xcode-select -p
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          if ! xcrun --sdk iphoneos metal -v -c mobile/ios/Sources/LandRemoteVideo/Shaders/YUV709.metal \
+              -o "$RUNNER_TEMP/check.air"; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          echo "OUT=$RUNNER_TEMP/landremote-ios" >> "$GITHUB_ENV"
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Verify sources and portable core
+        run: |
+          set -euo pipefail
+          if command -v pwsh >/dev/null; then
+            pwsh -File mobile/ios/Verify.ps1
+          fi
+          swift test --package-path mobile/ios
+      - name: Compile unbound simulator UI
+        run: |
+          set -euo pipefail
+          xcodebuild -project mobile/ios/LandRemote.xcodeproj -scheme LandRemote \
+            -configuration Debug -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$OUT/Simulator" CODE_SIGNING_ALLOWED=NO build
+      - name: Bind authenticated arm64 controller in an isolated module
+        run: |
+          set -euo pipefail
+          mkdir -p "$OUT/src/mobile" "$OUT/bin"
+          cp go.mod go.sum "$OUT/src/"
+          cp -R internal "$OUT/src/"
+          cp -R mobile/controller "$OUT/src/mobile/"
+          cd "$OUT/src"
+          export GOWORK=off GOBIN="$OUT/bin" PATH="$OUT/bin:$PATH"
+          go version
+          go install "golang.org/x/mobile/cmd/gomobile@$MOBILE_VERSION"
+          gomobile init
+          go install "golang.org/x/mobile/cmd/gobind@$MOBILE_VERSION"
+          for tool in gomobile gobind; do
+            version="$(go version -m "$(command -v "$tool")" | awk '$1 == "mod" && $2 == "golang.org/x/mobile" {print $3}')"
+            [[ "$version" == "$MOBILE_VERSION" ]]
+          done
+          go get "golang.org/x/mobile/bind@$MOBILE_VERSION"
+          gomobile bind -target=ios/arm64 -iosversion=16.0 -ldflags="-s -w" \
+            -o "$OUT/Controller.xcframework" ./mobile/controller
+          framework="$OUT/Controller.xcframework/ios-arm64/Controller.framework"
+          test -s "$framework/Modules/module.modulemap"
+          xcrun lipo "$framework/Controller" -verify_arch arm64
+          cat "$framework"/Headers/*.h > "$OUT/headers.txt"
+          # Validate the generated Objective-C contract as well as the Swift
+          # import/conformances compiled in the Release step below.
+          grep -E 'ControllerNewClientWithSecrets\(NSString.*ControllerSecretStore.*ControllerEvents.*NSError' "$OUT/headers.txt"
+          grep -E '\(NSData[^)]*\)get:.*NSString.*error:.*NSError' "$OUT/headers.txt"
+          grep -E '\(BOOL\)put:.*NSString.*value:.*NSData.*error:.*NSError' "$OUT/headers.txt"
+          grep -E '\(void\)onVideoConfig:.*NSString.*budgetJSON:.*NSString' "$OUT/headers.txt"
+          grep -E '\(int32_t\)onVideoAU:.*NSData' "$OUT/headers.txt"
+          for symbol in ControllerNewClientWithSecrets '@interface ControllerClient' \
+            '@protocol ControllerEvents' '@protocol ControllerSecretStore' \
+            'request:' 'setForeground:' 'sendViewerFrame:' 'close:' \
+            'onVideoAU:' 'onVideoConfig:' 'onState:' 'onError:' \
+            'available;' 'get:' 'put:' 'delete:'; do
+            grep -F "$symbol" "$OUT/headers.txt"
+          done
+      - name: Build device Release with mandatory Go binding
+        run: |
+          set -euo pipefail
+          xcodebuild -project mobile/ios/LandRemote.xcodeproj -scheme LandRemote \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath "$OUT/DerivedData" ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            CONTROLLER_FRAMEWORK_DIR="$OUT" SWIFT_ACTIVE_COMPILATION_CONDITIONS='REQUIRE_CONTROLLER' \
+            LD_GENERATE_MAP_FILE=YES build
+      - name: Verify linkage, device metadata and unsigned payload
+        run: |
+          set -euo pipefail
+          app="$OUT/DerivedData/Build/Products/Release-iphoneos/LandRemote.app"
+          binary="$app/LandRemote"
+          map="$(find "$OUT/DerivedData/Build" -name 'LandRemote-LinkMap*arm64*.txt' -print -quit)"
+          test -s "$map"
+          grep -E 'Controller\.framework/Controller(\[[^]]+\]|\(arm64\))*\([^)]+\.o\)' "$map" > "$OUT/members.txt"
+          head -n 5 "$OUT/members.txt"
+          test -s "$app/default.metallib"
+          plutil -lint "$app/Info.plist"
+          xcrun lipo "$binary" -verify_arch arm64
+          if codesign -dv "$binary" 2>/dev/null; then
+            echo "Unexpected signature on the device build" >&2
+            exit 1
+          fi
+          xcrun vtool -show-build "$binary" | tee "$OUT/build.txt"
+          grep -Eq 'platform[[:space:]]+IOS$' "$OUT/build.txt"
+          grep -Eq 'minos[[:space:]]+16\.0(\.0)?$' "$OUT/build.txt"
+          python3 - "$app" <<'PY'
+          import pathlib, plistlib, sys
+          app = pathlib.Path(sys.argv[1])
+          info = plistlib.loads((app / "Info.plist").read_bytes())
+          assert set(info["UIDeviceFamily"]) == {1, 2}
+          assert info["MinimumOSVersion"] == "16.0"
+          assert info["NSLocalNetworkUsageDescription"].strip()
+          for path in app.rglob("*"):
+              assert path.name not in {"PlugIns", "Controller.framework", "embedded.mobileprovision", "_CodeSignature"}, path
+              assert path.suffix not in {".appex", ".xctest"}, path
+          PY
+          mkdir -p "$OUT/Payload" "$OUT/artifact"
+          ditto --norsrc "$app" "$OUT/Payload/LandRemote.app"
+          ipa=LandRemote-iOS-Alpha-arm64-unsigned.ipa
+          (
+            cd "$OUT"
+            zip -qry "artifact/$ipa" Payload
+            cd artifact
+            unzip -t "$ipa"
+            shasum -a 256 "$ipa" > SHA256SUMS.txt
+            shasum -a 256 -c SHA256SUMS.txt
+          )
+          git status --porcelain
+          test -z "$(git status --porcelain)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-alpha-arm64-unsigned-ipa
+          path: ${{ runner.temp }}/landremote-ios/artifact/
+          if-no-files-found: error
+          retention-days: 14

@@ -6,20 +6,6 @@ import Controller
 #error("Expected Controller.xcframework/ios-arm64 in CONTROLLER_FRAMEWORK_DIR")
 #endif
 
-protocol ControllerPort: AnyObject {
-    func request(_ requestJSON: String) -> String
-    func sendViewerFrame(_ frame: Data) throws
-    func setForeground(_ active: Bool) throws
-    func close() throws
-}
-
-private extension ControllerPort {
-    @discardableResult
-    func perform(_ command: ControllerCommand) throws -> ControllerReply {
-        try command.decodeResponse(request(command.json()))
-    }
-}
-
 private func stateDirectory() throws -> String {
     try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                 appropriateFor: nil, create: true).path
@@ -54,7 +40,7 @@ private final class GoPort: ControllerPort {
 #else
 /// Compile the UI without the binary. This port never simulates a connection.
 private final class GoPort: ControllerPort {
-    init(directory: String, events: ControllerEventsProxy) {}
+    init(directory: String, events: ControllerEventsProxy) throws { throw SessionFailure.missingFramework }
     func request(_ requestJSON: String) -> String { #"{"ok":false,"error":"platform_unavailable"}"# }
     func sendViewerFrame(_ frame: Data) throws { throw SessionFailure.unavailable }
     func setForeground(_ active: Bool) throws { if active { throw SessionFailure.missingFramework } }
@@ -63,28 +49,39 @@ private final class GoPort: ControllerPort {
 #endif
 
 enum SessionFailure: String, Error {
-    case missingFramework = "Controller framework unavailable."
-    case unavailable = "Platform services unavailable (platform_unavailable)."
-    case hardware = "Hardware H.264 decoding unavailable. Requires iOS 17 or later."
-    case rejected = "The controller declined this read-only session."
-    case video = "Display interrupted. Reconnect to start a new session."
-    case locked = "Unlock this device and retry to use the existing Keychain identity."
-    case noSecrets = "Keychain is unavailable. No identity was replaced."
-    case revoked = "Access revoked. Pair this computer again to connect."
-    case unknown = "Computer not found. Refresh the device list."
-    case noSignal = "Check the signal server and profile."
-    case pairFailed = "Pairing failed. Check the code and host, then retry."
-    case busy = "Controller busy. Try again after the current operation."
-    case closed = "Controller closed. Retry when the app is active."
-    case readOnly = "Remote input is unavailable in read-only mode."
-    case invalid = "Check the entered values and try again."
-    case storage = "Could not access controller data. Retry without resetting the device."
+    case missingFramework = "此版本未包含控制器组件。"
+    case unavailable = "控制器服务暂时不可用。"
+    case hardware = "无法验证硬件解码能力。请使用支持 H.264 High 5.2 的 iOS 或 iPadOS 17 及以上设备。"
+    case rejected = "控制器拒绝了本次只读连接。"
+    case video = "画面已中断，请重新连接。"
+    case locked = "请解锁设备后重试，以使用已有的钥匙串身份。"
+    case noSecrets = "钥匙串不可用，原有身份已保留。"
+    case revoked = "访问权限已撤销，请重新配对。"
+    case unknown = "找不到这台电脑，请刷新设备列表。"
+    case noSignal = "请检查信令服务地址和配置。"
+    case pairFailed = "配对失败，请检查配对码和主机地址。"
+    case busy = "正在处理其他请求，请稍后重试。"
+    case closed = "控制器已关闭，请回到前台后重试。"
+    case readOnly = "只读模式下无法远程输入。"
+    case invalid = "请检查输入的内容后重试。"
+    case storage = "无法访问本地数据，请稍后重试。"
+    case unconfirmed = "请先在两台设备上核对安全码。"
+    case notReady = "控制器尚未就绪，请重试。"
+    case network = "局域网已更改或不可用，请检查网络后重试。"
+    case retirement = "上次连接未能安全结束，请重新启动应用。"
 
     init(_ error: Error) {
         if let failure = error as? SessionFailure { self = failure; return }
         if case WireError.invalidCommand = error { self = .invalid; return }
         guard let failure = error as? ControllerFailure else { self = .rejected; return }
         switch failure {
+        case .sasUnconfirmed: self = .unconfirmed
+        case .unverifiedBudget: self = .hardware
+        case .notReady: self = .notReady
+        case .invalidPresent: self = .video
+        case .sessionFailed: self = .video
+        case .networkUnavailable: self = .network
+        case .retirementFailed: self = .retirement
         case .storeLocked: self = .locked
         case .secretStoreUnavailable: self = .noSecrets
         case .peerRevoked: self = .revoked
@@ -101,48 +98,69 @@ enum SessionFailure: String, Error {
     }
 }
 
-/// A short-lived client shares the viewer's trust store without starting a
-/// decoder. Close cancels a blocking pair even when its request queue is busy.
+/// Only this serial queue opens, hands out or retires a handle. Keep the
+/// owner installed on timeout, including across scene replacement.
+private final class ControllerHandle {
+    static let queue = DispatchQueue(label: "landremote.owner", qos: .userInitiated)
+    private static var owner: ControllerHandle?
+    private static var blocked = false
+    let lifecycle = ControllerLifecycle()
+    private(set) var client: ControllerPort?
+
+    func open(events: ControllerEventsProxy) throws -> ControllerPort {
+        guard !Self.blocked else { throw ControllerFailure.retirementFailed }
+        guard Self.owner == nil else { throw ControllerFailure.busy }
+        guard lifecycle.active else { throw ControllerFailure.closed }
+        let port = try GoPort(directory: stateDirectory(), events: events)
+        Self.owner = self
+        client = port
+        return port
+    }
+
+    func retire(native: DispatchGroup = DispatchGroup()) -> Bool {
+        do {
+            try lifecycle.drain(client, native: native)
+            client = nil
+            if Self.owner === self { Self.owner = nil }
+            return !Self.blocked
+        } catch {
+            Self.blocked = true
+            return false
+        }
+    }
+}
+
 final class ManagementRequest {
-    private static let queue = DispatchQueue(label: "landremote.devices", qos: .userInitiated)
-    private let lock = NSLock()
-    private var cancelled = false
-    private var port: ControllerPort?
+    private static let worker = DispatchQueue(label: "landremote.devices", qos: .userInitiated)
+    private let handle = ControllerHandle()
+    private var completion: (@MainActor (Result<ControllerReply, SessionFailure>) -> Void)?
 
-    func start(_ command: ControllerCommand, profile: String,
+    func start(_ command: ControllerCommand, network: NetworkConfig?,
                completion: @escaping @MainActor (Result<ControllerReply, SessionFailure>) -> Void) {
-        Self.queue.async { [self] in
-            let result = Result { try execute(command, profile: profile) }.mapError(SessionFailure.init)
-            DispatchQueue.main.async { completion(result) }
+        ControllerHandle.queue.async { [self] in
+            self.completion = completion
+            do {
+                let client = try handle.open(events: ControllerEventsProxy())
+                Self.worker.async { [self] in
+                    let result = Result {
+                        try handle.lifecycle.manage(command, on: client, network: network)
+                    }.mapError(SessionFailure.init)
+                    ControllerHandle.queue.async { [self] in finish(result) }
+                }
+            } catch { finish(.failure(SessionFailure(error))) }
         }
     }
 
-    private func execute(_ command: ControllerCommand, profile: String) throws -> ControllerReply {
-        guard !lock.withLock({ cancelled }) else { throw SessionFailure.closed }
-        let client = try GoPort(directory: stateDirectory(), events: ControllerEventsProxy())
-        let accepted = lock.withLock {
-            if cancelled { return false }
-            port = client
-            return true
-        }
-        guard accepted else { try? client.close(); throw SessionFailure.closed }
-        defer { try? takePort()?.close() }
-        if case .pair = command { try client.perform(.setProfile(profile)) }
-        return try client.perform(command)
+    private func finish(_ result: Result<ControllerReply, SessionFailure>) {
+        guard let completion else { return }
+        self.completion = nil
+        let retired = handle.retire()
+        DispatchQueue.main.async { completion(retired ? result : .failure(.retirement)) }
     }
 
-    private func takePort() -> ControllerPort? {
-        lock.withLock {
-            cancelled = true
-            defer { port = nil }
-            return port
-        }
-    }
-
-    func cancel() {
-        if let client = takePort() {
-            DispatchQueue.global(qos: .userInitiated).async { try? client.close() }
-        }
+    func cancel(revokeNetwork: Bool = false) {
+        handle.lifecycle.fence(revokeNetwork: revokeNetwork)
+        ControllerHandle.queue.async { [self] in finish(.failure(.closed)) }
     }
 }
 
@@ -180,51 +198,39 @@ final class ControllerEventsProxy: NSObject {
     }
 }
 
-/// Each explicit Connect gets a new proxy and sink. Only this queue calls Go.
-/// The scene and transport never synchronously wait for each other's queues.
+/// Session callbacks carry this unique identity all the way to the scene.
 final class ControllerSession {
-    typealias Factory = (String, ControllerEventsProxy) throws -> ControllerPort
     private let events = ControllerEventsProxy()
+    private let handle = ControllerHandle()
     private let transport = DispatchQueue(label: "landremote.controller", qos: .userInitiated)
-    private var port: ControllerPort?
-    private let factory: Factory
     weak var owner: SceneOwner?
     let video: VideoSink
 
-    init(video: VideoSink, owner: SceneOwner, factory: @escaping Factory = {
-        try GoPort(directory: $0, events: $1)
-    }) {
+    init(video: VideoSink, owner: SceneOwner) {
         self.video = video
         self.owner = owner
-        self.factory = factory
         events.session = self
         video.session = self
     }
 
-    func connect(peer: String, profile: String) {
-        transport.async { [self] in
+    func connect(peer: String, network: NetworkConfig) {
+        ControllerHandle.queue.async { [self] in
             do {
-                guard video.active else { return }
-                let client = try factory(stateDirectory(), events)
-                port = client
-                try client.setForeground(true)
-                guard LRVideoDecoderBridge.hardwareAvailable() else { throw SessionFailure.hardware }
-                guard video.active else { return }
-                try client.perform(.setBudget(video.limits))
-                try client.perform(.setProfile(profile))
-                guard case .status(let status) = try client.perform(.status),
-                      status.ok, status.foreground, status.readOnly, status.verified, status.profile == profile,
-                      video.active else { throw SessionFailure.rejected }
-                try client.perform(.connect(peer))
-            } catch {
-                fail(SessionFailure(error))
-            }
+                let client = try handle.open(events: events)
+                transport.async { [self] in
+                    do {
+                        try handle.lifecycle.view(peer, on: client, network: network,
+                                                  limits: video.limits, authorize: video.authorize)
+                    } catch { fail(SessionFailure(error)) }
+                }
+            } catch { fail(SessionFailure(error)) }
         }
     }
 
     func send(_ frame: Data, ifCurrent: @escaping () -> Bool) {
-        transport.async { [weak self] in
-            guard let self, let port = self.port, self.video.active, ifCurrent() else { return }
+        ControllerHandle.queue.async { [weak self] in
+            guard let self, self.handle.lifecycle.active, let port = self.handle.client,
+                  self.video.active, ifCurrent() else { return }
             do { try port.sendViewerFrame(frame) } catch { self.fail(.video) }
         }
     }
@@ -243,18 +249,14 @@ final class ControllerSession {
         }
     }
 
-    func close(completion: @escaping () -> Void) {
-        let group = DispatchGroup()
-        group.enter()
-        video.stop { group.leave() }
-        transport.async(group: group) { [self] in
-            if let port {
-                try? port.setForeground(false)
-                _ = try? port.perform(.disconnect)
-                try? port.close()
-            }
-            port = nil
+    func close(revokeNetwork: Bool, completion: @escaping @MainActor (Bool) -> Void) {
+        handle.lifecycle.fence(revokeNetwork: revokeNetwork)
+        let native = DispatchGroup()
+        native.enter()
+        video.stop { native.leave() }
+        ControllerHandle.queue.async { [self] in
+            let retired = handle.retire(native: native)
+            DispatchQueue.main.async { completion(retired) }
         }
-        group.notify(queue: .main, execute: completion)
     }
 }

@@ -212,7 +212,8 @@ final class WireCodecTests: XCTestCase {
         let callback = try JSONSerialization.data(withJSONObject: budget)
         XCTAssertEqual(try WireCodec.decode(DecodeBudget.self, from: callback).maxRefs, 6)
         let reply = #"{"ok":true,"budget":\#(String(decoding: callback, as: UTF8.self))}"#
-        XCTAssertEqual(try ControllerCommand.setBudget(limits).decodeResponse(reply), .success)
+        XCTAssertEqual(try ControllerCommand.setBudget(limits).decodeResponse(reply),
+                       .budget(try WireCodec.decode(DecodeBudget.self, from: callback)))
         XCTAssertThrowsError(try ControllerCommand.setBudget(limits).decodeResponse(#"{"ok":true}"#))
         XCTAssertThrowsError(try WireCodec.decode(DecodeLimits.self, from: callback))
         for value in [#""64000000""#, "0", "87414785"] {
@@ -225,6 +226,8 @@ final class WireCodecTests: XCTestCase {
         """
         let status = try WireCodec.decode(ControllerStatus.self, from: text)
         XCTAssertEqual(status.state, "idle")
+        XCTAssertEqual(try WireCodec.decode(ControllerStatus.self, from:
+            text.replacingOccurrences(of: "idle", with: "managing")).state, "managing")
         XCTAssertTrue(status.readOnly && status.foreground && status.verified)
         XCTAssertThrowsError(try WireCodec.decode(ControllerStatus.self, from:
             text.replacingOccurrences(of: "read_only", with: "readOnly")))
@@ -239,6 +242,50 @@ final class WireCodecTests: XCTestCase {
         let connect = try object(Data(ControllerCommand.connect("paired-host").json().utf8))
         XCTAssertEqual(connect["command"] as? String, "connect")
         XCTAssertEqual(connect["peer"] as? String, "paired-host")
+    }
+
+    func testNetworkAndSignalCommands() throws {
+        let network = NetworkConfig(generation: .max, interface: "en3", addresses: ["10.0.0.2/24"])
+        let set = try object(Data(ControllerCommand.setNetwork(network).json().utf8))
+        XCTAssertEqual(set["command"] as? String, "set_network")
+        let fields = try XCTUnwrap(set["network"] as? [String: Any])
+        XCTAssertEqual(fields["generation"] as? UInt64, .max)
+        XCTAssertEqual(fields["interface"] as? String, "en3")
+        XCTAssertEqual(fields["addresses"] as? [String], network.addresses)
+        XCTAssertTrue(try object(Data(ControllerCommand.setNetwork(nil).json().utf8))["network"] is NSNull)
+        let get = ControllerCommand.getSignalConfig
+        XCTAssertEqual(try get.json(), #"{"command":"get_signal_config"}"#)
+        let summary = #"{"ok":true,"signal":{"source":"custom","url":"wss://lan","cert_pin":"","has_token":true}}"#
+        XCTAssertEqual(try get.decodeResponse(summary),
+                       .signal(SignalSummary(source: "custom", url: "wss://lan", certPin: "", hasToken: true)))
+        for bad in [summary.replacingOccurrences(of: "custom", with: "secret"),
+                    summary.replacingOccurrences(of: "true}}", with: #"true,"has_token":false}}"#),
+                    summary.replacingOccurrences(of: "true}}", with: #"true,"token":"private"}}"#)] {
+            XCTAssertThrowsError(try get.decodeResponse(bad))
+        }
+        for token: String? in [nil, "", "new"] {
+            let command = ControllerCommand.importSignalConfig(bundle: "{}", token: token)
+            let json = try object(Data(command.json().utf8))
+            XCTAssertEqual(json["command"] as? String, "import_signal_config")
+            XCTAssertEqual(json["bundle"] as? String, "{}")
+            XCTAssertEqual(json.keys.contains("token"), token != nil)
+            XCTAssertEqual(json["token"] as? String, token)
+        }
+        let pin = String(repeating: "a", count: 64)
+        for url in ["", "tcp://host.local:8765", "tcp-tls://[fd00::1]:1234"] {
+            let command = ControllerCommand.configureSignal(url: url, certPin: "", token: "")
+            XCTAssertEqual(try object(Data(command.json().utf8))["url"] as? String, url)
+            XCTAssertThrowsError(try ControllerCommand.configureSignal(url: url, certPin: "", token: "x").json())
+            if url.hasPrefix("tcp-tls://") {
+                XCTAssertNoThrow(try ControllerCommand.configureSignal(url: url, certPin: pin, token: "").json())
+            } else {
+                XCTAssertThrowsError(try ControllerCommand.configureSignal(url: url, certPin: pin, token: "").json())
+            }
+        }
+        for bad in ["host", "host:0", "host:01", "host:65536", "1.2.3:45", "host:80/", "::1:80",
+                    "012.0.0.1:443", "0x1234:80", "bad_host:80", "[fe80::1%en1]:43"] {
+            XCTAssertThrowsError(try ControllerCommand.configureSignal(url: "tcp://" + bad, certPin: "", token: "").json())
+        }
     }
 
     func testSignalConfigAndAcknowledgements() throws {
@@ -282,6 +329,28 @@ final class WireCodecTests: XCTestCase {
         """
         guard case .peers(let directory) = try list.decodeResponse(response) else { return XCTFail("Missing peers") }
         XCTAssertEqual(directory.deviceID, deviceID)
+        XCTAssertTrue(directory.pendingSAS.isEmpty)
+        func pending(_ map: String) -> String {
+            String(response.dropLast()) + ",\"pending_sas\":" + map + "}"
+        }
+        let entry = #""\#(host)":"001234""#
+        let saved = pending("{\(entry)}")
+        guard case .peers(let recovered) = try list.decodeResponse(saved) else { return XCTFail() }
+        XCTAssertEqual(recovered.pendingSAS, [host: "001234"])
+        for bad in ["null", "[]", "{\(entry),\(entry)}", "{\"\(host)\":123456}",
+                    "{\"\(deviceID)\":\"001234\"}", "{\"\(host.uppercased())\":\"001234\"}",
+                    "{\"\(String(repeating: "b", count: 64))\":\"001234\"}"] {
+            XCTAssertThrowsError(try list.decodeResponse(pending(bad)))
+        }
+        for bad in ["12345", "１２３４５６", "0000000", "00123a"] {
+            XCTAssertThrowsError(try list.decodeResponse(saved.replacingOccurrences(of: "001234", with: bad)))
+        }
+        XCTAssertThrowsError(try list.decodeResponse(saved.replacingOccurrences(of: "false", with: "true")))
+        let confirm = ControllerCommand.confirmPair(host)
+        XCTAssertEqual(try object(Data(confirm.json().utf8)) as? [String: String],
+                       ["command": "confirm_pair", "peer_id": host])
+        XCTAssertEqual(try confirm.decodeResponse(#"{"ok":true}"#), .success)
+        XCTAssertThrowsError(try ControllerCommand.confirmPair(host.uppercased()).json())
         let peer = try XCTUnwrap(directory.peers.first)
         XCTAssertEqual(peer.deviceID, result.peerID)
         XCTAssertFalse(peer.revoked)
@@ -329,7 +398,9 @@ final class WireCodecTests: XCTestCase {
         let commit = try object(JSONEncoder().encode(ReadOnlyProbe.textCommit("hi")))
         XCTAssertEqual(commit as? [String: String], ["command": "submit_text_commit", "text": "hi"])
         for code in ["store_locked", "secret_store_unavailable", "peer_revoked", "peer_unknown",
-                     "signal_unavailable", "pair_failed", "busy", "closed", "read_only", "platform_unavailable"] {
+                     "signal_unavailable", "pair_failed", "busy", "closed", "read_only", "platform_unavailable",
+                     "invalid_request", "store_error", "sas_unconfirmed", "unverified_budget", "not_ready",
+                     "invalid_present", "session_failed", "network_unavailable", "retirement_failed"] {
             let reply = #"{"ok":false,"error":"\#(code)"}"#
             XCTAssertThrowsError(try ControllerCommand.listPeers.decodeResponse(reply)) {
                 XCTAssertEqual(($0 as? ControllerFailure)?.rawValue, code)

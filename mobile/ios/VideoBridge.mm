@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <vector>
 
 namespace {
 
@@ -480,23 +481,66 @@ static void drainGeneration(VTDecompressionSessionRef session, CMVideoFormatDesc
     BOOL _drained;
 }
 
-+ (BOOL)hardwareAvailable {
-    if (!VTIsHardwareDecodeSupported(kCMVideoCodecType_H264) || !MTLCreateSystemDefaultDevice())
-        return NO;
-    // The M1 testIDR fixture's High 4.2 SPS/PPS. Session setup checks hardware
-    // selection only. The real stream is checked again at its first IDR.
-    static const uint8_t sps[] = {0x67, 0x64, 0x00, 0x2a, 0xac, 0xb4, 0x03, 0xc0,
-                                  0x11, 0x3f, 0x2a};
++ (BOOL)probeWidth:(uint32_t)width codedHeight:(uint32_t)height fps:(uint32_t)fps {
+    // Progressive High 5.2, 4:2:0, one reference, POC type 2. The VUI
+    // specifies one tick and time_scale = 2*fps. A bottom crop of four
+    // chroma rows removes eight luma rows from the 1088-line fixture.
+    struct Fixture {
+        uint32_t width, height, fps;
+        std::vector<uint8_t> sps;
+    };
+    static const Fixture trials[] = {
+        {3840, 2160, 60, {0x67, 0x64, 0x00, 0x34, 0xac, 0xb4, 0x01, 0xe0, 0x02, 0x1f, 0x42, 0x00, 0x00, 0x03, 0x00, 0x02, 0x00, 0x00, 0x03, 0x00, 0xf1, 0x08}},
+        {3840, 2160, 30, {0x67, 0x64, 0x00, 0x34, 0xac, 0xb4, 0x01, 0xe0, 0x02, 0x1f, 0x42, 0x00, 0x00, 0x03, 0x00, 0x02, 0x00, 0x00, 0x03, 0x00, 0x79, 0x08}},
+        {2560, 1600, 60, {0x67, 0x64, 0x00, 0x34, 0xac, 0xb4, 0x01, 0x40, 0x06, 0x4d, 0x08, 0x00, 0x00, 0x03, 0x00, 0x08, 0x00, 0x00, 0x03, 0x03, 0xc4, 0x20}},
+        {2560, 1600, 30, {0x67, 0x64, 0x00, 0x34, 0xac, 0xb4, 0x01, 0x40, 0x06, 0x4d, 0x08, 0x00, 0x00, 0x03, 0x00, 0x08, 0x00, 0x00, 0x03, 0x01, 0xe4, 0x20}},
+        {2560, 1440, 60, {0x67, 0x64, 0x00, 0x34, 0xac, 0xb4, 0x01, 0x40, 0x05, 0xad, 0x08, 0x00, 0x00, 0x03, 0x00, 0x08, 0x00, 0x00, 0x03, 0x03, 0xc4, 0x20}},
+        {2560, 1440, 30, {0x67, 0x64, 0x00, 0x34, 0xac, 0xb4, 0x01, 0x40, 0x05, 0xad, 0x08, 0x00, 0x00, 0x03, 0x00, 0x08, 0x00, 0x00, 0x03, 0x01, 0xe4, 0x20}},
+        {1920, 1088, 60, {0x67, 0x64, 0x00, 0x34, 0xac, 0xb4, 0x03, 0xc0, 0x11, 0x3f, 0x2c, 0x20, 0x00, 0x00, 0x03, 0x00, 0x20, 0x00, 0x00, 0x0f, 0x10, 0x80}},
+        {1920, 1088, 30, {0x67, 0x64, 0x00, 0x34, 0xac, 0xb4, 0x03, 0xc0, 0x11, 0x3f, 0x2c, 0x20, 0x00, 0x00, 0x03, 0x00, 0x20, 0x00, 0x00, 0x07, 0x90, 0x80}},
+        {1280, 720, 60, {0x67, 0x64, 0x00, 0x34, 0xac, 0xb4, 0x02, 0x80, 0x2d, 0xd0, 0x80, 0x00, 0x00, 0x03, 0x00, 0x80, 0x00, 0x00, 0x3c, 0x42}},
+        {1280, 720, 30, {0x67, 0x64, 0x00, 0x34, 0xac, 0xb4, 0x02, 0x80, 0x2d, 0xd0, 0x80, 0x00, 0x00, 0x03, 0x00, 0x80, 0x00, 0x00, 0x1e, 0x42}},
+    };
     static const uint8_t pps[] = {0x68, 0xce, 0x3c, 0x80};
-    const uint8_t *sets[] = {sps, pps};
-    const size_t lengths[] = {sizeof(sps), sizeof(pps)};
-    const VideoLayout test = {CGSizeMake(1920, 1088), CGRectMake(0, 0, 1920, 1080), false};
-    auto format = makeFormat(sets, lengths, test);
-    if (!format) return NO;
-    auto session = makeHardwareSession(format, test);
-    const BOOL available = session != nullptr;
-    drainGeneration(session, format, nil);
-    return available;
+    if (!VTIsHardwareDecodeSupported(kCMVideoCodecType_H264)) return NO;
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    if (!device) return NO;
+    for (const auto &trial : trials) {
+        if (width != trial.width || height != trial.height || fps != trial.fps) continue;
+        const uint8_t *sets[] = {trial.sps.data(), pps};
+        const size_t lengths[] = {trial.sps.size(), sizeof(pps)};
+        const uint32_t visibleHeight = height == 1088 ? 1080 : height;
+        const VideoLayout test = {CGSizeMake(width, height), CGRectMake(0, 0, width, visibleHeight), false};
+        auto format = makeFormat(sets, lengths, test);
+        if (!format) return NO;
+        auto session = makeHardwareSession(format, test);
+        // Test an actual NV12 IOSurface and both Metal plane views. Actual
+        // decoder output is independently checked on every frame.
+        CVPixelBufferRef pixel = nullptr;
+        CVMetalTextureCacheRef cache = nullptr;
+        CVMetalTextureRef y = nullptr, uv = nullptr;
+        NSDictionary *attrs = @{
+            (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey: @YES,
+            (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{}
+        };
+        simd_float4 crop;
+        const bool ok = session &&
+            CVPixelBufferCreate(nullptr, width, visibleHeight, test.pixelFormat(),
+                                (__bridge CFDictionaryRef)attrs, &pixel) == kCVReturnSuccess &&
+            test.checkImage(pixel, crop) &&
+            CVMetalTextureCacheCreate(nullptr, nullptr, device, nullptr, &cache) == kCVReturnSuccess &&
+            CVMetalTextureCacheCreateTextureFromImage(nullptr, cache, pixel, nullptr, MTLPixelFormatR8Unorm,
+                width, visibleHeight, 0, &y) == kCVReturnSuccess && y && CVMetalTextureGetTexture(y) &&
+            CVMetalTextureCacheCreateTextureFromImage(nullptr, cache, pixel, nullptr, MTLPixelFormatRG8Unorm,
+                width / 2, visibleHeight / 2, 1, &uv) == kCVReturnSuccess && uv && CVMetalTextureGetTexture(uv);
+        if (uv) CFRelease(uv);
+        if (y) CFRelease(y);
+        if (cache) CFRelease(cache);
+        if (pixel) CFRelease(pixel);
+        drainGeneration(session, format, nil);
+        return ok;
+    }
+    return NO;
 }
 
 - (instancetype)initWithLayer:(CAMetalLayer *)layer

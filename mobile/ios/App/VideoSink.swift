@@ -12,6 +12,7 @@ final class VideoSink {
     private let lock = NSLock()
 
     // Protected by lock. Never call into Go, VT or UIKit while holding it.
+    private var effective: DecodeBudget?
     private var stopped = false
     private var bridge: LRVideoDecoderBridge?
     private var format: VideoConfig?
@@ -22,18 +23,24 @@ final class VideoSink {
     private var compressedBytes = 0
     private var inFlight = 0
 
-    init(layer: CAMetalLayer, surface: UInt64, fps: UInt32) {
+    init(layer: CAMetalLayer, surface: UInt64, limits: DecodeLimits) {
         self.layer = layer
         generation = .init(codecGen: 0, surfaceGen: surface, renderGen: 1)
-        limits = DecodeLimits(verified: true, maxWidth: 1920, maxHeight: 1080,
-                              maxFPS: fps, maxMemoryBytes: 64 * 1024 * 1024)
+        self.limits = limits
+    }
+
+    func authorize(_ budget: DecodeBudget) throws {
+        try lock.withLock {
+            guard !stopped else { throw ControllerFailure.closed }
+            effective = budget
+        }
     }
 
     var active: Bool { lock.withLock { !stopped } }
 
     func configure(_ config: VideoConfig, budget: DecodeBudget) {
         let queued = lock.withLock { () -> Bool in
-            guard !stopped, generation.codecGen < .max else { return false }
+            guard !stopped, effective?.permits(budget) == true, generation.codecGen < .max else { return false }
             let codec = generation.codecGen + 1
             generation = .init(codecGen: codec, surfaceGen: generation.surfaceGen, renderGen: generation.renderGen)
             let old = bridge

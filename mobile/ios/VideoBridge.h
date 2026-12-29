@@ -16,7 +16,8 @@ typedef void (^LRFrameCompletion)(LRFrameResult result, uint32_t visibleWidth, u
 /// initialization, submit and drain. The layer must cover the safe area only.
 @interface LRVideoDecoderBridge : NSObject
 
-+ (BOOL)hardwareAvailable NS_SWIFT_NAME(hardwareAvailable());
++ (BOOL)probeWidth:(uint32_t)width codedHeight:(uint32_t)height fps:(uint32_t)fps
+    NS_SWIFT_NAME(probe(width:codedHeight:fps:));
 - (instancetype)init NS_UNAVAILABLE;
 - (nullable instancetype)initWithLayer:(CAMetalLayer *)layer
                             codedSize:(CGSize)codedSize
