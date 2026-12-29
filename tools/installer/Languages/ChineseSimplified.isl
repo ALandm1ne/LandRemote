@@ -342,6 +342,7 @@ UpgradeInPlaceNote=保留已有设备身份密钥、已配对设备、信令配�
 CleanReinstall=完全卸载后全新安装
 CleanReinstallNote=清理旧版程序、后台服务、防火墙规则、缓存、本机配置和配对数据。安装后需要重新配对。
 CleanConfirm=即将永久删除本机所有配对关系、设备身份密钥与配置。此操作无法撤销，是否继续全新安装？
+CleanCancelled=已取消全新安装，原有 LandRemote 安装与配置未被修改。
 CleanFailed=全新安装已停止。请检查旧版安装目录、服务状态和待恢复的显示器或 SAS 策略后再试。
 TaskDesktopIcon=创建桌面快捷方式
 TaskAutoStart=登录 Windows 时自动启动 LandRemote

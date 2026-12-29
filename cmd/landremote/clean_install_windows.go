@@ -15,7 +15,7 @@ import (
 
 const setupUninstallKey = `SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{B8F3A4D2-7E51-4C9A-9D3E-1F6B8C2A4E70}_is1`
 
-var programFile = regexp.MustCompile(`(?i)^(landremote(-qt|-service|-update|-recovery-[a-f0-9]{64}-[a-f0-9]{64})?\.exe|b2-setup\.exe|unins[0-9]{3}\.(dat|exe|msg)|qt\.conf|qt6[a-z0-9]+\.dll|lib(gcc_s_seh-1|stdc\+\+-6|winpthread-1)\.dll|opengl32sw\.dll|d3dcompiler_47\.dll|license|notice|third_party_notices\.md)$`)
+var programFile = regexp.MustCompile(`(?i)^(landremote(-qt|-service|-update|-recovery-[a-f0-9]{64}-[a-f0-9]{64})?\.exe|b2-setup\.exe|unins[0-9]{3}\.(dat|exe|msg)|qt\.conf|qt6[a-z0-9]+\.dll|lib(gcc_s_seh-1|stdc\+\+-6|winpthread-1)\.dll|opengl32sw\.dll|d3dcompiler_47\.dll|dxcompiler\.dll|dxil\.dll|license|notice|third_party_notices\.md)$`)
 
 // Never recursively delete an install directory. It may also hold portable
 // state, a sibling B2 generation, or unrelated user files.
