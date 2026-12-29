@@ -54,7 +54,9 @@ ScrollView {
     property string source: "github"
     property string savedMirror
     property string savedRepo
-    property bool sourceExpanded: false
+    property alias sourceExpanded: sourceToggle.expanded
+    property alias detailsExpanded: detailsToggle.expanded
+    readonly property bool releaseAction: !dirty && (phase === "available" || phase === "ready")
     property bool clearTokenPending: false
     readonly property bool mirrorSelected: source === "mirror"
     readonly property bool githubSelected: source === "github"
@@ -80,15 +82,14 @@ ScrollView {
     readonly property var status: phases[phase] || phases.idle
     clip: true
     contentWidth: availableWidth
+    ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+    ScrollBar.vertical.policy: contentHeight > availableHeight ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
+    ScrollBar.vertical.palette.mid: Views.Theme.muted
+    ScrollBar.vertical.palette.dark: Views.Theme.secondary
     function version(value) { return value && !value.startsWith("v") ? "v" + value : value }
     function lastCheck(value) {
         const time = new Date(value)
         return isNaN(time.getTime()) ? value : Qt.formatDateTime(time, "yyyy-MM-dd HH:mm")
-    }
-    function size(bytes) {
-        if (bytes >= 1048576) return (bytes / 1048576).toFixed(1) + " MB"
-        if (bytes >= 1024) return Math.round(bytes / 1024) + " KB"
-        return Math.round(bytes) + " B"
     }
     function normalizedMirror(url) {
         // The Go updater compares the host case-insensitively, but the manifest path exactly.
@@ -141,6 +142,7 @@ ScrollView {
     onPhaseChanged: {
         linkFailed = false
         if (phase === "error") sourceExpanded = true
+        detailsExpanded = phase === "downloading" || phase === "error"
     }
     // The first unnegotiated snapshot reports a resolved source, even for auto.
     onNegotiatedChanged: if (negotiated && !dirty && !saving) reset(true)
@@ -154,6 +156,7 @@ ScrollView {
         source = savedSource
         mirror.text = savedMirror
         repo.text = savedRepo
+        if (!keepExpanded) detailsExpanded = downloading || phase === "error"
         const configured = source === "auto" || (mirrorSelected ? !!savedMirror : !!savedRepo)
         if (!keepExpanded || !configured) sourceExpanded = !configured || phase === "error"
         clearSecret()
@@ -176,7 +179,7 @@ ScrollView {
     }
     component Caption: Views.PlainLabel {
         color: Views.Theme.secondary
-        font.pixelSize: Views.Theme.caption
+        textRole: "caption"
     }
     component LatencyRow: RowLayout {
         id: latencyRow
@@ -207,39 +210,7 @@ ScrollView {
     }
     ColumnLayout {
         width: Math.max(0, pane.availableWidth - (pane.effectiveScrollBarWidth > 0 ? pane.effectiveScrollBarWidth + 8 : 0))
-        spacing: 10
-        Notice {
-            objectName: "updateMaintenancePhase"
-            visible: !!text
-            text: pane.maintenanceText
-        }
-        Notice {
-            objectName: "updateSecurityBanner"
-            visible: pane.info.signatureVerified === true && pane.info.securityCritical === true
-            color: Views.Theme.danger; fill: Views.Theme.dangerBg
-            text: qsTr("此版本包含重要安全修复，建议尽快更新。")
-        }
-        RowLayout {
-            Layout.fillWidth: true; spacing: 8
-            visible: !!pane.info.installOutcome || !!pane.info.installNotice || pane.awaitingOutcome
-            Notice {
-                objectName: "updateInstallNotice"
-                readonly property bool installed: pane.info.installOutcome === "installed"
-                color: installed ? Views.Theme.onlineText : Views.Theme.warningText
-                fill: installed ? Views.Theme.onlineBg : Views.Theme.warningBg
-                text: pane.info.installNotice || pane.installNotice(pane.info.installOutcome)
-            }
-            Views.ViewButton {
-                objectName: "recheckInstallBtn"
-                visible: pane.info.installOutcome === "unknown" || pane.awaitingOutcome
-                enabled: pane.bridge.updateEnabled && !pane.bridge.busy && !pane.saving && !pane.active
-                text: qsTr("重新核验")
-                onClicked: {
-                    pane.updateController.clearUpdateIntent()
-                    pane.bridge.checkUpdate()
-                }
-            }
-        }
+        spacing: Views.Theme.spaceSM
         Views.KleinGroup {
             verticalPadding: 12
             rowSpacing: 8
@@ -257,15 +228,15 @@ ScrollView {
                     }
                     Caption {
                         Layout.fillWidth: true; Layout.minimumWidth: 0
-                        text: pane.info.checkedAt ? qsTr("上次检查  %1").arg(pane.lastCheck(pane.info.checkedAt)) : qsTr("当前版本")
+                        text: qsTr("当前版本")
                     }
                 }
                 Views.StatusBadge { objectName: "updateState"; text: pane.status[0]; tone: pane.status[1] }
                 Views.ViewButton {
                     objectName: "checkUpdateBtn"
                     text: pane.phase === "error" ? qsTr("重试") : qsTr("检查更新")
-                    visible: !pane.active && !pane.awaitingOutcome
-                    variant: pane.hasRelease && !pane.dirty ? "quiet" : "primary"
+                    visible: !pane.active && !pane.awaitingOutcome && !pane.releaseAction
+                    variant: "primary"
                     enabled: visible && pane.editable
                     onClicked: pane.checkRequested()
                 }
@@ -316,8 +287,10 @@ ScrollView {
                 Views.KleinProgress {
                     objectName: "updateProgress"
                     Layout.fillWidth: true; from: 0; to: 100; value: pane.info.progress
+                    indeterminate: !pane.info.assetSize && !pane.info.progress
                 }
                 Views.PlainLabel {
+                    visible: pane.info.assetSize > 0 || pane.info.progress > 0
                     Layout.preferredWidth: 40; horizontalAlignment: Text.AlignRight
                     font.family: Views.Theme.monoFontFamily
                     font.pixelSize: Views.Theme.compact; font.weight: Font.DemiBold
@@ -374,40 +347,127 @@ ScrollView {
                         text: qsTr("无法打开版本说明，请检查更新源。")
                     }
                 }
-                RowLayout {
-                    Layout.fillWidth: true; spacing: 12
-                    Caption {
-                        visible: !pane.downloading
-                        Layout.fillWidth: true; Layout.minimumWidth: 0
-                        elide: Text.ElideMiddle
-                        text: pane.info.assetName
+            }
+        }
+        Notice {
+            objectName: "updateMaintenancePhase"
+            visible: !!text
+            text: pane.maintenanceText
+        }
+        Notice {
+            objectName: "updateSecurityBanner"
+            visible: pane.info.signatureVerified === true && pane.info.securityCritical === true
+            color: Views.Theme.danger; fill: Views.Theme.dangerBg
+            text: qsTr("此版本包含重要安全修复，建议尽快更新。")
+        }
+        RowLayout {
+            Layout.fillWidth: true; spacing: 8
+            visible: !!pane.info.installOutcome || !!pane.info.installNotice || pane.awaitingOutcome
+            Notice {
+                objectName: "updateInstallNotice"
+                readonly property bool installed: pane.info.installOutcome === "installed"
+                color: installed ? Views.Theme.onlineText : Views.Theme.warningText
+                fill: installed ? Views.Theme.onlineBg : Views.Theme.warningBg
+                text: pane.info.installNotice || pane.installNotice(pane.info.installOutcome)
+            }
+            Views.ViewButton {
+                objectName: "recheckInstallBtn"
+                visible: pane.info.installOutcome === "unknown" || pane.awaitingOutcome
+                enabled: pane.bridge.updateEnabled && !pane.bridge.busy && !pane.saving && !pane.active
+                text: qsTr("重新核验")
+                onClicked: {
+                    pane.updateController.clearUpdateIntent()
+                    pane.bridge.checkUpdate()
+                }
+            }
+        }
+        Views.KleinDisclosure {
+            id: detailsToggle
+            objectName: "updateDetailsToggle"
+            text: qsTr("详细信息")
+            detail: pane.canProbe ? qsTr("下载与更新源测速") : qsTr("下载与检查记录")
+        }
+        Views.KleinGroup {
+            visible: pane.detailsExpanded
+            verticalPadding: Views.Theme.spaceMD
+            rowSpacing: Views.Theme.spaceSM
+            RowLayout {
+                Layout.fillWidth: true
+                Caption { text: qsTr("上次检查") }
+                Caption {
+                    Layout.fillWidth: true
+                    text: pane.info.checkedAt ? pane.lastCheck(pane.info.checkedAt) : qsTr("暂无记录")
+                    font.family: Views.Theme.monoFontFamily
+                }
+                Views.ViewButton {
+                    objectName: "checkAgainBtn"
+                    visible: pane.releaseAction
+                    enabled: pane.editable
+                    text: qsTr("重新检查")
+                    onClicked: pane.checkRequested()
+                }
+            }
+            RowLayout {
+                visible: pane.hasRelease
+                Layout.fillWidth: true; spacing: 12
+                Caption {
+                    visible: !pane.downloading
+                    Layout.fillWidth: true; Layout.minimumWidth: 0
+                    elide: Text.ElideMiddle
+                    text: pane.info.assetName
+                }
+                Caption {
+                    objectName: "updateSize"
+                    font.family: Views.Theme.monoFontFamily
+                    Layout.fillWidth: pane.downloading; Layout.minimumWidth: 0
+                    text: (pane.downloading ? Views.TransferFormat.size(pane.info.downloadedBytes) + " / " : "") + Views.TransferFormat.size(pane.info.assetSize)
+                }
+                Caption {
+                    objectName: "updateSpeed"
+                    font.family: Views.Theme.monoFontFamily
+                    visible: pane.downloading && pane.info.bytesPerSecond > 0
+                    Layout.preferredWidth: 96; horizontalAlignment: Text.AlignRight
+                    text: Views.TransferFormat.speed(pane.info.bytesPerSecond)
+                }
+                Views.StatusBadge {
+                    objectName: "updateWorkers"; tone: "brand"
+                    visible: pane.downloading && pane.info.downloadMode === "parallel" && pane.info.activeWorkers > 1
+                    text: qsTr("%1 线程").arg(pane.info.activeWorkers)
+                }
+            }
+            Rule { visible: pane.canProbe && pane.hasRelease }
+            RowLayout {
+                Layout.fillWidth: true; spacing: 8
+                visible: pane.canProbe
+                ColumnLayout {
+                    Layout.fillWidth: true; spacing: 5
+                    LatencyRow {
+                        endpoint: qsTr("官方镜像")
+                        valueName: "updateMirrorLatency"
+                        probe: pane.info.mirrorProbe
                     }
-                    Caption {
-                        objectName: "updateSize"
-                        font.family: Views.Theme.monoFontFamily
-                        Layout.fillWidth: pane.downloading; Layout.minimumWidth: 0
-                        text: (pane.downloading ? pane.size(pane.info.downloadedBytes) + " / " : "") + pane.size(pane.info.assetSize)
+                    LatencyRow {
+                        endpoint: "GitHub"
+                        valueName: "updateGitHubLatency"
+                        probe: pane.info.githubProbe
                     }
-                    Caption {
-                        objectName: "updateSpeed"
-                        font.family: Views.Theme.monoFontFamily
-                        visible: pane.downloading && pane.info.bytesPerSecond > 0
-                        Layout.preferredWidth: 96; horizontalAlignment: Text.AlignRight
-                        text: pane.size(pane.info.bytesPerSecond) + "/s"
-                    }
-                    Views.StatusBadge {
-                        objectName: "updateWorkers"; tone: "brand"
-                        visible: pane.downloading && pane.info.downloadMode === "parallel" && pane.info.activeWorkers > 1
-                        text: qsTr("%1 线程").arg(pane.info.activeWorkers)
-                    }
+                }
+                Views.ViewButton {
+                    objectName: "probeUpdateSourcesBtn"
+                    Layout.leftMargin: 12
+                    enabled: pane.canProbe && pane.bridge.preferencesAvailable && !pane.installing
+                        && pane.info.mirrorProbe.state !== "probing" && pane.info.githubProbe.state !== "probing"
+                    text: qsTr("重新测速")
+                    onClicked: pane.bridge.probeUpdateSources(true)
                 }
             }
         }
         Views.KleinGroup {
+            title: pane.negotiated && pane.info.automationSupported ? qsTr("自动更新 · 更改立即生效") : qsTr("自动更新")
             Views.KleinSwitch {
                 id: autoCheck
                 objectName: "autoCheckSwitch"; text: qsTr("自动检查更新")
-                Layout.fillWidth: true; Layout.preferredHeight: 38
+                Layout.fillWidth: true; Layout.preferredHeight: Views.Theme.rowHeight
                 trailingIndicator: true
                 checked: pane.automationTarget.autoCheck ?? !!pane.info.autoCheck
                 enabled: pane.canAutomate
@@ -416,7 +476,7 @@ ScrollView {
             Rule {}
             Views.KleinSwitch {
                 objectName: "autoDownloadSwitch"; text: qsTr("自动下载更新")
-                Layout.fillWidth: true; Layout.preferredHeight: 38
+                Layout.fillWidth: true; Layout.preferredHeight: Views.Theme.rowHeight
                 trailingIndicator: true
                 checked: pane.automationTarget.autoDownload ?? !!pane.info.autoDownload
                 enabled: pane.canAutomate && autoCheck.checked
@@ -445,40 +505,19 @@ ScrollView {
                 }
             }
         }
+        Views.KleinDisclosure {
+            id: sourceToggle
+            objectName: "updateSourceToggle"
+            text: qsTr("更新源")
+            detailObjectName: "updateSourceSummary"
+            detail: pane.clearTokenPending ? qsTr("将在保存后清除令牌") : pane.sourceSummary
+        }
         Views.KleinGroup {
-            verticalPadding: 8
-            rowSpacing: 6
-            Views.ViewButton {
-                id: sourceToggle
-                objectName: "updateSourceToggle"
-                Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.preferredHeight: 36
-                variant: "quiet"; horizontalPadding: 6
-                text: qsTr("更新源")
-                Accessible.description: pane.sourceExpanded ? qsTr("收起更新源设置") : qsTr("展开更新源设置")
-                onClicked: pane.sourceExpanded = !pane.sourceExpanded
-                contentItem: RowLayout {
-                    spacing: 8
-                    Views.PlainLabel { text: sourceToggle.text }
-                    Views.PlainLabel {
-                        objectName: "updateSourceSummary"
-                        Layout.fillWidth: true; Layout.minimumWidth: 0
-                        font.pixelSize: Views.Theme.compact; color: Views.Theme.secondary
-                        text: pane.sourceSummary
-                        elide: Text.ElideMiddle
-                    }
-                    Caption {
-                        visible: pane.clearTokenPending
-                        text: qsTr("将在保存后清除令牌")
-                        color: Views.Theme.warningText
-                    }
-                    UtilityIcon {
-                        glyph: pane.sourceExpanded ? "chevronDown" : "chevronRight"
-                        ink: sourceToggle.foreground
-                    }
-                }
-            }
+            visible: pane.sourceExpanded
+            verticalPadding: Views.Theme.spaceMD
+            rowSpacing: Views.Theme.spaceSM
             Views.KleinSegmented {
-                visible: pane.sourceExpanded
+                Accessible.name: qsTr("更新源")
                 enabled: pane.editable
                 Layout.fillWidth: true
                 currentValue: pane.source
@@ -491,7 +530,7 @@ ScrollView {
                 onChosen: value => pane.source = value
             }
             RowLayout {
-                visible: pane.sourceExpanded && pane.mirrorSelected
+                visible: pane.mirrorSelected
                 Layout.fillWidth: true; spacing: 12
                 Views.PlainLabel { text: qsTr("镜像地址") }
                 Views.KleinField {
@@ -505,7 +544,7 @@ ScrollView {
                 }
             }
             RowLayout {
-                visible: pane.sourceExpanded && pane.githubSelected
+                visible: pane.githubSelected
                 Layout.fillWidth: true; spacing: 12
                 Views.PlainLabel { text: qsTr("仓库"); Layout.preferredWidth: 40 }
                 Views.KleinField {
@@ -518,7 +557,7 @@ ScrollView {
                 }
             }
             RowLayout {
-                visible: pane.sourceExpanded && pane.githubSelected
+                visible: pane.githubSelected
                 Layout.fillWidth: true; spacing: 12
                 Views.PlainLabel { text: qsTr("令牌"); Layout.preferredWidth: 40 }
                 Views.KleinField {
@@ -546,35 +585,9 @@ ScrollView {
             }
             Caption {
                 Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.bottomMargin: 4
-                visible: pane.negotiated && pane.sourceExpanded && pane.source !== "auto"
+                visible: pane.negotiated && pane.source !== "auto"
                 wrapMode: Text.Wrap; elide: Text.ElideNone
                 text: qsTr("使用自定义镜像或非官方 GitHub 仓库时，仅支持手动检查和下载。")
-            }
-            Rule { visible: pane.canProbe }
-            RowLayout {
-                Layout.fillWidth: true; spacing: 8
-                visible: pane.canProbe
-                ColumnLayout {
-                    Layout.fillWidth: true; spacing: 5
-                    LatencyRow {
-                        endpoint: qsTr("官方镜像")
-                        valueName: "updateMirrorLatency"
-                        probe: pane.info.mirrorProbe
-                    }
-                    LatencyRow {
-                        endpoint: "GitHub"
-                        valueName: "updateGitHubLatency"
-                        probe: pane.info.githubProbe
-                    }
-                }
-                Views.ViewButton {
-                    objectName: "probeUpdateSourcesBtn"
-                    Layout.leftMargin: 12
-                    enabled: pane.canProbe && pane.bridge.preferencesAvailable && !pane.installing
-                        && pane.info.mirrorProbe.state !== "probing" && pane.info.githubProbe.state !== "probing"
-                    text: qsTr("重新测速")
-                    onClicked: pane.bridge.probeUpdateSources(true)
-                }
             }
         }
     }

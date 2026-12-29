@@ -14,7 +14,26 @@ Views.KleinDialog {
     required property string serviceTone
     readonly property bool editable: initial !== null && bridge.preferencesAvailable && !saving && !updates.installing && !bridge.serviceBusy
     readonly property bool canGrantControl: !bridge.approvalPending && !updateController.accessBlocked
-    readonly property bool canSave: editable && !mediaPane.recording && !mediaPane.shortcutError && !bridge.busy && !(updates.dirty && updates.active) && (!signalPane.dirty || signalPane.valid) && (!diagPane.dirty || diagPane.valid)
+    // Page ids are also used by the tray and the pairing wizard. Keep visual order independent.
+    readonly property var pageOrder: [0, 4, 1, 2, 3]
+    readonly property var pageNames: [qsTr("常规与权限"), qsTr("检查更新"), qsTr("网络与信令"), qsTr("诊断日志"), qsTr("媒体与交互")]
+    readonly property var pageErrors: [
+        "", "",
+        signalPane.dirty && !signalPane.valid && !saving && !updates.installing ? signalPane.validationError : "",
+        diagPane.dirty && !diagPane.valid ? diagPane.validationError : "",
+        mediaPane.shortcutError
+    ]
+    readonly property int invalidPage: pageErrors[tabs.currentIndex] ? tabs.currentIndex : pageErrors.findIndex(error => !!error)
+    readonly property bool canSave: editable && !mediaPane.recording && !bridge.busy
+        && !(updates.dirty && updates.active) && invalidPage < 0
+    function fixError() {
+        const page = invalidPage
+        if (page < 0) return
+        tabs.currentIndex = page
+        if (page === 2) signalPane.focusError()
+        else if (page === 3) diagPane.focusError()
+        else if (page === 4) mediaPane.focusShortcutError()
+    }
     property string draftClose
     property string draftPolicy
     property bool draftExperimental
@@ -77,7 +96,8 @@ Views.KleinDialog {
     property string serviceMessage: ""
     property string peerMessage: ""
     property bool peerError: false
-    readonly property bool conflictingModal: unsaved.visible || signalPane.confirming || mediaPane.popupOpen || serviceModal || peerModal
+    readonly property bool conflictingModal: unsaved.visible || signalPane.confirming || mediaPane.popupOpen
+        || pageSelector.popup.visible || diagPane.confirming || serviceModal || peerModal
     readonly property bool confirmingUpdate: updateController.updateConfirmVisible
     readonly property bool probeOnEntry: onUpdatePage && updates.canProbe
     onProbeOnEntryChanged: if (probeOnEntry) Qt.callLater(settings.probeSources)
@@ -86,29 +106,20 @@ Views.KleinDialog {
     }
     property bool cacheClearing: false
     property string cacheResult: ""
-    function cacheSize(bytes) {
-        if (bytes === undefined) return "—"
-        const units = ["B", "KB", "MB", "GB", "TB"]
-        let i = 0
-        while (bytes >= 1024 && i < units.length - 1) { bytes /= 1024; ++i }
-        return bytes.toFixed(i ? 1 : 0) + " " + units[i]
-    }
+    property bool outputsRequested: false
     function loadPage(index) {
-        loadOutputs()
         if (index === 0) {
             cacheResult = ""
             bridge.getCacheInfo()
         } else if (index === 2) {
             if (!signalPane.dirty) bridge.getSignalConfig()
             bridge.getFirewallStatus()
-        } else if (index === 3 && !diagPane.dirty) bridge.getDiagConfig()
-    }
-    // General and Media share the same controls and asynchronous catalog.
-    property bool outputsRequested: false
-    function loadOutputs() {
-        if (outputsRequested || (tabs.currentIndex !== 0 && tabs.currentIndex !== 4)) return
-        outputsRequested = true
-        bridge.listAudioOutputs()
+        } else if (index === 3 && !diagPane.dirty) {
+            bridge.getDiagConfig()
+        } else if (index === 4 && !outputsRequested) {
+            outputsRequested = true
+            bridge.listAudioOutputs()
+        }
     }
     property string pending: ""
     property bool checkAfterSave: false
@@ -116,11 +127,13 @@ Views.KleinDialog {
     readonly property bool saving: pending !== ""
     property string saveError: ""
     property var previousFocus: null
-    readonly property bool compact: width < 560
-    width: Math.min(680, parent.width - 32)
-    height: Math.min(560, parent.height - 32)
+    readonly property bool compact: width < 640
+    dialogRole: "workspace"
+    width: Math.min(720, parent.width - 2 * Views.Theme.spaceLG)
+    height: Math.min(580, maximumHeight)
     padding: 1; topPadding: 2
-    closePolicy: mediaPane.recording || dirty || saving || confirmingUpdate || signalPane.confirming || serviceModal || peerModal ? Popup.NoAutoClose : Popup.CloseOnEscape | Popup.CloseOnPressOutside
+    closePolicy: mediaPane.recording || dirty || saving || confirmingUpdate || conflictingModal
+        ? Popup.NoAutoClose : Popup.CloseOnEscape | Popup.CloseOnPressOutside
     Overlay.modal: Rectangle {
         color: Views.Theme.scrim
         // Qt 6.8 filters presses on the dimmer before its children receive them.
@@ -174,6 +187,8 @@ Views.KleinDialog {
     }
     onAboutToShow: {
         previousFocus = settings.parent.Window.window.activeFocusItem
+        maintenance.expanded = false
+        signalPane.iceExpanded = false
         loadDraft()
         signalPane.reset()
         diagPane.reset()
@@ -197,12 +212,14 @@ Views.KleinDialog {
         previousFocus = null
     }
     function cancel() {
-        if (saving || confirmingUpdate || serviceModal || peerModal) return
+        if (saving || confirmingUpdate || serviceModal || peerModal || diagPane.confirming) return
         if (unsaved.visible) unsaved.close()
         close()
     }
     function done() {
         if (saving || confirmingUpdate || serviceModal || peerModal) return
+        if (pageSelector.popup.visible) { pageSelector.popup.close(); return }
+        if (diagPane.confirming) { diagPane.dismiss(); return }
         if (signalPane.confirming) { signalPane.dismiss(); return }
         if (unsaved.visible) { unsaved.close(); return }
         if (dirty) unsaved.open()
@@ -341,7 +358,7 @@ Views.KleinDialog {
         required property string serviceAction
         enabled: settings.canManageService && !serviceConfirmDialog.visible
         horizontalPadding: 6
-        implicitHeight: 28
+        implicitHeight: Views.Theme.compactControlHeight
         onClicked: {
             serviceConfirmDialog.action = serviceAction
             serviceConfirmDialog.title = qsTr("%1？").arg(text)
@@ -355,18 +372,18 @@ Views.KleinDialog {
         Layout.fillWidth: true
         Layout.preferredWidth: 1
         implicitHeight: 36
-        horizontalPadding: settings.compact ? 4 : 10
+        horizontalPadding: 10
+        text: settings.pageNames[pageIndex]
         variant: "quiet"
         checked: tabs.currentIndex === pageIndex
         selected: checked
         Accessible.role: Accessible.PageTab
         Accessible.checked: checked
+        Accessible.description: settings.pageErrors[pageIndex]
         onClicked: tabs.currentIndex = pageIndex
         contentItem: RowLayout {
             spacing: 8
-            Item { visible: settings.compact; Layout.fillWidth: true }
             UtilityIcon {
-                visible: !settings.compact
                 implicitWidth: 18; implicitHeight: 18
                 glyph: tab.glyph; ink: tab.foreground
             }
@@ -375,6 +392,13 @@ Views.KleinDialog {
                 font: tab.font
             }
             Item { Layout.fillWidth: true }
+            Views.PlainLabel {
+                objectName: tab.objectName + "Error"
+                visible: !!settings.pageErrors[tab.pageIndex]
+                textRole: "caption"
+                text: qsTr("有误")
+                color: Views.Theme.danger
+            }
         }
     }
     component Rule: Rectangle {
@@ -383,12 +407,12 @@ Views.KleinDialog {
     }
     component SettingRow: RowLayout {
         Layout.fillWidth: true
-        Layout.preferredHeight: 36
-        spacing: 6
+        Layout.preferredHeight: Views.Theme.rowHeight
+        spacing: Views.Theme.spaceSM
     }
     component SettingHint: Views.PlainLabel {
         Layout.fillWidth: true
-        font.pixelSize: Views.Theme.caption; color: Views.Theme.secondary
+        textRole: "caption"; color: Views.Theme.secondary
         wrapMode: Text.Wrap
     }
     contentItem: GridLayout {
@@ -411,19 +435,37 @@ Views.KleinDialog {
                 text: qsTr("工作台设置")
                 font.pixelSize: Views.Theme.title; font.weight: Font.DemiBold
             }
-            GridLayout {
+            Views.KleinComboBox {
+                id: pageSelector
+                objectName: "settingsPageSelector"
+                visible: settings.compact
+                enabled: tabs.enabled
+                anchors.centerIn: parent
+                width: parent.width - 2 * Views.Theme.spaceLG
+                Accessible.name: qsTr("设置页面")
+                model: settings.pageOrder.map(page => ({
+                    page,
+                    label: settings.pageNames[page] + (settings.pageErrors[page] ? qsTr(" · 有误") : ""),
+                    error: !!settings.pageErrors[page]
+                }))
+                // A model replacement resets ComboBox to its first item. Re-evaluate
+                // against the new model even if only a validation marker changed.
+                currentIndex: model.findIndex(entry => entry.page === tabs.currentIndex)
+                onActivated: index => tabs.currentIndex = model[index].page
+            }
+            ColumnLayout {
                 id: tabs
+                visible: !settings.compact
                 enabled: !settings.bridge.serviceBusy
                 property int currentIndex: 0
-                x: 10; y: settings.compact ? 10 : 56
+                x: 10; y: 56
                 width: parent.width - 20
-                columns: settings.compact ? 5 : 1
-                rowSpacing: 4; columnSpacing: 4
-                SettingsTab { pageIndex: 0; glyph: "sliders"; objectName: "generalTab"; text: qsTr("常规与权限") }
-                SettingsTab { pageIndex: 4; glyph: "volume"; objectName: "mediaTab"; text: qsTr("媒体与交互") }
-                SettingsTab { pageIndex: 1; glyph: "download"; objectName: "updateTab"; text: qsTr("检查更新") }
-                SettingsTab { pageIndex: 2; glyph: "globe"; objectName: "signalTab"; text: qsTr("网络与信令") }
-                SettingsTab { pageIndex: 3; glyph: "activity"; objectName: "diagTab"; text: qsTr("诊断日志") }
+                spacing: Views.Theme.spaceXS
+                SettingsTab { pageIndex: 0; glyph: "sliders"; objectName: "generalTab" }
+                SettingsTab { pageIndex: 4; glyph: "volume"; objectName: "mediaTab" }
+                SettingsTab { pageIndex: 1; glyph: "download"; objectName: "updateTab" }
+                SettingsTab { pageIndex: 2; glyph: "globe"; objectName: "signalTab" }
+                SettingsTab { pageIndex: 3; glyph: "activity"; objectName: "diagTab" }
                 onCurrentIndexChanged: {
                     if (settings.visible) settings.loadPage(currentIndex)
                 }
@@ -451,10 +493,91 @@ Views.KleinDialog {
                     width: Math.max(0, generalScroll.availableWidth - (generalScroll.effectiveScrollBarWidth > 0 ? generalScroll.effectiveScrollBarWidth + 8 : 0))
                     spacing: 8
                     Views.KleinGroup {
+                        spacing: 4
+                        title: qsTr("外观与行为")
+                        Views.KleinSwitch {
+                            objectName: "settingsDarkMode"; text: qsTr("深色模式")
+                            Layout.fillWidth: true; Layout.preferredHeight: Views.Theme.rowHeight
+                            trailingIndicator: true
+                            enabled: settings.editable
+                            checked: settings.draftDark
+                            onClicked: settings.draftDark = !settings.draftDark
+                        }
+                        Rule {}
+                        SettingRow {
+                            Views.PlainLabel { Layout.fillWidth: true; text: qsTr("关闭主窗口时") }
+                            Views.KleinSegmented {
+                                Layout.preferredWidth: 270
+                                enabled: settings.editable
+                                currentValue: settings.draftClose
+                                model: [
+                                    {objectName: "askOnClose", label: qsTr("每次询问"), value: "ask"},
+                                    {objectName: "hideOnClose", label: qsTr("隐藏到托盘"), value: "hide", enabled: settings.shell.trayAvailable},
+                                    {objectName: "exitOnClose", label: qsTr("退出应用"), value: "exit"}
+                                ]
+                                onChosen: value => settings.draftClose = value
+                            }
+                        }
+                        SettingHint {
+                            Layout.bottomMargin: 4
+                            text: settings.shell.trayAvailable ? qsTr("隐藏后，可从通知区域重新打开工作台。")
+                                : qsTr("系统托盘不可用，关闭窗口将退出应用。")
+                        }
+                        Rule {}
+                        SettingRow {
+                            Views.PlainLabel { text: qsTr("实验性功能") }
+                            SettingHint {
+                                Layout.leftMargin: 10
+                                text: qsTr("解锁 HEVC 4:4:4 真彩文字等画质选项")
+                            }
+                            Views.KleinSwitch {
+                                objectName: "settingsExperimentalFeatures"
+                                Accessible.name: qsTr("实验性功能")
+                                enabled: settings.editable
+                                checked: settings.draftExperimental
+                                onClicked: settings.draftExperimental = !settings.draftExperimental
+                            }
+                        }
+                    }
+                    Views.KleinGroup {
+                        spacing: 4
+                        title: qsTr("被控权限")
+                        SettingRow {
+                            Views.PlainLabel { Layout.fillWidth: true; text: qsTr("默认被控权限") }
+                            Views.KleinSegmented {
+                                Layout.preferredWidth: 192
+                                enabled: settings.editable && settings.bridge.hostManageable && settings.bridge.controlPolicy !== "unavailable"
+                                currentValue: settings.draftPolicy
+                                model: [
+                                    {objectName: "allowFuture", label: qsTr("允许键鼠"), value: "allowed",
+                                        enabled: settings.canGrantControl},
+                                    {objectName: "defaultReadOnly", label: qsTr("仅观看"), value: "read-only"}
+                                ]
+                                onChosen: value => settings.draftPolicy = value
+                            }
+                        }
+                        SettingHint {
+                            text: settings.bridge.controlPolicy === "unavailable" ? qsTr("此工作台无法管理本机键鼠权限。")
+                                : settings.bridge.controlPolicy === "allowed" ? qsTr("保存「仅观看」会立即撤销当前会话的键鼠控制。")
+                                : qsTr("重新允许键鼠只对未来会话生效。")
+                        }
+                        Rule { Layout.topMargin: 4 }
+                        Views.KleinSwitch {
+                            objectName: "settingsHostClipboardAllowed"
+                            Layout.fillWidth: true; Layout.preferredHeight: Views.Theme.rowHeight
+                            trailingIndicator: true
+                            text: qsTr("允许被控时同步图文剪贴板")
+                            enabled: settings.editable && !settings.bridge.managedMode
+                            checked: settings.draftHostClipboard
+                            onClicked: settings.draftHostClipboard = !settings.draftHostClipboard
+                        }
+                    }
+                    Views.KleinGroup {
+                        title: qsTr("启动与服务 · 更改立即生效")
                         SettingRow {
                             Views.PlainLabel {
                                 Layout.minimumWidth: 0
-                                text: "LandRemoteService"; font.weight: Font.DemiBold
+                                text: "LandRemoteService"
                             }
                             Views.StatusBadge {
                                 objectName: "serviceStatusBadge"
@@ -466,12 +589,12 @@ Views.KleinDialog {
                             ServiceButton {
                                 objectName: "serviceInstallButton"
                                 visible: !settings.bridge.managedMode && !settings.bridge.serviceInstalled
-                                serviceAction: "install"; text: qsTr("安装并启动服务"); variant: "primary"
+                                serviceAction: "install"; text: qsTr("安装并启动服务")
                             }
                             ServiceButton {
                                 objectName: "serviceStartButton"
                                 visible: !settings.bridge.managedMode && settings.bridge.serviceInstalled && !settings.bridge.serviceRunning
-                                serviceAction: "start"; text: qsTr("启动服务"); variant: "primary"
+                                serviceAction: "start"; text: qsTr("启动服务")
                             }
                             ServiceButton {
                                 objectName: "serviceRestartButton"
@@ -518,104 +641,30 @@ Views.KleinDialog {
                             onClicked: settings.bridge.requestOperator()
                         }
                     }
-                    Views.KleinGroup {
-                        spacing: 4
-                        title: qsTr("外观")
-                        Views.KleinSwitch {
-                            objectName: "settingsDarkMode"; text: qsTr("深色模式")
-                            Layout.fillWidth: true; Layout.preferredHeight: 36
-                            trailingIndicator: true
-                            enabled: settings.editable
-                            checked: settings.draftDark
-                            onClicked: settings.draftDark = !settings.draftDark
-                        }
-                        Rule {}
-                        SettingRow {
-                            Views.PlainLabel { Layout.fillWidth: true; text: qsTr("关闭主窗口时") }
-                            Views.KleinSegmented {
-                                Layout.preferredWidth: 270
-                                enabled: settings.editable
-                                currentValue: settings.draftClose
-                                model: [
-                                    {objectName: "askOnClose", label: qsTr("每次询问"), value: "ask"},
-                                    {objectName: "hideOnClose", label: qsTr("隐藏到托盘"), value: "hide", enabled: settings.shell.trayAvailable},
-                                    {objectName: "exitOnClose", label: qsTr("退出应用"), value: "exit"}
-                                ]
-                                onChosen: value => settings.draftClose = value
-                            }
-                        }
-                        SettingHint {
-                            Layout.bottomMargin: 4
-                            text: settings.shell.trayAvailable ? qsTr("隐藏后，可从通知区域重新打开工作台。")
-                                : qsTr("系统托盘不可用，关闭窗口将退出应用。")
-                        }
+                    Views.KleinDisclosure {
+                        id: maintenance
+                        objectName: "settingsMaintenanceToggle"
+                        Layout.fillWidth: true
+                        text: qsTr("高级维护")
+                        detail: qsTr("更改立即生效")
+                        onExpandedChanged: if (expanded) Qt.callLater(() => {
+                            generalScroll.contentItem.contentY = Math.max(0, generalScroll.contentHeight - generalScroll.availableHeight)
+                        })
                     }
                     Views.KleinGroup {
                         spacing: 4
-                        title: qsTr("被控权限")
-                        SettingRow {
-                            Views.PlainLabel { Layout.fillWidth: true; text: qsTr("默认被控权限") }
-                            Views.KleinSegmented {
-                                Layout.preferredWidth: 192
-                                enabled: settings.editable && settings.bridge.hostManageable && settings.bridge.controlPolicy !== "unavailable"
-                                currentValue: settings.draftPolicy
-                                model: [
-                                    {objectName: "allowFuture", label: qsTr("允许键鼠"), value: "allowed",
-                                        enabled: settings.canGrantControl},
-                                    {objectName: "defaultReadOnly", label: qsTr("仅观看"), value: "read-only"}
-                                ]
-                                onChosen: value => settings.draftPolicy = value
-                            }
-                        }
-                        SettingHint {
-                            text: settings.bridge.controlPolicy === "unavailable" ? qsTr("此工作台无法管理本机键鼠权限。")
-                                : settings.bridge.controlPolicy === "allowed" ? qsTr("保存「仅观看」会立即撤销当前会话的键鼠控制。")
-                                : qsTr("重新允许键鼠只对未来会话生效。")
-                        }
-                        Rule { Layout.topMargin: 4 }
-                        Views.KleinSwitch {
-                            objectName: "settingsHostClipboardAllowed"
-                            Layout.fillWidth: true; Layout.preferredHeight: 36
-                            trailingIndicator: true
-                            text: qsTr("允许被控时同步图文剪贴板")
-                            enabled: settings.editable && !settings.bridge.managedMode
-                            checked: settings.draftHostClipboard
-                            onClicked: settings.draftHostClipboard = !settings.draftHostClipboard
-                        }
-                    }
-                    LayoutItemProxy { target: mediaPane.playbackGroup }
-                    Views.KleinGroup {
-                        spacing: 4
-                        title: qsTr("高级")
-                        SettingRow {
-                            Views.PlainLabel { text: qsTr("实验性功能") }
-                            SettingHint {
-                                Layout.leftMargin: 10
-                                text: qsTr("解锁 HEVC 4:4:4 真彩文字等画质选项")
-                            }
-                            Views.KleinSwitch {
-                                objectName: "settingsExperimentalFeatures"
-                                Accessible.name: qsTr("实验性功能")
-                                enabled: settings.editable
-                                checked: settings.draftExperimental
-                                onClicked: settings.draftExperimental = !settings.draftExperimental
-                            }
-                        }
-                    }
-                    Views.KleinGroup {
-                        spacing: 4
-                        title: qsTr("存储与缓存")
+                        visible: maintenance.expanded
                         SettingRow {
                             Views.PlainLabel { Layout.fillWidth: true; text: qsTr("本地缓存") }
                             Views.PlainLabel {
                                 objectName: "cacheSizeLabel"
                                 font.family: Views.Theme.monoFontFamily
-                                text: settings.cacheSize(settings.bridge.cacheInfo.totalBytes)
+                                text: Views.TransferFormat.size(settings.bridge.cacheInfo.totalBytes)
                             }
                             Views.ViewButton {
                                 objectName: "clearCacheButton"
                                 text: qsTr("清理缓存")
-                                implicitHeight: 28
+                                implicitHeight: Views.Theme.compactControlHeight
                                 enabled: settings.editable && !settings.bridge.busy && !updates.active && !settings.cacheClearing
                                 onClicked: {
                                     settings.cacheClearing = true
@@ -631,14 +680,14 @@ Views.KleinDialog {
                     }
                     Views.KleinGroup {
                         spacing: 4
-                        title: qsTr("配对与身份")
+                        visible: maintenance.expanded
                         SettingRow {
                             Views.PlainLabel { Layout.fillWidth: true; text: qsTr("清空全部配对设备") }
                             Views.ViewButton {
                                 objectName: "clearAllPeersButton"
                                 text: qsTr("清空全部")
                                 variant: "danger"
-                                implicitHeight: 28
+                                implicitHeight: Views.Theme.compactControlHeight
                                 enabled: settings.canManagePeers && !peerConfirmDialog.visible
                                 onClicked: {
                                     peerConfirmDialog.action = "clear-all-peers"
@@ -658,7 +707,7 @@ Views.KleinDialog {
                                 objectName: "resetIdentityButton"
                                 text: qsTr("重置身份")
                                 variant: "danger"
-                                implicitHeight: 28
+                                implicitHeight: Views.Theme.compactControlHeight
                                 enabled: settings.canResetIdentity && !peerConfirmDialog.visible
                                 onClicked: {
                                     peerConfirmDialog.action = "reset-local-identity"
@@ -706,7 +755,37 @@ Views.KleinDialog {
                 form: settings
             }
         }
-        Rule {}
+        ColumnLayout {
+            Layout.fillWidth: true
+            spacing: 0
+            Rectangle {
+                objectName: "settingsValidationBanner"
+                visible: settings.invalidPage >= 0
+                Layout.fillWidth: true
+                implicitHeight: validationRow.implicitHeight + 2 * Views.Theme.spaceXS
+                color: Views.Theme.dangerBg
+                RowLayout {
+                    id: validationRow
+                    anchors.fill: parent
+                    anchors.leftMargin: Views.Theme.spaceLG
+                    anchors.rightMargin: Views.Theme.spaceLG
+                    spacing: Views.Theme.spaceSM
+                    SettingHint {
+                        Layout.minimumWidth: 0
+                        color: Views.Theme.danger
+                        text: settings.invalidPage < 0 ? "" : qsTr("%1 · %2").arg(settings.pageNames[settings.invalidPage])
+                            .arg(settings.pageErrors[settings.invalidPage])
+                    }
+                    Views.ViewButton {
+                        objectName: "settingsFixButton"
+                        text: qsTr("前往修正")
+                        implicitHeight: Views.Theme.compactControlHeight
+                        onClicked: settings.fixError()
+                    }
+                }
+            }
+            Rule {}
+        }
         RowLayout {
             Layout.fillWidth: true; Layout.topMargin: 11; Layout.bottomMargin: 11
             Layout.leftMargin: 16; Layout.rightMargin: 16
@@ -714,8 +793,9 @@ Views.KleinDialog {
             Views.PlainLabel {
                 objectName: "settingsSaveError"
                 Layout.fillWidth: true; Layout.minimumWidth: 0
-                text: settings.saveError
-                font.pixelSize: Views.Theme.caption; color: Views.Theme.danger
+                text: settings.saveError || (settings.dirty && !settings.saving ? qsTr("更改待应用") : "")
+                textRole: "caption"
+                color: settings.saveError ? Views.Theme.danger : Views.Theme.secondary
                 wrapMode: Text.Wrap
             }
             Views.ViewButton {
@@ -842,7 +922,7 @@ Views.KleinDialog {
             Views.PlainLabel {
                 Layout.fillWidth: true; wrapMode: Text.Wrap
                 color: Views.Theme.secondary
-                text: qsTr("放弃后，所有选项卡中尚未保存的改动都将丢失。")
+                text: qsTr("放弃后，所有页面尚未保存的改动都将丢失。")
             }
         }
         footer: Views.KleinDialogActions {

@@ -23,7 +23,7 @@ Item {
     property string defaultId: ""
     property int selected: 0
     property var edits: ({})
-    property bool iceExpanded: false
+    property alias iceExpanded: iceHeader.expanded
     property bool revealIcePending: false
     property var iceEdits: ({})
     readonly property var iceEdit: iceEdits[current.id] || ({})
@@ -48,13 +48,22 @@ Item {
     readonly property bool dirty: imported || Object.keys(iceEdits).length > 0 || Object.keys(edits).length > 0
         || defaultId !== (base.defaultProfileId || "")
         || JSON.stringify(profiles) !== JSON.stringify(base.profiles || [])
-    readonly property bool valid: editable && profiles.every(p => validProfile(p))
+    readonly property var invalidProfile: {
+        for (let index = 0; index < profiles.length; ++index) {
+            const issue = profileIssue(profiles[index])
+            if (issue) return {index, issue}
+        }
+        return null
+    }
+    readonly property bool valid: editable && !invalidProfile
+    readonly property string validationError: invalidProfile ? invalidProfile.issue.message : qsTr("当前无法编辑连接配置。")
     readonly property var result: bridge.signalProbe || ({})
     readonly property bool probing: probeRequested || result.running === true
     readonly property bool confirming: bundleDialog.visible || selector.popup.visible
     readonly property var stages: server ? ["dns","tcp","tls","ws","auth"]
         : endpoint.transport === "tcp-tls" ? ["dns","tcp","tls"] : ["dns","tcp"]
     readonly property int stage: showReport && result.profileId === current.id ? stages.indexOf(result.stage) : -1
+    onSelectedChanged: showReport = false
     readonly property var errors: ({
         dns_failed: qsTr("无法解析主机名"), tcp_failed: qsTr("无法连接目标端口"),
         egress_denied: qsTr("当前网卡或网段策略不允许此连接"), egress_unverified: qsTr("无法验证出站网卡路由"),
@@ -77,21 +86,44 @@ Item {
         if (showReport && visible) contentItem.contentY = Math.max(0, contentHeight - availableHeight)
     }
 
-    function validProfile(p) {
-        if (!(p.name || "").trim()) return false
-        for (const [text, scheme] of [[p.stunText, /^stuns?:/], [p.turnText, /^turns?:/]]) {
+    function validProfile(p) { return !profileIssue(p) }
+    function profileIssue(p) {
+        if (!(p.name || "").trim()) return {field: nameField, message: qsTr("请输入配置名称。")}
+        for (const [text, scheme, field, protocol] of [[p.stunText, /^stuns?:/, stunUrls, "STUN"],
+                                                       [p.turnText, /^turns?:/, turnUrls, "TURN"]]) {
             if (text === undefined) continue
             const urls = parseList(text)
-            if (urls.length > 4 || urls.some(url => !scheme.test(url))) return false
+            if (urls.length > 4 || urls.some(url => !scheme.test(url)))
+                return {field, advanced: true, message: qsTr("请核对 %1 地址，最多填写 4 项。").arg(protocol)}
         }
-        if (iceEdits[p.id]?.credential && !(p.turnUser ?? iceEntry(p, true).username ?? "").trim()) return false
+        if (iceEdits[p.id]?.credential && !(p.turnUser ?? iceEntry(p, true).username ?? "").trim())
+            return {field: turnUser, advanced: true, message: qsTr("请输入 TURN 用户名。")}
         if (p.mode !== "signal_server") {
             const ep = (p.endpoints || [])[0]
-            return !!ep && !!ep.host.trim() && ep.port > 0 && ep.port <= 65535
-                && (!p.listen_port || (p.listen_port >= 1 && p.listen_port <= 65535))
+            if (!ep?.host?.trim()) return {field: host, message: qsTr("请输入主端点的主机名或 IP 地址。")}
+            if (!(ep.port > 0 && ep.port <= 65535)) return {field: port, message: qsTr("主端点端口应为 1 至 65535。")}
+            if (p.listen_port && !(p.listen_port >= 1 && p.listen_port <= 65535))
+                return {field: listenPort, message: qsTr("监听端口应为 1 至 65535。")}
+        } else {
+            if (!/^wss:\/\/[^\/\s?#@]+(\/[^\s?#]*)?$/.test(p.url || ""))
+                return {field: serverUrl, message: qsTr("请输入有效的 WSS 服务器地址。")}
+            if (p.tls_policy !== "system_ca" && !/^(sha256:)?([a-f0-9]{64}|([a-f0-9]{2}:){31}[a-f0-9]{2})$/i.test(p.cert_pin_sha256 || ""))
+                return {field: pin, message: qsTr("请输入有效的 SHA-256 证书指纹。")}
         }
-        return /^wss:\/\/[^\/\s?#@]+(\/[^\s?#]*)?$/.test(p.url || "")
-            && (p.tls_policy === "system_ca" || /^(sha256:)?([a-f0-9]{64}|([a-f0-9]{2}:){31}[a-f0-9]{2})$/i.test(p.cert_pin_sha256 || ""))
+        return null
+    }
+    function focusError() {
+        if (!invalidProfile) { contentItem.contentY = 0; return }
+        selected = invalidProfile.index
+        const issue = invalidProfile.issue
+        if (issue.advanced) {
+            iceExpanded = true
+            revealIcePending = true
+            Qt.callLater(pane.revealIce)
+        } else {
+            contentItem.contentY = 0
+        }
+        issue.field.forceActiveFocus()
     }
     function reset() {
         revealIcePending = false
@@ -301,24 +333,24 @@ Item {
     component Row: RowLayout {
         Layout.fillWidth: true
         Layout.minimumWidth: 0
-        Layout.preferredHeight: 40
+        Layout.preferredHeight: Views.Theme.rowHeight
         spacing: 6
     }
     component Caption: Views.PlainLabel {
-        Layout.preferredWidth: 82
+        Layout.preferredWidth: 84
         font.pixelSize: Views.Theme.compact
     }
     component Hint: Views.PlainLabel {
         Layout.fillWidth: true
         Layout.minimumWidth: 0
-        font.pixelSize: Views.Theme.caption
+        textRole: "caption"
         wrapMode: Text.Wrap
         color: Views.Theme.secondary
     }
     component Rule: Rectangle {
         Layout.fillWidth: true
-        Layout.topMargin: 6
-        Layout.bottomMargin: 6
+        Layout.topMargin: Views.Theme.spaceXS
+        Layout.bottomMargin: Views.Theme.spaceXS
         implicitHeight: 1
         color: Views.Theme.line
     }
@@ -361,7 +393,9 @@ Item {
         clip: true
         contentWidth: availableWidth
         ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
-        ScrollBar.vertical.policy: contentHeight > availableHeight ? ScrollBar.AlwaysOn : ScrollBar.AsNeeded
+        ScrollBar.vertical.policy: contentHeight > availableHeight ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
+        ScrollBar.vertical.palette.mid: Views.Theme.muted
+        ScrollBar.vertical.palette.dark: Views.Theme.secondary
         contentChildren: [pane.form]
     }
     readonly property Item form: ColumnLayout {
@@ -378,107 +412,30 @@ Item {
             topPadding: 8
             text: qsTr("新建连接配置，或导入已有配置包。清空列表后将回退到内置默认信令或旧版配置。")
         }
-        Views.KleinGroup {
-            Layout.topMargin: 6
-            Layout.bottomMargin: 6
-            title: qsTr("Windows 防火墙权限")
-            verticalPadding: 8
-            rowSpacing: 4
-            RowLayout {
-                Layout.fillWidth: true
-                Views.StatusBadge {
-                    objectName: "firewallStatusBadge"
-                    pill: true
-                    tone: pane.firewall.status === "ok" ? "online"
-                        : pane.firewall.status === "blocked_custom" ? "danger" : "warning"
-                    text: pane.bridge.firewallBusy ? qsTr("检测中")
-                        : pane.firewall.status === "ok" ? qsTr("正常")
-                        : pane.firewall.status === "blocked_custom" ? qsTr("策略受限")
-                        : pane.firewall.repairable ? qsTr("待修复") : qsTr("未知")
-                }
-                Item { Layout.fillWidth: true }
-                Views.ViewButton {
-                    objectName: "refreshFirewallButton"
-                    text: qsTr("重新检测")
-                    implicitHeight: 28
-                    enabled: !pane.bridge.firewallBusy && !pane.bridge.busy && !pane.saving
-                    onClicked: pane.bridge.getFirewallStatus()
-                }
-                Views.ViewButton {
-                    objectName: "repairFirewallButton"
-                    text: qsTr("一键修复网络权限")
-                    variant: "primary"
-                    visible: pane.firewall.repairable === true
-                    implicitHeight: 28
-                    enabled: !pane.bridge.firewallBusy && !pane.bridge.busy && !pane.saving
-                    onClicked: pane.bridge.repairFirewall()
-                }
-            }
-            Hint {
-                objectName: "firewallSummaryHint"
-                text: pane.firewall.summary || qsTr("暂时无法检测 Windows 防火墙权限")
-            }
-            Hint { visible: !!text; text: pane.firewallMessage; color: Views.Theme.warningText }
+        Views.PlainLabel {
+            Layout.leftMargin: Views.Theme.spaceXS
+            text: qsTr("连接配置")
+            font.pixelSize: Views.Theme.compact
+            font.weight: Font.DemiBold
+            color: Views.Theme.secondary
         }
         Row {
             Layout.topMargin: 6
-            ComboBox {
+            Views.KleinComboBox {
                 id: selector
                 objectName: "signalSelector"
                 Layout.fillWidth: true
                 Layout.minimumWidth: 0
-                implicitHeight: 32
+                Accessible.name: qsTr("连接配置")
+                placeholderText: qsTr("暂无配置")
                 enabled: pane.profiles.length > 0 && !pane.probing
-                model: pane.profiles.map(p => (p.id === pane.defaultId ? qsTr("默认 · ") : "") + p.name)
-                currentIndex: pane.selected
+                model: pane.profiles.map(p => ({
+                    profileId: p.id,
+                    label: (p.id === pane.defaultId ? qsTr("默认 · ") : "") + p.name,
+                    error: !pane.validProfile(p)
+                }))
+                currentIndex: model.findIndex(entry => entry.profileId === pane.current.id)
                 onActivated: index => pane.selected = index
-                font.family: Views.Theme.fontFamily
-                font.pixelSize: Views.Theme.compact
-                indicator: UtilityIcon {
-                    x: selector.width - width - 8
-                    anchors.verticalCenter: parent.verticalCenter
-                    width: 16; height: 16
-                    glyph: "chevronDown"; ink: Views.Theme.secondary
-                }
-                delegate: ItemDelegate {
-                    id: option
-                    required property int index
-                    required property string modelData
-                    width: selector.popup.availableWidth
-                    height: 32
-                    highlighted: selector.highlightedIndex === index
-                    contentItem: Views.PlainLabel {
-                        text: option.modelData
-                        elide: Text.ElideRight
-                        verticalAlignment: Text.AlignVCenter
-                        font.pixelSize: Views.Theme.compact
-                        color: option.index === selector.currentIndex ? Views.Theme.accentText : Views.Theme.ink
-                    }
-                    background: Rectangle {
-                        color: option.down ? Views.Theme.pressedSurface : option.highlighted ? Views.Theme.rowSelected
-                            : option.hovered ? Views.Theme.hoverSurface : Views.Theme.surface
-                    }
-                }
-                palette.text: Views.Theme.ink
-                palette.buttonText: Views.Theme.ink
-                palette.windowText: Views.Theme.ink
-                palette.window: Views.Theme.surface
-                palette.base: Views.Theme.surface
-                palette.highlight: Views.Theme.rowSelected
-                palette.highlightedText: Views.Theme.ink
-                contentItem: Views.PlainLabel {
-                    leftPadding: 10
-                    rightPadding: 26
-                    verticalAlignment: Text.AlignVCenter
-                    elide: Text.ElideRight
-                    text: selector.displayText || qsTr("暂无配置")
-                    font: selector.font
-                }
-                background: Rectangle {
-                    color: Views.Theme.inset
-                    radius: Views.Theme.radius
-                    border.color: selector.visualFocus ? Views.Theme.accent : Views.Theme.lineStrong
-                }
             }
             Views.ViewButton {
                 objectName: "signalDefault"
@@ -532,6 +489,7 @@ Item {
                 visible: pane.server
                 Caption { text: qsTr("服务器地址") }
                 Field {
+                    id: serverUrl
                     objectName: "signalUrl"
                     font.family: Views.Theme.monoFontFamily
                     placeholderText: "wss://example.com/v1/ws"
@@ -557,6 +515,7 @@ Item {
                 visible: pane.server && pane.current.tls_policy === "pinned_cert"
                 Caption { text: qsTr("证书指纹") }
                 Field {
+                    id: pin
                     objectName: "signalPin"
                     font.family: Views.Theme.monoFontFamily
                     placeholderText: "sha256:…"
@@ -609,6 +568,7 @@ Item {
                 visible: !pane.server
                 Caption { text: qsTr("主端点") }
                 Field {
+                    id: host
                     objectName: "endpointHost"
                     font.family: Views.Theme.monoFontFamily
                     placeholderText: qsTr("主机名或 IP")
@@ -617,6 +577,7 @@ Item {
                 }
                 Views.PlainLabel { text: qsTr("端口") }
                 Views.KleinField {
+                    id: port
                     objectName: "endpointPort"
                     font.family: Views.Theme.monoFontFamily
                     Layout.preferredWidth: 76
@@ -629,6 +590,7 @@ Item {
                 visible: !pane.server
                 Caption { text: qsTr("本机监听") }
                 Field {
+                    id: listenPort
                     objectName: "signalListenPort"
                     font.family: Views.Theme.monoFontFamily
                     placeholderText: qsTr("可选，被控端默认使用主端点端口")
@@ -650,53 +612,20 @@ Item {
                     onChosen: value => pane.setEndpoint({transport: value})
                 }
             }
-            Row {
-                Caption { text: qsTr("允许的网卡") }
-                Field {
-                    objectName: "signalInterfaces"
-                    placeholderText: qsTr("用逗号分隔，如 wg*, Tailscale*")
-                    text: pane.current.interfacesText ?? (pane.current.allowed_interfaces || []).join(", ")
-                    onTextEdited: pane.change({interfacesText:text, allowed_interfaces:pane.parseList(text)})
-                }
-            }
-            Row {
-                Caption { text: qsTr("允许的网段") }
-                Field {
-                    objectName: "signalCIDRs"
-                    placeholderText: qsTr("CIDR，用逗号分隔")
-                    text: pane.current.cidrsText ?? (pane.current.allowed_cidrs || []).join(", ")
-                    onTextEdited: pane.change({cidrsText:text, allowed_cidrs:pane.parseList(text)})
-                }
-            }
-            Row {
-                Hint { text: qsTr("代理可能接收远控流量，请仅允许可信网卡。") }
-                Views.KleinSwitch {
-                    objectName: "signalProxy"
-                    text: qsTr("允许代理 TUN")
-                    trailingIndicator: true
-                    checked: !!pane.current.allow_proxy_tun
-                    onClicked: pane.change({allow_proxy_tun:!pane.current.allow_proxy_tun})
-                }
-            }
         }
-        Rule { visible: !!pane.current.id }
-        Row {
+        Views.KleinDisclosure {
             id: iceHeader
+            objectName: "signalIceToggle"
+            Layout.fillWidth: true
+            Layout.topMargin: Views.Theme.spaceSM
+            text: qsTr("高级网络")
+            detail: pane.firewall.repairable ? qsTr("防火墙待修复")
+                : pane.current.id ? qsTr("中继、网卡与防火墙") : qsTr("Windows 防火墙")
+            onExpandedChanged: {
+                pane.revealIcePending = expanded
+                if (expanded) Qt.callLater(pane.revealIce)
+            }
             onYChanged: if (pane.revealIcePending) Qt.callLater(pane.revealIce)
-            visible: !!pane.current.id
-            Views.PlainLabel {
-                Layout.fillWidth: true
-                text: qsTr("STUN / TURN 中继（可选）")
-                font.weight: Font.DemiBold
-            }
-            Views.ViewButton {
-                objectName: "signalIceToggle"
-                text: pane.iceExpanded ? qsTr("收起") : qsTr("展开")
-                onClicked: {
-                    pane.revealIcePending = !pane.iceExpanded
-                    pane.iceExpanded = !pane.iceExpanded
-                }
-            }
         }
         Views.KleinGroup {
             Layout.fillWidth: true
@@ -706,6 +635,7 @@ Item {
             Row {
                 Caption { text: qsTr("STUN 地址") }
                 Field {
+                    id: stunUrls
                     objectName: "signalStunUrls"
                     placeholderText: "stun:stun.example.com:3478"
                     text: pane.current.stunText ?? pane.stun.urls.join(", ")
@@ -725,6 +655,7 @@ Item {
             Row {
                 Caption { text: qsTr("TURN 用户名") }
                 Field {
+                    id: turnUser
                     objectName: "signalTurnUser"
                     enabled: !!turnUrls.text.trim()
                     text: pane.current.turnUser ?? pane.turn.username ?? ""
@@ -758,12 +689,86 @@ Item {
                     : qsTr("每项最多 4 个地址，用逗号分隔。优先直连，TURN 需本机密码。")
             }
         }
+        Views.KleinGroup {
+            Layout.topMargin: Views.Theme.spaceSM
+            visible: !!pane.current.id && pane.iceExpanded
+            enabled: pane.editable && !pane.probing
+            Row {
+                Caption { text: qsTr("允许的网卡") }
+                Field {
+                    objectName: "signalInterfaces"
+                    placeholderText: qsTr("用逗号分隔，如 wg*, Tailscale*")
+                    text: pane.current.interfacesText ?? (pane.current.allowed_interfaces || []).join(", ")
+                    onTextEdited: pane.change({interfacesText:text, allowed_interfaces:pane.parseList(text)})
+                }
+            }
+            Row {
+                Caption { text: qsTr("允许的网段") }
+                Field {
+                    objectName: "signalCIDRs"
+                    placeholderText: qsTr("CIDR，用逗号分隔")
+                    text: pane.current.cidrsText ?? (pane.current.allowed_cidrs || []).join(", ")
+                    onTextEdited: pane.change({cidrsText:text, allowed_cidrs:pane.parseList(text)})
+                }
+            }
+            Row {
+                Hint { text: qsTr("代理可能接收远控流量，请仅允许可信网卡。") }
+                Views.KleinSwitch {
+                    objectName: "signalProxy"
+                    text: qsTr("允许代理 TUN")
+                    trailingIndicator: true
+                    checked: !!pane.current.allow_proxy_tun
+                    onClicked: pane.change({allow_proxy_tun:!pane.current.allow_proxy_tun})
+                }
+            }
+        }
+        Views.KleinGroup {
+            Layout.topMargin: 6
+            Layout.bottomMargin: 6
+            visible: pane.iceExpanded
+            title: qsTr("Windows 防火墙权限 · 更改立即生效")
+            verticalPadding: 8
+            rowSpacing: 4
+            RowLayout {
+                Layout.fillWidth: true
+                Views.StatusBadge {
+                    objectName: "firewallStatusBadge"
+                    tone: pane.firewall.status === "ok" ? "online"
+                        : pane.firewall.status === "blocked_custom" ? "danger" : "warning"
+                    text: pane.bridge.firewallBusy ? qsTr("检测中")
+                        : pane.firewall.status === "ok" ? qsTr("正常")
+                        : pane.firewall.status === "blocked_custom" ? qsTr("策略受限")
+                        : pane.firewall.repairable ? qsTr("待修复") : qsTr("未知")
+                }
+                Item { Layout.fillWidth: true }
+                Views.ViewButton {
+                    objectName: "refreshFirewallButton"
+                    text: qsTr("重新检测")
+                    implicitHeight: Views.Theme.compactControlHeight
+                    enabled: !pane.bridge.firewallBusy && !pane.bridge.busy && !pane.saving
+                    onClicked: pane.bridge.getFirewallStatus()
+                }
+                Views.ViewButton {
+                    objectName: "repairFirewallButton"
+                    text: qsTr("一键修复网络权限")
+                    visible: pane.firewall.repairable === true
+                    implicitHeight: Views.Theme.compactControlHeight
+                    enabled: !pane.bridge.firewallBusy && !pane.bridge.busy && !pane.saving
+                    onClicked: pane.bridge.repairFirewall()
+                }
+            }
+            Hint {
+                objectName: "firewallSummaryHint"
+                text: pane.firewall.summary || qsTr("暂时无法检测 Windows 防火墙权限")
+            }
+            Hint { visible: !!text; text: pane.firewallMessage; color: Views.Theme.warningText }
+        }
         Rule { visible: pane.profiles.length > 0 }
         Row {
             visible: pane.profiles.length > 0
             Views.PlainLabel {
                 Layout.fillWidth: true
-                text: pane.server ? qsTr("连通性自检") : qsTr("主端点自检（不验证设备身份）")
+                text: pane.server ? qsTr("连通性检测") : qsTr("连通性检测（不验证设备身份）")
                 font.weight: Font.DemiBold
             }
             Views.ViewButton {
@@ -774,7 +779,7 @@ Item {
             }
         }
         Repeater {
-            model: pane.profiles.length ? pane.stages : []
+            model: pane.showReport && pane.profiles.length ? pane.stages : []
             delegate: RowLayout {
                 id: step
                 required property int index
@@ -837,8 +842,7 @@ Item {
         }
         Rule {}
         Row {
-            Layout.bottomMargin: 6
-            Hint { text: pane.dirty ? qsTr("导出仅包含已保存的配置。") : qsTr("导出包含地址和网络规则，不含令牌和密码。") }
+            Hint { text: pane.dirty ? qsTr("仅导出已保存的配置。") : qsTr("导出不含令牌和密码。") }
             Views.ViewButton {
                 objectName: "signalImport"
                 enabled: pane.editable && !pane.bridge.busy && !pane.probing

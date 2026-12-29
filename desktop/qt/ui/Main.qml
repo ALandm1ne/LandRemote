@@ -769,11 +769,13 @@ ApplicationWindow {
                     }
                     Views.KleinProgress {
                         objectName: "transferProgress"; Layout.preferredWidth: root.narrow ? 68 : 140
+                        indeterminate: !!progressRow.info.active && !(progressRow.info.bytesTotal > 0)
                         value: progressRow.info.bytesTotal > 0 ? progressRow.info.bytesTransferred / progressRow.info.bytesTotal : progressRow.info.state === "complete" ? 1 : 0
                     }
                     Views.PlainLabel {
                         textRole: "numeric"
-                        text: (progressRow.info.bytesTransferred || 0) + " / " + (progressRow.info.bytesTotal || 0) + " B"
+                        text: Views.TransferFormat.size(progressRow.info.bytesTransferred || 0) + " / "
+                            + Views.TransferFormat.size(progressRow.info.bytesTotal)
                         font.pixelSize: Views.Theme.caption; color: Views.Theme.secondary
                     }
                     Views.ViewButton {
