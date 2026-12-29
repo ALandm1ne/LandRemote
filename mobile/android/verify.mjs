@@ -206,9 +206,10 @@ const controlCommands = {
 }
 const controlGroup = Object.keys(controlCommands).map(key => JSON.stringify(key)).join(', ')
 assert.equal(dispatch.get(controlGroup)?.trim(), 'return c.controlRequest(cmd, fields)')
+const mediaCommands = ['stats', 'set_media_prefs', 'set_audio']
 const names = [...dispatch.keys()].flatMap(k => JSON.parse('[' + k + ']'))
-assert.equal(names.length, 21)
-assert.deepEqual(names.sort(), [...Object.keys(commands), ...Object.keys(controlCommands)].sort())
+assert.equal(names.length, 21 + mediaCommands.length)
+assert.deepEqual(names.sort(), [...Object.keys(commands), ...Object.keys(controlCommands), ...mediaCommands].sort())
 const encodedRequests = Array.from(wire.matchAll(/"command" to "(\w+)"([^]*?)(?=\n    (?:\}|(?:internal |private )?fun ))/g),
     match => [match[1], encodeKeys(match[2])])
 function shape(command, args) {
@@ -248,7 +249,7 @@ for (const [command, args] of Object.entries(commands)) {
     if (!strings) assert(branch.includes('len(fields) != ' + args.length), command + ' Go arity')
     if (command.startsWith('submit_') && command !== 'submit_present') assert(branch.includes('return readOnly'))
 }
-assert.deepEqual(encodedRequests.map(([name]) => name).sort(), [...names, 'connect', 'submit_text_commit'].sort())
+assert.deepEqual(encodedRequests.map(([name]) => name).sort(), [...names.filter(n => !mediaCommands.includes(n)), 'connect', 'submit_text_commit'].sort())
 const response = part(wire, 'fun decodeResponse(', '\n    }')
 for (const [command, keys] of [['list_peers', ['ok', 'device_id', 'peers', 'pending_sas']], ['pair', ['ok', 'peer_id', 'sas']]]) {
     assert.deepEqual(tags(handlers.get(JSON.stringify(command))), keys, command + ' Go reply')
