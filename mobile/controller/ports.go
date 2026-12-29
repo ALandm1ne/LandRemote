@@ -31,18 +31,21 @@ import (
 type peerFactory struct{ live *livePorts }
 
 type videoPeer struct {
-	control   bool
-	pc        *webrtc.PeerConnection
-	dtls      *webrtc.DTLSTransport
-	policy    clientcore.NetworkPolicySnapshot
-	level     int
-	local     map[netip.AddrPort]bool
-	connected chan struct{}
-	stopped   chan struct{}
-	stop      func()
-	track     atomic.Pointer[webrtc.TrackRemote]
-	units     chan media.AccessUnit
-	telemetry *peerTelemetry
+	control     bool
+	audio       bool
+	pc          *webrtc.PeerConnection
+	dtls        *webrtc.DTLSTransport
+	policy      clientcore.NetworkPolicySnapshot
+	level       int
+	local       map[netip.AddrPort]bool
+	connected   chan struct{}
+	stopped     chan struct{}
+	stop        func()
+	track       atomic.Pointer[webrtc.TrackRemote]
+	audioTrack  atomic.Pointer[webrtc.TrackRemote]
+	audioActive atomic.Bool
+	units       chan media.AccessUnit
+	telemetry   *peerTelemetry
 }
 
 func (factory peerFactory) Open(ctx context.Context, c clientcore.ApprovedConnectionContext) (clientcore.Peer, func(), error) {
@@ -90,6 +93,17 @@ func (factory peerFactory) Open(ctx context.Context, c clientcore.ApprovedConnec
 	if err := engine.RegisterCodec(webrtc.RTPCodecParameters{RTPCodecCapability: h264, PayloadType: 96}, webrtc.RTPCodecTypeVideo); err != nil {
 		return nil, nil, err
 	}
+	if c.Audio {
+		opus := webrtc.RTPCodecCapability{
+			MimeType:    webrtc.MimeTypeOpus,
+			ClockRate:   48000,
+			Channels:    2,
+			SDPFmtpLine: "minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1",
+		}
+		if err := engine.RegisterCodec(webrtc.RTPCodecParameters{RTPCodecCapability: opus, PayloadType: 111}, webrtc.RTPCodecTypeAudio); err != nil {
+			return nil, nil, err
+		}
+	}
 	api := webrtc.NewAPI(webrtc.WithSettingEngine(settings), webrtc.WithMediaEngine(engine))
 	pc, err := api.NewPeerConnection(webrtc.Configuration{})
 	if err != nil {
@@ -100,8 +114,17 @@ func (factory peerFactory) Open(ctx context.Context, c clientcore.ApprovedConnec
 		_ = pc.GracefulClose()
 		return nil, nil, err
 	}
+	var audioRx *webrtc.RTPReceiver
+	if c.Audio {
+		at, err := pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly})
+		if err != nil {
+			_ = pc.GracefulClose()
+			return nil, nil, err
+		}
+		audioRx = at.Receiver()
+	}
 	p := &videoPeer{
-		control: c.Control, pc: pc, dtls: tr.Receiver().Transport(), policy: policy, level: f.Level,
+		control: c.Control, audio: c.Audio, pc: pc, dtls: tr.Receiver().Transport(), policy: policy, level: f.Level,
 		connected: make(chan struct{}), stopped: make(chan struct{}), units: make(chan media.AccessUnit),
 		telemetry: newPeerTelemetry(),
 	}
@@ -117,7 +140,19 @@ func (factory peerFactory) Open(ctx context.Context, c clientcore.ApprovedConnec
 		}
 	})
 	ready := make(chan struct{})
+	audioReady := make(chan struct{})
 	pc.OnTrack(func(t *webrtc.TrackRemote, r *webrtc.RTPReceiver) {
+		if audioRx != nil && r == audioRx {
+			if t.Kind() != webrtc.RTPCodecTypeAudio || t.PayloadType() != 111 ||
+				!strings.EqualFold(t.Codec().MimeType, webrtc.MimeTypeOpus) ||
+				t.Codec().ClockRate != 48000 || t.Codec().Channels != 2 ||
+				!p.audioTrack.CompareAndSwap(nil, t) {
+				return
+			}
+			p.audioActive.Store(true)
+			close(audioReady)
+			return
+		}
 		if r != tr.Receiver() || t.Kind() != webrtc.RTPCodecTypeVideo || t.PayloadType() != 96 ||
 			!strings.EqualFold(t.Codec().MimeType, webrtc.MimeTypeH264) || !p.track.CompareAndSwap(nil, t) {
 			p.stop()
@@ -156,6 +191,15 @@ func (factory peerFactory) Open(ctx context.Context, c clientcore.ApprovedConnec
 			select {
 			case <-ready:
 				p.runMediaFeedback(prefs)
+			case <-p.stopped:
+			}
+		})
+	}
+	if audioRx != nil {
+		workers.Go(func() {
+			select {
+			case <-audioReady:
+				p.readAudioRTP(p.audioTrack.Load(), factory.live)
 			case <-p.stopped:
 			}
 		})
@@ -239,17 +283,64 @@ func (p *videoPeer) checkSDP(desc webrtc.SessionDescription, direction string) (
 	if err != nil {
 		return nil, "", bad
 	}
-	if p.control {
-		if len(sdp.MediaDescriptions) != 2 || clientcore.ValidateControlSDP(desc.SDP) != nil {
+	if clientcore.ValidateSessionSDP(desc.SDP, p.control, p.audio) != nil {
+		return nil, "", bad
+	}
+	var videoIdx, audioIdx, appIdx = -1, -1, -1
+	for i, md := range sdp.MediaDescriptions {
+		switch md.MediaName.Media {
+		case "video":
+			if videoIdx >= 0 {
+				return nil, "", bad
+			}
+			videoIdx = i
+		case "audio":
+			if !p.audio || audioIdx >= 0 {
+				return nil, "", bad
+			}
+			audioIdx = i
+		case "application":
+			if !p.control || appIdx >= 0 {
+				return nil, "", bad
+			}
+			appIdx = i
+		default:
 			return nil, "", bad
 		}
-		video, app := sdp.MediaDescriptions[0], sdp.MediaDescriptions[1]
-		mid, _ := video.Attribute("mid")
+	}
+	if videoIdx != 0 || (p.control && appIdx < 0) {
+		return nil, "", bad
+	}
+	video := sdp.MediaDescriptions[videoIdx]
+	mid, _ := video.Attribute("mid")
+	var bundledMids []string
+	if mid != "" {
+		bundledMids = append(bundledMids, mid)
+	}
+	if audioIdx >= 0 {
+		aud := sdp.MediaDescriptions[audioIdx]
+		if aud.MediaName.Port.Value != 0 {
+			amid, _ := aud.Attribute("mid")
+			if amid == "" || amid == mid {
+				return nil, "", bad
+			}
+			bundledMids = append(bundledMids, amid)
+			for _, key := range []string{"ice-ufrag", "ice-pwd", "setup"} {
+				a, _ := video.Attribute(key)
+				b, _ := aud.Attribute(key)
+				if a == "" || a != b {
+					return nil, "", bad
+				}
+			}
+		}
+	}
+	if appIdx >= 0 {
+		app := sdp.MediaDescriptions[appIdx]
 		data, _ := app.Attribute("mid")
-		group, _ := sdp.Attribute("group")
-		if mid == "" || data == "" || data == mid || group != "BUNDLE "+mid+" "+data {
+		if mid == "" || data == "" || data == mid {
 			return nil, "", bad
 		}
+		bundledMids = append(bundledMids, data)
 		for _, key := range []string{"ice-ufrag", "ice-pwd", "setup"} {
 			a, _ := video.Attribute(key)
 			b, _ := app.Attribute(key)
@@ -272,10 +363,14 @@ func (p *videoPeer) checkSDP(desc webrtc.SessionDescription, direction string) (
 		if !seen["sendrecv"] {
 			return nil, "", bad
 		}
-	} else if len(sdp.MediaDescriptions) != 1 || clientcore.ValidateVideoOnlySDP(desc.SDP) != nil {
-		return nil, "", bad
 	}
-	m := sdp.MediaDescriptions[0]
+	if len(bundledMids) > 1 {
+		group, _ := sdp.Attribute("group")
+		if group != "BUNDLE "+strings.Join(bundledMids, " ") {
+			return nil, "", bad
+		}
+	}
+	m := video
 	if m.MediaName.Media != "video" || strings.Join(m.MediaName.Protos, "/") != "UDP/TLS/RTP/SAVPF" ||
 		!slices.Equal(m.MediaName.Formats, []string{"96"}) {
 		return nil, "", bad
@@ -410,6 +505,33 @@ func (p *videoPeer) RequestPLI(ctx context.Context) error {
 		return clientcore.ErrClosed
 	}
 	return p.pc.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{MediaSSRC: uint32(t.SSRC())}})
+}
+
+func (p *videoPeer) readAudioRTP(t *webrtc.TrackRemote, live *livePorts) {
+	defer p.audioActive.Store(false)
+	if live != nil {
+		if ae := live.getAudioEvents(); ae != nil {
+			ae.OnAudioConfig(`{"codec":"opus","sample_rate":48000,"channels":2,"frame_ms":20}`)
+		}
+	}
+	for {
+		packet, _, err := t.ReadRTP()
+		if err != nil || packet.PayloadType != 111 || packet.SSRC != uint32(t.SSRC()) {
+			return
+		}
+		if live == nil || live.audioMuted.Load() || len(packet.Payload) == 0 || len(packet.Payload) > 4096 {
+			continue
+		}
+		ae := live.getAudioEvents()
+		if ae == nil {
+			continue
+		}
+		frame := make([]byte, 6+len(packet.Payload))
+		binary.BigEndian.PutUint16(frame[0:2], packet.SequenceNumber)
+		binary.BigEndian.PutUint32(frame[2:6], packet.Timestamp)
+		copy(frame[6:], packet.Payload)
+		ae.OnAudioPacket(frame)
+	}
 }
 
 func (p *videoPeer) readRTP(t *webrtc.TrackRemote, limit int) {
@@ -713,9 +835,25 @@ func (s *mobileStore) pair(ctx context.Context, a *networkAuthority, profile, co
 // of the client, but bind a fresh policy and transport for each connect.
 // The client reserves activePeer until the session and its BYE have drained.
 type livePorts struct {
-	current    atomic.Pointer[liveConnection]
-	activePeer atomic.Pointer[videoPeer]
-	prefs      *mediaPrefs
+	current     atomic.Pointer[liveConnection]
+	activePeer  atomic.Pointer[videoPeer]
+	prefs       *mediaPrefs
+	audioMuted  atomic.Bool
+	audioMu     sync.RWMutex
+	audioEvents AudioEvents
+}
+
+func (p *livePorts) setAudioEvents(ae AudioEvents) {
+	p.audioMu.Lock()
+	p.audioEvents = ae
+	p.audioMu.Unlock()
+}
+
+func (p *livePorts) getAudioEvents() AudioEvents {
+	p.audioMu.RLock()
+	ae := p.audioEvents
+	p.audioMu.RUnlock()
+	return ae
 }
 
 type liveConnection struct {

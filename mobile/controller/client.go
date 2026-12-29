@@ -32,6 +32,7 @@ type Client struct {
 	store               *mobileStore
 	ports               *livePorts
 	mediaPrefs          *mediaPrefs
+	audioEvents         AudioEvents
 	audioEnabled        bool
 	audioMuted          bool
 	network             *networkAuthority
@@ -185,6 +186,8 @@ func (c *Client) Request(requestJSON string) string {
 		return c.sessionStats()
 	case "set_media_prefs":
 		return c.setMediaPrefs(fields)
+	case "set_audio":
+		return c.setAudio(fields)
 	case "set_network":
 		if len(fields) != 1 {
 			return invalid
@@ -568,7 +571,7 @@ func (c *Client) connect(peer string, control bool) string {
 	c.sink = sink
 	c.activePeer = peer
 	network := c.network
-	req := clientcore.Request{PeerID: peer, ProfileID: c.profile, Hardware: c.hardware, Sink: sink, ReadOnly: !control}
+	req := clientcore.Request{PeerID: peer, ProfileID: c.profile, Hardware: c.hardware, Sink: sink, ReadOnly: !control, Audio: c.audioEnabled}
 	if control {
 		req.ControlMode = "desktop"
 		req.PresentAttestationCaps = c.render

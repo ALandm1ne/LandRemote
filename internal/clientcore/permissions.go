@@ -31,10 +31,99 @@ func (r *Request) normalizeMode() error {
 }
 
 func validateSDP(s string, control bool) error {
-	if control {
-		return ValidateControlSDP(s)
+	return ValidateSessionSDP(s, control, false)
+}
+
+// ValidateSessionSDP validates the SDP m-line and codec permission boundary.
+// When audio is false it preserves the exact legacy video-only / control checks.
+// When audio is true it permits a single optional Opus/48000/2 audio m-line
+// (active or port-0 rejected in an Answer) in addition to H.264 video (and
+// ordered SCTP data channel in control mode).
+func ValidateSessionSDP(s string, control, audio bool) error {
+	if !audio {
+		if control {
+			return ValidateControlSDP(s)
+		}
+		return ValidateVideoOnlySDP(s)
 	}
-	return ValidateVideoOnlySDP(s)
+	var current string
+	var videos, audios, apps int
+	var h264, opus, sctp bool
+	var audioActive bool
+	errKind := ErrReadOnly
+	if control {
+		errKind = ErrNegotiation
+	}
+	for raw := range strings.SplitSeq(strings.ToLower(s), "\n") {
+		l := strings.TrimSpace(raw)
+		switch {
+		case strings.HasPrefix(l, "m="):
+			f := strings.Fields(l)
+			if len(f) != 4 {
+				return errKind
+			}
+			port, err := strconv.ParseUint(f[1], 10, 16)
+			if err != nil {
+				return errKind
+			}
+			switch f[0] {
+			case "m=video":
+				if port == 0 || f[2] != "udp/tls/rtp/savpf" || f[3] != "96" || videos > 0 {
+					return errKind
+				}
+				videos++
+				current = "video"
+			case "m=audio":
+				if f[2] != "udp/tls/rtp/savpf" || f[3] != "111" || audios > 0 {
+					return errKind
+				}
+				audios++
+				audioActive = port != 0
+				current = "audio"
+			case "m=application":
+				if !control || port == 0 || f[2] != "udp/dtls/sctp" || f[3] != "webrtc-datachannel" || apps > 0 {
+					return errKind
+				}
+				apps++
+				current = "application"
+			default:
+				return errKind
+			}
+		case strings.HasPrefix(l, "a=rtpmap:"):
+			switch current {
+			case "video":
+				if h264 || l != "a=rtpmap:96 h264/90000" {
+					return errKind
+				}
+				h264 = true
+			case "audio":
+				if opus || l != "a=rtpmap:111 opus/48000/2" {
+					return errKind
+				}
+				opus = true
+			default:
+				return errKind
+			}
+		case strings.HasPrefix(l, "a=sctp"):
+			if !control || current != "application" || sctp {
+				return errKind
+			}
+			port, err := strconv.ParseUint(strings.TrimPrefix(l, "a=sctp-port:"), 10, 16)
+			if err != nil || port == 0 {
+				return errKind
+			}
+			sctp = true
+		case strings.HasPrefix(l, "a=dc"), strings.HasPrefix(l, "a=unordered"), strings.HasPrefix(l, "a=max-retr"), strings.HasPrefix(l, "a=max-packet"):
+			return errKind
+		}
+	}
+	if videos != 1 || !h264 || audios > 1 || (audioActive && !opus) {
+		return errKind
+	}
+	if control && (apps != 1 || !sctp) {
+		return ErrNegotiation
+	}
+	return nil
 }
 
 // DCEP carries the label and reliability parameters. Those checks are
@@ -92,7 +181,11 @@ func ReadOnlyHello() rendezvous.VideoHello {
 }
 
 func readOnlyReady(r rendezvous.VideoReady) bool {
-	return !r.Audio && !r.Display && !r.Clipboard && !r.ClipboardLazyFiles && !r.FileTransfer &&
+	return readOnlyReadyFor(ReadOnlyHello(), r)
+}
+
+func readOnlyReadyFor(h rendezvous.VideoHello, r rendezvous.VideoReady) bool {
+	return (!r.Audio || h.Audio) && !r.Display && !r.Clipboard && !r.ClipboardLazyFiles && !r.FileTransfer &&
 		r.ClipboardVersion == 0 && r.FileTransferVersion == 0 && r.ControlMode == "" &&
 		!r.MobileForegroundV1 && !r.TextInputV1 && !r.TextTargetV1
 }

@@ -44,6 +44,7 @@ type NetworkPolicySnapshot struct {
 
 type ApprovedConnectionContext struct {
 	Control           bool
+	Audio             bool
 	PeerID, SessionID string
 	Epoch             uint64
 	Policy            NetworkPolicySnapshot

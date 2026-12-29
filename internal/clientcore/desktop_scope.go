@@ -17,7 +17,7 @@ func controlHello() rendezvous.VideoHello {
 
 func controlReady(h rendezvous.VideoHello, r rendezvous.VideoReady) (rendezvous.MobileScope, error) {
 	scope, err := rendezvous.MobileReadyScope(h, r)
-	if err != nil || !scope.OrdinaryOnly || r.TextInputV1 != r.TextTargetV1 || r.Audio || r.Clipboard || r.ClipboardLazyFiles || r.Display || r.FileTransfer || r.ClipboardVersion != 0 || r.FileTransferVersion != 0 {
+	if err != nil || !scope.OrdinaryOnly || r.TextInputV1 != r.TextTargetV1 || (r.Audio && !h.Audio) || r.Clipboard || r.ClipboardLazyFiles || r.Display || r.FileTransfer || r.ClipboardVersion != 0 || r.FileTransferVersion != 0 {
 		return rendezvous.MobileScope{}, rendezvous.ErrMobileScope
 	}
 	return scope, nil
@@ -25,10 +25,10 @@ func controlReady(h rendezvous.VideoHello, r rendezvous.VideoReady) (rendezvous.
 
 func controlAgreement(h rendezvous.VideoHello, r rendezvous.VideoReady, o, a rendezvous.SDPPayload, want rendezvous.MobileScope) error {
 	scope, err := rendezvous.IntersectMobileScope(h, r, o, a)
-	if err != nil || !scope.OrdinaryOnly || scope != want || !maps.Equal(o.Caps, want.Caps()) || !maps.Equal(o.Caps, a.Caps) {
+	if err != nil || !scope.OrdinaryOnly || scope.Text != want.Text || (scope.Audio && !want.Audio) || !maps.Equal(o.Caps, want.Caps()) || !maps.Equal(a.Caps, scope.Caps()) {
 		return rendezvous.ErrMobileScope
 	}
-	return ValidateControlSDP(a.SDP)
+	return ValidateSessionSDP(a.SDP, true, want.Audio)
 }
 
 func matchingInputPath(p InputPeer, video, proof rendezvous.PathPayload) bool {

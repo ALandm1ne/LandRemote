@@ -264,6 +264,7 @@ func (p *videoPeer) stats(prefs *mediaPrefs, audioEnabled, audioMuted bool) sess
 		TargetBitrateMbps: int(targetMbps),
 		RequestedFPSCap:   int(reqFPS),
 		AudioEnabled:      audioEnabled,
+		AudioActive:       p.audioActive.Load(),
 		AudioMuted:        audioMuted,
 	}
 	if p.telemetry != nil {
@@ -396,6 +397,50 @@ func (c *Client) setMediaPrefs(fields map[string]json.RawMessage) string {
 		TargetBitrateMbps int  `json:"target_bitrate_mbps"`
 		RequestedFPSCap   int  `json:"requested_fps_cap"`
 	}{true, int(targetMbps), int(reqFPS)})
+	return string(b)
+}
+
+func (c *Client) setAudio(fields map[string]json.RawMessage) string {
+	if len(fields) == 0 || len(fields) > 2 {
+		return invalid
+	}
+	var enabledPtr, mutedPtr *bool
+	for k, raw := range fields {
+		switch k {
+		case "enabled":
+			var v bool
+			if json.Unmarshal(raw, &v) != nil {
+				return invalid
+			}
+			enabledPtr = &v
+		case "muted":
+			var v bool
+			if json.Unmarshal(raw, &v) != nil {
+				return invalid
+			}
+			mutedPtr = &v
+		default:
+			return invalid
+		}
+	}
+	c.mu.Lock()
+	if enabledPtr != nil {
+		c.audioEnabled = *enabledPtr
+	}
+	if mutedPtr != nil {
+		c.audioMuted = *mutedPtr
+	}
+	enabled, muted := c.audioEnabled, c.audioMuted
+	ports := c.ports
+	c.mu.Unlock()
+	if ports != nil {
+		ports.audioMuted.Store(muted)
+	}
+	b, _ := json.Marshal(struct {
+		OK      bool `json:"ok"`
+		Enabled bool `json:"enabled"`
+		Muted   bool `json:"muted"`
+	}{true, enabled, muted})
 	return string(b)
 }
 
