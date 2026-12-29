@@ -207,7 +207,7 @@ const controlCommands = {
 }
 const controlGroup = Object.keys(controlCommands).map(key => JSON.stringify(key)).join(', ')
 assert.equal(dispatch.get(controlGroup)?.trim(), 'return c.controlRequest(cmd, fields)')
-const mediaCommands = ['stats', 'set_media_prefs', 'set_audio']
+const mediaCommands = ['stats', 'set_media_prefs', 'set_audio', 'set_display_enabled', 'get_display_state', 'set_super_screen', 'restore_display']
 const names = [...dispatch.keys()].flatMap(k => JSON.parse('[' + k + ']'))
 assert.equal(names.length, 21 + mediaCommands.length)
 assert.deepEqual(names.sort(), [...Object.keys(commands), ...Object.keys(controlCommands), ...mediaCommands].sort())

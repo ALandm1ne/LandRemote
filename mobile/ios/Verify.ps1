@@ -210,7 +210,7 @@ $commands = [ordered]@{
     bind_text_target='editorGeneration,presentId'; cancel_text_target='editorGeneration'
     configure_signal='url,cert_pin,token'; list_peers=''; upsert_peer='peer'; revoke_peer='peer_id'; pair='code,host_hint'
 }
-$mediaCommands = 'stats','set_media_prefs','set_audio'
+$mediaCommands = 'stats','set_media_prefs','set_audio','set_display_enabled','get_display_state','set_super_screen','restore_display'
 Require-Condition ($client.Contains('fields["command"]') -and
     $dispatch.Count -eq ($commands.Count + $mediaCommands.Count)) 'Request dispatch'
 Compare-Names (@($commands.Keys) + $mediaCommands) @($dispatch.Keys) 'Go dispatch'
