@@ -343,7 +343,7 @@ func printSelftest(res result, redact bool) {
 	}
 	fmt.Println(res.redacted())
 }
-func main() {
+func cliMain() {
 	ctx, stop := ossignal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	if e := cli(ctx, os.Args[1:]); e != nil {
