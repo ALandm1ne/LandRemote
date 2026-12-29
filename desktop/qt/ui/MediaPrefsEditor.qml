@@ -46,6 +46,7 @@ ColumnLayout {
         font.pixelSize: Views.Theme.caption
     }
     component Readout: Views.PlainLabel {
+        textRole: "numeric"
         Layout.preferredWidth: 80
         horizontalAlignment: Text.AlignRight
         font.pixelSize: Views.Theme.compact
@@ -149,6 +150,7 @@ ColumnLayout {
         }
         Caption {
             Layout.bottomMargin: 4
+            textRole: "numeric"
             text: (editor.measuredMbps < 0 ? "" : qsTr("实测 %1 Mbps · ").arg(editor.measuredMbps.toFixed(1)))
                 + qsTr("自动模式按分辨率和帧率调整，最高 60 Mbps。")
         }

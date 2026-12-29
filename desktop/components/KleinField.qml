@@ -3,7 +3,7 @@ import QtQuick.Controls.Basic
 
 TextField {
     id: control
-    implicitHeight: 32
+    implicitHeight: Theme.controlHeight
     hoverEnabled: true
     leftPadding: 10; rightPadding: 10
     font.family: Theme.fontFamily
@@ -16,9 +16,9 @@ TextField {
     background: Rectangle {
         radius: Theme.radius
         color: control.enabled ? Theme.controlSurface : Theme.canvas
-        border.width: control.activeFocus ? 2 : 1
+        border.width: 1
         Behavior on border.color { ColorAnimation { duration: Theme.motion } }
-        border.color: !control.enabled ? Theme.line : control.activeFocus ? Theme.accent
-            : control.hovered ? Theme.muted : Theme.lineStrong
+        border.color: !control.enabled ? Theme.line : control.hovered ? Theme.muted : Theme.lineStrong
+        KleinFocusRing { focused: control.activeFocus }
     }
 }

@@ -50,6 +50,6 @@ Rectangle {
         visible: Theme.darkMode
         x: surface.radius; y: 1
         width: Math.max(0, surface.width - x * 2); height: 1
-        color: Theme.topHighlight
+        color: Qt.alpha(Theme.topHighlight, Theme.topHighlight.a * 0.3)
     }
 }

@@ -33,6 +33,9 @@
     <file alias="components/ViewportControls.qml">../components/ViewportControls.qml</file>
     <file alias="components/InboundBanner.qml">../components/InboundBanner.qml</file>
     <file alias="components/KleinDialog.qml">../components/KleinDialog.qml</file>
+    <file alias="components/KleinDialogActions.qml">../components/KleinDialogActions.qml</file>
+    <file alias="components/KleinCheckbox.qml">../components/KleinCheckbox.qml</file>
+    <file alias="components/KleinFocusRing.qml">../components/KleinFocusRing.qml</file>
     <file alias="components/KleinGroup.qml">../components/KleinGroup.qml</file>
     <file alias="components/KleinSegmented.qml">../components/KleinSegmented.qml</file>
     <file alias="components/KleinSurface.qml">../components/KleinSurface.qml</file>

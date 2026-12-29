@@ -24,6 +24,7 @@ ColumnLayout {
             spacing: 0
             PlainLabel { text: qsTr("画面缩放") }
             PlainLabel {
+                textRole: "numeric"
                 objectName: "manualZoomLabel"
                 visible: !!controls.viewport?.manualZoom
                 color: Theme.secondary
@@ -44,6 +45,7 @@ ColumnLayout {
         }
     }
     PlainLabel {
+        textRole: "numeric"
         objectName: "viewportBadge"
         Layout.fillWidth: true
         Layout.minimumWidth: 0
@@ -67,6 +69,7 @@ ColumnLayout {
         }
     }
     PlainLabel {
+        textRole: "numeric"
         objectName: "viewportDimensions"
         Layout.fillWidth: true
         Layout.minimumWidth: 0
@@ -152,7 +155,7 @@ ColumnLayout {
         Layout.fillWidth: true
         Layout.minimumWidth: 0
         visible: controls.devicePrefs && text.length > 0
-        color: Theme.warning
+        color: Theme.warningText
         font.pixelSize: Theme.caption
         wrapMode: Text.Wrap
         text: controls.settings?.error || ""

@@ -97,7 +97,7 @@ Pane {
     }
     component Preference: KleinSwitch {
         Layout.fillWidth: true
-        Layout.preferredHeight: 42
+        Layout.preferredHeight: Theme.rowHeight
         trailingIndicator: true
     }
 
@@ -495,7 +495,7 @@ Pane {
                         }
                         ViewButton {
                             objectName: "deviceAction"
-                            Layout.minimumWidth: 96; Layout.preferredHeight: 34
+                            Layout.minimumWidth: 96; Layout.preferredHeight: Theme.primaryActionHeight
                             visible: !!page.device
                             variant: "primary"
                             enabled: visible && (page.phase === "ready" || page.phase === "connected")
@@ -510,7 +510,7 @@ Pane {
                         ViewButton {
                             objectName: "readOnlyAction"
                             visible: page.phase === "ready"
-                            Layout.preferredHeight: 34
+                            Layout.preferredHeight: Theme.primaryActionHeight
                             text: qsTr("只读观察")
                             onClicked: page.readOnlyRequested(page.selectedId)
                         }
@@ -519,7 +519,7 @@ Pane {
                             visible: page.phase === "connected" && !!page.device
                                 && !!page.device.fileTransfer && !!page.device.canSendFiles
                             enabled: page.settingsEnabled
-                            Layout.preferredHeight: 34
+                            Layout.preferredHeight: Theme.primaryActionHeight
                             text: qsTr("发送文件…")
                             onClicked: page.sendFilesRequested()
                         }
@@ -527,7 +527,7 @@ Pane {
                             objectName: "openFileManagerBtn"
                             visible: page.phase === "connected" && !!page.device && !!page.device.canFileManager
                             enabled: page.settingsEnabled
-                            Layout.preferredHeight: 34
+                            Layout.preferredHeight: Theme.primaryActionHeight
                             text: qsTr("文件管理")
                             onClicked: page.fileManagerRequested()
                         }
@@ -540,7 +540,7 @@ Pane {
                         Layout.bottomMargin: 10
                         font.pixelSize: Theme.caption
                         wrapMode: Text.Wrap
-                        color: Theme.warning
+                        color: Theme.warningText
                         text: qsTr("对端 Windows 防火墙可能拦截入站连接，请在被控端「设置 → 网络与信令」中修复网络权限。")
                     }
                 KleinGroup {
@@ -568,7 +568,7 @@ Pane {
                         ViewButton {
                             id: media
                             objectName: "deviceMediaSettings"
-                        Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.preferredHeight: 42
+                        Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.preferredHeight: Theme.rowHeight
                         Layout.leftMargin: -8; Layout.rightMargin: -8
                             leftPadding: 8; rightPadding: 8
                             variant: "quiet"; text: qsTr("画质与音频")
@@ -581,7 +581,7 @@ Pane {
                                     horizontalAlignment: Text.AlignRight
                                     text: page.mediaSummary
                                     font.family: Theme.fontFamily
-                                    font.features: ({ "tnum": 1 })
+                                    textRole: "numeric"
                                     color: media.enabled ? Theme.secondary : Theme.muted
                                     font.pixelSize: Theme.compact
                                 }

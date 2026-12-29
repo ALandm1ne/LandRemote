@@ -6,7 +6,7 @@ Switch {
     property bool trailingIndicator: false
     padding: 0
     spacing: text ? 10 : 0
-    implicitHeight: 32
+    implicitHeight: Theme.controlHeight
     implicitWidth: implicitContentWidth
     hoverEnabled: true
     font.family: Theme.fontFamily
@@ -17,8 +17,8 @@ Switch {
         implicitHeight: 22
         anchors.verticalCenter: parent.verticalCenter
         radius: height / 2
-        color: !control.enabled ? Theme.switchTrackDisabled
-            : control.checked ? (control.down ? Theme.pressed : Theme.indicator)
+        color: !control.enabled ? (control.checked ? Theme.primaryDisabledBg : Theme.switchTrackDisabled)
+            : control.checked ? (control.down ? Theme.pressed : control.hovered ? Theme.indicatorHover : Theme.indicator)
             : control.down || control.hovered ? Theme.switchTrackOffFillHover : Theme.switchTrackOffFill
         border.width: 1
         border.color: !control.enabled || control.checked ? "transparent"
@@ -28,7 +28,9 @@ Switch {
             x: 2 + (parent.width - width - 4) * control.visualPosition
             anchors.verticalCenter: parent.verticalCenter
             width: 18; height: 18; radius: 9
-            color: Theme.primaryText
+            color: control.enabled ? Theme.primaryText : Theme.knobDisabled
+            scale: !control.enabled ? 1 : control.down ? 0.94 : control.hovered ? 1.06 : 1
+            Behavior on scale { NumberAnimation { duration: Theme.motion; easing.type: Easing.OutCubic } }
             border.width: 1; border.color: Theme.knobRim
             Rectangle {
                 z: -1; y: 1
@@ -37,12 +39,7 @@ Switch {
             }
             Behavior on x { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
         }
-        Rectangle {
-            anchors.fill: parent; anchors.margins: -3
-            radius: height / 2
-            visible: control.visualFocus
-            color: "transparent"; border.width: 1; border.color: Theme.accent
-        }
+        KleinFocusRing { focused: control.visualFocus; cornerRadius: parent.radius }
     }
     contentItem: PlainLabel {
         leftPadding: control.trailingIndicator ? 0 : control.indicator.width + control.spacing

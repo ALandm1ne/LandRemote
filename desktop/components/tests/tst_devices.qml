@@ -177,6 +177,9 @@ Item {
                     check(theme.primaryText, fill, 4.5)
                 check(theme.placeholderInk, theme.controlSurface, 4.5)
                 check(theme.selectedSecondary, theme.rowSelected, 4.5)
+                for (const bg of [theme.surface, theme.canvas, theme.groupSurface, theme.controlSurface,
+                                  theme.warningBg, theme.hoverSurface, theme.pressedSurface])
+                    check(theme.warningText, bg, 4.5)
                 for (const track of [theme.switchTrackOff, theme.switchTrackOffHover, theme.sliderTrackOff])
                     check(track, theme.groupSurface, 3)
             }

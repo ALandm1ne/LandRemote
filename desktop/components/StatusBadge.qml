@@ -4,7 +4,8 @@ Rectangle {
     id: badge
     property alias text: label.text
     property string tone: "neutral"
-    property bool pill: false
+    property string mode: "dot"
+    property bool pill: mode === "pill"
     property bool selected: false
     readonly property int inset: pill ? 8 : 0
     readonly property color dotColor: tone === "online" ? Theme.online : tone === "warning" ? Theme.warning

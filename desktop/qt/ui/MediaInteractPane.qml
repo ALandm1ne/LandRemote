@@ -184,6 +184,7 @@ ScrollView {
             }
             Views.PlainLabel {
                 Layout.preferredWidth: 40; horizontalAlignment: Text.AlignRight
+                textRole: "numeric"
                 text: settingsVolume.valueAt(settingsVolume.position) + "%"
                 font.pixelSize: Views.Theme.compact
             }

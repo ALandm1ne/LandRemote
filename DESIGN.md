@@ -53,12 +53,12 @@ All hex and RGBA tokens live exclusively in `Theme.qml` (and mirror in `desktop/
 | Pressed Surface | `pressedSurface` | `#383D47` | Tactile press state |
 | Subtle Hairline | `line` | `rgba(255, 255, 255, 0.08)` (`#14FFFFFF`) | Inset dividers, structural splits |
 | Control Border | `lineStrong` | `rgba(255, 255, 255, 0.13)` (`#21FFFFFF`) | Inputs, secondary buttons, popovers |
-| Top Rim Highlight | `topHighlight` | `rgba(255, 255, 255, 0.12)` (`#1FFFFFFF`) | Linear-style `1px` crisp top inner highlight on dialogs/popovers |
+| Top Rim Highlight | `topHighlight` | `rgba(255, 255, 255, 0.12)` (`#1FFFFFFF`) | Use 30% of this alpha for the inner rim of a `KleinSurface` so the outer stroke stays distinct |
 | Ambient Shadow | `shadowColor` | `rgba(0, 0, 0, 0.45)` (`#73000000`) | Deep ambient separation for floating overlays |
 | Primary Ink | `ink` | `#F5F5F7` | Headings, primary labels |
 | Secondary Ink | `secondary` | `#9A9FA8` | Metadata, hints, inactive icons |
 | Muted Ink | `muted` | `#6F7580` | Disabled labels, placeholders |
-| Modal Scrim | `scrim` | `rgba(5, 6, 8, 0.62)` (`#9E050608`) | Modal backdrop |
+| Modal Scrim | `scrim` | `rgba(0, 0, 0, 0.44)` (`#70000000`) | Keep the underlying workspace and inbound safety state legible |
 
 ### 2.3 Refined Klein Blue Brand & Semantic States
 
@@ -67,7 +67,7 @@ All hex and RGBA tokens live exclusively in `Theme.qml` (and mirror in `desktop/
   - White `#FFFFFF` on `#3465E8` (dark) and `#0038C2` (light) meets WCAG AA (≥4.5:1) contrast across default, hover, and pressed states.
 - **Semantics** (state-only):
   - **Online**: Light `#14804A` (`#EAF6EF` bg) · Dark `#46C987` (`#173026` bg)
-  - **Warning**: Light `#B86B00` (`#FFF5E5` bg) · Dark `#F0B44C` (`#34291B` bg)
+  - **Warning** uses `warning` for dots and icons only (Light `#B86B00`, Dark `#F0B44C`). Use `warningText` for copy and links (Light `#82490B`, Dark `#F5CD8C`). Keep ≥4.5:1 contrast on canvas, surface, group, control, hover, pressed and warning backgrounds (`#FFF5E5` / `#34291B`).
   - **Danger**: Light `#C92A38` (`#FDEEEF` bg) · Dark `#FF7B84` (`#3B2025` bg) · Solid `#D12F3D` / Pressed `#B12230`
 - **Viewer Video Overlays (`StatusHud` / video canvas)**: Always dark translucent glass (`#E614161A` + `rgba(255,255,255,0.12)` hairline) so telemetry remains crisp over white documents and dark videos alike. Opacity is applied **once** on the HUD container—never double-stacked on text and background.
 
@@ -102,7 +102,21 @@ LandRemote bundles 100% SIL OFL 1.1 fonts under `desktop/qt/fonts/` (loaded at s
 - Modals / dialogs / control center: `largeRadius: 12`
 - Full pills (`height / 2`): strictly reserved for `KleinSwitch` tracks, status dots, and compact micro-badges.
 
-### 4.2 Target Heights
+### 4.2 Layout tokens and target heights
+
+All measurements are logical pixels. Use these `Theme` tokens for new layouts.
+
+| Spacing | px | Control or dialog | px |
+| --- | ---: | --- | ---: |
+| `spaceXS` | 4 | `compactControlHeight` | 28 |
+| `spaceSM` | 8 | `controlHeight` | 32 |
+| `spaceMD` | 12 | `primaryActionHeight` | 34 |
+| `spaceLG` | 16 | `rowHeight` | 42 |
+| `spaceXL` | 20 | `dialogPadding` | 20 |
+| `spaceXXL` | 24 | `dialogActionSpacing` | 8 |
+
+Use `controlHeight` for aligned dialog actions and `primaryActionHeight` for the workbench’s main action row.
+
 - Main workbench title bar: `40px`
 - Remote viewer non-fullscreen title bar: `36px`
 - Bottom status bar: `30px` (expands cleanly when inbound control is active)
@@ -110,14 +124,18 @@ LandRemote bundles 100% SIL OFL 1.1 fonts under `desktop/qt/fonts/` (loaded at s
 - Preference / settings rows inside Inset Grouped blocks: `42px` (with `14px` horizontal padding and `1px` inset hairline dividers between rows)
 
 ### 4.3 Apple-Tactile Primitives (`desktop/components/`)
-1. **`KleinSegmented`**: Unified segmented control with a soft inset track (`Theme.segmentedTrack`), elevated rounded thumb (`Theme.segmentedThumb` with a subtle border and `Theme.accentText` label), and smooth `120ms` `OutCubic` sliding pill indicator. Replaces scattered multi-button option clusters in Settings and Media preferences.
-2. **`KleinGroup`**: macOS System Settings-style Inset Grouped container (`Theme.groupSurface`, `cardRadius: 10`, subtle `1px` hairline border, optional uppercase/muted section header above and muted caption below) for clean grouping without card-in-card clutter.
-3. **`KleinSwitch`**: Solid soft neutral track (`38×22px`) turning refined Klein blue when checked, pure white `18px` circular knob with subtle rim/shadow and crisp `120ms` travel.
-4. **`KleinSlider`**: Refined `4px` rounded track with Klein-blue active fill, pure white `16px` circular knob with soft border/shadow and crisp hover/press scale.
-5. **`KleinDialog`**: Floating elevation (`shadowColor` halo + `1px` dark-mode `topHighlight` rim + `1px` subtle outer stroke), clean padding, zero heavy outlines.
-6. **`ViewButton`**: Disciplined variants (`primary`, `secondary`, `quiet`, `danger`, `quiet-danger`) with distinct default/hover/pressed/focus/disabled states and `≤110ms` immediate feedback.
-7. **`StatusBadge`**: Crisp `6px` dot + clean label (optional soft pill when acting as a standalone state indicator), never full-width boxed capsules.
-8. **`UtilityIcon` (Unified 1.5px SF-Style Vector Icons)**: Rounded-cap, rounded-join `1.5px` stroke SVG/vector glyph set covering workbench chrome, settings navigation (`general`, `update`, `network`, `diagnostics`), file manager (`computer`, `home`, `folder`, `file`, `upload`, `download`, `refresh`, `plus`, `search`, `back`, `more`), and viewer controls (`display`, `audio`, `clipboard`, `lock`, `fullscreen`, `close`, `shield`). Crisp at 100% / 125% / 150% / 200% DPI.
+- **`KleinFocusRing`** draws a 2px `focusRing` stroke with a 3px outward offset. Bind `focused` to the control’s `visualFocus`, or `activeFocus` for a text field. Match `cornerRadius` to the outlined shape. Reserve room for the ring at clipped edges.
+- **`KleinCheckbox`** uses a 16×16 square with a 4px radius and vector checkmark. Use `text` and optional `description` for a suppression choice or independent option. The whole row toggles, with at least 28px of hit height. Give an unlabelled option an accessible name.
+- **`KleinSwitch`** applies immediate on/off settings with a 38×22 track and 18px thumb. **`KleinSlider`** uses a 4px track and 16px thumb. Both share hover, press and disabled colors and knob feedback.
+- **`KleinSegmented`** presents one choice per group with a 120ms sliding thumb. Left and Right move focus and emit `chosen(value)`, skipping disabled choices. The caller supplies `currentValue` and can set a contextual `Accessible.name`.
+- **`KleinGroup.variant`** defaults to `grouped` with a subtle hairline. Use `plain` for a borderless inset fill and `transparent` for spacing alone in dialogs and popovers.
+- **`KleinDialog.dialogRole`** supports `alert` for confirmations, `form` (default) for editing and `workspace` for larger tools. Their preferred widths are 420, 480 and 680px respectively, capped by the available window width. Alerts and forms use `dialogPadding`. Workspaces use `spaceLG`. Outside dismissal requires `allowOutsideDismiss`. Explicit `closePolicy` still takes precedence, including dirty-state guards. Supply a single implicit-height layout through `body` to scroll within `maximumHeight` while the header and footer stay in place. An explicit `contentItem` owns its own scrolling.
+- **`KleinDialogActions`** goes in `footer`. Declare buttons in display order, right-aligned by default with `dialogActionSpacing`, a 72px minimum width and `controlHeight`. Set `balanced` for equal widths or provide a `leading` component for an auxiliary action.
+- **`ViewButton.role`** supports `primary`, `secondary`, `quiet` and `destructive`. Reserve the red border and tint for destructive actions. Quiet actions gain a neutral surface on hover or press. Legacy `primary`, `selected`, `highlighted` and `variant` bindings remain supported, including `danger`, `quiet-danger`, `ghost` and `dark`. An explicit `variant` takes precedence over `role`.
+- **`PlainLabel.textRole`** defaults to `body`. Use `caption` for metadata, `numeric` for tabular readouts and `mono` for technical strings. Keep peer and host text in `Text.PlainText`.
+- **`KleinProgress`** uses `indeterminate` while preparing a transfer with unknown progress. Switch to the measured fraction once available.
+- **`StatusBadge.mode`** defaults to `dot` with a 6px indicator and quiet text. Reserve `pill` for a standalone state. Use the `warning` or `danger` tone for problems. The existing `pill` boolean remains supported.
+- **`UtilityIcon`** uses rounded, 1.5px vector strokes for navigation, file actions and viewer controls at 100%, 125%, 150% and 200% DPI.
 
 ### 4.4 Signature Motion & Latency Rules
 - High-frequency interactions (device switch, connect, switch/segmented toggle, file navigation, viewer input): crisp `≤120ms`, zero staggered list fly-ins or bouncy springs.
@@ -135,14 +153,16 @@ LandRemote bundles 100% SIL OFL 1.1 fonts under `desktop/qt/fonts/` (loaded at s
      - Sidebar: `我的设备` + inline refresh icon + `+` pair trigger + compact `50px` device rows with `3px` Klein-blue active pill, status dot, and subtle secondary connection hint.
      - Right canvas: compact device header (device name `20px` DemiBold + status dot + metadata left; primary `进入桌面` + subtle `只读观察` + `文件管理` right), followed by macOS-style `KleinGroup` inset sections (`连接偏好`, `画质与音频` disclosure row) with indented `1px` dividers.
    - `30px` bottom status bar with subtle status dot + service state + share state; expands seamlessly into a high-visibility `InboundBanner` safety bar (`撤销键鼠` / `断开入站`) when controlled.
-2. **Settings Dialog (`SettingsDialog.qml` + `UpdatePane.qml` + `SignalPane.qml` + `DiagPane.qml`)**:
-   - Upgraded to **macOS System Settings dual-pane** (`~680×560`, responsive collapse on narrow windows): left `172px` sidebar (`Theme.sidebar`) with `1.5px` vector icons + labels (`常规与权限`, `检查更新`, `网络与信令`, `诊断日志`), right scrollable detail pane (`Theme.surface`) using `KleinGroup` inset sections and `KleinSegmented` controls.
+2. **Settings Dialog (`SettingsDialog.qml` + `MediaInteractPane.qml` + `UpdatePane.qml` + `SignalPane.qml` + `DiagPane.qml`)**:
+   - Upgraded to **macOS System Settings dual-pane** (`~680×560`, responsive collapse on narrow windows): left `172px` sidebar (`Theme.sidebar`) with `1.5px` vector icons + labels (`常规与权限`, `媒体与交互`, `检查更新`, `网络与信令`, `诊断日志`), right scrollable detail pane (`Theme.surface`) using `KleinGroup` inset sections and `KleinSegmented` controls.
    - Bottom footer retains Windows Property Sheet button order (`确定` / `取消` / `应用`) + unsaved-changes confirmation guard.
 3. **File Manager Dialog (`FileManagerDialog.qml`)**:
-   - Unified dual-pane local + remote Windows explorer (`此电脑` / `C:\` / `D:\` + `此电脑 · 主目录 · 桌面 · 下载 · 文档` quick chips on both sides), crisp vector folder/drive/file icons, tabular byte sizes/speeds (`Inter` with `tnum`), auto-refresh on upload/download completion, and refined transfer queue.
+   - Unified dual-pane local + remote Windows explorer (`此电脑` / `C:\` / `D:\` + `此电脑 · 主目录 · 桌面 · 下载 · 文档` quick chips on both sides), crisp vector folder/drive/file icons, tabular byte sizes/speeds (`Inter` with `tnum`), auto-refresh on upload/download completion, and a transfer queue.
+   - `清空已完成` removes only `complete`, `skipped` and `cancelled` tasks. Failed tasks retain their checkpoints until the user resumes or chooses `放弃传输` for that row.
 4. **Remote Viewer (`RemoteViewerWindow.qml`, `SessionControlCenter.qml`, `StatusHud.qml`)**:
    - Light/dark theme harmony on non-fullscreen `36px` titlebar (subtle hairline, refined status dot, `Inter` session clock with `tnum`, compact right-aligned tools).
    - `SessionControlCenter` (`368px` stable width) structured with `KleinGroup` inset sections, `KleinSegmented` selectors, and isolated destructive actions (`断开连接`).
+   - Fullscreen hides the title bar. A passive hint shows the configured exit chord for 2.8 seconds or directs users to the native tray action `退出远控全屏` when disabled. Keep Esc available to remote applications.
    - `StatusHud` narrow, mouse-pass-through, `JetBrains Mono` telemetry, single-layer opacity.
 
 ---
@@ -156,5 +176,5 @@ Every UI iteration must pass:
    - 0 devices, 1 device, 3+ devices, inbound-controlled state
    - Default (`960×640`), narrow (`560×600`), wide (`1280×800`)
    - `100%`, `125%`, `150%` DPI scale factors
-   - Settings (all 4 panes), File Manager, Pair Device wizard, Media Prefs, Remote Viewer titlebar + Control Center + StatusHud (over bright and dark scenes)
+   - Settings (all 5 panes), File Manager, Pair Device wizard, Media Prefs, Remote Viewer titlebar + Control Center + StatusHud (over bright and dark scenes)
 3. Iterative Codex 5-dimension visual critique (first-impression craft, typographic alignment & spacing, surface depth & breathing room, cross-view consistency, contrast & high-DPI sharpness) until a full pass reports **zero P0/P1 defects**.
