@@ -32,7 +32,7 @@
 #include <QScopedValueRollback>
 #include <QTemporaryDir>
 #include <QTest>
-#include <QtTest/qtestwheel.h>
+#include <QWheelEvent>
 #include <windows.h>
 #include <commctrl.h>
 #include <QScopeGuard>
@@ -380,6 +380,27 @@ class ShellTest : public QObject {
     static bool click(QQuickWindow *window, const char *name) {
         auto *item = window->findChild<QQuickItem *>(name);
         return item && item->isVisible() && item->isEnabled() && QMetaObject::invokeMethod(item, "click");
+    }
+    static void wheelAt(QQuickWindow *window, const QPointF &position) {
+        // Qt 6.8's offscreen QPA rescales QTest::wheelEvent positions at high DPI.
+        // Deliver the same logical point used for the mouse and zoom anchor.
+        QWheelEvent event(position, window->mapToGlobal(position), {}, {0, 120},
+                          Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+        QCoreApplication::sendEvent(window, &event);
+    }
+    static QStringList choiceLabels(QObject *picker) {
+        QStringList labels;
+        for (int i = 0; i < picker->property("count").toInt(); ++i) {
+            QString label;
+            if (!QMetaObject::invokeMethod(picker, "textAt", Q_RETURN_ARG(QString, label), Q_ARG(int, i))) return {};
+            labels.append(label);
+        }
+        return labels;
+    }
+    static bool chooseOption(QQuickItem *picker, const QString &label) {
+        if (!picker || !picker->isVisible() || !picker->isEnabled()) return false;
+        const int index = choiceLabels(picker).indexOf(label);
+        return index >= 0 && QMetaObject::invokeMethod(picker, "activated", Q_ARG(int, index));
     }
     static QStringList settingsPrimaries(QQuickWindow *window) {
         QStringList names;
@@ -1504,7 +1525,7 @@ private slots:
         QCOMPARE(surface->panX(),before - 12*window->effectiveDevicePixelRatio());
         QTest::mouseRelease(window,Qt::LeftButton,{},drag + QPoint(12,0));
         const auto anchor = client->normalized(localDrag).value();
-        QTest::wheelEvent(window,drag,{0,120});
+        wheelAt(window, drag);
         QCOMPARE(surface->zoomFactor(),2.3);
         const auto anchored = client->normalized(localDrag).value();
         QVERIFY(std::abs(anchored.x()-anchor.x()) < 1./(surface->frameWidth()*surface->zoomFactor()));
@@ -1525,7 +1546,7 @@ private slots:
         QVERIFY(QMetaObject::invokeMethod(popup,"close"));
         QVERIFY(!surface->actualSize() && !h->isVisible() && !v->isVisible());
         QCOMPARE(surface->viewportRect(),fit);
-        QTest::wheelEvent(window,drag,{0,120});
+        wheelAt(window, drag);
         QVERIFY(surface->actualSize());
         QCOMPARE(surface->zoomFactor(),.25*1.15);
         client->closeSession();
@@ -1586,8 +1607,13 @@ private slots:
         QVERIFY(client->geometryRevision() > revision);
         QCOMPARE(client->effectiveScale(), 1.);
         QVERIFY(client->is1To1PixelExact() && client->pannable());
+        QVERIFY(!edge->isVisible() && !reset->isVisible());
+        QVERIFY(click(w, "viewportButton"));
+        auto *viewportMenu = w->findChild<QObject *>("viewportMenu");
+        QVERIFY(viewportMenu);
+        QTRY_VERIFY(viewportMenu->property("opened").toBool());
         QVERIFY(edge->isVisible() && reset->isVisible());
-        QCOMPARE(menu->property("width").toReal(), 368.);
+        QCOMPARE(viewportMenu->property("width").toReal(), 368.);
         QVERIFY(!client->edgePanEnabled());
         QVERIFY(click(w, "edgePanSwitch"));
         QVERIFY(client->edgePanEnabled());
@@ -1600,18 +1626,13 @@ private slots:
             QVERIFY(w->property("darkChrome").toBool());
             saveFixtureImage(w,"viewer-actual-dark.png");
         }
-        QVERIFY(click(w, "displayButton"));
-        auto *displayMenu = w->findChild<QObject *>("displayMenu");
-        QVERIFY(displayMenu);
-        QTRY_VERIFY(displayMenu->property("opened").toBool());
-        QCOMPARE(displayMenu->property("width").toReal(), 368.);
         QVERIFY(click(w, "zoomInButton"));
         QVERIFY(client->manualZoom() && !client->is1To1PixelExact());
         QCOMPARE(client->effectiveScale(), 1.15);
         roundTrip({642,363});
         QVERIFY(click(w, "zoomOutButton"));
         QVERIFY(!client->manualZoom() && client->is1To1PixelExact());
-        QVERIFY(click(w, "displayMenuBack"));
+        QVERIFY(click(w, "viewportMenuBack"));
         QTRY_VERIFY(menu->property("opened").toBool());
         QVERIFY(QMetaObject::invokeMethod(menu,"close"));
         QTest::mouseMove(w,centerOf(surface));
@@ -1674,12 +1695,15 @@ private slots:
         QCOMPARE(actualDrop["x"].toDouble(), expectedPoint->x());
         QCOMPARE(actualDrop["y"].toDouble(), expectedPoint->y());
         QVERIFY(click(w, "quickSettingsButton"));
+        QVERIFY(click(w, "viewportButton"));
         QVERIFY(click(w, "resetPanButton"));
         QCOMPARE(layout.sourceRectPx.x, 640.);
         QCOMPARE(layout.sourceRectPx.y, 360.);
+        QVERIFY(click(w, "viewportMenuBack"));
         QVERIFY(click(w, "viewportFillButton"));
         QCOMPARE(client->scaleMode(), "fill");
         QCOMPARE(client->effectiveScale(), .5);
+        QVERIFY(click(w, "viewportButton"));
         QVERIFY(!client->pannable() && !client->is1To1PixelExact() && !edge->isVisible());
         revision = client->geometryRevision();
         w->resize(qRound(960 / dpr), w->height());
@@ -1693,7 +1717,7 @@ private slots:
         roundTrip({0,0});
         roundTrip({500,250});
         roundTrip({959,719});
-        QCOMPARE(menu->property("width").toReal(), 368.);
+        QCOMPARE(viewportMenu->property("width").toReal(), 368.);
         saveFixtureImage(w,"viewer-fill.png");
         RemoteViewerController restored;
         QCOMPARE(restored.scaleMode(), "fill");
@@ -1709,9 +1733,10 @@ private slots:
         if (qEnvironmentVariableIntValue("LANDREMOTE_QT_TEST_IMAGES") == 1) {
             w->resize(w->minimumSize());
             QTRY_COMPARE(surface->width(),400.);
-            QCOMPARE(menu->property("width").toReal(),368.);
+            QCOMPARE(viewportMenu->property("width").toReal(),368.);
             saveFixtureImage(w, "viewer-pan-small.png");
         }
+        QVERIFY(click(w,"viewportMenuBack"));
         QVERIFY(click(w,"viewportFitButton"));
         QCOMPARE(client->scaleMode(), "fit");
         QVERIFY(!client->edgePanEnabled());
@@ -1767,7 +1792,9 @@ private slots:
         QJsonObject pref{{"resolutionMode","custom"},{"customWidth",1920},{"customHeight",1080},
                          {"refreshHz",60},{"dpiMode","custom"},{"customDpiPercent",125},{"restoreOnDisconnect",true}};
         QJsonObject state{{"hasBaseline",true},{"currentMode",QJsonObject{{"width",1920},{"height",1080},{"refreshHz",60}}},
-                          {"resolutions",QJsonArray{QJsonObject{{"Width",1920},{"Height",1080},{"RefreshRatesHz",QJsonArray{60,120}}}}},
+                          {"resolutions",QJsonArray{
+                              QJsonObject{{"Width",1920},{"Height",1080},{"RefreshRatesHz",QJsonArray{60,120}}},
+                              QJsonObject{{"Width",2560},{"Height",1440},{"RefreshRatesHz",QJsonArray{75,144,165}}}}},
                           {"dpi",QJsonObject{{"supported",true},{"currentPercent",125},{"recommendedPercent",125},
                                              {"availablePercents",QJsonArray{100,125,150}}}}};
         send(DisplayState,{{"state",state},{"preference",pref}});
@@ -1805,7 +1832,7 @@ private slots:
                 QCOMPARE(mouse->property("mouseY").toReal(),surface->mapFromScene(end).y());
                 QTest::mouseRelease(window,button,{},end);
                 QVERIFY(!mouse->property("pressed").toBool());
-                QTest::wheelEvent(window,end,{0,120});
+                wheelAt(window, end);
             }
             QCOMPARE(hud->position(),fixedPosition);
         }
@@ -1817,10 +1844,15 @@ private slots:
         auto *content = quick->property("contentItem").value<QQuickItem *>();
         QVERIFY(content);
         for (const auto *name : {"qualityButton","audioButton","displayButton","superScreenButton",
-                                 "hudToggleButton","hudExpandedSwitch","hudOpacitySlider","viewportModeButton"}) {
+                                 "hudButton","viewportButton","viewportModeButton","disconnectButton","sasButton"}) {
             auto *item = window->findChild<QQuickItem *>(name);
             QVERIFY2(item && item->isVisible() && content->isAncestorOf(item),name);
             QTRY_VERIFY(content->contains(content->mapFromScene(centerOf(item))));
+        }
+        for (const auto *name : {"hudToggleButton","hudExpandedSwitch","hudOpacitySlider",
+                                 "viewportDimensions","edgePanSwitch","viewerDefaultWindowed","viewerInheritViewport"}) {
+            auto *item = window->findChild<QQuickItem *>(name);
+            QVERIFY2(item && !item->isVisible() && !content->isAncestorOf(item),name);
         }
         auto has = [&](int type) {
             collect();
@@ -1872,16 +1904,47 @@ private slots:
         QTRY_VERIFY(!quick->property("visible").toBool() && menu->property("opened").toBool());
         QCOMPARE(menu->property("width").toReal(),368.);
         saveFixtureImage(window,"viewer-display.png");
+        auto *resolution = window->findChild<QQuickItem *>("displayResolution");
+        auto *rate = window->findChild<QQuickItem *>("displayRefresh");
+        auto *dpi = window->findChild<QQuickItem *>("displayDpi");
+        auto *applyButton = window->findChild<QQuickItem *>("applyDisplayButton");
+        QVERIFY(resolution && rate && dpi && applyButton && !applyButton->isEnabled());
+        QCOMPARE(resolution->property("count").toInt(), 2);
+        QVERIFY(resolution->property("displayText").toString().contains("1920 × 1080 · 当前"));
+        QCOMPARE(rate->property("count").toInt(), 2);
+        QCOMPARE(rate->property("currentIndex").toInt(), 0);
+        QVERIFY(dpi->property("displayText").toString().contains("125% · 当前 · 推荐"));
+        QTest::mouseClick(window,Qt::LeftButton,{},centerOf(resolution));
+        auto *picker = resolution->property("popup").value<QObject *>();
+        QVERIFY(picker);
+        QTRY_VERIFY(picker->property("opened").toBool());
+        QVERIFY(client->localUiActive());
+        QTest::keyClick(window, Qt::Key_Down);
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_COMPARE(rate->property("count").toInt(), 3);
+        QCOMPARE(rate->property("displayText").toString(),"75 Hz");
+        QVERIFY(applyButton->isEnabled() && !has(DisplayApply));
         QVERIFY(click(window,"displayMenuBack"));
         QTRY_VERIFY(quick->property("opened").toBool() && !menu->property("visible").toBool());
         QVERIFY(client->localUiActive());
         QVERIFY(click(window,"displayButton"));
         QTRY_VERIFY(menu->property("opened").toBool());
         QVERIFY(client->localUiActive());
+        QCOMPARE(rate->property("count").toInt(), 2);
+        QVERIFY(!applyButton->isEnabled());
         messages.clear();
-        client->applyDisplay({{"customDpiPercent",150}});
+        QVERIFY(QMetaObject::invokeMethod(resolution,"activated",Q_ARG(int,1)));
+        QCOMPARE(rate->property("count").toInt(), 3);
+        QVERIFY(QMetaObject::invokeMethod(rate,"activated",Q_ARG(int,1)));
+        QVERIFY(QMetaObject::invokeMethod(dpi,"activated",Q_ARG(int,2)));
+        QVERIFY(!has(DisplayApply));
+        QVERIFY(click(window,"applyDisplayButton"));
         QTRY_VERIFY(has(DisplayApply));
         QCOMPARE(messages.last().second["savePreference"], QJsonValue(false));
+        QCOMPARE(messages.last().second["customWidth"].toInt(), 2560);
+        QCOMPARE(messages.last().second["customHeight"].toInt(), 1440);
+        QCOMPARE(messages.last().second["refreshHz"].toInt(), 144);
+        QCOMPARE(messages.last().second["customDpiPercent"].toInt(), 150);
         receipt();
         auto result = QJsonObject{{"ok",true},{"state",state},{"superScreenActive",true}};
         send(DisplayState,{{"state",state},{"preference",pref},{"result",result}});
@@ -2636,30 +2699,39 @@ private slots:
         QTRY_VERIFY(count(ClearInput) > clearCount);
         auto *options = qualityMenu->property("contentItem").value<QQuickItem *>();
         QVERIFY(options);
-        QVERIFY(buttonWithText(options, "匹配本机"));
+        auto pickerInPage = [&](const char *name) {
+            return visibleItem(options, [name](QQuickItem *item) { return item->objectName() == name; });
+        };
+        auto *fps = pickerInPage("fpsPicker");
+        QVERIFY(fps && choiceLabels(fps).contains("匹配本机"));
         auto checkRates = [&](int hz, QList<int> expected) {
             QVERIFY(QMetaObject::invokeMethod(client, "setMonitorRefreshHz", Q_ARG(int, hz)));
-            QVERIFY(buttonWithText(options, QString("匹配本机 (%1 Hz)").arg(hz)));
+            const auto labels = choiceLabels(fps);
+            QVERIFY(labels.contains(QString("匹配本机 (%1 Hz)").arg(hz)));
             for (int rate : {15, 30, 60, 75, 90, 120, 144, 165, 240})
-                QCOMPARE(bool(buttonWithText(options, QString("%1 fps").arg(rate))), expected.contains(rate));
+                QCOMPARE(labels.contains(QString("%1 fps").arg(rate)), expected.contains(rate));
         };
         checkRates(75, {30,60,75});
         checkRates(120, {30,60,90,120});
         checkRates(165, {30,60,90,120,144,165});
         saveFixtureImage(window,"viewer-quality.png");
         int edits = 0;
-        auto choose = [&](const QString &label) {
-            auto *button = buttonWithText(options,label);
-            QVERIFY2(button,qPrintable(label));
-            QVERIFY(QMetaObject::invokeMethod(button,"clicked"));
+        auto choose = [&](const QString &label, const char *picker = nullptr) {
+            if (picker) {
+                QVERIFY2(chooseOption(pickerInPage(picker), label), qPrintable(label));
+            } else {
+                auto *button = buttonWithText(options,label);
+                QVERIFY2(button,qPrintable(label));
+                QVERIFY(QMetaObject::invokeMethod(button,"clicked"));
+            }
             ++edits;
             QTRY_COMPARE(count(SetMediaPrefs),edits);
             QCOMPARE(QJsonDocument::fromJson(payloads.value(SetMediaPrefs)).object(),prefs);
         };
-        prefs["bitrateMbps"] = 30; choose("30M");
-        prefs["fpsCap"] = 60; choose("60 fps");
+        prefs["bitrateMbps"] = 30; choose("30 Mbps");
+        prefs["fpsCap"] = 60; choose("60 fps", "fpsPicker");
         QCOMPARE(payloads.value(SetMediaPrefs),QByteArray(R"({"bitrateMbps":30,"fpsCap":60,"encoderMode":"auto","audioBitrateKbps":96,"audioJitterMode":"low"})"));
-        prefs["bitrateMbps"] = 200; choose("200M");
+        prefs["bitrateMbps"] = 50; choose("50 Mbps");
         // A preceding command's echo can arrive between two clicks.
         media["notice"] = "";
         media["bitrateMbps"] = 30; media["fpsCap"] = 60;
@@ -2672,21 +2744,17 @@ private slots:
             QVERIFY(!field->property("acceptableInput").toBool());
             field->setProperty("text", QString::number(value));
             QVERIFY(field->property("acceptableInput").toBool());
-            if (fieldKey == "fpsCap") {
-                field->forceActiveFocus();
-                QTest::keyClick(window, Qt::Key_Return);
-            } else {
-                auto *apply = buttonWithText(field->parentItem(), "应用");
-                QVERIFY(apply && QMetaObject::invokeMethod(apply, "clicked"));
-            }
+            field->forceActiveFocus();
+            QTest::keyClick(window, Qt::Key_Return);
             prefs[fieldKey] = value;
             ++edits;
             QTRY_COMPARE(count(SetMediaPrefs), edits);
             QCOMPARE(QJsonDocument::fromJson(payloads.value(SetMediaPrefs)).object(),prefs);
         };
+        QVERIFY(chooseOption(fps, "自定义…"));
         custom("customFps", "fpsCap", 239);
         prefs["encoderMode"] = "software"; choose("兼容软编 (H.264)");
-        auto *bitrate = buttonWithText(options,"200M");
+        auto *bitrate = buttonWithText(options,"50 Mbps");
         QVERIFY(bitrate && bitrate->property("highlighted").toBool());
         custom("customBitrate", "bitrateMbps", 299);
         auto *slider = visibleItem(options, [](QQuickItem *item) { return item->objectName() == "targetBitrate"; });
@@ -2719,8 +2787,8 @@ private slots:
         QVERIFY(options);
         ++edits; // the custom bitrate slider committed on release
         prefs["audioJitterMode"] = "smooth"; choose("流畅抗抖 (100–200ms)");
-        prefs["audioBitrateKbps"] = 192; choose("192 kbps");
-        prefs["audioBitrateKbps"] = 510; choose("510 kbps");
+        prefs["audioBitrateKbps"] = 192; choose("192 kbps", "opusPicker");
+        prefs["audioBitrateKbps"] = 510; choose("510 kbps", "opusPicker");
         auto *mute = window->findChild<QQuickItem *>("audioMenuMute");
         QVERIFY(mute && QMetaObject::invokeMethod(mute,"clicked"));
         QTRY_COMPARE(count(SetAudioMute),1);
@@ -2728,9 +2796,13 @@ private slots:
         QCOMPARE(client->media()["audioVolume"].toInt(),100);
         QVERIFY(QMetaObject::invokeMethod(audioMenu,"close"));
         QVERIFY(click(window,"quickSettingsButton"));
+        auto *hudMenu = window->findChild<QObject *>("hudMenu");
+        QVERIFY(hudMenu && !toggle->isVisible());
+        QVERIFY(click(window,"hudButton"));
+        QTRY_VERIFY(aligned(hudMenu) && client->localUiActive());
         QVERIFY(click(window,"hudToggleButton"));
         QVERIFY(!client->hudVisible() && !hud->isVisible());
-        QVERIFY(aligned(quickMenu));
+        QVERIFY(aligned(hudMenu));
         media["hudVisible"] = true;
         media["hudPosX"] = 0.1; // Legacy saved positions must not move the fixed overlay.
         media["hudPosY"] = 0.2;
@@ -2739,7 +2811,7 @@ private slots:
         QVERIFY(!client->hudVisible() && !toggle->property("checked").toBool());
         QVERIFY(click(window,"hudToggleButton"));
         QVERIFY(client->hudVisible() && hud->isVisible());
-        QVERIFY(aligned(quickMenu));
+        QVERIFY(aligned(hudMenu));
         checkHudPlacement();
         QCOMPARE(count(SetHudPrefs),0);
         auto *opacity = window->findChild<QQuickItem *>("hudOpacitySlider");
@@ -2776,12 +2848,12 @@ private slots:
                 QVERIFY(click(window, "hudExpandedSwitch"));
                 QTRY_COMPARE(drops->isVisible(), expanded);
                 checkHudPlacement();
-                QVERIFY(aligned(quickMenu));
+                QVERIFY(aligned(hudMenu));
             }
         }
         QTest::mouseClick(window,Qt::LeftButton,{},centerOf(expand));
         QTRY_VERIFY(drops->isVisible());
-        QVERIFY(aligned(quickMenu));
+        QVERIFY(aligned(hudMenu));
         checkHudPlacement();
         auto *capture = hud->findChild<QQuickItem *>("hudCapture");
         QVERIFY(capture && capture->isVisible());
@@ -2795,6 +2867,19 @@ private slots:
         QCOMPARE(QJsonDocument::fromJson(payloads.value(SetHudPrefs)).object(),expectedHud);
         QCOMPARE(drops->property("text").toString(),"丢帧 5/3");
         QTRY_VERIFY(drops->implicitWidth() <= drops->parentItem()->width());
+        const auto normalWidth = hud->width();
+        stats["upstreamDrops"] = 123456789;
+        stats["pipeDrops"] = 987654321;
+        send(Telemetry,stats);
+        QTRY_COMPARE(drops->property("text").toString(),"丢帧 123456789/987654321");
+        QTRY_VERIFY(hud->width() > normalWidth && hud->width() <= 264.);
+        QVERIFY(drops->implicitWidth() <= drops->width() && !drops->property("truncated").toBool());
+        stats["upstreamDrops"] = 5;
+        stats["pipeDrops"] = 3;
+        send(Telemetry,stats);
+        QTRY_COMPARE(hud->width(),normalWidth);
+        QVERIFY(click(window,"hudMenuBack"));
+        QTRY_VERIFY(aligned(quickMenu));
         if (qEnvironmentVariableIntValue("LANDREMOTE_QT_TEST_IMAGES") == 1) {
             // Stress the lowest backdrop alpha over both extremes of synthetic video.
             QVERIFY(QMetaObject::invokeMethod(quickMenu,"close"));
@@ -2820,10 +2905,12 @@ private slots:
         QVERIFY(disconnect && disconnect->isVisible());
         QTRY_VERIFY(window->contentItem()->contains(centerOf(disconnect)));
         saveFixtureImage(window,"viewer-small.png");
+        QVERIFY(click(window,"hudButton"));
         QVERIFY(click(window,"hudExpandedSwitch"));
         QVERIFY(!drops->isVisible() && !capture->isVisible());
         expectedHud["expanded"] = false;
         QTRY_COMPARE(count(SetHudPrefs),2 * cycles + 2);
+        QVERIFY(click(window,"hudMenuBack"));
         QCOMPARE(quickMenu->property("x").toReal(),8.);
         QVERIFY(click(window, "qualityButton"));
         QTRY_VERIFY(qualityMenu->property("visible").toBool());
@@ -2847,6 +2934,7 @@ private slots:
         QVERIFY(!latency->isVisible());
         QCOMPARE(hud->findChild<QQuickItem *>("hudTransport")->property("text").toString(),"重连中");
         QVERIFY(!client->telemetry()["rttKnown"].toBool() && client->telemetry()["transport"].toString().isEmpty());
+        QVERIFY(click(window,"hudButton"));
         QVERIFY(click(window,"hudToggleButton"));
         QTRY_VERIFY(!hud->isVisible());
         QVERIFY(!client->hudVisible() && client->media()["hudVisible"].toBool());
@@ -3048,8 +3136,10 @@ private slots:
         auto *output = w->findChild<QObject *>("settingsAudioOutput");
         auto *apply = w->findChild<QQuickItem *>("settingsSaveButton");
         QVERIFY(settings && output && apply);
-        QTRY_COMPARE(ui.fixture.operations().count("list-audio-outputs"), 1);
         QTRY_COMPARE(ui.fixture.operations().count("get-cache-info"), 1);
+        QCOMPARE(ui.fixture.operations().count("list-audio-outputs"), 0);
+        QVERIFY(!ui.visible("settingsAudioOutput") && !ui.visible("clearCacheButton"));
+        QVERIFY(click(w, "settingsMaintenanceToggle"));
         QVERIFY(ui.visible("cacheSizeLabel") && ui.visible("cacheHint"));
         QSignalSpy cleared(&b, &Bridge::cacheActionFinished);
         QVERIFY(click(w, "clearCacheButton"));
@@ -3058,10 +3148,14 @@ private slots:
         auto choose = [](QObject *selector, const QVariant &id) {
             return QMetaObject::invokeMethod(selector, "chosen", Q_ARG(QVariant, id));
         };
-        QVERIFY(choose(output, "headset"));
         QVERIFY(click(w, "settingsDarkMode"));
         QVERIFY(click(w, "mediaTab"));
+        QTRY_COMPARE(ui.fixture.operations().count("list-audio-outputs"), 1);
         QTRY_VERIFY(ui.visible("mediaInteractPane") && ui.visible("settingsAudioOutput"));
+        QVERIFY(choose(output, "headset"));
+        QVERIFY(click(w, "generalTab"));
+        QVERIFY(!ui.visible("settingsAudioOutput"));
+        QVERIFY(click(w, "mediaTab"));
         QCOMPARE(output->property("selectedDeviceId").toString(), "headset");
         QVERIFY(QMetaObject::invokeMethod(output, "refreshRequested"));
         QTRY_COMPARE(ui.fixture.operations().count("list-audio-outputs"), 2);
@@ -3088,6 +3182,8 @@ private slots:
         QCOMPARE(badge->property("text").toString(), "等待重连");
         saveFixtureImage(w, "settings-media-waiting.png");
         QVERIFY(click(w, "generalTab"));
+        QVERIFY(!ui.visible("settingsAudioOutput") && !ui.visible("settingsAudioVolume"));
+        QVERIFY(click(w, "mediaTab"));
         QTRY_VERIFY(ui.visible("settingsAudioOutput") && ui.visible("settingsAudioVolume"));
         QVERIFY(choose(output, QStringLiteral("")));
         QVERIFY(click(w, "settingsSaveCloseButton"));
@@ -3149,9 +3245,35 @@ private slots:
         prefs["videoCodec"] = "hevc";
         prefs["chroma444"] = true;
         QCOMPARE(dialog->property("draft").toMap(), prefs);
-        auto *rate = buttonWithText(options,"50M");
+        auto *automatic = options->findChild<QQuickItem *>("autoBitrate");
+        auto *presets = options->findChild<QQuickItem *>("bitratePresets");
+        auto *slider = options->findChild<QQuickItem *>("targetBitrate");
+        auto *fps = options->findChild<QQuickItem *>("fpsPicker");
+        QVERIFY(automatic && presets && slider && fps);
+        QCOMPARE(slider->property("from").toReal(), 1.);
+        QCOMPARE(slider->property("to").toReal(), 300.);
+        QVERIFY(!automatic->property("checked").toBool());
+        QVERIFY(QMetaObject::invokeMethod(automatic, "click"));
+        QCOMPARE(dialog->property("draft").toMap()["bitrateMbps"].toInt(), 0);
+        QVERIFY(!slider->isVisible() && !presets->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(automatic, "click"));
+        QVERIFY(slider->isVisible() && presets->isVisible());
+        QVERIFY(buttonWithText(presets, "15 Mbps") && buttonWithText(presets, "30 Mbps"));
+        auto *rate = buttonWithText(presets,"50 Mbps");
         const auto hz = shell.currentScreen()->refreshRate();
-        QVERIFY(buttonWithText(options, QString("匹配本机 (%1 Hz)").arg(hz > 1 ? qRound(hz) : 60)));
+        QVERIFY(choiceLabels(fps).contains(QString("匹配本机 (%1 Hz)").arg(hz > 1 ? qRound(hz) : 60)));
+        auto *customFps = options->findChild<QQuickItem *>("customFps");
+        QVERIFY(customFps && !customFps->isVisible());
+        for (const bool cancel : {false, true}) {
+            QVERIFY(chooseOption(fps, "自定义…"));
+            QTRY_VERIFY(customFps->isVisible() && customFps->hasActiveFocus());
+            customFps->setProperty("text", cancel ? "90" : "241");
+            if (cancel) QTest::keyClick(window, Qt::Key_Escape);
+            else fps->forceActiveFocus();
+            QTRY_VERIFY(!customFps->isVisible() && dialog->property("visible").toBool());
+            QCOMPARE(fps->property("currentText").toString(), "30 fps");
+            QCOMPARE(dialog->property("draft").toMap()["fpsCap"].toInt(), 30);
+        }
         QVERIFY(rate && QMetaObject::invokeMethod(rate,"clicked"));
         QVERIFY(QMetaObject::invokeMethod(dialog,"accept"));
         prefs["bitrateMbps"] = 50;
@@ -3163,11 +3285,13 @@ private slots:
         auto *hud = window->findChild<QQuickItem *>("settingsHudVisible");
         auto *experimental = window->findChild<QQuickItem *>("settingsExperimentalFeatures");
         QVERIFY(settings && volume && hud && experimental);
-        QTRY_VERIFY(settings->property("visible").toBool() && volume->isVisible() && volume->width() > 100);
+        QTRY_VERIFY(settings->property("visible").toBool() && !volume->isVisible());
         QCOMPARE(volume->property("value").toInt(),37);
         QVERIFY(experimental->property("checked").toBool());
         QVERIFY(QMetaObject::invokeMethod(experimental, "click"));
         QVERIFY(b.experimentalFeatures());
+        QVERIFY(click(window, "mediaTab"));
+        QTRY_VERIFY(!b.busy() && volume->isVisible() && volume->width() > 100);
         QVERIFY(!hud->property("checked").toBool());
         // Wait for the newly opened form to finish positioning its rows before clicking.
         QSignalSpy rendered(window, &QQuickWindow::frameSwapped);
@@ -3300,44 +3424,59 @@ private slots:
                 // Start the first frame before waiting for switch and thumb animations.
                 QVERIFY(!w->grabWindow().isNull());
                 capture(w, "settings-light-narrow");
-                QVERIFY(click(w, "mediaTab"));
+                auto *selector = w->findChild<QQuickItem *>("settingsPageSelector");
+                QVERIFY(chooseOption(selector, "媒体与交互"));
                 capture(w, "settings-light-media-narrow");
                 auto captureShortcuts = [&](const QString &name) {
                     auto *pane = w->findChild<QQuickItem *>("mediaInteractPane");
                     QVERIFY(pane);
                     auto *scroll = pane->property("contentItem").value<QQuickItem *>();
                     QVERIFY(scroll);
-                    scroll->setProperty("contentY", scroll->property("contentHeight").toReal() - scroll->height());
+                    auto *shortcuts = w->findChild<QQuickItem *>("settingsShortcutsGroup");
+                    QVERIFY(shortcuts);
+                    const qreal y = shortcuts->mapToItem(scroll, QPointF()).y();
+                    scroll->setProperty("contentY", qMin(y, scroll->property("contentHeight").toReal() - scroll->height()));
                     capture(w, name);
                     scroll->setProperty("contentY", 0);
                 };
                 captureShortcuts("shortcuts-light-narrow");
-                QVERIFY(click(w, "generalTab"));
+                QVERIFY(click(w, "settingsDoneButton"));
                 w->resize(960, 640);
-                capture(w, "settings-light-general");
-                QVERIFY(click(w, "settingsDoneButton"));
-                theme(app, true);
-                QVERIFY(click(w, "openSettings"));
-                capture(w, "settings-dark-general");
-                QVERIFY(click(w, "mediaTab"));
-                capture(w, "settings-dark-media");
-                captureShortcuts("shortcuts-dark");
-                QVERIFY(click(w, "updateTab"));
-                QVERIFY(click(w, "updateSourceToggle"));
-                capture(w, "settings-dark-update");
-                QVERIFY(click(w, "signalTab"));
-                QTRY_VERIFY(!app.bridge.busy() && !app.bridge.signalConfig().isEmpty());
-                capture(w, "settings-dark-signal");
-                QVERIFY(click(w, "diagTab"));
-                QTRY_VERIFY(!app.bridge.busy() && !app.bridge.diagConfig().isEmpty());
-                capture(w, "settings-dark-diag");
-                QVERIFY(click(w, "settingsDoneButton"));
+                for (const bool dark : {false, true}) {
+                    theme(app, dark);
+                    const QString mode = dark ? "dark" : "light";
+                    const auto prefix = "settings-" + mode + "-";
+                    QVERIFY(click(w, "openSettings"));
+                    QTRY_VERIFY(app.visible("generalTab"));
+                    capture(w, prefix + "general");
+                    QVERIFY(click(w, "mediaTab"));
+                    QTRY_VERIFY(!app.bridge.busy());
+                    capture(w, prefix + "media");
+                    captureShortcuts("shortcuts-" + mode);
+                    QVERIFY(click(w, "updateTab"));
+                    capture(w, prefix + "update");
+                    QVERIFY(click(w, "signalTab"));
+                    QTRY_VERIFY(!app.bridge.busy() && !app.bridge.signalConfig().isEmpty());
+                    capture(w, prefix + "signal");
+                    QVERIFY(click(w, "diagTab"));
+                    QTRY_VERIFY(!app.bridge.busy() && !app.bridge.diagConfig().isEmpty());
+                    capture(w, prefix + "diag");
+                    QVERIFY(click(w, "settingsDoneButton"));
+                }
                 w->resize(960, 900);
                 QVERIFY(click(w, "deviceMediaSettings"));
                 QTRY_VERIFY(app.visible("deviceMediaDialog"));
-                capture(w, "media-dark");
-                theme(app, false);
-                capture(w, "media-light");
+                auto *automatic = w->findChild<QQuickItem *>("autoBitrate");
+                QVERIFY(automatic && automatic->isVisible());
+                for (const bool dark : {true, false}) {
+                    theme(app, dark);
+                    const QString mode = dark ? "dark" : "light";
+                    if (!automatic->property("checked").toBool()) QVERIFY(click(w, "autoBitrate"));
+                    capture(w, "media-auto-" + mode);
+                    QVERIFY(click(w, "autoBitrate"));
+                    QVERIFY(app.visible("targetBitrate"));
+                    capture(w, "media-" + mode);
+                }
                 QTest::keyClick(w, Qt::Key_Escape);
                 QTRY_VERIFY(!app.visible("deviceMediaDialog"));
                 w->resize(960, 640);
@@ -3408,11 +3547,24 @@ private slots:
         auto session = sessionState(false);
         session["audioAvailable"] = true;
         wire.send(viewer::SessionState, session);
+        const QJsonObject state{
+            {"hasBaseline", true},
+            {"currentMode", QJsonObject{{"width", 1920}, {"height", 1080}, {"refreshHz", 60}}},
+            {"resolutions", QJsonArray{
+                QJsonObject{{"Width", 1920}, {"Height", 1080}, {"RefreshRatesHz", QJsonArray{60, 120}}},
+                QJsonObject{{"Width", 2560}, {"Height", 1440}, {"RefreshRatesHz", QJsonArray{60, 90, 144}}}}},
+            {"dpi", QJsonObject{{"supported", true}, {"currentPercent", 125}, {"recommendedPercent", 125},
+                                {"availablePercents", QJsonArray{100, 125, 150}}}}
+        };
+        const QJsonObject preference{{"resolutionMode", "custom"}, {"customWidth", 1920}, {"customHeight", 1080},
+                                     {"refreshHz", 60}, {"dpiMode", "custom"}, {"customDpiPercent", 125},
+                                     {"restoreOnDisconnect", true}};
+        wire.send(viewer::DisplayState, {{"state", state}, {"preference", preference}});
         wire.send(viewer::MediaState, {{"bitrateMbps",30},{"fpsCap",60},{"encoderMode","auto"},
             {"audioBitrateKbps",128},{"audioJitterMode","balanced"},{"audioVolume",75},
             {"hudVisible",true},{"hudExpanded",true},{"hudPosX",-1},{"hudPosY",-1},{"notice",""}});
         wire.send(viewer::Telemetry, {{"fps",60},{"bitrateKbps",26500},{"rttMs",12},{"rttKnown",true},
-            {"width",1920},{"height",1080},{"droppedFrames",0},{"pipeDrops",0},{"sessionSeconds",3661},
+            {"width",1920},{"height",1080},{"droppedFrames",12345678},{"pipeDrops",12345678},{"sessionSeconds",3661},
             {"transport","UDP LAN"},{"codec","H.264"},{"capturePath","dxgi-vp"},{"effectiveFpsCap",60}});
         auto *client = w->findChild<RemoteViewerController *>();
         auto *surface = w->findChild<ViewerSurface *>();
@@ -3422,16 +3574,40 @@ private slots:
         auto *hud = w->findChild<QQuickItem *>("statusHud");
         QVERIFY(hud);
         QTRY_VERIFY(hud->isVisible());
-        capture(w, "viewer-hud-dark");
-        w->setColor(Qt::white);
-        capture(w, "viewer-hud-bright");
-        QVERIFY(click(w, "quickSettingsButton"));
-        capture(w, "viewer-light-control");
-        QQmlExpression dark(qmlContext(w), w, "Views.Theme.darkMode = true");
-        dark.evaluate();
-        QVERIFY2(!dark.hasError(), qPrintable(dark.error().toString()));
-        w->setColor(Qt::darkGray);
-        capture(w, "viewer-dark-control");
+        QTRY_VERIFY(client->display()["state"].toMap()["hasBaseline"].toBool());
+        // Keep the offscreen pointer off the caption and any local overlay.
+        const QPoint canvasPoint(160, 240);
+        QTest::mouseMove(w, canvasPoint);
+        for (const bool dark : {false, true}) {
+            const QString mode = dark ? "dark" : "light";
+            QQmlExpression applyTheme(qmlContext(w), w, dark ? "Views.Theme.darkMode = true" : "Views.Theme.darkMode = false");
+            applyTheme.evaluate();
+            QVERIFY2(!applyTheme.hasError(), qPrintable(applyTheme.error().toString()));
+            w->setColor(Qt::white);
+            capture(w, "viewer-" + mode + "-hud-bright");
+            w->setColor(Qt::darkGray);
+            capture(w, "viewer-" + mode + "-hud-dark");
+            QVERIFY(click(w, "quickSettingsButton"));
+            capture(w, "viewer-" + mode + "-control");
+            auto *home = w->findChild<QObject *>("quickSettingsMenu");
+            auto *display = w->findChild<QObject *>("displayMenu");
+            QVERIFY(home && display);
+            QVERIFY(home->property("x").toReal() + home->property("width").toReal() < hud->x());
+            QVERIFY(click(w, "displayButton"));
+            capture(w, "viewer-" + mode + "-display");
+            QCOMPARE(display->property("x").toReal(), home->property("x").toReal());
+            auto *picker = w->findChild<QQuickItem *>("displayResolution");
+            QVERIFY(picker && picker->isEnabled());
+            QTest::mouseClick(w, Qt::LeftButton, {}, centerOf(picker));
+            QTRY_VERIFY(picker->property("down").toBool());
+            capture(w, "viewer-" + mode + "-resolutions");
+            QTest::keyClick(w, Qt::Key_Escape);
+            QTRY_VERIFY(!picker->property("down").toBool());
+            QVERIFY(click(w, "displayMenuBack") && click(w, "qualityButton"));
+            capture(w, "viewer-" + mode + "-quality");
+            QTest::mouseClick(w, Qt::LeftButton, {}, canvasPoint);
+            QTRY_VERIFY(!w->property("popupActive").toBool());
+        }
         client->closeSession();
     }
 
@@ -3906,7 +4082,9 @@ private slots:
         w->resize(540, 500);
         QTRY_VERIFY(ui.bridge.preferencesAvailable());
         QVERIFY(click(w, "openSettings"));
-        QVERIFY(click(w, "signalTab"));
+        auto *selector = w->findChild<QQuickItem *>("settingsPageSelector");
+        QTRY_VERIFY(selector && selector->isVisible());
+        QVERIFY(chooseOption(selector, "网络与信令"));
         QTRY_COMPARE(ui.bridge.signalConfig()["scope"].toString(), "service");
         auto *notice = w->findChild<QQuickItem *>("signalNotice");
         auto *scroll = w->findChild<QQuickItem *>("signalScroll");
@@ -4224,7 +4402,7 @@ private slots:
         QVERIFY(ui.visible("updateRepoInput"));
         QCOMPARE(ui.fixture.operations().count("check-update"), 1);
         QCOMPARE(ui.fixture.operations().count("set-update-config"), 0);
-        QCOMPARE(ui.fixture.operations().count("list-audio-outputs"), 1);
+        QCOMPARE(ui.fixture.operations().count("list-audio-outputs"), 0);
         ui.shell.cleanupTray();
         ui.shell.cleanupTray();
         ui.shell.exitApp();
@@ -4444,12 +4622,15 @@ private slots:
         emit shell.settingsRequested();
         auto *settings = window->findChild<QObject *>("settingsDialog"); QVERIFY(settings); QTRY_VERIFY(settings->property("visible").toBool());
         QTRY_COMPARE(f.operations().count("get-cache-info"), 1);
+        QVERIFY(allow->property("enabled").toBool()); QVERIFY(QMetaObject::invokeMethod(allow, "clicked"));
+        QCOMPARE(b.controlPolicy(), "read-only");
+        QVERIFY(click(window, "mediaTab"));
+        QTRY_COMPARE(f.operations().count("list-audio-outputs"), 1);
         auto *audio = window->findChild<QObject *>("toggleAudioMute");
         QVERIFY(audio && audio->property("enabled").toBool());
         QVERIFY(QMetaObject::invokeMethod(audio, "clicked"));
         QVERIFY(!b.audioMuted() && audio->property("selected").toBool());
-        QVERIFY(allow->property("enabled").toBool()); QVERIFY(QMetaObject::invokeMethod(allow, "clicked"));
-        QCOMPARE(b.controlPolicy(), "read-only");
+        QTRY_VERIFY(!b.busy());
         QVERIFY(click(window, "settingsSaveCloseButton"));
         QTRY_VERIFY(!settings->property("visible").toBool());
         QVERIFY(b.audioMuted());
@@ -4465,7 +4646,7 @@ private slots:
         QCOMPARE(b.devices()[0].toMap()["phase"].toString(), "connected"); // unrelated outbound viewer
         QSignalSpy done(&b, &Bridge::shutdownComplete);
         QCOMPARE(b.closeMode(), "hide"); window->close(); QTRY_COMPARE(done.count(), 1); // unavailable tray overrides hide
-        QVERIFY(!window->isVisible()); QCOMPARE(f.operations(), QStringList({"snapshot", "set-super-screen-on-connect", "start", "reveal", "set-control", "list-audio-outputs", "get-cache-info", "set-audio-mute", "set-control", "disconnect", "quit"}));
+        QVERIFY(!window->isVisible()); QCOMPARE(f.operations(), QStringList({"snapshot", "set-super-screen-on-connect", "start", "reveal", "set-control", "get-cache-info", "list-audio-outputs", "set-audio-mute", "set-control", "disconnect", "quit"}));
         QCOMPARE(f.trace().count("\"mode\":\"read-only\""), 1); QCOMPARE(f.trace().count("\"mode\":\"allowed\""), 1);
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
     }
@@ -4829,7 +5010,17 @@ private slots:
         QVERIFY(url && token && token->property("echoMode").toInt() == 2);
         QVERIFY(url->setProperty("text", "http://remote.invalid"));
         QVERIFY(!item("settingsSaveButton")->isEnabled());
+        QVERIFY(click(w, "generalTab"));
+        QVERIFY(ui.visible("diagTabError") && ui.visible("settingsValidationBanner"));
+        QVERIFY(!item("settingsSaveCloseButton")->isEnabled());
+        QVERIFY(click(w, "settingsFixButton"));
+        QTRY_VERIFY(url->isVisible() && url->hasActiveFocus());
+        QVERIFY(url->setProperty("text", "https://logs.example.com#fragment"));
+        QVERIFY(!item("settingsSaveButton")->isEnabled());
+        QVERIFY(url->setProperty("text", "http://localhost:8080?channel=desktop"));
+        QVERIFY(item("settingsSaveButton")->isEnabled());
         QVERIFY(url->setProperty("text", "https://logs.example.com/upload"));
+        QVERIFY(!ui.visible("diagTabError") && !ui.visible("settingsValidationBanner"));
         QVERIFY(token->setProperty("text", "write-only-fixture"));
         QVERIFY(!item("diagUpload")->isEnabled());
         QCOMPARE(settingsPrimaries(w), QStringList{"settingsSaveCloseButton"});
@@ -4838,8 +5029,15 @@ private slots:
         QVERIFY(ui.visible("settingsDialog") && !item("settingsSaveButton")->isEnabled());
         QVERIFY(token->property("text").toString().isEmpty());
         QCOMPARE(settingsPrimaries(w), QStringList{"diagUpload"});
+        QCOMPARE(item("diagUpload")->property("text").toString(), "上传诊断包");
+        QVERIFY(item("diagUploadTarget")->property("text").toString().contains("logs.example.com"));
         QVERIFY(!ui.fixture.operations().contains("upload-diag"));
         QVERIFY(click(w, "diagUpload"));
+        QTRY_VERIFY(ui.visible("diagUploadConfirmDialog"));
+        saveFixtureImage(w, scenario + "-confirm.png");
+        QVERIFY(click(w, "diagUploadCancelButton"));
+        QVERIFY(!ui.fixture.operations().contains("upload-diag"));
+        QVERIFY(click(w, "diagUpload") && click(w, "diagUploadConfirmButton"));
         QTRY_VERIFY(!b.busy() && b.diagState()["busy"].toBool());
         QVERIFY(!item("diagUpload")->isEnabled());
         QTRY_COMPARE(b.diagState()["lastUploadRef"].toString(), "LR-3018");
@@ -4847,26 +5045,39 @@ private slots:
         saveFixtureImage(w, scenario + ".png");
         w->resize(540, 580);
         saveFixtureImage(w, scenario + "-compact.png");
-        for (auto name : {"generalTab", "updateTab", "signalTab", "diagTab"}) {
-            auto *tab = item(name);
-            QVERIFY(tab && tab->width() >= tab->property("implicitContentWidth").toReal());
-        }
+        auto *selector = item("settingsPageSelector");
+        QTRY_VERIFY(selector && selector->isVisible() && !ui.visible("diagTab"));
+        QCOMPARE(choiceLabels(selector), QStringList({"常规与权限", "媒体与交互", "检查更新", "网络与信令", "诊断日志"}));
+        QCOMPARE(selector->property("displayText").toString(), "诊断日志");
+        QCOMPARE(selector->property("currentIndex").toInt(), 4);
         QVERIFY(click(w, "diagClear"));
         QVERIFY(click(w, "settingsDoneButton"));
         QVERIFY(click(w, "openSettings"));
-        QVERIFY(click(w, "diagTab"));
+        QVERIFY(chooseOption(selector, "诊断日志"));
         QTRY_VERIFY(!b.busy() && b.diagConfig()["hasToken"].toBool());
         QVERIFY(!item("settingsSaveButton")->isEnabled());
         QVERIFY(click(w, "diagClear"));
         QVERIFY(click(w, "settingsSaveCloseButton"));
         QTRY_VERIFY(!ui.visible("settingsDialog") && !b.diagConfig()["hasToken"].toBool());
         QVERIFY(click(w, "openSettings"));
-        QVERIFY(click(w, "diagTab"));
+        QVERIFY(chooseOption(selector, "诊断日志"));
         QTRY_VERIFY(!b.busy());
         QVERIFY(click(w, "diagUpload"));
+        QVERIFY(!ui.visible("diagUploadConfirmDialog"));
         QTRY_VERIFY(item("diagFeedback")->property("text").toString().contains("401"));
         QCOMPARE(ui.fixture.operations().count("set-diag-config"), 2);
+        QVERIFY(url->setProperty("text", "https://second.example.com:8443/upload"));
+        QVERIFY(click(w, "settingsSaveButton"));
+        QTRY_VERIFY(!b.busy() && item("diagUpload")->isEnabled());
+        QVERIFY(item("diagUploadTarget")->property("text").toString().contains("second.example.com:8443"));
+        QVERIFY(click(w, "diagUpload"));
+        QTRY_VERIFY(ui.visible("diagUploadConfirmDialog"));
+        QTest::keyClick(w, Qt::Key_Escape);
+        QTRY_VERIFY(!ui.visible("diagUploadConfirmDialog") && ui.visible("settingsDialog"));
+        QCOMPARE(ui.fixture.operations().count("upload-diag"), 2);
         QVERIFY(!ui.fixture.trace().contains("write-only-fixture"));
+        b.shutdown();
+        QTRY_COMPARE(ui.stopped.count(), 1);
     }
     static bool iceFieldsInView(QQuickWindow *window) {
         auto *pane = window->findChild<QQuickItem *>("signalPane");
@@ -5099,12 +5310,38 @@ private slots:
         QTRY_VERIFY(!b.busy() && pane->property("editable").toBool());
         QVERIFY(item("signalTab")->property("checked").toBool());
         QTRY_VERIFY(ui.fixture.operations().contains("get-firewall-status"));
+        QVERIFY(!ui.visible("firewallStatusBadge") && !ui.visible("signalStunUrls"));
+        QVERIFY(!visibleItem(w->contentItem(), [](auto *row) { return row->objectName() == "signalStage_tcp"; }));
+        QVERIFY(click(w, "signalIceToggle"));
         QVERIFY(ui.visible("firewallStatusBadge") && ui.visible("firewallSummaryHint"));
         QTRY_VERIFY(!b.firewallBusy());
         QVERIFY(click(w, "refreshFirewallButton"));
         QTRY_COMPARE(ui.fixture.operations().count("get-firewall-status"), 2);
         QTRY_VERIFY(!b.firewallBusy());
         QVERIFY(!pane->property("dirty").toBool());
+        QVERIFY(edit("signalStunUrls", "invalid-address"));
+        QVERIFY(click(w, "signalIceToggle"));
+        QVERIFY(click(w, "generalTab"));
+        QTRY_VERIFY(ui.visible("signalTabError") && ui.visible("settingsValidationBanner"));
+        QVERIFY(!item("settingsSaveCloseButton")->isEnabled() && !item("settingsSaveButton")->isEnabled());
+        w->resize(540, 580);
+        auto *selector = item("settingsPageSelector");
+        QTRY_VERIFY(selector && selector->isVisible() && !ui.visible("generalTab"));
+        QVERIFY(choiceLabels(selector).contains("网络与信令 · 有误"));
+        QVERIFY(click(w, "settingsFixButton"));
+        QTRY_VERIFY(item("signalStunUrls")->hasActiveFocus() && item("signalStunUrls")->isVisible());
+        QCOMPARE(selector->property("currentIndex").toInt(), 3);
+        QVERIFY(edit("signalStunUrls", "stun:relay.test"));
+        QTRY_VERIFY(!ui.visible("settingsValidationBanner") && item("settingsSaveButton")->isEnabled());
+        QCOMPARE(selector->property("currentIndex").toInt(), 3);
+        QVERIFY(click(w, "settingsDoneButton"));
+        QCOMPARE(ui.fixture.operations().count("set-signal-config"), 0);
+        w->resize(960, 640);
+        QVERIFY(click(w, "openSettings"));
+        QTRY_VERIFY(ui.visible("signalTab"));
+        QVERIFY(click(w, "signalTab"));
+        QTRY_VERIFY(!b.busy() && pane->property("editable").toBool());
+        if (!ui.visible("signalProxy")) QVERIFY(click(w, "signalIceToggle"));
         QVERIFY(!QJsonDocument::fromVariant(b.signalConfig()).toJson().contains("unexpected-secret"));
         saveFixtureImage(w, "signal-light.png");
         QVERIFY(click(w, "signalNew"));
@@ -5209,6 +5446,7 @@ private slots:
         QCOMPARE(profile()["listen_port"].toInt(), 8443);
         QVERIFY(!profile().contains("url") && !profile().contains("token_required"));
         QVERIFY(click(w, "signalMesh"));
+        if (!ui.visible("signalInterfaces")) QVERIFY(click(w, "signalIceToggle"));
         QVERIFY(edit("signalInterfaces", "wg*, Tailscale*"));
         QVERIFY(click(w, "settingsSaveButton"));
         QTRY_VERIFY(!b.busy() && !pane->property("dirty").toBool());
@@ -5310,7 +5548,9 @@ private:
             QTRY_VERIFY(importButton->isEnabled() && b.signalConfig()["editable"].toBool());
             if (action != "restart") {
                 w->resize(540, 580);
-                QVERIFY(click(w, "signalTab"));
+                auto *selector = item("settingsPageSelector");
+                QTRY_VERIFY(selector && selector->isVisible());
+                QVERIFY(chooseOption(selector, "网络与信令"));
                 QTRY_VERIFY(!b.busy() && !item("signalManageService"));
                 QVERIFY(click(w, "signalImport") && click(w, "signalBundleClose"));
                 auto *url = item("signalUrl");
@@ -5334,7 +5574,7 @@ private:
                 QCOMPARE(bounds(notice), before);
                 QVERIFY(!before.isEmpty() && pane->boundingRect().contains(before) && before.bottom() <= bounds(view).top());
                 saveFixtureImage(w, "signal-service-bottom.png");
-                QVERIFY(click(w, "generalTab"));
+                QVERIFY(chooseOption(selector, "常规与权限"));
                 QTRY_VERIFY(ui.visible("serviceRestartButton"));
             }
         }
@@ -5390,6 +5630,7 @@ private slots:
             QVERIFY(click(w, "openSettings"));
             QTRY_VERIFY(ui.visible("settingsDialog"));
             QVERIFY(w->findChild<QQuickItem *>("generalTab")->property("checked").toBool());
+            QVERIFY(!ui.visible("resetIdentityButton") && click(w, "settingsMaintenanceToggle"));
             auto *resetBtn = w->findChild<QQuickItem *>("resetIdentityButton");
             QTRY_VERIFY(resetBtn && resetBtn->isEnabled());
             QVERIFY(!w->findChild<QQuickItem *>("peerManageHint")->property("text").toString().contains("停止"));
@@ -5423,6 +5664,7 @@ private slots:
 
             // Clear all peers from Settings.
             QVERIFY(click(w, "openSettings"));
+            QVERIFY(!ui.visible("clearAllPeersButton") && click(w, "settingsMaintenanceToggle"));
             QTRY_VERIFY(ui.visible("clearAllPeersButton"));
             saveFixtureImage(w, "settings-peers-light.png");
             QVERIFY(click(w, "clearAllPeersButton"));
@@ -5655,10 +5897,12 @@ private slots:
         QVERIFY(click(w, "settingsHostClipboardAllowed"));
         QVERIFY(click(w, "settingsDarkMode"));
         QVERIFY(click(w, "exitOnClose"));
+        QVERIFY(click(w, "mediaTab"));
         QVERIFY(click(w, "settingsHudVisible"));
         slider->setProperty("value", 42);
         if (!managed) {
             QVERIFY(click(w, "toggleAudioMute"));
+            QVERIFY(click(w, "generalTab"));
             QVERIFY(click(w, "defaultReadOnly"));
         }
         QVERIFY(click(w, "updateTab"));
@@ -5835,6 +6079,8 @@ private slots:
         QVERIFY(token->property("text").toString().isEmpty());
         QVERIFY(ui.visible("updateRepoInput") && ui.visible("updateTokenInput"));
         QCOMPARE(settingsPrimaries(w), QStringList{"checkUpdateBtn"});
+        auto *details = w->findChild<QObject *>("updateDetailsToggle");
+        QVERIFY(details && details->property("expanded").toBool());
         saveFixtureImage(w, "update-error.png");
         QVERIFY(!QJsonDocument::fromVariant(ui.bridge.update()).toJson().contains("fake-private-token"));
         QCOMPARE(ui.fixture.operations().count("check-update"), 0);
@@ -6258,11 +6504,15 @@ private slots:
         auto *mirror = item("updateMirrorInput"), *mirrorLatency = item("updateMirrorLatency");
         auto *githubLatency = item("updateGitHubLatency");
         QVERIFY(check && download && pane && repo && token && mirror && mirrorLatency && githubLatency);
+        QVERIFY(!mirrorLatency->isVisible() && !ui.visible("probeUpdateSourcesBtn"));
+        QVERIFY(click(w, "updateDetailsToggle"));
+        QVERIFY(mirrorLatency->isVisible() && githubLatency->isVisible());
         QCOMPARE(mirrorLatency->property("text").toString(), "186 ms · 快");
         QCOMPARE(githubLatency->property("text").toString(), "520 ms · 一般");
         QVERIFY(click(w, "probeUpdateSourcesBtn"));
         QTRY_COMPARE(receipts.size(), 2);
         QCOMPARE(f.requests("probe-update-sources").last()["manual"], QJsonValue(true));
+        QVERIFY(click(w, "updateDetailsToggle") && !ui.visible("probeUpdateSourcesBtn"));
         QVERIFY(click(w, "updateSourceToggle"));
         QVERIFY(ui.visible("updateAutoChoice") && ui.visible("updateGitHubChoice") && ui.visible("updateMirrorChoice"));
         QVERIFY(!mirror->isVisible() && !repo->isVisible() && !token->isVisible());
@@ -6450,7 +6700,11 @@ private slots:
             window->resize(window->minimumSize());
         }
         QVERIFY(ui.visible("topUpdateButton"));
-        const auto showUpdates = [window] { return click(window, "openSettings") && click(window, "updateTab"); };
+        const auto showUpdates = [window] {
+            if (!click(window, "openSettings")) return false;
+            auto *selector = window->findChild<QQuickItem *>("settingsPageSelector");
+            return selector && selector->isVisible() ? chooseOption(selector, "检查更新") : click(window, "updateTab");
+        };
         QVERIFY(showUpdates());
         QTRY_VERIFY(ui.visible("settingsDialog") && ui.visible("updatePane"));
         QTRY_VERIFY(!b.busy());
@@ -6482,11 +6736,13 @@ private slots:
             QVERIFY(click(window, "downloadUpdateBtn"));
             QVERIFY(!window->property("installAfterDownload").toBool());
             QTRY_COMPARE(b.update()["state"].toString(), "downloading");
+            auto *details = window->findChild<QObject *>("updateDetailsToggle");
+            QVERIFY(details && details->property("expanded").toBool());
             QCOMPARE(window->property("installAfterDownload").toBool(), scenario != "unsaved");
             QCOMPARE(label("updateSize"), "32.0 MB / 64.0 MB");
             QCOMPARE(label("updateCancelButton"), "取消下载");
             if (scenario == "empty") {
-                QCOMPARE(label("updateSpeed"), "820 KB/s");
+                QCOMPARE(label("updateSpeed"), "820.0 KB/s");
                 QVERIFY(!ui.visible("updateWorkers"));
             } else {
                 QCOMPARE(label("updateSpeed"), "12.4 MB/s");
@@ -6681,7 +6937,7 @@ private slots:
     Q_INVOKABLE void unexpectedReleaseUrl(const QUrl &) { QFAIL("Invalid release link reached the URL handler"); }
     void qmlViews() {
         Fixture f("ok"); Bridge b; Shell shell(b); QQmlApplicationEngine engine;
-        for (const auto *name : {"KleinCheckbox", "KleinFocusRing", "KleinDialogActions"}) {
+        for (const auto *name : {"KleinCheckbox", "KleinFocusRing", "KleinDialogActions", "KleinDisclosure", "KleinComboBox"}) {
             QQmlComponent component(&engine, QUrl(QStringLiteral("qrc:/desktop/components/%1.qml").arg(name)));
             QVERIFY2(component.isReady(), qPrintable(component.errorString()));
         }

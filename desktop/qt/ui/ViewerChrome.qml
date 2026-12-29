@@ -11,8 +11,9 @@ Item {
     required property Window root
     required property RemoteViewerController client
     required property D3D11SurfaceItem canvas
-    readonly property bool popupActive: quickSettingsMenu.visible || menu.visible || qualityMenu.visible
-        || audioMenu.visible || viewerOutput.popupOpen || clipboardMenu.visible
+    readonly property var menus: [quickSettingsMenu, viewportMenu, hudMenu, menu, qualityMenu, audioMenu, clipboardMenu]
+    readonly property bool popupActive: menus.some(popup => popup.visible) || viewerOutput.popupOpen
+        || displayControls.popupOpen
     readonly property bool localUiActive: popupActive || (root.titleBarVisible
             && (titleBarHover.hovered || root.captionHovered || root.maximizeHovered))
         || (hScroll.visible && (hScroll.hovered || hScroll.pressed))
@@ -30,13 +31,18 @@ Item {
         ToolTip.text: hint
     }
 
+    // Reserve space for the visible HUD once per opening. Updating live counters
+    // or switching pages must never move a control out from under the pointer.
+    property real menuRightInset: Views.Theme.spaceSM
     function openMenu(next) {
         if (!root.titleBarVisible) return
+        if (!popupActive)
+            menuRightInset = hud.visible ? hud.width + hud.anchors.rightMargin + Views.Theme.spaceMD : Views.Theme.spaceSM
         next.open()
         closeAllMenus(next)
     }
     function closeAllMenus(except) {
-        for (const popup of [quickSettingsMenu, menu, qualityMenu, audioMenu, clipboardMenu])
+        for (const popup of menus)
             if (popup !== except && popup.visible) popup.close()
     }
 
@@ -253,7 +259,8 @@ Item {
     }
     component ViewerPopup: Popup {
         parent: root.contentItem
-        x: Math.max(8, Math.min(quickSettingsButton.x + quickSettingsButton.width, root.width - 8) - width)
+        x: Math.max(Views.Theme.spaceSM,
+                    Math.min(quickSettingsButton.x + quickSettingsButton.width, root.width - chrome.menuRightInset) - width)
         y: viewerTitleBar.height + 6
         width: Math.min(root.width - 16, 368)
         height: Math.min(root.height - y - 8, implicitHeight)
@@ -313,8 +320,8 @@ Item {
         required property string glyph
         Accessible.description: summary
         Layout.fillWidth: true
-        implicitHeight: 38
-        variant: "quiet"; horizontalPadding: 0
+        implicitHeight: Views.Theme.rowHeight
+        variant: "quiet"; horizontalPadding: Views.Theme.spaceXS
         contentItem: RowLayout {
             spacing: 7
             UtilityIcon { glyph: link.glyph; ink: link.foreground; implicitWidth: 16; implicitHeight: 16 }
@@ -332,175 +339,187 @@ Item {
         id: quickSettingsMenu
         objectName: "quickSettingsMenu"
         onOpened: fullscreenButton.forceActiveFocus()
-        contentItem: ColumnLayout {
-            spacing: 0
-            ScrollView {
-                id: quickScroll
-                readonly property bool needsScroll: quickRows.implicitHeight > availableHeight + 1
-                Layout.fillWidth: true; Layout.fillHeight: true; Layout.minimumHeight: 0
-                Layout.preferredHeight: quickRows.implicitHeight
-                implicitHeight: quickRows.implicitHeight
-                clip: true
-                contentWidth: availableWidth
-                contentHeight: quickRows.implicitHeight
-                ScrollBar.vertical.policy: needsScroll ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
-                ColumnLayout {
-                    id: quickRows
-                    width: quickScroll.availableWidth - (quickScroll.needsScroll ? Math.max(12, quickScroll.ScrollBar.vertical.width + 6) : 0)
-                    spacing: 0
-                    RowLayout {
-                        Layout.fillWidth: true
-                        Layout.bottomMargin: 6
-                        spacing: 6
-                        MenuHeading { objectName: "controlCenterHeading"; text: qsTr("控制中心") }
-                        ShortcutButton {
-                            actionKey: "fullscreen"
-                            id: fullscreenButton
-                            objectName: "fullscreenButton"
-                            horizontalPadding: 10; implicitHeight: 30
-                            text: root.titleBarVisible ? qsTr("进入全屏") : qsTr("退出全屏")
-                            onClicked: {
-                                quickSettingsMenu.close()
-                                client.toggleFullscreen()
-                            }
-                        }
-                        Item {
-                            visible: root.canControl
-                            implicitWidth: superScreenButton.implicitWidth
-                            implicitHeight: superScreenButton.implicitHeight
-                            HoverHandler { id: superScreenHover }
-                            ToolTip {
-                                id: superScreenHint
-                                visible: quickSettingsMenu.opened && (superScreenButton.hovered || superScreenHover.hovered)
-                                delay: 250; timeout: 8000
-                                width: Math.min(implicitWidth, 340, root.width - 16)
-                                y: superScreenButton.height + 8
-                                padding: 10
-                                text: client.superScreenError || (client.superScreenBusy ? qsTr("正在切换显示器")
-                                    : client.superScreenActive ? qsTr("点击退出超级屏并恢复宿主物理显示器")
-                                    : client.superScreenSupported ? qsTr("仅使用宿主虚拟显示器")
-                                    : qsTr("宿主未安装虚拟屏驱动（需安装 SudoVDA）"))
-                                contentItem: Views.PlainLabel {
-                                    text: superScreenHint.text; wrapMode: Text.Wrap; font.pixelSize: Views.Theme.caption
-                                    color: client.superScreenError ? Views.Theme.glassDanger : Views.Theme.glassText
-                                }
-                                background: Rectangle { color: Views.Theme.glass; border.color: Views.Theme.glassBorder; radius: Views.Theme.radius }
-                            }
-                            OptionButton {
-                                id: superScreenButton
-                                objectName: "superScreenButton"
-                                anchors.fill: parent
-                                text: client.superScreenBusy ? qsTr("切换中…") : client.superScreenActive ? qsTr("超级屏 · 开") : qsTr("超级屏")
-                                highlighted: client.superScreenActive
-                                enabled: !client.superScreenBusy && (client.superScreenSupported || client.superScreenActive)
-                                onClicked: client.setSuperScreen(!client.superScreenActive)
-                            }
-                        }
-                    }
-                    Views.KleinGroup {
-                        padding: 10
-                        Views.ViewportControls {
-                            Layout.fillWidth: true
-                            viewport: client
-                            viewportInfo: client.viewportInfo
-                            settings: client.viewportSettings
-                        }
-                    }
-                    Views.KleinGroup {
-                        Layout.topMargin: 8
-                        padding: 10
-                        MenuLink {
-                            objectName: "qualityButton"; glyph: "sliders"; text: qsTr("画质")
-                            summary: (root.media.bitrateMbps ? root.media.bitrateMbps + " Mbps" : qsTr("自动"))
-                                + " · " + (root.media.fpsCap ? root.media.fpsCap + " fps" : qsTr("匹配本机"))
-                            onClicked: chrome.openMenu(qualityMenu)
-                        }
-                        MenuLink {
-                            objectName: "audioButton"; glyph: "volume"; text: qsTr("音频")
-                            summary: !client.session.audioAvailable ? qsTr("未启用")
-                                : client.session.audioMuted ? qsTr("静音") : root.media.audioVolume + "%"
-                            onClicked: chrome.openMenu(audioMenu)
-                        }
-                        MenuLink {
-                            objectName: "displayButton"; glyph: "monitor"; text: qsTr("显示器与光标")
-                            visible: root.canControl
-                            summary: root.mode.width && root.mode.height ? root.mode.width + " × " + root.mode.height : ""
-                            onClicked: chrome.openMenu(menu)
-                        }
-                        MenuLink {
-                            objectName: "clipboardButton"; glyph: "clipboard"; text: qsTr("剪贴板")
-                            visible: client.clipboardControlsSupported
-                            summary: client.clipboardStatusText
-                            onClicked: chrome.openMenu(clipboardMenu)
-                        }
-                        MenuLink {
-                            objectName: "viewerFileManager"; glyph: "folder"
-                            visible: root.canControl && client.session.phase === "connected" && root.fileManagerAvailable
-                            text: qsTr("文件管理"); summary: ""
-                            onClicked: {
-                                quickSettingsMenu.close()
-                                root.fileManagerRequested()
-                            }
-                        }
-                    }
-                    Views.KleinGroup {
-                        Layout.topMargin: 8
-                        padding: 10
-                        Views.KleinSwitch {
-                            objectName: "hudToggleButton"
-                            Layout.fillWidth: true; Layout.preferredHeight: 38; trailingIndicator: true
-                            text: qsTr("状态浮窗")
-                            checked: client.hudVisible
-                            onToggled: client.setHudVisible(checked)
-                        }
-                        Views.KleinSwitch {
-                            objectName: "hudExpandedSwitch"
-                            Layout.fillWidth: true; Layout.preferredHeight: 38; trailingIndicator: true
-                            text: qsTr("显示更多信息")
-                            checked: root.media.hudExpanded
-                            onToggled: client.setHudPrefs(client.hudVisible, checked, -1, -1)
-                        }
-                        RowLayout {
-                            Layout.fillWidth: true; Layout.preferredHeight: 38; spacing: 12
-                            Views.PlainLabel { text: qsTr("背景深度") }
-                            Views.KleinSlider {
-                                id: hudOpacitySlider
-                                objectName: "hudOpacitySlider"
-                                Accessible.name: qsTr("背景深度")
-                                Layout.fillWidth: true
-                                from: 20; to: 100; stepSize: 5; snapMode: Slider.SnapAlways
-                                live: true
-                                value: client.hudOpacity * 100
-                                onMoved: client.hudOpacity = value / 100
-                            }
-                            Views.PlainLabel {
-                                Layout.preferredWidth: 40; horizontalAlignment: Text.AlignRight
-                                text: Math.round(hudOpacitySlider.value) + "%"
-                                color: Views.Theme.secondary; font.pixelSize: Views.Theme.compact
-                            }
-                        }
-                    }
+        contentItem: Views.ControlCenterContent {
+            viewport: client
+            viewerShortcuts: client.shortcuts
+            fileManagerName: "viewerFileManager"
+            fileManagerAvailable: root.canControl && client.session.phase === "connected" && root.fileManagerAvailable
+            onFileManagerRequested: {
+                quickSettingsMenu.close()
+                root.fileManagerRequested()
+            }
+            actionsAvailable: !root.ending
+            actions: [
+                ...(root.canControl ? [{id: "sas", buttonName: "sasButton", label: "Ctrl+Alt+Del", enabled: true}] : []),
+                {id: "disconnect", buttonName: "disconnectButton", label: qsTr("断开连接"), enabled: true}
+            ]
+            onActionRequested: action => {
+                if (action === "disconnect") root.finish(true)
+                else if (action === "sas" && root.canControl) {
+                    quickSettingsMenu.close()
+                    client.sas()
                 }
             }
-            // Keep the session exit reachable even when preferences must scroll.
-            Divider { Layout.topMargin: 10; Layout.bottomMargin: 10 }
-            RowLayout {
-                Layout.fillWidth: true
+            headerActions: [
                 ShortcutButton {
-                    actionKey: "sas"
-                    objectName: "sasButton"
-                    visible: root.canControl
-                    text: "Ctrl+Alt+Del"
+                    actionKey: "fullscreen"
+                    id: fullscreenButton
+                    objectName: "fullscreenButton"
+                    horizontalPadding: 10; implicitHeight: 30
+                    text: root.titleBarVisible ? qsTr("进入全屏") : qsTr("退出全屏")
                     onClicked: {
                         quickSettingsMenu.close()
-                        client.sas()
+                        client.toggleFullscreen()
+                    }
+                },
+                Item {
+                    visible: root.canControl
+                    implicitWidth: superScreenButton.implicitWidth
+                    implicitHeight: superScreenButton.implicitHeight
+                    HoverHandler { id: superScreenHover }
+                    ToolTip {
+                        id: superScreenHint
+                        visible: quickSettingsMenu.opened && (superScreenButton.hovered || superScreenHover.hovered)
+                        delay: 250; timeout: 8000
+                        width: Math.min(implicitWidth, 340, root.width - 16)
+                        y: superScreenButton.height + 8
+                        padding: 10
+                        text: client.superScreenError || (client.superScreenBusy ? qsTr("正在切换显示器")
+                            : client.superScreenActive ? qsTr("点击退出超级屏并恢复宿主物理显示器")
+                            : client.superScreenSupported ? qsTr("仅使用宿主虚拟显示器")
+                            : qsTr("宿主未安装虚拟屏驱动（需安装 SudoVDA）"))
+                        contentItem: Views.PlainLabel {
+                            text: superScreenHint.text; wrapMode: Text.Wrap; font.pixelSize: Views.Theme.caption
+                            color: client.superScreenError ? Views.Theme.glassDanger : Views.Theme.glassText
+                        }
+                        background: Rectangle { color: Views.Theme.glass; border.color: Views.Theme.glassBorder; radius: Views.Theme.radius }
+                    }
+                    OptionButton {
+                        id: superScreenButton
+                        objectName: "superScreenButton"
+                        anchors.fill: parent
+                        text: client.superScreenBusy ? qsTr("切换中…") : client.superScreenActive ? qsTr("超级屏 · 开") : qsTr("超级屏")
+                        highlighted: client.superScreenActive
+                        enabled: !client.superScreenBusy && (client.superScreenSupported || client.superScreenActive)
+                        onClicked: client.setSuperScreen(!client.superScreenActive)
                     }
                 }
-                Item { Layout.fillWidth: true }
-                Views.ViewButton {
-                    objectName: "disconnectButton"
-                    text: qsTr("断开连接"); variant: "danger"
-                    onClicked: root.finish(true)
+            ]
+            navigation: Views.KleinGroup {
+                variant: "plain"
+                padding: Views.Theme.spaceSM
+                MenuLink {
+                    objectName: "qualityButton"; glyph: "sliders"; text: qsTr("画质")
+                    summary: (root.media.bitrateMbps ? root.media.bitrateMbps + " Mbps" : qsTr("自动"))
+                        + " · " + (root.media.fpsCap ? root.media.fpsCap + " fps" : qsTr("匹配本机"))
+                    onClicked: chrome.openMenu(qualityMenu)
+                }
+                MenuLink {
+                    objectName: "audioButton"; glyph: "volume"; text: qsTr("音频")
+                    summary: !client.session.audioAvailable ? qsTr("未启用")
+                        : client.session.audioMuted ? qsTr("静音") : root.media.audioVolume + "%"
+                    onClicked: chrome.openMenu(audioMenu)
+                }
+                MenuLink {
+                    objectName: "displayButton"; glyph: "monitor"; text: qsTr("显示器与光标")
+                    visible: root.canControl
+                    summary: root.mode.width && root.mode.height ? root.mode.width + " × " + root.mode.height : ""
+                    onClicked: chrome.openMenu(menu)
+                }
+                MenuLink {
+                    objectName: "clipboardButton"; glyph: "clipboard"; text: qsTr("剪贴板")
+                    visible: client.clipboardControlsSupported
+                    summary: client.clipboardStatusText
+                    onClicked: chrome.openMenu(clipboardMenu)
+                }
+                MenuLink {
+                    objectName: "viewportButton"; glyph: "restore"; text: qsTr("画面与窗口")
+                    summary: ""
+                    onClicked: chrome.openMenu(viewportMenu)
+                }
+                MenuLink {
+                    objectName: "hudButton"; glyph: "activity"; text: qsTr("状态浮窗")
+                    summary: client.hudVisible ? qsTr("已开启") : qsTr("已关闭")
+                    onClicked: chrome.openMenu(hudMenu)
+                }
+            }
+        }
+    }
+    ViewerPage {
+        id: viewportMenu; objectName: "viewportMenu"
+        pageTitle: qsTr("画面与窗口")
+        RowLayout {
+            visible: canvas.actualSize
+            Layout.fillWidth: true; Layout.preferredHeight: 38
+            Views.PlainLabel { Layout.fillWidth: true; text: qsTr("手动缩放") }
+            OptionButton {
+                objectName: "zoomOutButton"
+                text: "−"; Accessible.name: qsTr("缩小")
+                enabled: canvas.zoomFactor > 0.25
+                onClicked: canvas.setZoomFactor(canvas.zoomFactor / 1.15)
+            }
+            Views.PlainLabel {
+                Layout.preferredWidth: 48
+                horizontalAlignment: Text.AlignHCenter
+                font.pixelSize: Views.Theme.compact
+                textRole: "numeric"
+                text: Math.round(canvas.zoomFactor * 100) + "%"
+            }
+            OptionButton {
+                objectName: "zoomInButton"
+                text: "+"; Accessible.name: qsTr("放大")
+                enabled: canvas.zoomFactor < 4
+                onClicked: canvas.setZoomFactor(canvas.zoomFactor * 1.15)
+            }
+        }
+        Views.KleinGroup {
+            variant: "plain"
+            verticalPadding: Views.Theme.spaceSM
+            Views.ViewportControls {
+                Layout.fillWidth: true
+                viewport: client
+                viewportInfo: client.viewportInfo
+                settings: client.viewportSettings
+            }
+        }
+    }
+    ViewerPage {
+        id: hudMenu; objectName: "hudMenu"
+        pageTitle: qsTr("状态浮窗")
+        Views.KleinGroup {
+            variant: "plain"
+            Views.KleinSwitch {
+                objectName: "hudToggleButton"
+                Layout.fillWidth: true; Layout.preferredHeight: Views.Theme.rowHeight; trailingIndicator: true
+                text: qsTr("状态浮窗")
+                checked: client.hudVisible
+                onToggled: client.setHudVisible(checked)
+            }
+            Views.KleinSwitch {
+                objectName: "hudExpandedSwitch"
+                Layout.fillWidth: true; Layout.preferredHeight: Views.Theme.rowHeight; trailingIndicator: true
+                text: qsTr("显示更多信息")
+                checked: root.media.hudExpanded
+                onToggled: client.setHudPrefs(client.hudVisible, checked, -1, -1)
+            }
+            RowLayout {
+                Layout.fillWidth: true; Layout.preferredHeight: Views.Theme.rowHeight; spacing: 12
+                Views.PlainLabel { text: qsTr("背景不透明度") }
+                Views.KleinSlider {
+                    id: hudOpacitySlider
+                    objectName: "hudOpacitySlider"
+                    Accessible.name: qsTr("背景不透明度")
+                    Layout.fillWidth: true
+                    from: 20; to: 100; stepSize: 5; snapMode: Slider.SnapAlways
+                    live: true
+                    value: client.hudOpacity * 100
+                    onMoved: client.hudOpacity = value / 100
+                }
+                Views.PlainLabel {
+                    Layout.preferredWidth: 40; horizontalAlignment: Text.AlignRight
+                    textRole: "numeric"
+                    text: Math.round(hudOpacitySlider.value) + "%"
+                    color: Views.Theme.secondary; font.pixelSize: Views.Theme.compact
                 }
             }
         }
@@ -628,103 +647,49 @@ Item {
     ViewerPage {
         id: menu; objectName: "displayMenu"
         pageTitle: qsTr("显示器与光标")
-        RowLayout {
-            visible: canvas.actualSize
-            Layout.fillWidth: true; Layout.preferredHeight: 38
-            Views.PlainLabel { Layout.fillWidth: true; text: qsTr("手动缩放") }
-            OptionButton {
-                objectName: "zoomOutButton"
-                text: "−"; Accessible.name: qsTr("缩小")
-                enabled: canvas.zoomFactor > 0.25
-                onClicked: canvas.setZoomFactor(canvas.zoomFactor / 1.15)
-            }
-            Views.PlainLabel {
-                Layout.preferredWidth: 48
-                horizontalAlignment: Text.AlignHCenter
-                font.pixelSize: Views.Theme.compact
-                textRole: "numeric"
-                text: Math.round(canvas.zoomFactor * 100) + "%"
-            }
-            OptionButton {
-                objectName: "zoomInButton"
-                text: "+"; Accessible.name: qsTr("放大")
-                enabled: canvas.zoomFactor < 4
-                onClicked: canvas.setZoomFactor(canvas.zoomFactor * 1.15)
-            }
-        }
         MenuCaption {
             visible: client.superScreenActive
             padding: 8; color: Views.Theme.accentText
             text: qsTr("超级屏已开启。以下设置仅调节虚拟屏，物理屏默认设置保持不变。")
             background: Rectangle { color: Views.Theme.tint; radius: Views.Theme.smallRadius }
         }
-        Views.ViewButton {
+        RowLayout {
             Layout.fillWidth: true
-            text: {
-                const monitor = client.monitor
-                const size = monitor.controllerWidth && monitor.controllerHeight
-                    ? monitor.controllerWidth + " × " + monitor.controllerHeight : ""
-                const scale = monitor.controllerDpiPercent ? monitor.controllerDpiPercent + "%" : ""
-                const details = [size, scale].filter(Boolean).join(" · ")
-                return details ? qsTr("跟随当前显示屏 (%1)").arg(details) : qsTr("跟随当前显示屏")
-            }
-            onClicked: client.applyDisplay({resolutionMode:"follow_controller",dpiMode:"follow_controller"})
-        }
-        Views.ViewButton {
-            Layout.fillWidth: true
-            text: qsTr("跟随被控端（保持原设置）")
-            onClicked: client.applyDisplay({resolutionMode:"keep",dpiMode:"keep"})
-        }
-        Divider { Layout.topMargin: 4 }
-        Views.PlainLabel { visible: !!root.state.resolutions?.length; text: qsTr("分辨率与刷新率"); font.weight: Font.DemiBold }
-        Repeater {
-            model: root.state.resolutions || []
-            delegate: ColumnLayout {
-                id: res
-                required property var modelData
+            spacing: Views.Theme.spaceSM
+            Views.ViewButton {
                 Layout.fillWidth: true
-                MenuCaption {
-                    text: (root.mode.width === res.modelData.Width && root.mode.height === res.modelData.Height ? "✓ " : "")
-                        + res.modelData.Width + " × " + res.modelData.Height
+                text: qsTr("跟随本机屏幕")
+                enabled: root.canControl && !client.superScreenBusy
+                ToolTip.visible: hovered && !!ToolTip.text
+                ToolTip.text: {
+                    const monitor = client.monitor
+                    const size = monitor.controllerWidth && monitor.controllerHeight
+                        ? monitor.controllerWidth + " × " + monitor.controllerHeight : ""
+                    const scale = monitor.controllerDpiPercent ? monitor.controllerDpiPercent + "%" : ""
+                    return [size, scale].filter(Boolean).join(" · ")
                 }
-                Flow {
-                    Layout.fillWidth: true
-                    spacing: 6
-                    Repeater {
-                        model: res.modelData.RefreshRatesHz && res.modelData.RefreshRatesHz.length ? res.modelData.RefreshRatesHz : [0]
-                        delegate: OptionButton {
-                            required property int modelData
-                            text: modelData ? modelData+" Hz" : qsTr("默认")
-                            highlighted: root.mode.width === res.modelData.Width && root.mode.height === res.modelData.Height && root.mode.refreshHz === modelData
-                            onClicked: client.applyDisplay({resolutionMode:"custom",customWidth:res.modelData.Width,
-                                                                customHeight:res.modelData.Height,refreshHz:modelData})
-                        }
-                    }
+                onClicked: {
+                    displayControls.reset()
+                    client.applyDisplay({resolutionMode: "follow_controller", dpiMode: "follow_controller"})
+                }
+            }
+            Views.ViewButton {
+                Layout.fillWidth: true
+                text: qsTr("保持被控端设置")
+                enabled: root.canControl && !client.superScreenBusy
+                onClicked: {
+                    displayControls.reset()
+                    client.applyDisplay({resolutionMode: "keep", dpiMode: "keep"})
                 }
             }
         }
-        Views.PlainLabel { Layout.topMargin: 6; text: qsTr("缩放（Windows DPI）"); font.bold: true }
-        MenuCaption {
-            visible: !root.dpi.supported || !root.dpi.availablePercents?.length
-            text: !root.dpi.supported ? qsTr("被控端不支持更改缩放")
-                : root.dpi.currentPercent ? qsTr("当前缩放 %1%").arg(root.dpi.currentPercent) : qsTr("暂无可选缩放比例")
+        Views.DisplayControls {
+            id: displayControls
+            displayState: root.state
+            enabled: root.canControl && !client.superScreenBusy
+            onApplied: change => client.applyDisplay(change)
         }
-        Flow {
-            visible: !!root.dpi.supported && !!root.dpi.availablePercents?.length
-            Layout.fillWidth: true
-            spacing: 6
-            Repeater {
-                model: root.dpi.supported ? root.dpi.availablePercents || [] : []
-                delegate: OptionButton {
-                    required property int modelData
-                    text: modelData+"%" + (modelData === root.dpi.recommendedPercent ? qsTr(" 推荐") : "")
-                    highlighted: modelData === root.dpi.currentPercent
-                    onClicked: client.applyDisplay({dpiMode:"custom",customDpiPercent:modelData})
-                }
-            }
-        }
-        Divider { Layout.topMargin: 6 }
-        Views.PlainLabel { text: qsTr("光标"); font.bold: true }
+        Views.PlainLabel { text: qsTr("光标"); font.weight: Font.DemiBold }
         MenuCaption {
             objectName: "cursorModeLabel"
             text: client.cursorInVideo ? qsTr("当前模式：画面内置（虚拟屏无独立硬件光标）")

@@ -69,7 +69,7 @@ All hex and RGBA tokens live exclusively in `Theme.qml` (and mirror in `desktop/
   - **Online**: Light `#14804A` (`#EAF6EF` bg) · Dark `#46C987` (`#173026` bg)
   - **Warning** uses `warning` for dots and icons only (Light `#B86B00`, Dark `#F0B44C`). Use `warningText` for copy and links (Light `#82490B`, Dark `#F5CD8C`). Keep ≥4.5:1 contrast on canvas, surface, group, control, hover, pressed and warning backgrounds (`#FFF5E5` / `#34291B`).
   - **Danger**: Light `#C92A38` (`#FDEEEF` bg) · Dark `#FF7B84` (`#3B2025` bg) · Solid `#D12F3D` / Pressed `#B12230`
-- **Viewer Video Overlays (`StatusHud` / video canvas)**: Always dark translucent glass (`#E614161A` + `rgba(255,255,255,0.12)` hairline) so telemetry remains crisp over white documents and dark videos alike. Opacity is applied **once** on the HUD container—never double-stacked on text and background.
+- **Viewer video overlays** use `Theme.midnight` and a `glassBorder` hairline. The HUD applies alpha once to the backdrop. The 20–100% background control maps to 74–100% opacity so the fully opaque text stays legible over bright documents.
 
 ---
 
@@ -126,16 +126,19 @@ Use `controlHeight` for aligned dialog actions and `primaryActionHeight` for the
 ### 4.3 Apple-Tactile Primitives (`desktop/components/`)
 - **`KleinFocusRing`** draws a 2px `focusRing` stroke with a 3px outward offset. Bind `focused` to the control’s `visualFocus`, or `activeFocus` for a text field. Match `cornerRadius` to the outlined shape. Reserve room for the ring at clipped edges.
 - **`KleinCheckbox`** uses a 16×16 square with a 4px radius and vector checkmark. Use `text` and optional `description` for a suppression choice or independent option. The whole row toggles, with at least 28px of hit height. Give an unlabelled option an accessible name.
-- **`KleinSwitch`** applies immediate on/off settings with a 38×22 track and 18px thumb. **`KleinSlider`** uses a 4px track and 16px thumb. Both share hover, press and disabled colors and knob feedback.
+- **`KleinSwitch`** represents a binary choice with a 38×22 track and 18px thumb. **`KleinSlider`** uses a 4px track and 16px thumb. Both share hover, press and disabled colors and knob feedback. The owning pane determines when a change is saved.
 - **`KleinSegmented`** presents one choice per group with a 120ms sliding thumb. Left and Right move focus and emit `chosen(value)`, skipping disabled choices. The caller supplies `currentValue` and can set a contextual `Accessible.name`.
+- **`KleinComboBox`** handles longer lists. Bind the selected index to the model and the stored value, and handle `activated` for user changes. **`KleinToolTip`** shows truncated values and menu choices as plain text. A healthy `AudioOutputSelector` occupies one row. Show routing details only for missing devices, fallback or errors.
+- **`KleinDisclosure`** uses a full `rowHeight` toggle, a chevron, an optional `detail` summary and an accessible expanded state. Bind the detail section’s visibility to `expanded`. Reveal hidden fields before focusing a validation error.
 - **`KleinGroup.variant`** defaults to `grouped` with a subtle hairline. Use `plain` for a borderless inset fill and `transparent` for spacing alone in dialogs and popovers.
 - **`KleinDialog.dialogRole`** supports `alert` for confirmations, `form` (default) for editing and `workspace` for larger tools. Their preferred widths are 420, 480 and 680px respectively, capped by the available window width. Alerts and forms use `dialogPadding`. Workspaces use `spaceLG`. Outside dismissal requires `allowOutsideDismiss`. Explicit `closePolicy` still takes precedence, including dirty-state guards. Supply a single implicit-height layout through `body` to scroll within `maximumHeight` while the header and footer stay in place. An explicit `contentItem` owns its own scrolling.
 - **`KleinDialogActions`** goes in `footer`. Declare buttons in display order, right-aligned by default with `dialogActionSpacing`, a 72px minimum width and `controlHeight`. Set `balanced` for equal widths or provide a `leading` component for an auxiliary action.
 - **`ViewButton.role`** supports `primary`, `secondary`, `quiet` and `destructive`. Reserve the red border and tint for destructive actions. Quiet actions gain a neutral surface on hover or press. Legacy `primary`, `selected`, `highlighted` and `variant` bindings remain supported, including `danger`, `quiet-danger`, `ghost` and `dark`. An explicit `variant` takes precedence over `role`.
 - **`PlainLabel.textRole`** defaults to `body`. Use `caption` for metadata, `numeric` for tabular readouts and `mono` for technical strings. Keep peer and host text in `Text.PlainText`.
-- **`KleinProgress`** uses `indeterminate` while preparing a transfer with unknown progress. Switch to the measured fraction once available.
+- **`KleinProgress`** uses `indeterminate` while preparing a transfer with unknown progress. Switch to the measured fraction once available. **`TransferFormat.size`** and **`TransferFormat.speed`** share 1024-based units from B through PB, with whole bytes, one decimal for larger units and `/s` for rates.
 - **`StatusBadge.mode`** defaults to `dot` with a 6px indicator and quiet text. Reserve `pill` for a standalone state. Use the `warning` or `danger` tone for problems. The existing `pill` boolean remains supported.
 - **`UtilityIcon`** uses rounded, 1.5px vector strokes for navigation, file actions and viewer controls at 100%, 125%, 150% and 200% DPI.
+- **`WindowControls`** in `desktop/qt/ui/` takes `targetWindow`, `buttonWidth` and `buttonHeight`. The workbench and viewer handle `closeRequested` separately. Keep `maximizeButtonRect` in logical window coordinates for Win32 snap and hit testing. Preserve the 40px workbench and 36px viewer caption regions.
 
 ### 4.4 Signature Motion & Latency Rules
 - High-frequency interactions (device switch, connect, switch/segmented toggle, file navigation, viewer input): crisp `≤120ms`, zero staggered list fly-ins or bouncy springs.
@@ -152,18 +155,25 @@ Use `controlHeight` for aligned dialog actions and `primaryActionHeight` for the
    - Resizable dual-pane (`~208px` sidebar default, collapses cleanly `<720px` so `540px` minimum width never cramps):
      - Sidebar: `我的设备` + inline refresh icon + `+` pair trigger + compact `50px` device rows with `3px` Klein-blue active pill, status dot, and subtle secondary connection hint.
      - Right canvas: compact device header (device name `20px` DemiBold + status dot + metadata left; primary `进入桌面` + subtle `只读观察` + `文件管理` right), followed by macOS-style `KleinGroup` inset sections (`连接偏好`, `画质与音频` disclosure row) with indented `1px` dividers.
-   - `30px` bottom status bar with subtle status dot + service state + share state; expands seamlessly into a high-visibility `InboundBanner` safety bar (`撤销键鼠` / `断开入站`) when controlled.
+   - The 30px status bar shows service and sharing state. During inbound control, the `InboundBanner` keeps `切换为仅观看` and `停止共享` in reach.
 2. **Settings Dialog (`SettingsDialog.qml` + `MediaInteractPane.qml` + `UpdatePane.qml` + `SignalPane.qml` + `DiagPane.qml`)**:
-   - Upgraded to **macOS System Settings dual-pane** (`~680×560`, responsive collapse on narrow windows): left `172px` sidebar (`Theme.sidebar`) with `1.5px` vector icons + labels (`常规与权限`, `媒体与交互`, `检查更新`, `网络与信令`, `诊断日志`), right scrollable detail pane (`Theme.surface`) using `KleinGroup` inset sections and `KleinSegmented` controls.
-   - Bottom footer retains Windows Property Sheet button order (`确定` / `取消` / `应用`) + unsaved-changes confirmation guard.
+   - The dialog fits within 720×580px. Its 172px sidebar becomes a single page selector below 640px of dialog width. Each detail pane scrolls independently. Keep the Windows Property Sheet footer in `确定` / `取消` / `应用` order and guard unsaved drafts on dismissal. Mark invalid pages in both navigation modes. A persistent inline message names the problem and `前往修正` opens the pane and focuses the affected field.
+   - **常规与权限** groups appearance, close behavior and host permissions. Label service actions as immediate. Collapse cache cleanup, clearing all pairings and resetting device identity under `高级维护`.
+   - **媒体与交互** groups the output device, volume and mute in `本机播放`. Put the HUD default and supported viewport defaults in `画面与窗口`. Keep shortcut drafts separate from immediate host audio sharing controls.
+   - **检查更新** leads with the installed version, state badge and current action, including `重启以更新` when ready. Keep progress visible during downloads. Expand `详细信息` on download or error to show transfer metrics, thread count and source latency checks. Explain when checking will save an edited source.
+   - **网络与信令** opens on `连接配置`. Collapse ICE, interface restrictions and firewall tools under `高级网络`. Keep `连通性检测` compact until a check runs.
+   - **诊断日志** places the saved target host and redaction scope next to `上传诊断包`. Confirm the first upload in the running app and ask again if the saved URL changes. Save server edits through the footer before uploading.
+   - **Device and session media** share `MediaPrefsEditor.qml`. Automatic bitrate uses value 0. Manual mode recalls the last value during editing, starting at 30 Mbps, with 15, 30 and 50 Mbps presets. The 1–300 Mbps slider and editable readout share one value. Commit numbers on Enter or focus loss. The frame cap menu includes matching the local display and custom 15–240 fps. Keep encoder and audio choices within their respective sections.
 3. **File Manager Dialog (`FileManagerDialog.qml`)**:
    - Unified dual-pane local + remote Windows explorer (`此电脑` / `C:\` / `D:\` + `此电脑 · 主目录 · 桌面 · 下载 · 文档` quick chips on both sides), crisp vector folder/drive/file icons, tabular byte sizes/speeds (`Inter` with `tnum`), auto-refresh on upload/download completion, and a transfer queue.
    - `清空已完成` removes only `complete`, `skipped` and `cancelled` tasks. Failed tasks retain their checkpoints until the user resumes or chooses `放弃传输` for that row.
-4. **Remote Viewer (`RemoteViewerWindow.qml`, `SessionControlCenter.qml`, `StatusHud.qml`)**:
+4. **Remote Viewer (`RemoteViewerWindow.qml`, `ViewerChrome.qml`, `StatusHud.qml`)**
    - Light/dark theme harmony on non-fullscreen `36px` titlebar (subtle hairline, refined status dot, `Inter` session clock with `tnum`, compact right-aligned tools).
-   - `SessionControlCenter` (`368px` stable width) structured with `KleinGroup` inset sections, `KleinSegmented` selectors, and isolated destructive actions (`断开连接`).
+   - `ViewerChrome` owns the Windows popups, local input handling and command dispatch. It shares `ControlCenterContent` with the reusable `SessionControlCenter` overlay. The 368px home view exposes fit, 1:1, fill, frequent actions and short page summaries. Gate actions by session capabilities and pin `断开连接` below a divider outside the scroll area.
+   - In `画面与窗口`, show manual zoom, dimensions, panning and supported per-device startup and inheritance options. `状态浮窗` contains visibility, detail and `背景不透明度`. Keep playback, quality, clipboard and display controls on their own pages.
+   - `DisplayControls` filters refresh rates by the chosen resolution. Mark the current values and the host-recommended DPI. Apply the valid edits together. Keep follow, restore, virtual display and cursor actions available according to the host state.
    - Fullscreen hides the title bar. A passive hint shows the configured exit chord for 2.8 seconds or directs users to the native tray action `退出远控全屏` when disabled. Keep Esc available to remote applications.
-   - `StatusHud` narrow, mouse-pass-through, `JetBrains Mono` telemetry, single-layer opacity.
+   - `StatusHud` passes input through to the canvas. Use 104px in compact mode. In expanded mode measure visible telemetry in JetBrains Mono, grow from 156 to 264px and wrap longer rows. When space permits, reserve the HUD width as the Control Center opens. Keep the menu position stable during navigation and telemetry updates.
 
 ---
 
@@ -176,5 +186,5 @@ Every UI iteration must pass:
    - 0 devices, 1 device, 3+ devices, inbound-controlled state
    - Default (`960×640`), narrow (`560×600`), wide (`1280×800`)
    - `100%`, `125%`, `150%` DPI scale factors
-   - Settings (all 5 panes), File Manager, Pair Device wizard, Media Prefs, Remote Viewer titlebar + Control Center + StatusHud (over bright and dark scenes)
+   - All five Settings panes and compact navigation, File Manager, Pair Device wizard, automatic and manual Media Prefs, viewer titlebar, Control Center home, display and quality pages, and expanded StatusHud over bright and dark scenes
 3. Iterative Codex 5-dimension visual critique (first-impression craft, typographic alignment & spacing, surface depth & breathing room, cross-view consistency, contrast & high-DPI sharpness) until a full pass reports **zero P0/P1 defects**.

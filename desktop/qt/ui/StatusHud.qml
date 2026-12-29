@@ -16,7 +16,15 @@ Rectangle {
     readonly property int targetFps: (stats.requestedFpsCap ?? media.fpsCap) || stats.monitorRefreshHz || 0
     focus: false
     activeFocusOnTab: false
-    implicitWidth: expanded ? 156 : 104
+    // Measure each visible line at its natural width. Round up in small steps
+    // so a growing counter doesn't shift the overlay by a pixel every frame.
+    implicitWidth: {
+        if (!expanded) return 104
+        let widest = 0
+        for (const row of body.children)
+            if (row.visible) widest = Math.max(widest, row.implicitWidth)
+        return Math.min(264, Math.max(156, Math.ceil((widest + 18) / 8) * 8))
+    }
     implicitHeight: body.implicitHeight + 16
     radius: Views.Theme.radius
     // Map the full 20–100% slider to a 74–100% backdrop. Even over white,
@@ -33,8 +41,8 @@ Rectangle {
         textFormat: Text.PlainText
         lineHeight: 16
         lineHeightMode: Text.FixedHeight
-        maximumLineCount: 1
-        elide: Text.ElideRight
+        wrapMode: hud.expanded ? Text.Wrap : Text.NoWrap
+        elide: hud.expanded ? Text.ElideNone : Text.ElideRight
     }
 
     // Keep the entire overlay transparent to canvas input, including the detail rows.
@@ -75,7 +83,6 @@ Rectangle {
         Metric {
             objectName: "hudCapture"
             visible: hud.expanded
-            maximumLineCount: 2
             text: {
                 const path = hud.stats.capturePath && hud.stats.capturePath !== "unknown" ? hud.stats.capturePath : "—"
                 const software = hud.stats.codec && hud.stats.decoderMode === "software"
@@ -95,8 +102,9 @@ Rectangle {
         Metric {
             objectName: "hudDrops"
             visible: hud.expanded
-            text: qsTr("丢帧 %1/%2").arg(hud.stats.upstreamDrops ?? hud.stats.droppedFrames ?? 0)
-                .arg(hud.stats.pipeDrops || 0)
+            // QString's numeric arg() rounds large counters to six significant digits.
+            text: qsTr("丢帧 %1/%2").arg(String(hud.stats.upstreamDrops ?? hud.stats.droppedFrames ?? 0))
+                .arg(String(hud.stats.pipeDrops || 0))
         }
         Metric {
             objectName: "hudAudio"
