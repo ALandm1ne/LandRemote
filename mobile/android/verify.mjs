@@ -14,11 +14,11 @@ const expected = [
     'app/build.gradle.kts', 'app/src/main/AndroidManifest.xml', 'README.md', 'verify.mjs',
     ...('WireCodec ViewportGeometry FrameTable TouchMapper KeyboardMapper InputGate LocalEditor ' +
         'EditorConnection ControllerClient VideoDecoder ViewerSurface ForegroundOwner KeyStoreAdapter ' +
-        'NetworkObserver ThermalBudget ActionBar MainActivity ControlCoordinator ShortcutBar ' +
+        'NetworkObserver ThermalBudget ActionBar MainActivity DeviceHome ControlCoordinator ShortcutBar ' +
         'DesktopSession SessionChrome SessionStats FloatingMouse KeyboardDrawer ' +
         'AudioPlayer ShortcutEditor SuperScreenPanel').split(' ').map(name => file(name)),
     ...('WireCodec ViewportGeometry FrameTable TouchMapper KeyboardMapper InputGate LocalEditor ControllerClient ' +
-        'KeyStoreAdapter NetworkAndProbe ControlCoordinator ShortcutBar AudioPlayer SuperScreenPanel')
+        'KeyStoreAdapter NetworkAndProbe ControlCoordinator ShortcutBar AudioPlayer SuperScreenPanel DeviceHome')
         .split(' ').map(name => file(name + 'Test', 'test')),
     file('ControllerBinding', 'bound'), file('ControllerBinding', 'unbound'),
     file('ReadOnlyTest', 'androidTest'), file('SurfaceProofTest', 'androidTest'), file('ControlSessionTest', 'androidTest'),
@@ -186,7 +186,8 @@ const management = {
     revoke_peer: ['peer_id'], confirm_pair: ['peer_id'], pair: ['code', 'host_hint'],
 }
 const commands = {
-    status: [], stats: [], disconnect: [], set_budget: ['budget'], set_profile: ['profile'], set_network: ['network'], connect: ['peer'],
+    status: [], stats: [], probe_peer_statuses: [], disconnect: [], set_budget: ['budget'],
+    set_profile: ['profile'], set_network: ['network'], connect: ['peer'],
     submit_present: ['present'], submit_touch_tap: ['x', 'y'], submit_text_commit: ['text'], ...management,
 }
 const request = part(client, 'func (c *Client) Request(', '\n}')
@@ -218,7 +219,7 @@ const displayCommands = {
     restore_display: [], get_display_state: [],
 }
 const names = [...dispatch.keys()].flatMap(k => JSON.parse('[' + k + ']'))
-assert.equal(names.length, 28)
+assert.equal(names.length, 29)
 assert.deepEqual(names.sort(), Object.keys({ ...commands, ...controlCommands, ...mediaCommands, ...displayCommands }).sort())
 const encodedRequests = Array.from(wire.matchAll(/"command" to "(\w+)"([^]*?)(?=\n    (?:\}|(?:internal |private )?fun ))/g),
     match => [match[1], encodeKeys(match[2])])
@@ -265,10 +266,30 @@ const media = read('mobile/controller/media_control.go')
 const display = read('mobile/controller/display_control.go')
 const methodName = command => command.replace(/_([a-z])/g, (_, c) => c.toUpperCase())
 const fieldCases = body => Array.from(body.matchAll(/^\t\tcase "(\w+)":/gm), match => match[1])
-for (const cmd of ['stats', ...Object.keys(mediaCommands), ...Object.keys(displayCommands)]) {
+for (const cmd of ['stats', 'probe_peer_statuses', ...Object.keys(mediaCommands), ...Object.keys(displayCommands)]) {
     const call = 'WireCodec.' + methodName(cmd) + '('
     assert(callbacks.includes(call) && files.get(file('WireCodecTest', 'test')).includes(call), cmd + ' client and codec tests')
 }
+assert(dispatch.get('"probe_peer_statuses"').includes('return c.probePeerStatuses()'))
+const statusSource = 'mobile/controller/peer_status.go'
+const statusFields = goStruct(statusSource, 'peerStatus')
+const statusTypes = Array.from(statusFields.matchAll(/(\w+)\s+\x60json:"(\w+)"\x60/g), m => [m[1], m[2]])
+assert.deepEqual(statusTypes, [
+    ['string', 'peer_id'], ['string', 'state'], ['string', 'desktop_state'], ['string', 'control_mode'],
+    ['string', 'app_version'], ['int64', 'updated_at'],
+])
+const statusDecoder = part(wire, 'fun Fields.peerStatus(', '\n    }')
+assert(statusDecoder.includes('size(6)'))
+assert.deepEqual(decodeKeys(statusDecoder), tags(statusFields))
+for (const [type, key] of statusTypes) {
+    assert(statusDecoder.includes((type === 'int64' ? 'number' : 'text') + '("' + key + '")'), key)
+}
+const statusReply = part(response, 'has("statuses") -> {', '\n            }')
+const statusEnvelope = part(read(statusSource), 'func peerStatusesJSON(', '\n}')
+assert.deepEqual(tags(statusEnvelope), ['ok', 'statuses'])
+assert.match(statusEnvelope, /OK\s+bool\s+\x60json:"ok"\x60\s+Statuses\s+\[\]peerStatus\s+\x60json:"statuses"\x60/)
+assert(statusReply.includes('size(2)') && statusReply.includes('records("statuses").map { it.peerStatus() }'))
+assert(callbacks.includes('(command === Management.ProbePeerStatuses) != (result.statuses != null)'))
 assert(dispatch.get('"stats"').includes('return c.sessionStats()'))
 const statsKeys = tags(goStruct('mobile/controller/media_control.go', 'sessionStatsResponse'))
 const statsDecoder = part(wire, 'fun Fields.stats(', '\n    }')
@@ -359,12 +380,14 @@ for (const code of ['pair_auth_failed', 'pair_tls_failed', 'pair_timeout', 'pair
     assert(client.includes('"error":"' + code + '"') && screen.includes('"' + code + '" ->') &&
         managementTests.includes('"' + code + '"'), code)
 }
-for (const operation of ['ConfigureSignal', 'GetSignalConfig', 'ImportSignalConfig', 'ListPeers',
+for (const operation of ['ConfigureSignal', 'GetSignalConfig', 'ImportSignalConfig', 'ListPeers', 'ProbePeerStatuses',
     'UpsertPeer', 'RevokePeer', 'ConfirmPair', 'Pair']) {
     const method = operation[0].toLowerCase() + operation.slice(1)
     assert(screen.includes('Management.' + operation) && callbacks.includes('WireCodec.' + method + '(') &&
         managementTests.includes('Management.' + operation), operation + ' workbench and tests')
 }
+assert(screen.includes('Management.ClearDisplayMemory') && managementTests.includes('Management.ClearDisplayMemory') &&
+    callbacks.includes('is ClearDisplayMemory -> WireCodec.setDisplayEnabled(false, peerId)'))
 assert(screen.includes('PasswordVisualTransformation()') && screen.includes('FLAG_SECURE'))
 assert(screen.includes('LocalSaveableStateRegistry provides null') && screen.includes('pendingSas'))
 for (const [path, src] of files) {
@@ -444,7 +467,7 @@ for (const [go, kotlin] of [
     ['SendViewerFrame(frame []byte) error', 'client.sendViewerFrame(frame)']
 ]) assert((client + sink).includes(go) && adapter.includes(kotlin), go)
 assert.match(callbacks, /override fun onVideoAU\(packet: ByteArray\): Int \{\s*val arrivalNs = clock\(\)\s*val owned = packet\.copyOf\(\)/)
-console.log('Go schemas, 28 request commands, isolated S1 probes, network, signal, peer and pairing replies, NewClientWithSecrets, SecretStore and binding methods passed.')
+console.log('Go schemas, 29 request commands, isolated S1 probes, network, signal, peer, status and pairing replies, NewClientWithSecrets, SecretStore and binding methods passed.')
 console.log('Media preferences, telemetry, Opus BE packets, AudioEvents, Super Screen commands and display snapshots passed.')
 
 const header = read('internal/viewerwire/header.go')
@@ -603,7 +626,8 @@ const layout = source('ViewportGeometry')
 assert(!/SYSTEM_ALERT_WINDOW|TYPE_APPLICATION_OVERLAY|ClipboardManager/.test([...files]
     .filter(([name]) => name.startsWith('app/src/main/')).map(([, text]) => text).join('\n')))
 assert.match(source('ActionBar'), /connect\(SessionMode\.CONTROL_DESKTOP\)[^]*?"进入桌面"[^]*?connect\(SessionMode\.READ_ONLY\)[^]*?"仅观看"/)
-assert(screen.includes('PeerActions(') && !screen.includes('selectedMode'))
+const home = source('DeviceHome')
+assert(screen.includes('DeviceHome(') && home.includes('PeerActions(') && !(screen + home).includes('selectedMode'))
 assert(prefs.includes('smallestWidth >= 600') && prefs.includes('owner == null') &&
     prefs.includes('"$peer.floating", true') && prefs.includes('"$peer.onLeft", false'))
 assert.match(part(screen, 'override fun onConfigurationChanged', 'override fun onDestroy'), /foreground\.refresh\(\).*viewer\.fenceLayout\(\)/)
@@ -630,6 +654,15 @@ assert.deepEqual(Array.from(shortcuts.matchAll(/ShortcutItem\((CAPS|"[^"]+"), "(
     ['Win+D', '显示桌面'], ['Win+Tab', '切换窗口'], ['Win+Shift+S', '截图'], ['Alt+Tab', '切换应用'],
 ])
 assert(shortcuts.includes('KeyboardMapper.safeChord(keys)') && shortcuts.includes('keys.asReversed()'))
+const actions = part(shortcuts, 'enum class SystemAction(', '\n}')
+assert.deepEqual(Array.from(actions.matchAll(/\("([^"]+)", "([^"]+)"\)/g), m => [m[1], m[2]]), [
+    ['显示桌面', 'Win+D'], ['任务视图', 'Win+Tab'], ['切换应用', 'Alt+Tab'],
+    ['区域截图', 'Win+Shift+S'], ['锁定电脑', 'Win+L'],
+])
+assert(chrome.includes('系统快捷操作') && chrome.includes('确定锁定被控电脑？锁定后移动端控制将暂停。') &&
+    chrome.includes('owner::confirmLock') && chrome.includes('owner::cancelLock'))
+assert.match(part(coordinator, 'fun confirmLock(', '\n    }'),
+    /if \(!confirmingLock\) return[^]*?current\(systemAction = true\)[^]*?SystemAction\.LOCK, lockConfirmed = true/)
 for (const label of ['输入法', '快捷键', '电脑键盘', '组合键模式', 'EditorBar(', 'owner.clearModifiers()']) {
     assert(keyboard.includes(label), label)
 }
