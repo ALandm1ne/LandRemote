@@ -22,6 +22,7 @@ type Request struct {
 	ReadOnly                   bool
 	Audio                      bool
 	Display                    bool
+	FileTransfer               bool
 	ControlMode                string
 	PresentAttestationCaps     media.PresentAttestationCaps
 	OnControl                  func(ControlEvent)

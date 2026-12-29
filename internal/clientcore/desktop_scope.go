@@ -25,14 +25,22 @@ func controlReady(h rendezvous.VideoHello, r rendezvous.VideoReady) (rendezvous.
 
 func controlAgreement(h rendezvous.VideoHello, r rendezvous.VideoReady, o, a rendezvous.SDPPayload, want rendezvous.MobileScope) error {
 	scope, err := rendezvous.IntersectMobileScope(h, r, o, a)
-	if err != nil || !scope.OrdinaryOnly || scope.Text != want.Text || scope.Audio && !want.Audio || scope.Display && !want.Display || !maps.Equal(o.Caps, want.Caps()) {
+	if err != nil || !scope.OrdinaryOnly || scope.Text != want.Text || scope.Audio && !want.Audio ||
+		scope.Display && !want.Display || scope.FileTransfer && !want.FileTransfer || !maps.Equal(o.Caps, want.Caps()) {
 		return rendezvous.ErrMobileScope
 	}
-	// A host without a display manager can omit the bit or explicitly
-	// decline it. Keep exact equality for all other capabilities.
+	// The host can omit or explicitly decline optional channels. Transfer
+	// flags must agree with each other on both SDP legs (checked above).
 	accepted := scope.Caps()
 	if _, present := a.Caps[rendezvous.CapDisplay]; present && want.Display {
 		accepted[rendezvous.CapDisplay] = scope.Display
+	}
+	if want.FileTransfer {
+		for _, key := range []string{rendezvous.CapFileTransfer, rendezvous.CapFileTransferV2} {
+			if _, present := a.Caps[key]; present {
+				accepted[key] = scope.FileTransfer
+			}
+		}
 	}
 	if !maps.Equal(a.Caps, accepted) {
 		return rendezvous.ErrMobileScope
@@ -54,7 +62,7 @@ func OrdinaryDesktop(hello rendezvous.VideoHello, ready rendezvous.VideoReady, o
 
 // MobilePermissions computes eligibility only. It never sends or enables
 // control. A caller still needs a current owner, view, target and consent.
-type MobilePermissions struct{ Input, Text, Display bool }
+type MobilePermissions struct{ Input, Text, Display, FileTransfer bool }
 
 func EligibleMobile(hello rendezvous.VideoHello, ready rendezvous.VideoReady, offer, answer rendezvous.SDPPayload, render media.PresentAttestationCaps) MobilePermissions {
 	// The original eligibility query predates video_v2. For negotiated
@@ -64,7 +72,8 @@ func EligibleMobile(hello rendezvous.VideoHello, ready rendezvous.VideoReady, of
 		if err != nil || !render.ReliableRenderReceipt || !render.SupportsReorderID || controlAgreement(hello, ready, offer, answer, scope) != nil {
 			return MobilePermissions{}
 		}
-		return MobilePermissions{Input: true, Text: scope.Text, Display: scope.Display && answer.Caps[rendezvous.CapDisplay]}
+		return MobilePermissions{Input: true, Text: scope.Text, Display: scope.Display && answer.Caps[rendezvous.CapDisplay],
+			FileTransfer: scope.FileTransfer && answer.Caps[rendezvous.CapFileTransferV2]}
 	}
 	echo := func(k string) bool { return offer.Caps[k] && answer.Caps[k] }
 	control := hello.Video && !hello.ReadOnly && ready.ControlMode == "desktop" &&
