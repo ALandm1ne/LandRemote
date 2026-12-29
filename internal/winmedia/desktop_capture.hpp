@@ -3,6 +3,7 @@
 #include "damage.hpp"
 #include <dxgi1_2.h>
 #include <algorithm>
+#include <chrono>
 #include <memory>
 
 inline bool isDesktopNamed(HDESK desktop, const wchar_t *expected) {
@@ -147,6 +148,18 @@ inline void recordDuplicationFrame(HRESULT hr, bool &deliveredInitial, int &cons
         deliveredInitial = true;
         consecutiveRecoveries = 0;
     }
+}
+
+struct DuplicationWait {
+    int timeoutMs;
+    bool retryAfterSkip;
+};
+
+// All pointer-only wakeups share one deadline. A timed grab gets one final
+// poll at expiry, while an explicit poll can drain up to 32 queued updates.
+inline constexpr DuplicationWait duplicationWait(int budgetMs, int attempt, std::chrono::milliseconds elapsed) {
+    const int remainingMs = elapsed.count() >= budgetMs ? 0 : budgetMs - int(elapsed.count());
+    return {remainingMs, attempt + 1 < 32 && (budgetMs == 0 || remainingMs > 0)};
 }
 
 enum class DupFrameAction { Skip, InitialDib, Dib, Texture, Composite };

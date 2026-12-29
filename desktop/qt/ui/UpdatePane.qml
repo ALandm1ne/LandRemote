@@ -241,48 +241,6 @@ ScrollView {
             }
         }
         Views.KleinGroup {
-            Views.KleinSwitch {
-                id: autoCheck
-                objectName: "autoCheckSwitch"; text: qsTr("自动检查更新")
-                Layout.fillWidth: true; Layout.preferredHeight: 38
-                trailingIndicator: true
-                checked: pane.automationTarget.autoCheck ?? !!pane.info.autoCheck
-                enabled: pane.canAutomate
-                onToggled: pane.setAutomation({autoCheck: checked})
-            }
-            Rule {}
-            Views.KleinSwitch {
-                objectName: "autoDownloadSwitch"; text: qsTr("自动下载更新")
-                Layout.fillWidth: true; Layout.preferredHeight: 38
-                trailingIndicator: true
-                checked: pane.automationTarget.autoDownload ?? !!pane.info.autoDownload
-                enabled: pane.canAutomate && autoCheck.checked
-                onToggled: pane.setAutomation({autoDownload: checked})
-            }
-            Caption {
-                objectName: "updateAutomationStatus"
-                Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.bottomMargin: 6
-                visible: !!text
-                wrapMode: Text.Wrap; elide: Text.ElideNone
-                color: pane.automationError || (pane.canAutomate && !pane.info.configValid)
-                    ? Views.Theme.danger : Views.Theme.secondary
-                text: {
-                    const info = pane.info
-                    if (!pane.negotiated || !info.automationSupported) return qsTr("当前版本仅支持手动更新。")
-                    if (pane.automationRequestId) return qsTr("正在保存自动更新设置…")
-                    if (pane.automationError) return pane.automationError
-                    if (!info.configValid) return qsTr("自动更新设置未保存，请重新配置更新源。")
-                    if (info.automationPending) return qsTr("正在等待后台更新任务停止…")
-                    if (info.autoCheck && !info.autoCheckEffective)
-                        return qsTr("当前更新源无法自动更新，请使用官方镜像或官方 GitHub 仓库。")
-                    if (info.autoCheck && info.autoDownload && !info.autoDownloadEffective)
-                        return qsTr("当前无法自动下载，请手动下载更新。")
-                    // A valid first-run configuration has no file until the first save.
-                    return info.automationPersisted ? "" : qsTr("正在使用默认设置，尚未保存个人偏好。")
-                }
-            }
-        }
-        Views.KleinGroup {
             verticalPadding: 12
             rowSpacing: 8
             RowLayout {
@@ -442,6 +400,48 @@ ScrollView {
                         visible: pane.downloading && pane.info.downloadMode === "parallel" && pane.info.activeWorkers > 1
                         text: qsTr("%1 线程").arg(pane.info.activeWorkers)
                     }
+                }
+            }
+        }
+        Views.KleinGroup {
+            Views.KleinSwitch {
+                id: autoCheck
+                objectName: "autoCheckSwitch"; text: qsTr("自动检查更新")
+                Layout.fillWidth: true; Layout.preferredHeight: 38
+                trailingIndicator: true
+                checked: pane.automationTarget.autoCheck ?? !!pane.info.autoCheck
+                enabled: pane.canAutomate
+                onToggled: pane.setAutomation({autoCheck: checked})
+            }
+            Rule {}
+            Views.KleinSwitch {
+                objectName: "autoDownloadSwitch"; text: qsTr("自动下载更新")
+                Layout.fillWidth: true; Layout.preferredHeight: 38
+                trailingIndicator: true
+                checked: pane.automationTarget.autoDownload ?? !!pane.info.autoDownload
+                enabled: pane.canAutomate && autoCheck.checked
+                onToggled: pane.setAutomation({autoDownload: checked})
+            }
+            Caption {
+                objectName: "updateAutomationStatus"
+                Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.bottomMargin: 6
+                visible: !!text
+                wrapMode: Text.Wrap; elide: Text.ElideNone
+                color: pane.automationError || (pane.canAutomate && !pane.info.configValid)
+                    ? Views.Theme.danger : Views.Theme.secondary
+                text: {
+                    const info = pane.info
+                    if (!pane.negotiated || !info.automationSupported) return qsTr("当前版本仅支持手动更新。")
+                    if (pane.automationRequestId) return qsTr("正在保存自动更新设置…")
+                    if (pane.automationError) return pane.automationError
+                    if (!info.configValid) return qsTr("自动更新设置未保存，请重新配置更新源。")
+                    if (info.automationPending) return qsTr("正在等待后台更新任务停止…")
+                    if (info.autoCheck && !info.autoCheckEffective)
+                        return qsTr("当前更新源无法自动更新，请使用官方镜像或官方 GitHub 仓库。")
+                    if (info.autoCheck && info.autoDownload && !info.autoDownloadEffective)
+                        return qsTr("当前无法自动下载，请手动下载更新。")
+                    // A valid first-run configuration has no file until the first save.
+                    return info.automationPersisted ? "" : qsTr("正在使用默认设置，尚未保存个人偏好。")
                 }
             }
         }

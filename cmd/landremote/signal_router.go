@@ -105,6 +105,7 @@ type SignalRouter struct {
 	viewer       *viewerRoute
 	sessionActivityClock
 	maintenance           bool
+	pairingActive         bool // viewer half of the resident pairing reservation
 	maintenanceGeneration uint64
 	dir                   string // set before the resident starts accepting routes
 }
@@ -129,7 +130,7 @@ func (r *SignalRouter) openViewer(ctx context.Context, peer string) (*viewerRout
 
 func (r *SignalRouter) reserveViewer(ctx context.Context, peer string, remote bool) (*viewerRoute, func(), error) {
 	r.mu.Lock()
-	if r.maintenance {
+	if r.maintenance || r.pairingActive {
 		r.mu.Unlock()
 		return nil, nil, errUpdateMaintenanceActive
 	}

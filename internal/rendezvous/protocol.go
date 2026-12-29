@@ -19,6 +19,7 @@ const (
 	WirePairOpen   = "pair_open"
 	WirePairWait   = "pair_waiting"
 	WirePairJoin   = "pair_join"
+	WirePairCancel = "pair_cancel"
 	WirePairPeer   = "pair_peer"
 )
 
@@ -38,6 +39,8 @@ type WireMessage struct {
 	Replaced bool         `json:"replaced,omitempty"` // Presence edge for an overlapping registration, never a Watch snapshot.
 	Code     string       `json:"code,omitempty"`
 	Slot     string       `json:"slot,omitempty"`
+	LivePair bool         `json:"live_pair,omitempty"`
+	PairID   string       `json:"pair_id,omitempty"`
 	TTL      int          `json:"ttl,omitempty"`
 	Envelope *Envelope    `json:"envelope,omitempty"`
 	PairMsg  *PairMessage `json:"pair_msg,omitempty"`

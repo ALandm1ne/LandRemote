@@ -107,17 +107,9 @@ Views.KleinDialog {
             Hint { visible: !!text; text: dialog.info.notice || "" }
             RowLayout {
                 Layout.fillWidth: true
-                visible: !!dialog.info.serviceManaged || !dialog.info.canPairServer
-                Views.ViewButton {
-                    objectName: "pairManageServiceButton"
-                    visible: !!dialog.info.serviceManaged
-                    text: qsTr("前往设置管理服务")
-                    implicitHeight: 28
-                    onClicked: dialog.openSettingsRequested(0)
-                }
+                visible: !dialog.info.canPairServer && !dialog.bridge.managedMode
                 Views.ViewButton {
                     objectName: "pairConfigureSignalButton"
-                    visible: !dialog.info.serviceManaged && !dialog.info.canPairServer
                     text: qsTr("前往配置信令")
                     implicitHeight: 28
                     onClicked: dialog.openSettingsRequested(2)
@@ -126,13 +118,28 @@ Views.KleinDialog {
             }
             Hint {
                 visible: dialog.host
-                text: dialog.direct ? qsTr("临时监听所有网络接口。使用端口转发时，请填写映射的本机端口。")
+                text: dialog.direct ? qsTr("临时监听允许的网络接口。使用端口转发时，请填写映射的本机端口。")
                                     : qsTr("在另一台设备上选择同一信令服务器，输入本机生成的配对码。")
             }
             GridLayout {
                 Layout.fillWidth: true
                 Layout.topMargin: 6
                 columns: 2; rowSpacing: 8; columnSpacing: 14
+                Views.PlainLabel { visible: code.visible; text: qsTr("配对码") }
+                Views.KleinField {
+                    id: code
+                    objectName: "pairCodeField"
+                    font.family: Views.Theme.monoFontFamily
+                    Layout.fillWidth: true
+                    visible: !dialog.host
+                    maximumLength: 64
+                    Accessible.name: qsTr("配对码")
+                    placeholderText: "XXXX-XXXX-XXXX-XXXX"
+                    onAccepted: {
+                        if (dialog.ready) dialog.submit()
+                        else if (address.visible) address.forceActiveFocus()
+                    }
+                }
                 Views.PlainLabel { visible: address.visible; text: qsTr("目标地址（可选）") }
                 Views.KleinField {
                     id: address
@@ -143,7 +150,10 @@ Views.KleinDialog {
                     maximumLength: 260
                     Accessible.name: qsTr("目标地址（可选）")
                     placeholderText: qsTr("留空自动发现同局域网，或填 主机:端口")
-                    onAccepted: code.forceActiveFocus()
+                    onAccepted: {
+                        if (dialog.ready) dialog.submit()
+                        else if (code.visible && !code.text.trim()) code.forceActiveFocus()
+                    }
                 }
                 Views.PlainLabel { visible: port.visible; text: qsTr("监听端口") }
                 Views.KleinField {
@@ -156,18 +166,6 @@ Views.KleinDialog {
                     validator: RegularExpressionValidator { regularExpression: /[1-9][0-9]{0,4}/ }
                     Accessible.name: qsTr("监听端口")
                     placeholderText: qsTr("留空自动分配")
-                    onAccepted: dialog.submit()
-                }
-                Views.PlainLabel { visible: code.visible; text: qsTr("配对码") }
-                Views.KleinField {
-                    id: code
-                    objectName: "pairCodeField"
-                    font.family: Views.Theme.monoFontFamily
-                    Layout.fillWidth: true
-                    visible: !dialog.host
-                    maximumLength: 64
-                    Accessible.name: qsTr("配对码")
-                    placeholderText: "XXXX-XXXX-XXXX-XXXX"
                     onAccepted: dialog.submit()
                 }
                 Views.PlainLabel { text: qsTr("本机备注名") }

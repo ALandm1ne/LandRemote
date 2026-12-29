@@ -15,8 +15,9 @@ import (
 // Keep the profile, never a cached interface index. Reconnects and DNS
 // queries must use a fresh inventory, including addresses of rejected NICs.
 type profileDialPolicy struct {
-	profile rendezvous.SignalProfile
-	direct  bool
+	profile    rendezvous.SignalProfile
+	direct     bool
+	routedPair bool // explicit target or temporary pairing listener only
 }
 
 func serverConfig(id *rendezvous.Identity, p rendezvous.SignalProfile, token string) rendezvous.ClientConfig {
@@ -54,7 +55,7 @@ func (d standaloneSignalPolicy) DialContext(ctx context.Context, network, addres
 // CandidateFilter selects local sources. WSS infrastructure can be routed
 // off-link even when the profile selects only a private local subnet.
 // Direct peers additionally obey the profile's remote CIDRs, defaulting
-// to the selected LAN subnet for discovery and pairing.
+// to the selected LAN subnet for discovery and persistent listeners.
 func (d profileDialPolicy) bindings(s AdapterSnapshot, want, remote netip.Addr) ([]EgressBinding, error) {
 	if s.NetworkGen != networkGeneration() || len(s.AllLocalIPs) == 0 {
 		return nil, ErrEgressUnverified
@@ -81,7 +82,7 @@ func (d profileDialPolicy) bindings(s AdapterSnapshot, want, remote netip.Addr) 
 		if d.direct {
 			if len(d.profile.AllowedCIDRs) > 0 {
 				p.RemoteCIDRs = d.profile.AllowedCIDRs
-			} else if !directMode(d.profile) {
+			} else if !d.routedPair && !directMode(d.profile) {
 				if a.PrefixLen <= 0 || a.PrefixLen > a.IP.BitLen() {
 					continue
 				}

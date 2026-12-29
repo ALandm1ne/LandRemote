@@ -125,6 +125,7 @@ type Client struct {
 
 	mu              sync.Mutex
 	ws              *WSConn
+	pair            *pendingPair
 	connected       bool
 	watched         map[string]struct{}
 	presence        map[string]PeerPresence
@@ -513,6 +514,10 @@ func (c *Client) setDisconnected(ws *WSConn) {
 }
 
 func (c *Client) disconnectLocked() {
+	if c.pair != nil {
+		close(c.pair.lost)
+		c.pair = nil
+	}
 	c.cancelConn = nil
 	c.ws = nil
 	c.connected = false
@@ -566,6 +571,17 @@ func (c *Client) serveConn(ctx context.Context, ws *WSConn) error {
 			continue
 		}
 		switch msg.Type {
+		case WirePairPeer, WirePairWait, WireError:
+			c.mu.Lock()
+			if p := c.pair; p != nil && c.ws == ws && p.id == msg.PairID {
+				select {
+				case p.replies <- msg:
+				default:
+					c.mu.Unlock()
+					return errWSProtocol
+				}
+			}
+			c.mu.Unlock()
 		case WireRelay:
 			if msg.Envelope != nil {
 				c.mu.Lock()
@@ -650,6 +666,7 @@ func dialAndAuth(ctx context.Context, cfg ClientConfig) (*WSConn, error) {
 		ws.Close()
 		return nil, &TransportError{Class: FailureCredential, Err: errors.New("signal auth rejected")}
 	}
+	ws.livePair = reply.LivePair
 	_ = ws.SetReadDeadline(time.Time{})
 	return ws, nil
 }
@@ -682,23 +699,24 @@ type PairResult struct {
 // RunPairHost opens a one-time pairing slot on the rendezvous server and waits for
 // the controller to join with the matching out-of-band pairing code.
 func RunPairHost(ctx context.Context, cfg ClientConfig, code, label string, ttl time.Duration) (PairResult, error) {
-	return runPair(ctx, cfg, RoleHost, RoleController, code, label, ttl)
+	return RunPairHostWithWait(ctx, cfg, code, label, ttl, nil)
+}
+
+// RunPairHostWithWait publishes the code only once the server owns the slot.
+func RunPairHostWithWait(ctx context.Context, cfg ClientConfig, code, label string, ttl time.Duration, onWait func()) (PairResult, error) {
+	return runPair(ctx, cfg, RoleHost, RoleController, code, label, ttl, onWait)
 }
 
 // RunPairController joins a host's one-time pairing slot using the out-of-band code.
 func RunPairController(ctx context.Context, cfg ClientConfig, code, label string) (PairResult, error) {
-	return runPair(ctx, cfg, RoleController, RoleHost, code, label, 0)
+	return runPair(ctx, cfg, RoleController, RoleHost, code, label, 0, nil)
 }
 
-func runPair(ctx context.Context, cfg ClientConfig, localRole, peerRole, code, label string, ttl time.Duration) (PairResult, error) {
+func runPair(ctx context.Context, cfg ClientConfig, localRole, peerRole, code, label string, ttl time.Duration, onWait func()) (PairResult, error) {
 	if err := cfg.defaults(); err != nil {
 		return PairResult{}, err
 	}
-	slot, err := PairSlotHash(code)
-	if err != nil {
-		return PairResult{}, err
-	}
-	pairMsg, err := SignPairMessage(code, cfg.Identity, localRole, label, time.Now())
+	req, err := pairRequest(cfg.Identity, localRole, code, label, ttl)
 	if err != nil {
 		return PairResult{}, err
 	}
@@ -711,17 +729,7 @@ func runPair(ctx context.Context, cfg ClientConfig, localRole, peerRole, code, l
 	stop := context.AfterFunc(ctx, ws.abort)
 	defer stop()
 
-	var wireReq WireMessage
-	if localRole == RoleHost {
-		sec := int(ttl.Seconds())
-		if sec <= 0 {
-			sec = 120
-		}
-		wireReq = WireMessage{Type: WirePairOpen, Slot: slot, TTL: sec, PairMsg: &pairMsg}
-	} else {
-		wireReq = WireMessage{Type: WirePairJoin, Slot: slot, PairMsg: &pairMsg}
-	}
-	reqBytes, err := marshalWire(wireReq)
+	reqBytes, err := marshalWire(req)
 	if err != nil {
 		return PairResult{}, err
 	}
@@ -746,33 +754,190 @@ func runPair(ctx context.Context, cfg ClientConfig, localRole, peerRole, code, l
 		}
 		switch reply.Type {
 		case WirePairWait:
+			if onWait != nil {
+				onWait()
+				onWait = nil
+			}
 			continue
 		case WireError:
-			return PairResult{}, fmt.Errorf("pair failed: %s", reply.Code)
+			return PairResult{}, pairReplyError(reply.Code)
 		case WirePairPeer:
-			if reply.PairMsg == nil {
-				return PairResult{}, errors.New("pair: missing peer payload")
+			return verifyPairReply(cfg.Identity, localRole, peerRole, code, reply)
+		}
+	}
+}
+
+func verifyPairReply(id *Identity, localRole, peerRole, code string, reply WireMessage) (PairResult, error) {
+	if reply.PairMsg == nil {
+		return PairResult{}, errors.New("pair: missing peer payload")
+	}
+	peerPub, err := VerifyPairMessage(code, *reply.PairMsg, peerRole, time.Now())
+	if err != nil {
+		return PairResult{}, err
+	}
+	revoked := false
+	rec := PeerRecord{
+		DeviceID: reply.PairMsg.DeviceID,
+		PubKey:   reply.PairMsg.PubKey,
+		Role:     peerRole,
+		Label:    reply.PairMsg.Label,
+		PairedAt: time.Now().UTC().Unix(),
+		Revoked:  &revoked,
+	}
+	var sas string
+	if localRole == RoleHost {
+		sas = PairSAS(id.Public, peerPub, code)
+	} else {
+		sas = PairSAS(peerPub, id.Public, code)
+	}
+	return PairResult{Peer: rec, SAS: sas}, nil
+}
+
+var ErrPairRateLimited = errors.New("pair_rate_limited")
+var errPairUnavailable = errors.New("signal: pairing unavailable")
+
+func pairReplyError(code string) error {
+	if code == "pair_rate_limited" {
+		return ErrPairRateLimited
+	}
+	return fmt.Errorf("pair failed: %s", code)
+}
+
+func pairRequest(id *Identity, role, code, label string, ttl time.Duration) (WireMessage, error) {
+	slot, err := PairSlotHash(code)
+	if err != nil {
+		return WireMessage{}, err
+	}
+	msg, err := SignPairMessage(code, id, role, label, time.Now())
+	if err != nil {
+		return WireMessage{}, err
+	}
+	req := WireMessage{Type: WirePairJoin, Slot: slot, PairMsg: &msg}
+	if role == RoleHost {
+		req.Type = WirePairOpen
+		req.TTL = int((ttl + time.Second - 1) / time.Second)
+		if req.TTL <= 0 {
+			req.TTL = 120
+		}
+	}
+	return req, nil
+}
+
+// A new nonce identifies each attempt even when a code is reused. Never
+// deliver a cancelled attempt's late response to a new waiter.
+type pendingPair struct {
+	id      string
+	replies chan WireMessage
+	lost    chan struct{}
+}
+
+func (c *Client) canPairLocked() bool {
+	return c.connected && c.ws != nil && c.ws.livePair && c.pair == nil && c.quarantineErr == nil
+}
+
+// CanPair reports whether the authenticated server supports correlated
+// replies and cancellation, and the connection has no active waiter.
+func (c *Client) CanPair() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.canPairLocked()
+}
+
+// PairHost reserves a slot on the current connection and acknowledges it via onWait.
+func (c *Client) PairHost(ctx context.Context, code, label string, ttl time.Duration, onWait func()) (PairResult, error) {
+	if ttl <= 0 || ttl > 180*time.Second {
+		ttl = 120 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, ttl)
+	defer cancel()
+	return c.livePair(ctx, RoleHost, RoleController, code, label, ttl, onWait)
+}
+
+// PairController joins a slot without changing presence or reconnect ownership.
+func (c *Client) PairController(ctx context.Context, code, label string) (PairResult, error) {
+	return c.livePair(ctx, RoleController, RoleHost, code, label, 0, nil)
+}
+
+func (c *Client) livePair(ctx context.Context, role, peerRole, code, label string, ttl time.Duration, onWait func()) (PairResult, error) {
+	if err := ctx.Err(); err != nil {
+		return PairResult{}, err
+	}
+	c.mu.Lock()
+	if !c.canPairLocked() {
+		c.mu.Unlock()
+		return PairResult{}, errPairUnavailable
+	}
+	ws := c.ws
+	c.mu.Unlock()
+	req, err := pairRequest(c.cfg.Identity, role, code, label, ttl)
+	if err != nil {
+		return PairResult{}, err
+	}
+	req.PairID = req.PairMsg.Nonce
+	p := &pendingPair{id: req.PairID, replies: make(chan WireMessage, 2), lost: make(chan struct{})}
+	c.mu.Lock()
+	if c.ws != ws || !c.canPairLocked() {
+		c.mu.Unlock()
+		return PairResult{}, errPairUnavailable
+	}
+	c.pair = p
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		if c.pair == p {
+			c.pair = nil
+		}
+		c.mu.Unlock()
+	}()
+	raw, err := marshalWire(req)
+	if err != nil {
+		return PairResult{}, err
+	}
+	if err = ws.WriteText(raw); err != nil {
+		return PairResult{}, err
+	}
+	if role == RoleHost {
+		defer func() {
+			if ctx.Err() != nil {
+				cancel, _ := marshalWire(WireMessage{Type: WirePairCancel, Slot: req.Slot, PairID: p.id})
+				_ = ws.WriteText(cancel)
 			}
-			peerPub, err := VerifyPairMessage(code, *reply.PairMsg, peerRole, time.Now())
-			if err != nil {
+		}()
+	}
+	waiting := role != RoleHost
+	for {
+		select {
+		case <-ctx.Done():
+			return PairResult{}, ctx.Err()
+		case <-p.lost:
+			return PairResult{}, errPairUnavailable
+		case reply := <-p.replies:
+			if err := ctx.Err(); err != nil {
 				return PairResult{}, err
 			}
-			revoked := false
-			rec := PeerRecord{
-				DeviceID: reply.PairMsg.DeviceID,
-				PubKey:   reply.PairMsg.PubKey,
-				Role:     peerRole,
-				Label:    reply.PairMsg.Label,
-				PairedAt: time.Now().UTC().Unix(),
-				Revoked:  &revoked,
+			c.mu.Lock()
+			current := c.pair == p && c.ws == ws
+			c.mu.Unlock()
+			if !current {
+				return PairResult{}, errPairUnavailable
 			}
-			var sas string
-			if localRole == RoleHost {
-				sas = PairSAS(cfg.Identity.Public, peerPub, code)
-			} else {
-				sas = PairSAS(peerPub, cfg.Identity.Public, code)
+			switch reply.Type {
+			case WirePairWait:
+				if waiting {
+					return PairResult{}, errWSProtocol
+				}
+				waiting = true
+				if onWait != nil {
+					onWait()
+				}
+			case WireError:
+				return PairResult{}, pairReplyError(reply.Code)
+			case WirePairPeer:
+				if !waiting {
+					return PairResult{}, errWSProtocol
+				}
+				return verifyPairReply(c.cfg.Identity, role, peerRole, code, reply)
 			}
-			return PairResult{Peer: rec, SAS: sas}, nil
 		}
 	}
 }

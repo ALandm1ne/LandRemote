@@ -453,7 +453,10 @@ func (s *asyncVideoSender) run(ctx context.Context, write func(*videoTrack, winm
 const videoMTU = 1200
 const byeRenderError = "render_error"
 const maxSamplePackets = winmedia.MaxAU/(videoMTU-12-3) + 512 // budget for the larger HEVC FU header and small NALs
-const videoHandoffDepth = 16
+
+// A 150 ms NACK repair can release the repaired AU plus 36 more at 240 fps.
+// Leave headroom through the Qt pipe and RemoteVideoDecoder::submit.
+const videoHandoffDepth = 48
 const videoPLICooldown = 150 * time.Millisecond
 
 func newVideoTrack() (*videoTrack, error) {

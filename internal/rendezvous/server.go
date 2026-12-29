@@ -14,15 +14,19 @@ import (
 
 // ServerConfig configures the lightweight zero-trust WSS signaling rendezvous server.
 type ServerConfig struct {
-	EnrollmentToken string
-	MaxConns        int
-	MaxMsgBytes     int
-	MaxPairSlots    int
-	AuthTimeout     time.Duration
-	PingInterval    time.Duration
-	PongTimeout     time.Duration
-	RatePerMin      int
-	Log             io.Writer
+	EnrollmentToken   string
+	MaxConns          int
+	MaxMsgBytes       int
+	MaxPairSlots      int
+	AuthTimeout       time.Duration
+	PingInterval      time.Duration
+	PongTimeout       time.Duration
+	RatePerMin        int
+	PairRatePerMin    int
+	MaxConnsPerIP     int
+	MaxPairSlotsPerIP int
+	MsgRatePerMin     int
+	Log               io.Writer
 }
 
 func (c *ServerConfig) defaults() {
@@ -44,10 +48,24 @@ func (c *ServerConfig) defaults() {
 	if c.PongTimeout <= 0 {
 		c.PongTimeout = 10 * time.Second
 	}
+	if c.PairRatePerMin <= 0 {
+		c.PairRatePerMin = 10
+	}
+	if c.MaxConnsPerIP <= 0 {
+		c.MaxConnsPerIP = 16
+	}
+	if c.MaxPairSlotsPerIP <= 0 {
+		c.MaxPairSlotsPerIP = 4
+	}
+	if c.MsgRatePerMin <= 0 {
+		c.MsgRatePerMin = 600
+	}
 	if c.RatePerMin <= 0 {
 		c.RatePerMin = 60
 	}
 }
+
+const maxRateBuckets = 4096
 
 type ipBucket struct {
 	tokens float64
@@ -55,9 +73,10 @@ type ipBucket struct {
 }
 
 type rateLimiter struct {
-	mu      sync.Mutex
-	perMin  float64
-	buckets map[string]*ipBucket
+	mu        sync.Mutex
+	perMin    float64
+	buckets   map[string]*ipBucket
+	nextSweep time.Time
 }
 
 func newRateLimiter(perMin int) *rateLimiter {
@@ -70,7 +89,8 @@ func newRateLimiter(perMin int) *rateLimiter {
 func (rl *rateLimiter) allow(ip string, now time.Time) bool {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
-	if len(rl.buckets) > 1024 {
+	if !now.Before(rl.nextSweep) {
+		rl.nextSweep = now.Add(time.Minute)
 		cutoff := now.Add(-5 * time.Minute)
 		for k, b := range rl.buckets {
 			if b.last.Before(cutoff) {
@@ -80,23 +100,44 @@ func (rl *rateLimiter) allow(ip string, now time.Time) bool {
 	}
 	b := rl.buckets[ip]
 	if b == nil {
+		if len(rl.buckets) >= maxRateBuckets {
+			return false
+		}
 		b = &ipBucket{tokens: rl.perMin, last: now}
 		rl.buckets[ip] = b
 	}
+	return b.take(now, rl.perMin, rl.perMin, 1)
+}
+
+func (b *ipBucket) take(now time.Time, rate, burst, cost float64) bool {
 	elapsed := now.Sub(b.last).Minutes()
 	b.last = now
-	b.tokens += elapsed * rl.perMin
-	if b.tokens > rl.perMin {
-		b.tokens = rl.perMin
-	}
-	if b.tokens < 1.0 {
+	b.tokens = min(burst, b.tokens+elapsed*rate)
+	if b.tokens < cost {
 		return false
 	}
-	b.tokens -= 1.0
+	b.tokens -= cost
 	return true
 }
 
+// Account for control frames and fragments before allocating their payloads.
+// Allow a reconnect burst of 32 watches, status requests and rechecks.
+// Large frames also spend a separate byte budget.
+func frameBudget(perMin int) func(int) bool {
+	rate := float64(perMin)
+	burst := min(rate, 96)
+	now := time.Now()
+	messages := ipBucket{burst, now}
+	byteBurst := max(burst*8192, defaultMaxWSMessage)
+	bytes := ipBucket{byteBurst, now}
+	return func(size int) bool {
+		now := time.Now()
+		return messages.take(now, rate, burst, 1) && bytes.take(now, rate*8192, byteBurst, float64(size))
+	}
+}
+
 type serverClient struct {
+	remoteIP string
 	deviceID string
 	ws       *WSConn
 	sendCh   chan []byte
@@ -148,6 +189,7 @@ func (c *serverClient) close() {
 
 type pairSlot struct {
 	opener    *serverClient
+	pairID    string
 	openerMsg PairMessage
 	expiresAt time.Time
 }
@@ -155,8 +197,10 @@ type pairSlot struct {
 // Server is an in-memory, zero-DB WSS rendezvous & presence server.
 // It never relays media/input and cannot forge end-to-end signed envelopes.
 type Server struct {
-	cfg     ServerConfig
-	limiter *rateLimiter
+	cfg         ServerConfig
+	limiter     *rateLimiter
+	pairLimiter *rateLimiter
+	activeByIP  map[string]int
 
 	mu        sync.Mutex
 	active    int
@@ -168,11 +212,13 @@ type Server struct {
 func NewServer(cfg ServerConfig) *Server {
 	cfg.defaults()
 	return &Server{
-		cfg:       cfg,
-		limiter:   newRateLimiter(cfg.RatePerMin),
-		clients:   make(map[string]*serverClient),
-		watchers:  make(map[string]map[*serverClient]struct{}),
-		pairSlots: make(map[string]*pairSlot),
+		cfg:         cfg,
+		limiter:     newRateLimiter(cfg.RatePerMin),
+		pairLimiter: newRateLimiter(cfg.PairRatePerMin),
+		activeByIP:  make(map[string]int),
+		clients:     make(map[string]*serverClient),
+		watchers:    make(map[string]map[*serverClient]struct{}),
+		pairSlots:   make(map[string]*pairSlot),
 	}
 }
 
@@ -224,17 +270,27 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
+	if s.activeByIP[remoteIP] >= s.cfg.MaxConnsPerIP {
+		s.mu.Unlock()
+		http.Error(w, "connection limit", http.StatusTooManyRequests)
+		return
+	}
 	if s.active >= s.cfg.MaxConns {
 		s.mu.Unlock()
 		http.Error(w, "server busy", http.StatusServiceUnavailable)
 		return
 	}
 	s.active++
+	s.activeByIP[remoteIP]++
 	s.mu.Unlock()
 
 	defer func() {
 		s.mu.Lock()
 		s.active--
+		s.activeByIP[remoteIP]--
+		if s.activeByIP[remoteIP] == 0 {
+			delete(s.activeByIP, remoteIP)
+		}
 		s.mu.Unlock()
 	}()
 
@@ -244,6 +300,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 	defer ws.Close()
 
+	ws.allowFrame = frameBudget(s.cfg.MsgRatePerMin)
 	// Challenge-response Ed25519 authentication.
 	nonce, err := RandomHex(16)
 	if err != nil {
@@ -275,14 +332,16 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sc := &serverClient{
+		remoteIP: remoteIP,
 		deviceID: authMsg.DeviceID,
 		ws:       ws,
 		sendCh:   make(chan []byte, 32),
 		done:     make(chan struct{}),
 		watched:  make(map[string]struct{}),
 	}
+	ws.allowFrame = frameBudget(s.cfg.MsgRatePerMin)
 	// Reserve the first frame before any other sender can discover sc.
-	if !sc.sendMsg(WireMessage{Type: WireAuthOK}) {
+	if !sc.sendMsg(WireMessage{Type: WireAuthOK, LivePair: true}) {
 		return
 	}
 	s.registerClient(sc)
@@ -351,6 +410,9 @@ func (s *Server) writeError(ws *WSConn, code string) {
 func (s *Server) registerClient(sc *serverClient) {
 	s.mu.Lock()
 	old := s.clients[sc.deviceID]
+	if old != nil && old != sc {
+		s.prunePairsLocked(time.Now(), old)
+	}
 	s.clients[sc.deviceID] = sc
 	s.notifyPresenceLocked(WireMessage{Type: WirePresence, Peer: sc.deviceID, Online: true, Replaced: old != nil && old != sc})
 	s.mu.Unlock()
@@ -379,11 +441,7 @@ func (s *Server) unregisterClient(sc *serverClient) {
 			}
 		}
 	}
-	for slot, ps := range s.pairSlots {
-		if ps.opener == sc {
-			delete(s.pairSlots, slot)
-		}
-	}
+	s.prunePairsLocked(time.Now(), sc)
 	if s.clients[sc.deviceID] == sc {
 		delete(s.clients, sc.deviceID)
 		s.notifyPresenceLocked(WireMessage{Type: WirePresence, Peer: sc.deviceID})
@@ -439,59 +497,93 @@ func (s *Server) dispatch(sc *serverClient, msg WireMessage) {
 		}
 		s.mu.Unlock()
 
-	case WirePairOpen:
-		slot := strings.ToLower(strings.TrimSpace(msg.Slot))
-		if len(slot) != 64 || msg.PairMsg == nil || msg.PairMsg.DeviceID != sc.deviceID {
-			sc.sendMsg(WireMessage{Type: WireError, Code: "invalid_pair_open"})
-			return
-		}
-		ttl := time.Duration(msg.TTL) * time.Second
-		if ttl <= 0 || ttl > 180*time.Second {
-			ttl = 120 * time.Second
-		}
-		now := time.Now()
-		s.mu.Lock()
-		for k, ps := range s.pairSlots {
-			if now.After(ps.expiresAt) {
-				delete(s.pairSlots, k)
-			}
-		}
-		if len(s.pairSlots) >= s.cfg.MaxPairSlots {
-			s.mu.Unlock()
-			sc.sendMsg(WireMessage{Type: WireError, Code: "pair_slots_full"})
-			return
-		}
-		s.pairSlots[slot] = &pairSlot{
-			opener:    sc,
-			openerMsg: *msg.PairMsg,
-			expiresAt: now.Add(ttl),
-		}
-		s.mu.Unlock()
-		sc.sendMsg(WireMessage{Type: WirePairWait})
-
-	case WirePairJoin:
-		slot := strings.ToLower(strings.TrimSpace(msg.Slot))
-		if len(slot) != 64 || msg.PairMsg == nil || msg.PairMsg.DeviceID != sc.deviceID {
-			sc.sendMsg(WireMessage{Type: WireError, Code: "invalid_pair_join"})
-			return
-		}
-		now := time.Now()
-		s.mu.Lock()
-		ps := s.pairSlots[slot]
-		if ps != nil {
-			delete(s.pairSlots, slot)
-		}
-		s.mu.Unlock()
-		if ps == nil || now.After(ps.expiresAt) || ps.opener.deviceID == sc.deviceID {
-			sc.sendMsg(WireMessage{Type: WireError, Code: "pair_slot_not_found"})
-			return
-		}
-		hostMsg := ps.openerMsg
-		ctrlMsg := *msg.PairMsg
-		ps.opener.sendMsg(WireMessage{Type: WirePairPeer, PairMsg: &ctrlMsg})
-		sc.sendMsg(WireMessage{Type: WirePairPeer, PairMsg: &hostMsg})
+	case WirePairOpen, WirePairJoin, WirePairCancel:
+		s.dispatchPair(sc, msg)
 
 	default:
 		sc.sendMsg(WireMessage{Type: WireError, Code: "unknown_type"})
+	}
+}
+
+// The global slot bound is small. Derive per-IP usage from the live slots
+// under mu so expiry, cancellation and replacement cannot skew counters.
+func (s *Server) prunePairsLocked(now time.Time, retired *serverClient) {
+	for k, p := range s.pairSlots {
+		if p.opener == retired || p.opener.stopped() || !now.Before(p.expiresAt) {
+			delete(s.pairSlots, k)
+		}
+	}
+}
+
+func (s *Server) dispatchPair(sc *serverClient, msg WireMessage) {
+	now := time.Now()
+	invalidID := len(msg.PairID) > 64
+	if invalidID {
+		if msg.Type == WirePairCancel {
+			return
+		}
+		msg.PairID = ""
+	}
+	reject := func(code string) { sc.sendMsg(WireMessage{Type: WireError, Code: code, PairID: msg.PairID}) }
+	if msg.Type != WirePairCancel && !s.pairLimiter.allow(sc.remoteIP, now) {
+		reject("pair_rate_limited")
+		return
+	}
+	slot := strings.ToLower(strings.TrimSpace(msg.Slot))
+	if msg.Type != WirePairCancel && (invalidID || len(slot) != 64 || msg.PairMsg == nil || msg.PairMsg.DeviceID != sc.deviceID) {
+		if msg.Type == WirePairOpen {
+			reject("invalid_pair_open")
+		} else {
+			reject("invalid_pair_join")
+		}
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.clients[sc.deviceID] != sc || sc.stopped() {
+		return
+	}
+	s.prunePairsLocked(now, nil)
+	ps := s.pairSlots[slot]
+	switch msg.Type {
+	case WirePairCancel:
+		if ps != nil && ps.opener == sc && ps.pairID == msg.PairID {
+			delete(s.pairSlots, slot)
+		}
+	case WirePairOpen:
+		if ps != nil {
+			reject("pair_slot_exists")
+			return
+		}
+		used := 0
+		for _, p := range s.pairSlots {
+			if p.opener == sc {
+				reject("pair_slot_exists")
+				return
+			}
+			if p.opener.remoteIP == sc.remoteIP {
+				used++
+			}
+		}
+		if used >= s.cfg.MaxPairSlotsPerIP || len(s.pairSlots) >= s.cfg.MaxPairSlots {
+			reject("pair_slots_full")
+			return
+		}
+		if msg.TTL <= 0 || msg.TTL > 180 {
+			msg.TTL = 120
+		}
+		s.pairSlots[slot] = &pairSlot{opener: sc, pairID: msg.PairID, openerMsg: *msg.PairMsg, expiresAt: now.Add(time.Duration(msg.TTL) * time.Second)}
+		sc.sendMsg(WireMessage{Type: WirePairWait, PairID: msg.PairID})
+	case WirePairJoin:
+		if ps == nil || ps.opener.deviceID == sc.deviceID || s.clients[ps.opener.deviceID] != ps.opener {
+			reject("pair_slot_not_found")
+			return
+		}
+		delete(s.pairSlots, slot)
+		if !ps.opener.sendMsg(WireMessage{Type: WirePairPeer, PairID: ps.pairID, PairMsg: msg.PairMsg}) {
+			reject("pair_slot_not_found")
+			return
+		}
+		sc.sendMsg(WireMessage{Type: WirePairPeer, PairID: msg.PairID, PairMsg: &ps.openerMsg})
 	}
 }

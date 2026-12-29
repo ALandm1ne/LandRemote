@@ -1075,12 +1075,17 @@ static HRESULT recoverDuplicationAccessLost(LRCapture *c, const char *stage, HRE
     return LR_CAPTURE_LOST;
 }
 static HRESULT grabDuplication(LRCapture *c, uint8_t *nv, int timeout, void **surface) {
-    for (int attempt = 0; attempt < 8; ++attempt) {
+    const bool initialWinlogon = c->loginDesktop && !c->deliveredInitial;
+    const int budgetMs = initialWinlogon ? 16 : std::max(0, timeout);
+    const auto start = std::chrono::steady_clock::now();
+    for (int attempt = 0; ; ++attempt) {
+        const auto elapsed = attempt == 0 ? std::chrono::milliseconds::zero() :
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
+        const auto wait = duplicationWait(budgetMs, attempt, elapsed);
         auto skips = c->stats.pointerSkip;
         DXGI_OUTDUPL_FRAME_INFO info{};
         Ptr<IDXGIResource> resource;
-        bool initialWinlogon = c->loginDesktop && !c->deliveredInitial;
-        HRESULT hr = c->duplication.output->AcquireNextFrame(attempt ? 0 : (initialWinlogon ? 16 : timeout), &info, resource.put());
+        HRESULT hr = c->duplication.output->AcquireNextFrame(wait.timeoutMs, &info, resource.put());
         if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
             ++c->stats.dxgiTimeout;
             // A static desktop still needs an initial picture or a cursor-inclusive
@@ -1110,8 +1115,8 @@ static HRESULT grabDuplication(LRCapture *c, uint8_t *nv, int timeout, void **su
         }
         recordDuplicationFrame(hr, c->deliveredInitial, c->consecutiveRecoveries);
         if (c->stats.pointerSkip == skips) return hr;
+        if (!wait.retryAfterSkip) return S_FALSE;
     }
-    return S_FALSE;
 }
 static HRESULT grabDirectOnCurrentThread(LRCapture *c, uint8_t *nv, int timeout, void **surface) {
     if (c->loginDesktop && !winlogonInputDesktopActive()) {

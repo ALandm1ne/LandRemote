@@ -424,3 +424,88 @@ func TestSealedHostStatus(t *testing.T) {
 		}
 	}
 }
+
+func TestLivePairCancelReconnectAndRetry(t *testing.T) {
+	url, pin, stop := startTestTLSServer(t, ServerConfig{})
+	defer stop()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	start := func() *Client {
+		id, _ := NewEphemeralIdentity()
+		c, err := StartClient(ctx, ClientConfig{URL: url, CertPin: pin, Identity: id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(c.Close)
+		if err = c.WaitConnected(ctx); err != nil || !c.CanPair() {
+			t.Fatal("not ready", err)
+		}
+		return c
+	}
+	h, c := start(), start()
+	code, _ := GeneratePairCode()
+	type outcome struct {
+		res PairResult
+		err error
+	}
+	begin := func(ctx context.Context) <-chan outcome {
+		ack := make(chan struct{})
+		done := make(chan outcome, 1)
+		go func() {
+			r, e := h.PairHost(ctx, code, "host", time.Minute, func() { close(ack) })
+			done <- outcome{r, e}
+		}()
+		select {
+		case <-ack:
+		case result := <-done:
+			t.Fatal("early result", result.err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		if _, err := h.PairController(ctx, code, "duplicate"); err == nil {
+			t.Fatal("accepted concurrent pair")
+		}
+		return done
+	}
+	h.mu.Lock()
+	original := h.ws
+	h.mu.Unlock()
+	attempt, abort := context.WithCancel(ctx)
+	first := begin(attempt)
+	abort()
+	if r := <-first; !errors.Is(r.err, context.Canceled) {
+		t.Fatal(r.err)
+	}
+	// Reusing the same code on the same socket proves cancellation released it.
+	second := begin(ctx)
+	h.mu.Lock()
+	same := original == h.ws
+	h.mu.Unlock()
+	if !same {
+		t.Fatal("cancel recycled the connection")
+	}
+	h.InvalidateNetwork()
+	if r := <-second; r.err == nil {
+		t.Fatal("pending pair survived disconnect")
+	}
+	if err := h.WaitConnected(ctx); err != nil {
+		t.Fatal(err)
+	}
+	third := begin(ctx)
+	result, err := c.PairController(ctx, code, "controller")
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := <-third
+	if host.err != nil || host.res.SAS != result.SAS || host.res.Peer.DeviceID != c.cfg.Identity.DeviceID || result.Peer.DeviceID != h.cfg.Identity.DeviceID || !h.CanPair() || !c.CanPair() {
+		t.Fatal("live pair", host.err)
+	}
+	for range 6 {
+		if _, err := c.PairController(ctx, code, ""); err == nil || errors.Is(err, ErrPairRateLimited) {
+			t.Fatal("failed join", err)
+		}
+	}
+	if _, err := h.PairHost(ctx, code, "", time.Minute, func() { t.Error("published unacknowledged code") }); !errors.Is(err, ErrPairRateLimited) {
+		t.Fatal("combined rate limit", err)
+	}
+}

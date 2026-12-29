@@ -19,7 +19,7 @@ public:
 }
 
 namespace {
-constexpr int queueLimit = 16;
+constexpr int queueLimit = 48;
 // Hold the worker at codec input while the producer applies transitions in a known order.
 QSemaphore entered, resumePush, retired, resumed;
 QSemaphore timed, stopped, emptyPolls;

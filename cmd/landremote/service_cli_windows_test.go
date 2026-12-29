@@ -667,6 +667,61 @@ func TestExecutionSnapshotAdmissionUsesPumpDeadline(t *testing.T) {
 	checkExecution(t, g, false)
 }
 
+func TestStagedCleanupServiceProbe(t *testing.T) {
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "landremote.exe")
+	staged := filepath.Join(t.TempDir(), "landremote.exe")
+	opts := serviceRunOptions{serviceName: defaultServiceName, stateDir: t.TempDir(),
+		worker: exe, sasJournal: filepath.Join(dir, "sas.json"), allowTempSAS: true}
+	legacy := append([]string{exe}, opts.serviceArgs()...)
+	client := ModeProbe{Role: clientRole, Anchor: absent}
+	cleanup := []string{"uninstall-cleanup", "--action", "check-install", "--app-dir", dir}
+	mismatch := opts
+	mismatch.worker = staged
+	other := opts
+	other.worker = filepath.Join(dir, "other.exe")
+	for _, tc := range []struct {
+		name                string
+		probe               ModeProbe
+		args, argv          []string
+		elevated, protected bool
+		allow               bool
+	}{
+		{"check install", client, cleanup, legacy, true, true, true},
+		{"uninstall service", client, []string{"service-uninstall"}, legacy, true, true, true},
+		{"not elevated", client, cleanup, legacy, false, true, false},
+		{"unprotected", client, cleanup, legacy, true, false, false},
+		{"empty", client, nil, legacy, true, true, false},
+		{"bridge", client, []string{"desktop-bridge"}, legacy, true, true, false},
+		{"host", client, []string{"host-daemon"}, legacy, true, true, false},
+		{"pair", client, []string{"pair"}, legacy, true, true, false},
+		{"anchor", ModeProbe{Role: clientRole, Anchor: present}, cleanup, legacy, true, true, false},
+		{"unknown anchor", ModeProbe{Role: clientRole}, cleanup, legacy, true, true, false},
+		{"probe error", ModeProbe{Role: clientRole, Anchor: absent, ProbeError: os.ErrPermission}, cleanup, legacy, true, true, false},
+		{"worker role", ModeProbe{Role: workerRole, Anchor: absent}, cleanup, legacy, true, true, false},
+		{"manager", client, cleanup, []string{exe, "service-manager", "--installation-id", manageipc.NewID()}, true, true, false},
+		{"worker mismatch", client, cleanup, append([]string{exe}, mismatch.serviceArgs()...), true, true, false},
+		{"wrong image", client, cleanup, append([]string{other.worker}, other.serviceArgs()...), true, true, false},
+		{"noncanonical", client, cleanup, append(slices.Clone(legacy), "--allow-temp-sas"), true, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := tc.probe
+			status := winservice.ServiceStatusInfo{Installed: true, State: "running", BinaryPath: windows.ComposeCommandLine(tc.argv)}
+			probeStartupService(&p, status, staged, installationLocator{}, tc.args, func() bool { return tc.elevated },
+				func(path string, fresh bool) bool {
+					return tc.protected && path == dir && !fresh
+				})
+			want := present
+			if tc.allow {
+				want = absent
+			}
+			if p.Service != want || (DetectManagedMode(p) == Standalone) != tc.allow {
+				t.Fatalf("unexpected staged service classification: %+v", p)
+			}
+		})
+	}
+}
+
 func TestMandatoryServiceStartupBeforeB2Migration(t *testing.T) {
 	exe := "C:\\Program Files\\LandRemote\\landremote.exe"
 	opts := serviceRunOptions{serviceName: defaultServiceName, stateDir: t.TempDir(),

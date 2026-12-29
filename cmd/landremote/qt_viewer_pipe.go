@@ -234,7 +234,7 @@ const (
 
 const (
 	qtVideoPrefix = 32
-	qtVideoDepth  = 16
+	qtVideoDepth  = videoHandoffDepth
 	qtWriteLimit  = 2 * time.Second
 )
 
@@ -708,6 +708,7 @@ type qtViewerPipe struct {
 	ackDeadline       time.Time
 	rejected          *rendezvous.VideoFormat
 	OnFormatRejected  func(epoch uint64)
+	onPresented       func(epoch uint64)
 	pathStats         qtFrame
 	family            string
 	clipboardControls bool
@@ -2024,6 +2025,9 @@ func (p *qtViewerPipe) presentation(q *qtPresentation, msg qtPresentMsg, ctl win
 	q.frames++
 	p.updateState(func(s *qtSessionMsg) { s.HostWidth, s.HostHeight = q.width, q.height })
 	p.mu.Unlock()
+	if p.onPresented != nil {
+		p.onPresented(epoch)
+	}
 	q.active = msg.Active
 	if q.active && ctl.Event != nil {
 		if err := ctl.Event(winmedia.ViewerEvent{Focused: true}); err != nil {

@@ -575,6 +575,12 @@ func (ep DirectEndpointSpec) validate() error {
 	return nil
 }
 
+// ValidSignalURL applies the production WSS profile rules before dialing.
+func ValidSignalURL(raw string) bool {
+	_, err := parseSignalURL(raw, false)
+	return err == nil
+}
+
 func parseSignalURL(raw string, allowInsecureWS bool) (*url.URL, error) {
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "wss" && !(allowInsecureWS && u.Scheme == "ws")) ||

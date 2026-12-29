@@ -607,3 +607,19 @@ func (c *RouteCoordinator) sendRelay(ctx context.Context, peer string, env rende
 	}
 	return nil
 }
+
+// Pair only on the selected default server. A peer-specific route or
+// fallback cannot authorize a new pairing on a different server.
+func defaultPairClient(client signalClient) *rendezvous.Client {
+	switch c := client.(type) {
+	case *rendezvous.Client:
+		return c
+	case *multiSignalClient:
+		return c.servers[c.cfg.DefaultProfileID]
+	case *RouteCoordinator:
+		if p := c.pool.byProfile[c.config.DefaultProfileID]; p != nil && p.entry != nil && c.pendingChanges.Load() == 0 {
+			return p.entry.server
+		}
+	}
+	return nil
+}

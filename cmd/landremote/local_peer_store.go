@@ -2,14 +2,13 @@ package main
 
 import (
 	"crypto/ed25519"
-	"crypto/rand"
-	"encoding/binary"
 	"errors"
 	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
 
+	"landremote/internal/peerstate"
 	"landremote/internal/rendezvous"
 )
 
@@ -175,7 +174,7 @@ func (s *localPeerStore) updateHint(verified rendezvous.PeerRecord, ip string) e
 	return s.raw.UpdateLastLANIP(verified.DeviceID, ip)
 }
 
-var errPeerEpochExhausted = errors.New("peer revocation revision exhausted; peer remains revoked")
+var errPeerEpochExhausted = peerstate.ErrEpochExhausted
 
 // Upsert installs a new pairing, including an explicit re-pair of a known
 // key. A new record has a fresh marker even after same-second remove/re-pair.
@@ -187,23 +186,7 @@ func (s *localPeerStore) Upsert(r rendezvous.PeerRecord) error {
 	defer s.pairChanged(r.DeviceID)
 	defer release()
 	accessWrites.Add(1)
-	old, err := s.raw.Get(r.DeviceID)
-	switch {
-	case errors.Is(err, rendezvous.ErrPeerUnknown):
-		var seed [8]byte
-		rand.Read(seed[:])
-		r.RevokedEpoch = binary.LittleEndian.Uint64(seed[:])>>1 | 1
-	case err != nil:
-		return err
-	case old.RevokedEpoch == ^uint64(0):
-		if _, err := s.raw.SetRevoked(old.DeviceID, true, old.RevokedEpoch); err != nil {
-			return err
-		}
-		return errPeerEpochExhausted
-	default:
-		r.RevokedEpoch = old.RevokedEpoch + 1
-	}
-	return s.raw.Upsert(r)
+	return peerstate.UpsertLocked(s.raw, r)
 }
 
 func (s *localPeerStore) SetRevoked(id string, revoke bool, epoch uint64) (rendezvous.PeerRecord, error) {

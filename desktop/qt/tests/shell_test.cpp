@@ -4149,16 +4149,32 @@ private slots:
         Workbench ui("denied-setting"); auto *w = ui.window; QVERIFY(w);
         QTRY_VERIFY(ui.bridge.preferencesAvailable());
         w->close();
+        QVERIFY(click(w, "closeRememberSwitch"));
         QVERIFY(click(w, "closeHideButton"));
         w->close(); // must not dismiss while waiting
         QVERIFY(ui.visible("closeConfirmDialog") && w->isVisible());
         QTRY_VERIFY(ui.visible("closeRetryButton"));
+        QVERIFY(ui.visible("closeSaveStatus") && !ui.bridge.closeModeConfigured());
+        saveFixtureImage(w, "close-save-failure.png");
         QVERIFY(click(w, "closeRetryButton"));
+        QVERIFY(!ui.visible("closeOnceButton") && !click(w, "closeRememberSwitch"));
         QTRY_VERIFY(ui.visible("closeOnceButton"));
         QCOMPARE(ui.fixture.operations().count("set-close-mode"), 2);
         QVERIFY(click(w, "closeOnceButton"));
         QVERIFY(!w->isVisible() && !ui.bridge.closeModeConfigured());
+        w->show(); w->close();
+        QTRY_VERIFY(ui.visible("closeConfirmDialog"));
+        QVERIFY(!w->findChild<QQuickItem *>("closeRememberSwitch")->property("checked").toBool());
+        QVERIFY(!ui.visible("closeSaveStatus"));
+        QCOMPARE(ui.fixture.operations().count("set-close-mode"), 2);
+        QVERIFY(click(w, "closeRememberSwitch") && click(w, "closeExitButton"));
+        QTRY_VERIFY(ui.visible("closeRetryButton"));
+        QVERIFY(click(w, "closeRememberSwitch"));
+        QVERIFY(!ui.visible("closeSaveStatus") && !ui.visible("closeRetryButton") && !ui.visible("closeOnceButton"));
+        QVERIFY(click(w, "closeHideButton"));
+        QVERIFY(!w->isVisible() && !ui.bridge.closeModeConfigured());
         ui.shell.exitApp(); QTRY_COMPARE(ui.stopped.count(), 1);
+        QCOMPARE(ui.fixture.operations().count("set-close-mode"), 3);
     }
     void cancelReveal() {
         Workbench ui("workbench"); auto *w = ui.window; QVERIFY(w);
@@ -4183,43 +4199,58 @@ private slots:
     void firstClose_data() {
         QTest::addColumn<QByteArray>("scenario");
         QTest::addColumn<bool>("hide");
-        QTest::newRow("hide") << QByteArray("workbench") << true;
-        QTest::newRow("exit") << QByteArray("workbench") << false;
-        QTest::newRow("service-hide") << QByteArray("managed") << true;
-        QTest::newRow("exit-during-request") << QByteArray("slow") << false;
+        QTest::addColumn<bool>("remember");
+        QTest::newRow("hide-once") << QByteArray("workbench") << true << false;
+        QTest::newRow("exit-once") << QByteArray("workbench") << false << false;
+        QTest::newRow("hide") << QByteArray("workbench") << true << true;
+        QTest::newRow("exit") << QByteArray("workbench") << false << true;
+        QTest::newRow("service-hide") << QByteArray("managed") << true << true;
+        QTest::newRow("exit-during-request") << QByteArray("slow") << false << true;
     }
     void firstClose() {
-        QFETCH(QByteArray, scenario); QFETCH(bool, hide);
+        QFETCH(QByteArray, scenario); QFETCH(bool, hide); QFETCH(bool, remember);
         Workbench ui(scenario); auto *w = ui.window; QVERIFY(w);
         QTRY_VERIFY(ui.bridge.preferencesAvailable());
+        const auto initialMode = ui.bridge.closeMode();
         auto *button = w->findChild<QQuickItem *>("closeButton");
         QVERIFY(button && !ui.bridge.closeModeConfigured());
         QTest::mouseClick(w, Qt::LeftButton, {}, centerOf(button));
         QTRY_VERIFY(ui.visible("closeConfirmDialog"));
-        if (scenario == "workbench" && hide) saveFixtureImage(w, "close-prompt.png");
+        auto *toggle = w->findChild<QQuickItem *>("closeRememberSwitch");
+        QVERIFY(toggle && toggle->isVisible() && !toggle->property("checked").toBool());
+        if (scenario == "workbench" && hide && !remember) saveFixtureImage(w, "close-prompt.png");
+        QVERIFY(click(w, "closeRememberSwitch") && toggle->property("checked").toBool());
         QVERIFY(click(w, "closeCancelButton"));
         QVERIFY(w->isVisible() && !ui.visible("closeConfirmDialog") && !ui.bridge.closeModeConfigured());
         if (scenario == "slow") ui.bridge.refresh();
         w->close(); // same close event as Alt+F4
         QTRY_VERIFY(ui.visible("closeConfirmDialog"));
-        if (hide) {
-            QVERIFY(click(w, "closeHideButton"));
-            QVERIFY(w->isVisible() && !click(w, "closeHideButton") && !click(w, "closeExitButton"));
-            QTRY_VERIFY(!w->isVisible() && ui.shell.trayAvailable());
-            QTRY_VERIFY(ui.bridge.closeModeConfigured());
-            QCOMPARE(ui.bridge.closeMode(), "hide");
-            w->show(); w->close();
+        QVERIFY(!toggle->property("checked").toBool());
+        if (remember) QVERIFY(click(w, "closeRememberSwitch"));
+        QVERIFY(click(w, hide ? "closeHideButton" : "closeExitButton"));
+        if (remember) {
+            QVERIFY(w->isVisible() && ui.visible("closeSaveStatus") && !toggle->isEnabled());
+            QVERIFY(!click(w, "closeHideButton") && !click(w, "closeExitButton") && !click(w, "closeCancelButton"));
+            QTRY_VERIFY(!w->isVisible());
+            QVERIFY(ui.bridge.closeModeConfigured());
+            QCOMPARE(ui.bridge.closeMode(), hide ? "hide" : "exit");
+            QVERIFY(ui.fixture.trace().contains(hide ? R"("mode":"hide")" : R"("mode":"exit")"));
+        } else {
             QVERIFY(!w->isVisible() && !ui.visible("closeConfirmDialog"));
+            QVERIFY(!ui.bridge.closeModeConfigured());
+            QCOMPARE(ui.bridge.closeMode(), initialMode);
+        }
+        if (hide) {
+            QVERIFY(ui.shell.trayAvailable());
+            w->show(); w->close();
+            QCOMPARE(w->isVisible(), !remember);
+            QCOMPARE(ui.visible("closeConfirmDialog"), !remember);
+            if (!remember) QVERIFY(click(w, "closeCancelButton"));
             QCOMPARE(ui.stopped.count(), 0);
             ui.shell.exitApp();
-        } else {
-            QVERIFY(click(w, "closeExitButton"));
-            QVERIFY(w->isVisible() && !click(w, "closeCancelButton"));
-            QTRY_VERIFY(!w->isVisible());
         }
         QTRY_COMPARE(ui.stopped.count(), 1);
-        QCOMPARE(ui.fixture.operations().count("set-close-mode"), 1);
-        QVERIFY(ui.fixture.trace().contains(hide ? R"("mode":"hide")" : R"("mode":"exit")"));
+        QCOMPARE(ui.fixture.operations().count("set-close-mode"), remember ? 1 : 0);
         QVERIFY(ui.fixture.trace().endsWith("closed\n"));
     }
     void composedWindow_data() {
@@ -4795,6 +4826,7 @@ private slots:
             QVERIFY(click(ui.window, "managedPairButton"));
             QTRY_VERIFY(ui.visible("pairDirectAddrField"));
             QVERIFY(!ui.window->findChild<QQuickItem *>("pairTransportServer")->isEnabled());
+            QVERIFY(ui.visible("pairConfigureSignalButton"));
             saveFixtureImage(ui.window, "pair-managed.png");
             ui.bridge.shutdown();
             QTRY_COMPARE(ui.stopped.count(), 1);
@@ -4817,13 +4849,22 @@ private slots:
                 QVERIFY(!ui.visible("pairDirectAddrField"));
                 QVERIFY(click(w, "pairTransportDirect"));
             }
+            auto *code = w->findChild<QQuickItem *>("pairCodeField");
+            auto *addr = w->findChild<QQuickItem *>("pairDirectAddrField");
+            QVERIFY(code && addr && code->isVisible() && addr->isVisible());
+            QVERIFY(!ui.visible("pairListenPortField"));
+            QTRY_VERIFY(code->mapToScene({}).y() < addr->mapToScene({}).y());
             saveFixtureImage(w, prefix + "idle.png");
             QVERIFY(click(w, "pairRoleHost"));
             QVERIFY(ui.visible("pairListenPortField"));
             QVERIFY(click(w, "pairStartButton"));
             QTRY_VERIFY(ui.visible("pairCopyCodeButton"));
-            QCOMPARE(w->findChild<QObject *>("pairGeneratedCode")->property("text").toString(), "ABCD-EFGH-JKLM-NPQR");
-            QCOMPARE(w->findChild<QObject *>("pairEndpointField")->property("text").toString(), "studio.local:19443");
+            auto *generated = w->findChild<QQuickItem *>("pairGeneratedCode");
+            auto *endpoint = w->findChild<QQuickItem *>("pairEndpointField");
+            QVERIFY(generated && endpoint && generated->isVisible() && endpoint->isVisible());
+            QTRY_VERIFY(generated->mapToScene({}).y() < endpoint->mapToScene({}).y());
+            QCOMPARE(generated->property("text").toString(), "ABCD-EFGH-JKLM-NPQR");
+            QCOMPARE(endpoint->property("text").toString(), "studio.local:19443");
             saveFixtureImage(w, prefix + "waiting.png");
             QVERIFY(click(w, "pairCancelButton"));
             QTRY_VERIFY(ui.visible("pairRetryButton"));
@@ -4832,19 +4873,28 @@ private slots:
             QTRY_VERIFY(ui.visible("pairRoleController"));
             QTRY_VERIFY(!ui.bridge.busy());
             QVERIFY(click(w, "pairRoleController"));
-            w->findChild<QObject *>("pairCodeField")->setProperty("text", "ABCD-EFGH-JKLM-NPQR");
-            auto *addr = w->findChild<QQuickItem *>("pairDirectAddrField");
+            code->forceActiveFocus();
+            QTest::keyClick(w, Qt::Key_Return);
+            QTRY_VERIFY(addr->hasActiveFocus());
+            QTest::keyClick(w, Qt::Key_Return);
+            QTRY_VERIFY(code->hasActiveFocus());
+            code->setProperty("text", "ABCD-EFGH-JKLM-NPQR");
             auto *start = w->findChild<QQuickItem *>("pairStartButton");
-            QVERIFY(addr && start);
+            QVERIFY(start);
             QVERIFY(addr->property("text").toString().isEmpty());
             QTRY_VERIFY(start->isEnabled());
             addr->setProperty("text", "not-an-addr");
             QVERIFY(!start->isEnabled());
+            QTest::keyClick(w, Qt::Key_Return);
+            QTRY_VERIFY(addr->hasActiveFocus());
+            QTest::keyClick(w, Qt::Key_Return);
+            QVERIFY(addr->hasActiveFocus());
             addr->setProperty("text", "[fd00::1]:19443");
             QVERIFY(start->isEnabled());
             addr->setProperty("text", "studio.local:19443");
             QVERIFY(start->isEnabled());
-            QVERIFY(click(w, "pairStartButton"));
+            if (empty) QTest::keyClick(w, Qt::Key_Return);
+            else QVERIFY(click(w, "pairStartButton"));
             QTRY_VERIFY(ui.visible("pairSasText"));
             QCOMPARE(w->findChild<QObject *>("pairSasText")->property("text").toString(), "024681");
             saveFixtureImage(w, prefix + "paired.png");
@@ -5156,7 +5206,7 @@ private slots:
         QTRY_COMPARE(ui.stopped.count(), 1);
     }
     void peerManagement() {
-        // 1. Service-managed mode: pair dialog button jumps to General; Reset Identity recycles the controller.
+        // 1. The service can pair over WSS and reset its identity independently.
         {
             Workbench ui("service-controller");
             auto *w = ui.window;
@@ -5165,10 +5215,17 @@ private slots:
             QTRY_VERIFY(b.controllerAvailable());
             QVERIFY(click(w, "addDeviceButton"));
             QTRY_VERIFY(ui.visible("pairDeviceDialog"));
-            QVERIFY(ui.visible("pairManageServiceButton"));
-            saveFixtureImage(w, "pair-service-guidance.png");
-            QVERIFY(click(w, "pairManageServiceButton"));
-            QTRY_VERIFY(!ui.visible("pairDeviceDialog") && ui.visible("settingsDialog"));
+            QVERIFY(!ui.visible("pairConfigureSignalButton"));
+            QVERIFY(!ui.visible("pairDirectAddrField"));
+            QVERIFY(w->findChild<QQuickItem *>("pairTransportServer")->isEnabled());
+            QVERIFY(click(w, "pairRoleHost"));
+            QVERIFY(click(w, "pairStartButton"));
+            QTRY_VERIFY(ui.visible("pairCopyCodeButton"));
+            QCOMPARE(b.pairState()["transport"].toString(), "signal_server");
+            QTest::keyClick(w, Qt::Key_Escape);
+            QTRY_VERIFY(!ui.visible("pairDeviceDialog") && !b.busy());
+            QVERIFY(click(w, "openSettings"));
+            QTRY_VERIFY(ui.visible("settingsDialog"));
             QVERIFY(w->findChild<QQuickItem *>("generalTab")->property("checked").toBool());
             auto *resetBtn = w->findChild<QQuickItem *>("resetIdentityButton");
             QTRY_VERIFY(resetBtn && resetBtn->isEnabled());
@@ -5282,7 +5339,7 @@ private slots:
         QVERIFY(click(w,"signalProbeButton"));
         if (scenario == "campus") {
             QTRY_VERIFY(ui.visible("signalCampusHint"));
-            QVERIFY(label("signalCampusHint").contains("校园网"));
+            QVERIFY(label("signalCampusHint").contains("公开可用"));
             saveFixtureImage(w, "signal-campus.png");
             ui.shell.exitApp(); QTRY_COMPARE(ui.stopped.count(), 1);
             return;
@@ -6236,6 +6293,9 @@ private slots:
         QTRY_VERIFY(!b.busy());
         const auto *version = window->findChild<QQuickItem *>("updateVersion");
         QVERIFY(version && version->isVisible());
+        const auto *autoCheck = window->findChild<QQuickItem *>("autoCheckSwitch");
+        QVERIFY(autoCheck && autoCheck->isVisible());
+        QTRY_VERIFY(version->mapToScene({}).y() < autoCheck->mapToScene({}).y());
         QCOMPARE(version->property("text").toString(),
                  (b.appVersion().startsWith("v") ? "" : "v") + b.appVersion() + " · " + b.appCommit());
         auto *pane = window->findChild<QQuickItem *>("updatePane");

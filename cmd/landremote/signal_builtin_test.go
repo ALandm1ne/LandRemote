@@ -64,7 +64,7 @@ func TestBuiltinSignalPrecedenceAndNoDPAPI(t *testing.T) {
 	if !getReply.OK || getReply.Signal.Source != "builtin" || !getReply.SignalConfig.Profiles[0].HasToken {
 		t.Fatalf("bad get-signal-config: %+v", getReply.Signal)
 	}
-	if !strings.Contains(getReply.SignalConfig.Notice, "内置默认信令（仅限校园网环境）") {
+	if !strings.Contains(getReply.SignalConfig.Notice, "内置默认内测信令（公开可用，限流保护）") {
 		t.Fatalf("missing builtin notice: %q", getReply.SignalConfig.Notice)
 	}
 	wire, _ := json.Marshal(getReply)

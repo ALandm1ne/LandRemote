@@ -31,18 +31,21 @@ func (r *signalRoute) signalProfile(peer string) rendezvous.SignalProfile {
 }
 
 func extendedCandidates(p rendezvous.SignalProfile) bool {
-	return len(p.ICEServers) > 0 || directMode(p) || len(p.AllowedInterfaces)+len(p.AllowedCIDRs) > 0 || p.AllowProxyTUN
+	return len(p.ICEServers) > 0 || directMode(p) || len(p.AllowedInterfaces)+len(p.AllowedCIDRs) > 0 || p.AllowProxyTUN || externalHint(p) != ""
+}
+
+func externalHint(p rendezvous.SignalProfile) string {
+	for _, ep := range p.Endpoints {
+		if ep.ExternalHint != "" {
+			return ep.ExternalHint
+		}
+	}
+	return ""
 }
 
 func profileFilter(p rendezvous.SignalProfile) (*rendezvous.CandidateFilter, error) {
-	policy := rendezvous.CandidatePolicy{AllowedInterfaces: p.AllowedInterfaces, AllowedCIDRs: p.AllowedCIDRs, AllowProxyTUN: p.AllowProxyTUN}
-	for _, ep := range p.Endpoints {
-		if ep.ExternalHint != "" {
-			policy.ExternalHint = ep.ExternalHint
-			break
-		}
-	}
-	return rendezvous.NewCandidateFilter(policy)
+	return rendezvous.NewCandidateFilter(rendezvous.CandidatePolicy{AllowedInterfaces: p.AllowedInterfaces,
+		AllowedCIDRs: p.AllowedCIDRs, AllowProxyTUN: p.AllowProxyTUN, ExternalHint: externalHint(p)})
 }
 
 type adapterCandidate struct {
@@ -52,6 +55,8 @@ type adapterCandidate struct {
 
 type candidateSet struct {
 	filter         *rendezvous.CandidateFilter
+	v1Media        *rendezvous.EgressPolicyV2
+	privateOnly    bool
 	local          []adapterCandidate
 	external       netip.AddrPort
 	mapped         netip.Addr
@@ -151,11 +156,12 @@ func approvedEndpoint(p rendezvous.SignalProfile, rows []adapterCandidate, want 
 		return endpoint{}, err
 	}
 	set := &candidateSet{filter: f, servers: p.ICEServers, profileID: p.ID}
+	extended := extendedCandidates(p)
 	for _, row := range rows {
 		if row.index <= 0 || row.IP.Is4In6() || row.prefix < 0 || row.prefix > row.IP.BitLen() || want.IsValid() && row.IP != want {
 			continue
 		}
-		if !extendedCandidates(p) && !privateIPv4(row.IP) {
+		if !extended && !privateIPv4(row.IP) {
 			continue
 		}
 		if rendezvous.ValidExternalAddress(row.IP) && f.Evaluate(row.Candidate).Allow {
@@ -168,6 +174,10 @@ func approvedEndpoint(p rendezvous.SignalProfile, rows []adapterCandidate, want 
 	slices.SortFunc(set.local, func(a, b adapterCandidate) int { return a.IP.Compare(b.IP) })
 	first := set.local[0]
 	set.local = []adapterCandidate{first}
+	set.privateOnly = len(p.AllowedCIDRs) == 0 && !directMode(p) && len(p.ICEServers) == 0 && f.ExternalHint() == ""
+	if extended {
+		set.v1Media = profileMediaPolicy(p, first, set.privateOnly)
+	}
 	return endpoint{Interface: first.Interface, Index: first.index, IP: first.IP, PrefixLen: first.prefix, candidates: set}, nil
 }
 
@@ -206,14 +216,14 @@ func sampleHostEndpoint(ctx context.Context, c signalTransport, peer string, leg
 	}
 	host, port, _ := net.SplitHostPort(hint)
 	n, _ := strconv.Atoi(port)
-	b, err := resolveLegacyEgress(ep)
+	set, err = ep.mediaSet()
 	if err != nil {
 		return endpoint{}, err
 	}
-	set.egress = &b
 	if err = set.publish(ctx, host, uint16(n)); err != nil {
 		return endpoint{}, err
 	}
+	ep.candidates = set
 	return ep, nil
 }
 
@@ -341,7 +351,14 @@ func (s *candidateSet) peerIP(ip netip.Addr) bool {
 		return s.egress != nil
 	}
 	_, ours := s.binding(ip)
-	return !ours && s.filter != nil && s.filter.AllowsPeerAddress(ip)
+	// Signed SDP can arrive before mediaSet acquires the binding.
+	if ours || s.filter == nil || s.privateOnly && !ip.IsPrivate() {
+		return false
+	}
+	if s.v1Media != nil && s.v1Media.Class == rendezvous.EgressMesh {
+		return s.filter.AllowsMeshPeerAddress(ip)
+	}
+	return s.filter.AllowsPeerAddress(ip)
 }
 
 func (s *candidateSet) validateSDP(sdp string, local bool) (map[netip.AddrPort]string, error) {
@@ -406,8 +423,12 @@ func (s *candidateSet) validateSDP(sdp string, local bool) (map[netip.AddrPort]s
 }
 
 // V1 selectors only choose a prospective local address. Re-prove the
-// physical binding before opening a socket, including on a watcher rebuild.
+// adapter binding before opening a socket, including on a watcher rebuild.
 func (ep endpoint) mediaSet() (*candidateSet, error) {
+	return ep.mediaSetWithInventory(networkInventory)
+}
+
+func (ep endpoint) mediaSetWithInventory(inventory func() (AdapterSnapshot, error)) (*candidateSet, error) {
 	set := legacyLANSet(ep)
 	if ep.candidates != nil {
 		set = *ep.candidates
@@ -423,10 +444,20 @@ func (ep endpoint) mediaSet() (*candidateSet, error) {
 		return nil, ErrEgressDenied
 	}
 	if set.egress == nil && set.attempt == nil {
-		b, err := resolveLegacyEgress(ep)
+		snapshot, err := inventory()
 		if err != nil {
 			return nil, err
 		}
+		var b EgressBinding
+		if set.v1Media != nil {
+			b, err = snapshot.profileMediaEgress(ep, &set)
+		} else {
+			b, err = snapshot.legacyEgress(ep)
+		}
+		if err != nil {
+			return nil, err
+		}
+		b.proof.v1Media = true
 		set.egress = &b
 	}
 	if !set.current() || set.egress.Source != ep.IP || int(set.egress.IfIndex) != ep.Index {

@@ -576,10 +576,9 @@ int main(int argc, char **argv)
     FileManagerFixture fileManager;
     QJsonObject idlePair{{"active",false},{"phase","idle"},{"role",""},{"transport",""},
         {"code",""},{"directEndpoints",QJsonArray{}},{"expiresInSec",0},{"sas",""},{"peerId",""},
-        {"peerName",""},{"error",""},{"canPairServer",!service && scenario != "empty"},
+        {"peerName",""},{"error",""},{"canPairServer",scenario != "unconfigured" && scenario != "empty"},
         {"canPairDirect",true},{"serviceManaged",service},
-        {"notice",service ? "后台服务正在使用信令连接。请选择局域网或直连配对，同一局域网内只需输入配对码。"
-            : scenario == "empty" ? "可直接配对。使用服务器配对前，请在设置中配置默认信令服务器。" : ""}};
+        {"notice",(scenario == "unconfigured" || scenario == "empty") ? "可直接配对。使用服务器配对前，请在设置中配置默认信令服务器。" : ""}};
     if (b2) {
         idlePair["canPairDirect"] = false;
         idlePair["canPairServer"] = scenario != "b2-approval";

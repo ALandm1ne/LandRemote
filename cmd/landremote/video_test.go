@@ -989,6 +989,68 @@ func TestReadVideoMappedDecoderPLI(t *testing.T) {
 	readIDR()
 }
 
+func TestVideoNACKRepairedBurstHandoff(t *testing.T) {
+	for _, fps := range []int{120, 240} {
+		t.Run(fmt.Sprint(fps), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			track, _, rx, incoming := connectTestVideo(t, ctx, loopbackVideoPeerFactory())
+			step := uint32(90000 / fps)
+			deltas := fps * 150 / 1000
+			write := func(p *rtp.Packet) {
+				t.Helper()
+				if err := track.WriteRTP(p); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Withhold one IDR fragment until exactly 150 ms of RTP time has
+			// accumulated. This controls repair timing independently of RTCP.
+			idr := track.packets.Packetize(videoTestIDR(3*videoMTU), step)
+			if len(idr) < 4 {
+				t.Fatal("expected a fragmented IDR")
+			}
+			for i, p := range idr {
+				if i != 2 {
+					write(p)
+				}
+			}
+			var tr *webrtc.TrackRemote
+			select {
+			case tr = <-incoming:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			q := make(chan winmedia.Sample, videoHandoffDepth)
+			var stats videoCounters
+			var plis atomic.Int64
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				_ = readVideoMapped(ctx, func(time.Duration) { plis.Add(1) }, rx.ID(), tr, q, &stats,
+					new(rtpTimestampMapper), new(atomic.Int64), new(atomic.Int64), new(atomic.Bool))
+			}()
+			defer func() { cancel(); rx.Close(); <-done }()
+			for i := range deltas {
+				for _, p := range track.packets.Packetize([]byte{0, 0, 1, 0x41, byte(i + 1)}, step) {
+					write(p)
+				}
+			}
+			write(idr[2])
+			// Keep the sink idle until the assembler drains the entire burst.
+			sharingWait(t, "repaired burst", func() bool { return len(q) == deltas+1 || plis.Load() != 0 })
+			if plis.Load() != 0 || stats.skippedAUs.Load() != 0 || stats.discardedRTPPackets.Load() != 0 {
+				t.Fatalf("queued=%d PLIs=%d skipped=%d discarded=%d", len(q), plis.Load(), stats.skippedAUs.Load(), stats.discardedRTPPackets.Load())
+			}
+			for i := range deltas + 1 {
+				s := <-q
+				if s.Stamp != idr[0].Timestamp+uint32(i)*step || winmedia.Keyframe(s.Data) != (i == 0) {
+					t.Fatalf("out-of-order AU %d at timestamp %d", i, s.Stamp)
+				}
+			}
+		})
+	}
+}
+
 func TestVideoNACKRepairsWireLoss(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

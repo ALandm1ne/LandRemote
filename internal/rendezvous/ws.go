@@ -48,6 +48,8 @@ type WSConn struct {
 	closeOnce  sync.Once
 	closed     chan struct{}
 	onPong     func()
+	allowFrame func(int) bool // optional server-side budget, owned by the reader
+	livePair   bool           // set by the authenticated server handshake
 }
 
 func newWSConn(conn net.Conn, br *bufio.Reader, isClient bool, maxMessage int) *WSConn {
@@ -403,7 +405,7 @@ func (c *WSConn) readFrame() (bool, byte, []byte, error) {
 	if isControl && length > 125 {
 		return false, 0, nil, errWSProtocol
 	}
-	if length > uint64(c.maxMessage) {
+	if length > uint64(c.maxMessage) || c.allowFrame != nil && !c.allowFrame(int(length)) {
 		return false, 0, nil, errWSMessageTooLarge
 	}
 	var maskKey [4]byte

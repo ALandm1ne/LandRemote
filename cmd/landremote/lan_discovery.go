@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"runtime"
 	"slices"
 	"strconv"
 	"testing"
@@ -221,9 +222,20 @@ func (c *directSignalClient) startLAN(addrs boundAddresses) {
 	s.AllowAddr = lanAddressFilter(p)
 	s.OnDiscovered = c.UpdateLANHint
 	s.Online = c.PeerOnline
+	c.runLAN(s, p, addrs)
+}
+
+func (c *directSignalClient) runLAN(s *rendezvous.LANDiscoveryService, p rendezvous.SignalProfile, addrs boundAddresses) {
 	c.lan = s
 	c.rebind = make(chan struct{}, 1)
 	c.workers.Go(func() {
+		const maxDelay = 20 * time.Second
+		initialDelay := maxDelay
+		if runtime.GOOS == "darwin" {
+			// Retry while the viewer's 14-second discovery window is open.
+			initialDelay = 2 * time.Second
+		}
+		delay := initialDelay
 		for c.ctx.Err() == nil {
 			t, err := openLANTransport(p, lanSources(addrs)...)
 			if err != nil {
@@ -231,10 +243,12 @@ func (c *directSignalClient) startLAN(addrs boundAddresses) {
 				case <-c.ctx.Done():
 					return
 				case <-c.rebind:
-				case <-time.After(20 * time.Second):
+				case <-time.After(delay):
+					delay = min(2*delay, maxDelay)
 				}
 				continue
 			}
+			delay = initialDelay
 			ctx, cancel := context.WithCancel(c.ctx)
 			done := make(chan struct{})
 			go func() { defer close(done); _ = s.Run(ctx, t) }()

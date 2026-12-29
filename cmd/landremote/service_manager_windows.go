@@ -196,8 +196,31 @@ func probeWindowsStartup(args []string) (ModeProbe, installationLocator) {
 		p.ProbeError = err
 		return p, loc
 	}
-	probeManagedService(&p, status, exe, loc)
+	probeStartupService(&p, status, exe, loc, args, windows.GetCurrentProcessToken().IsElevated, protectedAudioInstallDir)
 	return p, loc
+}
+
+func classicServiceOptions(argv []string) (serviceRunOptions, bool) {
+	opts, ok := installedServiceOptions(argv)
+	return opts, ok && opts.serviceName == defaultServiceName && filepath.IsAbs(opts.worker) &&
+		filepath.IsAbs(opts.sasJournal) && slices.Equal(argv[1:], opts.serviceArgs())
+}
+
+// Setup runs these two commands from a temporary copy. Only a protected,
+// self-hosted classic service can stand in for an exact image path match.
+func probeStartupService(p *ModeProbe, status winservice.ServiceStatusInfo, exe string, loc installationLocator,
+	args []string, elevated func() bool, protectedDir func(string, bool) bool) {
+	if status.Installed && p.Anchor == absent && p.Role == clientRole && p.ProbeError == nil &&
+		len(args) > 0 && (args[0] == "uninstall-cleanup" || args[0] == "service-uninstall") && elevated() {
+		argv, err := windows.DecomposeCommandLine(status.BinaryPath)
+		if opts, ok := classicServiceOptions(argv); err == nil && ok && filepath.IsAbs(argv[0]) &&
+			strings.EqualFold(filepath.Base(argv[0]), "landremote.exe") && strings.EqualFold(opts.worker, argv[0]) &&
+			protectedDir(filepath.Dir(argv[0]), false) {
+			p.Service = absent
+			return
+		}
+	}
+	probeManagedService(p, status, exe, loc)
 }
 
 // The mandatory pre-B2 service shares the SCM name. Only its exact installer
@@ -211,9 +234,7 @@ func probeManagedService(p *ModeProbe, status winservice.ServiceStatusInfo, exe 
 	}
 	argv, err := windows.DecomposeCommandLine(status.BinaryPath)
 	if err == nil && p.Anchor == absent && p.Role == clientRole {
-		if opts, ok := installedServiceOptions(argv); ok && opts.serviceName == defaultServiceName &&
-			filepath.IsAbs(exe) && strings.EqualFold(argv[0], exe) && filepath.IsAbs(opts.worker) &&
-			filepath.IsAbs(opts.sasJournal) && slices.Equal(argv[1:], opts.serviceArgs()) {
+		if _, ok := classicServiceOptions(argv); ok && filepath.IsAbs(exe) && strings.EqualFold(argv[0], exe) {
 			return
 		}
 	}

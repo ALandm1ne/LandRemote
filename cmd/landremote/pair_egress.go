@@ -26,8 +26,14 @@ func lanPeerPolicy(p rendezvous.SignalProfile) profileDialPolicy {
 	return profileDialPolicy{profile: p, direct: true}
 }
 
+func directPairPolicy(p rendezvous.SignalProfile) profileDialPolicy {
+	d := lanPeerPolicy(p)
+	d.routedPair = true
+	return d
+}
+
 func pairControllerConfig(p rendezvous.SignalProfile, id *rendezvous.Identity, addr, code, label string) rendezvous.DirectPairControllerConfig {
-	return rendezvous.DirectPairControllerConfig{Identity: id, Addr: addr, Code: code, Label: label, DialPolicy: lanPeerPolicy(p)}
+	return rendezvous.DirectPairControllerConfig{Identity: id, Addr: addr, Code: code, Label: label, DialPolicy: directPairPolicy(p)}
 }
 
 func pairHostConfig(p rendezvous.SignalProfile, id *rendezvous.Identity, address string) (rendezvous.DirectPairHostConfig, error) {
@@ -43,13 +49,17 @@ func pairHostConfig(p rendezvous.SignalProfile, id *rendezvous.Identity, address
 	if err != nil {
 		return cfg, err
 	}
-	cfg.ListenAddr, cfg.ListenPolicy, err = approvedListen(s, p, address)
+	cfg.ListenAddr, cfg.ListenPolicy, err = approvedListenWithPolicy(s, directPairPolicy(p), address)
 	return cfg, err
 }
 
 // A port-only request expands to concrete sources. An explicit address
 // must match inventory exactly and can never fall back to another NIC.
 func approvedListen(s AdapterSnapshot, p rendezvous.SignalProfile, address string) (string, *boundListenPolicy, error) {
+	return approvedListenWithPolicy(s, lanPeerPolicy(p), address)
+}
+
+func approvedListenWithPolicy(s AdapterSnapshot, policyForPeer profileDialPolicy, address string) (string, *boundListenPolicy, error) {
 	host, raw, err := net.SplitHostPort(address)
 	port, parseErr := strconv.ParseUint(raw, 10, 16)
 	if err != nil || parseErr != nil {
@@ -62,7 +72,7 @@ func approvedListen(s AdapterSnapshot, p rendezvous.SignalProfile, address strin
 			return "", nil, ErrEgressDenied
 		}
 	}
-	bindings, err := lanPeerPolicy(p).bindings(s, want, netip.Addr{})
+	bindings, err := policyForPeer.bindings(s, want, netip.Addr{})
 	if err != nil {
 		return "", nil, err
 	}

@@ -301,18 +301,26 @@ func audioInstallCheck(args []string) error {
 		}
 		return nil
 	case "prepare":
-		// Only a genuinely new install may bootstrap its first recovery
-		// package. Never infer absence from an unreadable protected store.
-		service, err := winservice.QueryServiceStatus(defaultServiceName)
+		// SCM must be readable even when bootstrapping a legacy installation.
+		_, err := winservice.QueryServiceStatus(defaultServiceName)
 		if err != nil || !protectedAudioInstallDir(dir, true) {
 			return errAudioRecovery
 		}
-		if _, err := os.Lstat(filepath.Join(dir, "landremote.exe")); errors.Is(err, os.ErrNotExist) && !service.Installed && floor == 0 {
-			return nil
-		}
-		err = withManagedAudioStore(func(db audioDB) error {
+	case "installed", "recover":
+	default:
+		return errAudioRecovery
+	}
+	return checkAudioInstallRollback(phase, floor, target, withManagedAudioStore, func() audioRelease {
+		return installedAudioRelease(dir)
+	})
+}
+
+func checkAudioInstallRollback(phase string, floor int, target audioRelease,
+	withStore func(func(audioDB) error) error, loadRecovery func() audioRelease) error {
+	if phase == "prepare" {
+		err := withStore(func(db audioDB) error {
 			f, err := db.floor()
-			if err != nil || f.Dirty {
+			if err != nil || f.Dirty || f.MinimumHostCapability != floor {
 				return errAudioRecovery
 			}
 			return nil
@@ -320,11 +328,11 @@ func audioInstallCheck(args []string) error {
 		if err != nil && !errors.Is(err, errAudioUnmanaged) {
 			return errAudioRecovery
 		}
-	case "installed", "recover":
-	default:
-		return errAudioRecovery
+		if floor == 0 {
+			return nil // Fresh installs and pre-K1 upgrades establish their first recovery package.
+		}
 	}
-	recovery := installedAudioRelease(dir)
+	recovery := loadRecovery()
 	if !audioRollbackAllowed(floor, target, recovery) || phase == "installed" && target != recovery {
 		return errAudioRecovery
 	}

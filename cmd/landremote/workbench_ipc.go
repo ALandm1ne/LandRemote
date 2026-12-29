@@ -8,6 +8,8 @@ import (
 	"io"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"landremote/internal/managedstate"
 	"landremote/internal/rendezvous"
@@ -57,8 +59,8 @@ func managedPairConfig(snapshot managedstate.Snapshot) (rendezvous.ClientConfig,
 	return rendezvous.ClientConfig{}, managedstate.ErrCredential
 }
 
-// The viewer gets one peer-bound signaling route. Host lifetime, pairing,
-// credentials, and local file operations are deliberately outside this API.
+// Viewer and pairing streams are distinct operations. Neither exposes
+// credentials, arbitrary endpoints or local file operations.
 type workbenchConn interface {
 	io.ReadWriteCloser
 	SetDeadline(time.Time) error
@@ -72,6 +74,9 @@ const workbenchTimeout = 2500 * time.Millisecond
 type workbenchRequest struct {
 	Version                  int
 	Op                       string
+	Role                     string  `json:",omitempty"`
+	Code                     string  `json:",omitempty"`
+	Label                    string  `json:",omitempty"`
 	Peer                     string  `json:",omitempty"`
 	Allowed                  *bool   `json:",omitempty"`
 	MaintenanceID            string  `json:",omitempty"`
@@ -85,6 +90,8 @@ type workbenchSnapshot struct {
 	Busy, ControlAllowed bool
 	ActiveSessions       int
 	SessionBusy          bool
+	CanPairServer        bool `json:",omitempty"`
+	ServerConfigured     bool `json:",omitempty"`
 	DeviceID             string
 	ActivePeerID         string `json:"activePeerId,omitempty"`
 	// A successful operator-scoped query is the only positive observation.
@@ -194,7 +201,31 @@ func readWorkbench(c workbenchConn, v any, limit uint32, required ...string) err
 	if err := decodeSettings(data, v, required...); err != nil {
 		return err
 	}
-	if q, ok := v.(*workbenchRequest); ok && workerOperation(q.Op) {
+	if q, ok := v.(*workbenchRequest); ok {
+		if q.Op == "server-pair" {
+			fields, err := qtFields(data, "Version", "Op", "Role", "Code", "Label")
+			if err != nil || utf8.RuneCountInString(q.Label) > 64 || strings.IndexFunc(q.Label, unicode.IsControl) >= 0 {
+				return errWorkbench
+			}
+			q.Label = strings.TrimSpace(q.Label)
+			switch q.Role {
+			case rendezvous.RoleHost:
+				if fields["Code"] != nil {
+					return errWorkbench
+				}
+			case rendezvous.RoleController:
+				if _, err := rendezvous.NormalizePairCode(q.Code); err != nil || len(q.Code) > 64 {
+					return errWorkbench
+				}
+			default:
+				return errWorkbench
+			}
+			return nil
+		}
+		if !workerOperation(q.Op) {
+			_, err := qtFields(data, "Version", "Op", "Peer", "Allowed", "MaintenanceID", "ExpectedWorkerID", "ExpectedActivityRevision")
+			return err
+		}
 		_, err := qtFields(data, "Version", "Op")
 		return err
 	}
@@ -230,6 +261,9 @@ func serveWorkbenchConn(ctx context.Context, c workbenchConn, r *residentRun, ve
 		return
 	}
 	switch q.Op {
+	case "server-pair":
+		serveWorkbenchServerPair(ctx, c, r, q, verifyClient)
+		return
 	case "begin-maintenance-v2", "maintenance-status-v2", "abort-maintenance-v2":
 		if ctx.Err() != nil || !verifyClient() {
 			return
@@ -281,7 +315,8 @@ func serveWorkbenchConn(ctx context.Context, c workbenchConn, r *residentRun, ve
 			p.Label = statusDeviceName(*p)
 		}
 		r.router.mu.Lock()
-		s.SessionBusy = s.SessionBusy || r.router.viewer != nil
+		s.SessionBusy = s.SessionBusy || r.router.viewer != nil || r.router.pairingActive
+		s.CanPairServer = s.CanPairServer && !s.SessionBusy && !r.router.maintenance
 		r.router.mu.Unlock()
 		reply.workbenchSnapshot = *s
 	default:
@@ -577,3 +612,119 @@ func (w *workbenchBackend) openSignal(ctx context.Context, peer string, cancel c
 func (w *workbenchBackend) peerStore() *localPeerStore      { return w.store }
 func (w *workbenchBackend) networkChanges() <-chan struct{} { return w.changes }
 func (w *workbenchBackend) viewerContext() context.Context  { return w.ctx }
+
+// This stream has no peer store, credentials, addresses or raw transport
+// errors on the wire. Code carries an admission result or a waiting code.
+type workbenchPairFrame struct {
+	Phase        string
+	Code         string `json:",omitempty"`
+	ExpiresInSec int    `json:",omitempty"`
+	PeerID       string `json:",omitempty"`
+	PeerName     string `json:",omitempty"`
+	SAS          string `json:",omitempty"`
+	Error        string `json:",omitempty"`
+}
+
+func serveWorkbenchServerPair(parent context.Context, c workbenchConn, r *residentRun, q workbenchRequest, verifyClient func() bool) {
+	refuse := func(code string) { _ = writeWorkbench(c, workbenchPairFrame{Phase: "admission", Code: code}) }
+	if parent.Err() != nil || !standaloneDomain() || !verifyClient() {
+		refuse("access-denied")
+		return
+	}
+	client := defaultPairClient(r.client)
+	if client == nil || r.host.id == nil || r.tracker == nil {
+		refuse("pair-unavailable")
+		return
+	}
+	admit, err := acquireSessionAdmission(r.dir)
+	if err != nil {
+		refuse("busy")
+		return
+	}
+	defer admit()
+	release, err := acquireExclusiveSessionGuard(r.dir)
+	if err != nil {
+		refuse("busy")
+		return
+	}
+	defer release()
+	if !r.setPairReservation(true) {
+		refuse("busy")
+		return
+	}
+	defer r.setPairReservation(false)
+	if !client.CanPair() {
+		refuse("pair-unavailable")
+		return
+	}
+	localID := r.host.id.DeviceID
+	ctx, cancel := context.WithTimeout(parent, pairLifetime)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	if c.SetReadDeadline(deadline.Add(workbenchTimeout)) != nil || writeWorkbench(c, workbenchPairFrame{Phase: "admission", Code: "ok"}) != nil {
+		return
+	}
+	// No more request bytes are legal. EOF, unexpected data and a failed
+	// waiting write all cancel the same operation, including a quiet host.
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		var extra [1]byte
+		_, _ = c.Read(extra[:])
+		cancel()
+	}()
+	defer func() { c.Close(); <-readerDone }()
+	var result rendezvous.PairResult
+	if q.Role == rendezvous.RoleHost {
+		var code string
+		code, err = rendezvous.GeneratePairCode()
+		if err == nil {
+			result, err = client.PairHost(ctx, code, q.Label, time.Until(deadline), func() {
+				if !verifyClient() || writeWorkbench(c, workbenchPairFrame{Phase: "waiting", Code: code, ExpiresInSec: max(0, int(time.Until(deadline).Seconds()))}) != nil {
+					cancel()
+				}
+			})
+		}
+	} else {
+		result, err = client.PairController(ctx, q.Code, q.Label)
+	}
+	frame := workbenchPairFrame{Phase: "failed"}
+	switch {
+	case ctx.Err() != nil:
+	case err != nil:
+		frame.Error = serverPairFailure(err)
+	case result.Peer.DeviceID == localID:
+		frame.Error = "不能与本机配对。"
+	default:
+		current, e := rendezvous.LoadExistingIdentity(r.dir)
+		if current != nil {
+			defer clear(current.Private)
+		}
+		switch {
+		case e != nil || current == nil || current.DeviceID != localID || r.host.id.DeviceID != localID:
+			frame.Error = "本机身份已更改，请重试。"
+		case !standaloneDomain() || !verifyClient() || r.stopped() || ctx.Err() != nil:
+			frame.Error = "配对授权已失效，请重试。"
+		case saveStandalonePair(r.dir, result.Peer) != nil:
+			frame.Error = "无法保存配对设备，请检查本机存储。"
+		default:
+			r.tracker.Refresh()
+			// The tracker subscribes only to hosts. A live pairing does not
+			// reconnect, so add the new controller's watch here as well.
+			if result.Peer.Role == rendezvous.RoleController {
+				r.host.client.Watch(result.Peer.DeviceID)
+			}
+			frame = workbenchPairFrame{Phase: "paired", SAS: result.SAS, PeerID: rendezvous.ShortID(result.Peer.DeviceID),
+				PeerName: statusDeviceName(PeerStatus{ID: result.Peer.DeviceID, Label: result.Peer.Label})}
+		}
+	}
+	if frame.Phase != "paired" {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			frame = workbenchPairFrame{Phase: "cancelled"}
+		}
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			frame.Error = "配对已超时，请重新生成配对码。"
+		}
+	}
+	_ = writeWorkbench(c, frame)
+}

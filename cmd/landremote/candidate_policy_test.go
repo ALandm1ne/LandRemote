@@ -12,6 +12,214 @@ import (
 	"landremote/internal/rendezvous"
 )
 
+func verifyMediaPeer(t *testing.T, ep *endpoint, peer string) {
+	t.Helper()
+	sdp := "a=fingerprint:sha-256 " + strings.Repeat("AB:", 31) + "CC\r\n" +
+		"a=candidate:1 1 udp 100 " + peer + " 4000 typ host\r\n"
+	if got, err := ep.verifiedPeer(sdp, false); err != nil || got.String() != peer {
+		t.Fatalf("peer %s rejected before ICE: %v", peer, err)
+	}
+}
+
+func TestCandidateV1VirtualMesh(t *testing.T) {
+	for _, tc := range []struct{ name, local, peer string }{
+		{"EasyTier", "10.126.126.1/24", "10.126.126.2"},
+		{"Tailscale", "100.64.0.1/32", "100.64.1.2"},
+		{"Tailscale", "fd7a:115c:a1e0::1/128", "fd7a:115c:a1e0::2"},
+	} {
+		t.Run(tc.peer, func(t *testing.T) {
+			s, row := mediaFixture(tc.name, tc.local, false)
+			p := rendezvous.SignalProfile{Mode: rendezvous.ModeVirtualMesh, AllowedInterfaces: []string{tc.name}}
+			ep, err := approvedEndpoint(p, []adapterCandidate{row}, row.IP)
+			if err != nil {
+				t.Fatal(err)
+			}
+			verifyMediaPeer(t, &ep, tc.peer)
+			set := fixtureMediaSet(t, ep, s)
+			peer := netip.MustParseAddr(tc.peer)
+			if !set.peerIP(peer) || set.peerIP(row.IP) || !set.egress.proof.mesh || set.egress.Physical {
+				t.Fatal("mesh peer or source policy mismatch")
+			}
+			ep.candidates = set
+			verifyMediaPeer(t, &ep, tc.peer)
+			set.egress.NetworkGen--
+			if set.peerIP(peer) {
+				t.Fatal("stale mesh binding authorized a peer")
+			}
+			if _, err := set.listenUDP(0, nil, true); !errors.Is(err, ErrEgressUnverified) {
+				t.Fatal("stale mesh binding opened a socket", err)
+			}
+		})
+	}
+}
+
+func TestCandidateV1MediaResamplesAdapter(t *testing.T) {
+	s, row := mediaFixture("EasyTier", "10.126.126.1/24", false)
+	p := rendezvous.SignalProfile{Mode: rendezvous.ModeVirtualMesh, AllowedInterfaces: []string{"EasyTier"}}
+	ep, err := approvedEndpoint(p, []adapterCandidate{row}, row.IP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inventory := func() (AdapterSnapshot, error) { return s, nil }
+	a := &s.Sources[0]
+	a.IfIndex++
+	if _, err := ep.mediaSetWithInventory(inventory); !errors.Is(err, ErrEgressUnverified) {
+		t.Fatal("changed adapter index accepted", err)
+	}
+	a.IfIndex--
+	row.Description, a.Description = "Mihomo", "Mihomo"
+	classifySource(a)
+	if _, err := ep.mediaSetWithInventory(inventory); !errors.Is(err, ErrEgressDenied) {
+		t.Fatal("replacement proxy adapter accepted", err)
+	}
+	if _, err := approvedEndpoint(p, []adapterCandidate{row}, row.IP); err == nil {
+		t.Fatal("proxy accepted without opt-in")
+	}
+	p.AllowProxyTUN = true
+	ep, err = approvedEndpoint(p, []adapterCandidate{row}, row.IP)
+	if err != nil || !fixtureMediaSet(t, ep, s).egress.ProxyTUN {
+		t.Fatal("explicitly selected proxy rejected", err)
+	}
+	p.AllowedInterfaces = nil
+	if _, err := approvedEndpoint(p, []adapterCandidate{row}, row.IP); err == nil {
+		t.Fatal("proxy accepted without selector")
+	}
+}
+
+func TestCandidateV1VirtualPeerLimits(t *testing.T) {
+	s, row := mediaFixture("EasyTier", "10.126.126.1/24", false)
+	for _, tc := range []struct {
+		mode     string
+		cidrs    []string
+		meshPeer bool
+	}{
+		{rendezvous.ModeDirectEndpoint, nil, false},
+		{rendezvous.ModeVirtualMesh, []string{"10.126.126.0/24"}, false},
+		{rendezvous.ModeVirtualMesh, []string{"10.126.126.0/24", "100.64.0.0/16"}, true},
+	} {
+		p := rendezvous.SignalProfile{Mode: tc.mode, AllowedInterfaces: []string{row.Interface}, AllowedCIDRs: tc.cidrs}
+		ep, err := approvedEndpoint(p, []adapterCandidate{row}, row.IP)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, set := range []*candidateSet{ep.candidates, fixtureMediaSet(t, ep, s)} {
+			if !set.peerIP(row.IP.Next()) || set.peerIP(netip.MustParseAddr("100.64.0.1")) != tc.meshPeer ||
+				set.peerIP(netip.MustParseAddr("100.65.0.1")) {
+				t.Fatalf("virtual peer policy mismatch for %s %v", tc.mode, tc.cidrs)
+			}
+		}
+	}
+}
+
+func TestCandidateV1MediaDestinations(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		profile rendezvous.SignalProfile
+	}{
+		{"direct", rendezvous.SignalProfile{Mode: rendezvous.ModeDirectEndpoint}},
+		{"ice", rendezvous.SignalProfile{Mode: rendezvous.ModeSignalServer, ICEServers: []rendezvous.ICEServerSpec{{URLs: []string{"stun:fixture.invalid"}}}}},
+		{"hint", rendezvous.SignalProfile{Endpoints: []rendezvous.DirectEndpointSpec{{ExternalHint: "203.0.113.8:5000"}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, row := mediaFixture("Ethernet", "10.170.119.248/16", true)
+			for _, restricted := range []bool{false, true} {
+				p := tc.profile
+				if restricted {
+					p.AllowedCIDRs = []string{"10.0.0.0/8"}
+				}
+				ep, err := approvedEndpoint(p, []adapterCandidate{row}, row.IP)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if restricted {
+					p.AllowedCIDRs[0] = "0.0.0.0/0"
+				}
+				verifyMediaPeer(t, &ep, "10.195.128.67")
+				set := fixtureMediaSet(t, ep, s)
+				wan := netip.MustParseAddr("203.0.113.42")
+				if !set.peerIP(netip.MustParseAddr("10.195.128.67")) || set.peerIP(wan) == restricted ||
+					set.egress.AllowsPeer(wan) == restricted || ep.candidates.peerIP(wan) == restricted {
+					t.Fatalf("incorrect peer CIDR policy (restricted=%v)", restricted)
+				}
+				for _, raw := range []string{row.IP.String(), "192.0.2.11", "127.0.0.1", "169.254.0.1", "224.0.0.1", "198.18.0.1", "100.64.0.1"} {
+					if set.peerIP(netip.MustParseAddr(raw)) {
+						t.Errorf("accepted unsafe peer %s", raw)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestCandidateV1InterfaceOnlyLAN(t *testing.T) {
+	for _, tc := range []struct{ local, peer, wan string }{
+		{"10.170.119.248/16", "10.195.128.67", "203.0.113.42"},
+		{"fd00:1::1/64", "fd00:2::1", "2001:db8::1"},
+	} {
+		s, row := mediaFixture("Ethernet", tc.local, true)
+		p := rendezvous.SignalProfile{Mode: rendezvous.ModeSignalServer, AllowedInterfaces: []string{row.Interface}}
+		ep, err := approvedEndpoint(p, []adapterCandidate{row}, row.IP)
+		if err != nil {
+			t.Fatal(err)
+		}
+		set := fixtureMediaSet(t, ep, s)
+		if !set.peerIP(netip.MustParseAddr(tc.peer)) || set.peerIP(netip.MustParseAddr(tc.wan)) ||
+			ep.candidates.peerIP(netip.MustParseAddr(tc.wan)) {
+			t.Fatal("interface selection changed LAN scope")
+		}
+	}
+}
+
+// Exercise the OS route lookup and UDP bind without sending any packets.
+func TestEgressRoutedLANSocket(t *testing.T) {
+	rows, err := adapterCandidates()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range rows {
+		if !row.Physical || !privateIPv4(row.IP) || row.prefix <= 0 {
+			continue
+		}
+		ep := endpoint{Interface: row.Interface, IP: row.IP, Index: row.index, PrefixLen: row.prefix}
+		set, err := ep.mediaSet()
+		if err != nil {
+			t.Fatal(err)
+		}
+		peer := netip.MustParseAddrPort("10.195.128.67:4000")
+		if netip.PrefixFrom(row.IP, row.prefix).Contains(peer.Addr()) {
+			peer = netip.MustParseAddrPort("172.16.1.2:4000")
+		}
+		if verifyDestinationRoute(*set.egress, peer.Addr()) != nil {
+			continue
+		}
+		conn, err := set.listenUDP(0, nil, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if !set.egress.localOK(conn.LocalAddr()) {
+			t.Fatal("UDP socket lost the approved source")
+		}
+		if err := conn.(*iceUDP).authorize(net.UDPAddrFromAddrPort(peer)); err != nil {
+			t.Fatal("ICE rejected the verified route", err)
+		}
+		p := rendezvous.SignalProfile{ID: "direct", Mode: rendezvous.ModeDirectEndpoint,
+			Endpoints: []rendezvous.DirectEndpointSpec{{ExternalHint: peer.String()}}}
+		c := &directSignalClient{cfg: rendezvous.ProfileConfig{DefaultProfileID: p.ID, Profiles: []rendezvous.SignalProfile{p}}}
+		host, err := sampleHostEndpoint(t.Context(), c, "", nil, row.IP, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		published, err := host.mediaSet()
+		if err != nil || published.external != peer || published.mapped != row.IP || published.peerIP(peer.Addr()) ||
+			!published.peerIP(netip.MustParseAddr("203.0.113.42")) {
+			t.Fatal("published binding lost its mapping or direct policy", err)
+		}
+		return
+	}
+	t.Skip("no routed physical LAN source")
+}
+
 func TestEgressICEFixedLease(t *testing.T) {
 	snapshot, policy := egressFixture()
 	b := fixtureBinding(t, snapshot, policy)

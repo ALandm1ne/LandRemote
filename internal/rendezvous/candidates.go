@@ -214,10 +214,13 @@ func validEndpointHost(host string) bool {
 // and status. A V1 interface name cannot authorize a Mesh destination.
 // Authorized V2 Mesh traffic uses the attempt's GUID and CIDR binding.
 func (f CandidateFilter) AllowsPeerAddress(ip netip.Addr) bool {
-	if ip.Is4In6() {
-		return false
-	}
-	if !ValidExternalAddress(ip) || meshCGNAT.Contains(ip) || meshULA.Contains(ip) {
+	return !meshCGNAT.Contains(ip) && !meshULA.Contains(ip) && f.AllowsMeshPeerAddress(ip)
+}
+
+// AllowsMeshPeerAddress retains CIDR and safety checks for media on an
+// explicitly selected virtual mesh adapter. It cannot authorize a socket.
+func (f CandidateFilter) AllowsMeshPeerAddress(ip netip.Addr) bool {
+	if ip.Is4In6() || !ValidExternalAddress(ip) {
 		return false
 	}
 	if len(f.prefixes) > 0 {
