@@ -6,8 +6,8 @@ private final class FakeHandle: ControllerPort {
     private var history = [String]()
     var commands: [String] { lock.withLock { history } }
     var closingPolls = 0
-    var blockPair = false
-    let pairing = DispatchSemaphore(value: 0)
+    var blockNetworkOperation = false
+    let started = DispatchSemaphore(value: 0)
     let cancelled = DispatchSemaphore(value: 0)
     var ready = true
     private var closing = false
@@ -16,7 +16,13 @@ private final class FakeHandle: ControllerPort {
         guard let fields = try? JSONSerialization.jsonObject(with: Data(requestJSON.utf8)) as? [String: Any],
               let command = fields["command"] as? String else { return "" }
         lock.withLock { history.append(fields["network"] is NSNull ? "revoke" : command) }
+        if blockNetworkOperation && (command == "pair" || command == "probe_peer_statuses") {
+            started.signal()
+            _ = cancelled.wait(timeout: .now() + 3)
+        }
         switch command {
+        case "probe_peer_statuses":
+            return #"{"ok":true,"statuses":[]}"#
         case "set_media_prefs":
             return #"{"ok":true,"target_bitrate_mbps":0,"requested_fps_cap":0}"#
         case "set_audio":
@@ -24,8 +30,6 @@ private final class FakeHandle: ControllerPort {
             XCTAssertEqual(fields["muted"] as? Bool, true)
             return #"{"ok":true,"enabled":true,"muted":true}"#
         case "pair":
-            pairing.signal()
-            if blockPair { _ = cancelled.wait(timeout: .now() + 3) }
             let id = String(repeating: "b", count: 64)
             return #"{"ok":true,"peer_id":"\#(id)","sas":"000001"}"#
         case "status":
@@ -64,6 +68,22 @@ final class ControllerLifecycleTests: XCTestCase {
         _ = try local.manage(.confirmPair(String(repeating: "b", count: 64)), on: other, network: nil)
         XCTAssertEqual(other.commands, ["confirm_pair"])
         try local.drain(other, native: DispatchGroup())
+    }
+
+    func testStatusProbeRequiresApprovedNetworkAndRetiresBeforeReuse() throws {
+        let op = ControllerLifecycle(), client = FakeHandle()
+        XCTAssertThrowsError(try op.manage(.probePeerStatuses, on: client, network: nil)) {
+            XCTAssertEqual($0 as? ControllerFailure, .networkUnavailable)
+        }
+        XCTAssertTrue(client.commands.isEmpty)
+        XCTAssertEqual(try op.manage(.probePeerStatuses, on: client, network: network), .statuses([]))
+        XCTAssertEqual(client.commands, ["set_network", "set_profile", "probe_peer_statuses"])
+        op.fence(revokeNetwork: true)
+        XCTAssertThrowsError(try op.manage(.probePeerStatuses, on: client, network: network)) {
+            XCTAssertEqual($0 as? ControllerFailure, .closed)
+        }
+        try op.drain(client, native: DispatchGroup())
+        XCTAssertEqual(client.commands.suffix(5), ["revoke", "off", "disconnect", "close", "status"])
     }
 
     func testViewRetainsBudgetAndWaitsForClosed() throws {
@@ -114,18 +134,23 @@ final class ControllerLifecycleTests: XCTestCase {
         }
     }
 
-    func testCancellationFencesLatePairResult() throws {
+    func testCancellationFencesLatePairAndProbeResults() throws {
+        try checkCancellation(pair)
+        try checkCancellation(.probePeerStatuses)
+    }
+
+    private func checkCancellation(_ command: ControllerCommand) throws {
         let op = ControllerLifecycle(), client = FakeHandle()
-        let finished = expectation(description: "late pairing result ignored")
-        client.blockPair = true
-        DispatchQueue.global().async { [pair, network] in
+        let finished = expectation(description: "late management result ignored")
+        client.blockNetworkOperation = true
+        DispatchQueue.global().async { [network] in
             do {
-                _ = try op.manage(pair, on: client, network: network)
-                XCTFail("stale pairing result")
+                _ = try op.manage(command, on: client, network: network)
+                XCTFail("stale management result")
             } catch { XCTAssertEqual(error as? ControllerFailure, .closed) }
             finished.fulfill()
         }
-        XCTAssertEqual(client.pairing.wait(timeout: .now() + 1), .success)
+        XCTAssertEqual(client.started.wait(timeout: .now() + 1), .success)
         op.fence(revokeNetwork: true)
         try op.drain(client, native: DispatchGroup())
         wait(for: [finished], timeout: 1)
