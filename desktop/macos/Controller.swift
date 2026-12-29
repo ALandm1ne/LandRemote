@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Network
 import SwiftUI
 
@@ -6,6 +7,10 @@ struct Device: Decodable, Identifiable {
     let id: String
     let name: String
     let since: Int64
+}
+
+func resolvedDevice(_ selectedID: String?, in devices: [Device]) -> Device? {
+    devices.first { $0.id == selectedID } ?? devices.first
 }
 
 struct Response: Decodable {
@@ -54,13 +59,16 @@ enum SessionMode: String {
 struct ViewerSession: Equatable {
     let deviceID: String
     let mode: SessionMode
+    var connected = false
     var ended = false
     var retryMode: SessionMode? { ended ? mode : nil }
+    var status: String { ended ? "已断开" : (connected ? "查看中" : "连接中") }
 }
 
 @MainActor
 protocol ViewerWindow: AnyObject {
     var hasEnded: Bool { get }
+    var connectionChanged: ((Bool) -> Void)? { get set }
     var disconnected: (() -> Void)? { get set }
     var closed: (() -> Void)? { get set }
     func show()
@@ -74,6 +82,7 @@ final class Controller: ObservableObject {
     @Published var builtinSignal = false
     @Published var builtinSignalHost = ""
     @Published var devices = [Device]()
+    let didPair = PassthroughSubject<String, Never>()
     @Published var busy = false
     @Published var pending: Response?
     var managingDevices: Bool { busy || pending != nil }
@@ -104,6 +113,10 @@ final class Controller: ObservableObject {
         }
         viewer = next
         session = ViewerSession(deviceID: device.id, mode: mode, ended: next.hasEnded)
+        next.connectionChanged = { [weak self, weak next] connected in
+            guard let self, self.viewer === next, self.session?.ended == false else { return }
+            self.session?.connected = connected
+        }
         next.disconnected = { [weak self, weak next] in
             guard let self, self.viewer === next else { return }
             self.session?.ended = true
@@ -217,6 +230,7 @@ final class Controller: ObservableObject {
     }
 
     private func finish(_ response: Response) {
+        let verifiedID = pending?.peer?.id
         clear()
         guard response.status == "ready", let id = response.local else {
             report(response.message ?? "无法读取设备信息。")
@@ -228,7 +242,10 @@ final class Controller: ObservableObject {
         builtinSignalHost = response.builtinSignalHost ?? ""
         devices = (response.peers ?? []).sorted { $0.since > $1.since }
         failed = false
-        if op == "pair" { message = "Mac 已保存设备。若 Windows 显示待审批，请先在 Windows 完成审批，再尝试只读观察。" }
+        if op == "pair" {
+            if let verifiedID { didPair.send(verifiedID) }
+            message = "Mac 已保存设备。若 Windows 显示待审批，请先在 Windows 完成审批，再尝试只读观察。"
+        }
         if op == "remove" { message = "已从 Mac 移除。请同时在 Windows 端解除配对。" }
     }
 }
@@ -243,6 +260,7 @@ struct Workspace: View {
         return args[i + 1]
     }())
     @AppStorage("viewer.format") private var preference = "auto"
+    @State private var selectedDeviceID: String?
     @State private var pairing = false
     @State private var removing: Device?
     private var direct: Bool { pair.mode == "direct" }
@@ -257,14 +275,12 @@ struct Workspace: View {
                 VStack(alignment: .leading, spacing: 18) {
                     if let pending = model.pending, let device = pending.peer, let sas = pending.sas {
                         verification(device, sas)
-                    } else if !model.devices.isEmpty && !pairing {
-                        home
+                    } else if !pairing, let device = resolvedDevice(selectedDeviceID, in: model.devices) {
+                        deviceDetail(device)
                     } else {
                         if !model.devices.isEmpty {
                             Button("返回我的设备") {
-                                pairing = false
-                                pair.code = ""
-                                pair.token = ""
+                                showDevice(selectedDeviceID)
                             }.disabled(model.busy)
                         }
                         form
@@ -283,7 +299,12 @@ struct Workspace: View {
         }
         .frame(minWidth: 700, minHeight: 530)
         .onAppear { model.start(["op": "list"]) }
-        .onChange(of: model.devices.count) { _ in pairing = false }
+        .onReceive(model.$devices) { devices in
+            selectedDeviceID = resolvedDevice(selectedDeviceID, in: devices)?.id
+        }
+        .onReceive(model.didPair) { id in
+            showDevice(resolvedDevice(id, in: model.devices)?.id)
+        }
         .alert(
             "从 Mac 移除此设备？", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
             presenting: removing
@@ -295,119 +316,129 @@ struct Workspace: View {
         }
     }
 
-    private var home: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                Text("我的电脑").font(.title2.bold())
+    private func showDevice(_ id: String?) {
+        selectedDeviceID = id
+        pairing = false
+        pair.code = ""
+        pair.token = ""
+    }
+
+    private var deviceSelection: Binding<String?> {
+        Binding(
+            get: { pairing ? nil : selectedDeviceID },
+            set: { id in
+                guard let id else { return }
+                showDevice(id)
+            }
+        )
+    }
+
+    private func deviceDetail(_ device: Device) -> some View {
+        VStack(alignment: .leading, spacing: 24) {
+            HStack(spacing: 16) {
+                Image(systemName: "desktopcomputer").font(.system(size: 40, weight: .light))
+                    .foregroundStyle(Color.accentColor)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(device.name).font(.title.bold()).lineLimit(2)
+                    HStack(spacing: 12) {
+                        Text(String(device.id.prefix(12))).font(.callout.monospaced()).textSelection(.enabled)
+                        Label("本机已配对", systemImage: "checkmark.circle")
+                    }.font(.callout).foregroundStyle(.secondary)
+                }
+            }
+            HStack(spacing: 10) {
+                if let session = model.session, session.deviceID == device.id {
+                    if let mode = session.retryMode {
+                        Button(mode.retryTitle) { model.retry(device) }.buttonStyle(.borderedProminent)
+                        Button("查看窗口") { model.reveal() }
+                    } else {
+                        Button("查看窗口") { model.reveal() }.buttonStyle(.borderedProminent)
+                    }
+                } else {
+                    Button("进入桌面") { model.connect(device, mode: .control) }
+                        .buttonStyle(.borderedProminent)
+                    Button("只读观察") { model.connect(device, mode: .watch) }
+                }
+                Spacer()
+                Button("移除设备…") { removing = device }
+                    .buttonStyle(.borderless).controlSize(.regular).disabled(model.viewing != nil)
+            }
+            .controlSize(.large)
+            .disabled(model.managingDevices || (model.viewing != nil && model.viewing != device.id))
+
+            if let viewing = model.viewing, viewing != device.id {
+                Text("请先关闭当前远程窗口，再连接其他设备。").foregroundStyle(.secondary)
+            }
+            GroupBox("局域网画质") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Picker("视频格式", selection: $preference) {
+                        Text("自动 · 优先 HEVC 4:4:4").tag("auto")
+                        Text("HEVC 4:2:0 优先").tag("hevc")
+                        Text("兼容 · H.264").tag("h264")
+                    }
+                    Text("下次连接时生效。实际格式显示在远程窗口标题栏。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }.frame(maxWidth: .infinity, alignment: .leading).padding(6)
+            }
+            Label("Control 对应 Ctrl，Option 对应 Alt，Command 快捷键保留给 Mac。", systemImage: "keyboard")
+                .font(.callout).foregroundStyle(.secondary)
+        }.fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var sidebar: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) {
+                Text("我的设备").font(.headline)
                 Spacer()
                 Button {
                     pairing = true
                     model.message = ""
                 } label: {
                     Label("配对新设备", systemImage: "plus")
-                }.disabled(model.managingDevices || model.viewing != nil)
-            }
-            ForEach(model.devices) { device in
-                Divider()
-                HStack(spacing: 14) {
-                    Image(systemName: "desktopcomputer").font(.system(size: 32, weight: .light))
-                        .foregroundStyle(.secondary)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(device.name).font(.headline).lineLimit(1)
-                        Text(model.builtinSignal ? "本机已保存" : "本机已保存 · 局域网").font(.callout).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    if model.viewing == device.id {
-                        Button("查看窗口") { model.reveal() }
-                        if let mode = model.session?.retryMode {
-                            Button(mode.retryTitle) { model.retry(device) }.buttonStyle(.borderedProminent)
-                        }
-                    } else {
-                        Button("进入桌面") { model.connect(device, mode: .control) }
-                            .buttonStyle(.borderedProminent).controlSize(.large)
-                        Button("只读观察") { model.connect(device, mode: .watch) }
-                    }
-                }.disabled(model.managingDevices || (model.viewing != nil && model.viewing != device.id))
-            }
-            Divider()
-            HStack {
-                Text("局域网画质").font(.headline)
-                Spacer()
-                Picker("视频格式", selection: $preference) {
-                    Text("自动 · 优先 HEVC 4:4:4").tag("auto")
-                    Text("HEVC 4:2:0 优先").tag("hevc")
-                    Text("兼容 · H.264").tag("h264")
-                }.frame(maxWidth: 300)
-            }
-            Text("格式在下次连接生效，窗口标题显示实际协商结果。").font(.caption).foregroundStyle(.secondary)
-            Text("目标 60 fps，静止画面会自动降帧。可在远程窗口顶部切换码率，点击「原始像素」查看文字细节，点击「统计」查看帧率和延迟。").foregroundStyle(.secondary)
-            Text("键鼠操作").font(.headline)
-            Text("点击左侧电脑或「进入桌面」。Windows 允许控制后，鼠标、滚轮和键盘会在远程窗口内生效。")
-            Text("Control 对应 Ctrl，Option 对应 Alt，Command 快捷键保留给 Mac。切出窗口暂停输入，关闭窗口断开会话。")
-                .foregroundStyle(.secondary)
-        }.fixedSize(horizontal: false, vertical: true)
-    }
-
-    private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text("我的设备").font(.headline)
-                Spacer()
+                }
+                .help("配对新设备")
+                .disabled(pairing || model.devices.isEmpty || model.viewing != nil)
                 Button {
                     model.start(["op": "list"])
                 } label: {
-                    Image(systemName: "arrow.clockwise")
-                }
-                .buttonStyle(.plain).help("刷新设备列表")
+                    Label("刷新设备列表", systemImage: "arrow.clockwise")
+                }.help("刷新设备列表")
             }
-            Divider()
+            .buttonStyle(.plain).labelStyle(.iconOnly).padding(.horizontal, 16)
             if model.devices.isEmpty {
                 Text("还没有已配对的电脑").foregroundStyle(.secondary).font(.callout)
-            }
-            ScrollView {
-                ForEach(model.devices) { device in
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Button {
-                                if model.viewing == device.id {
-                                    model.reveal()
-                                } else {
-                                    model.connect(device, mode: .control)
+                    .padding(.horizontal, 16)
+                Spacer()
+            } else {
+                List(model.devices, selection: deviceSelection) { device in
+                    HStack(spacing: 9) {
+                        Image(systemName: "desktopcomputer").font(.title2)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(device.name).fontWeight(.medium).lineLimit(1)
+                            HStack(spacing: 6) {
+                                Text(String(device.id.prefix(12))).font(.caption.monospaced())
+                                if let session = model.session, session.deviceID == device.id {
+                                    Text(session.status).fixedSize()
                                 }
-                            } label: {
-                                HStack(spacing: 9) {
-                                    Image(systemName: "desktopcomputer").font(.title2).foregroundStyle(
-                                        Color.accentColor)
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text(device.name).fontWeight(.semibold).lineLimit(1)
-                                        Text(String(device.id.prefix(12))).font(.caption.monospaced())
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                }.contentShape(Rectangle())
-                            }.buttonStyle(.plain).help("打开远程桌面")
-                            Button {
-                                removing = device
-                            } label: {
-                                Image(systemName: "minus.circle")
                             }
-                            .buttonStyle(.plain).foregroundStyle(.secondary).help("从 Mac 移除").disabled(
-                                model.viewing != nil)
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         }
-                    }.padding(.vertical, 7).disabled(model.viewing != nil && model.viewing != device.id)
-                }
+                    }.padding(.vertical, 5).tag(device.id)
+                }.listStyle(.sidebar).scrollContentBackground(.hidden)
             }
-            Divider()
-            if !model.network.isEmpty {
-                Label("本地网络", systemImage: "network").font(.callout)
-                Text(model.network).font(.caption.monospaced()).textSelection(.enabled).foregroundStyle(
-                    .secondary)
+            VStack(alignment: .leading, spacing: 8) {
                 Divider()
-            }
-            Label("本机身份", systemImage: "laptopcomputer").font(.callout)
-            Text(model.local.isEmpty ? "未就绪" : model.local).font(.caption.monospaced()).textSelection(.enabled)
-                .foregroundStyle(.secondary)
-        }.padding(18).disabled(model.managingDevices)
+                if !model.network.isEmpty {
+                    Label("本地网络", systemImage: "network").font(.callout)
+                    Text(model.network).font(.caption.monospaced()).textSelection(.enabled)
+                        .foregroundStyle(.secondary)
+                    Divider()
+                }
+                Label("本机身份", systemImage: "laptopcomputer").font(.callout)
+                Text(model.local.isEmpty ? "未就绪" : model.local).font(.caption.monospaced()).textSelection(.enabled)
+                    .foregroundStyle(.secondary)
+            }.padding(.horizontal, 16)
+        }.padding(.vertical, 18).disabled(model.managingDevices)
     }
 
     private var form: some View {

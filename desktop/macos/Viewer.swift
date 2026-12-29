@@ -489,6 +489,8 @@ final class Viewer: NSObject, NSWindowDelegate, ViewerWindow {
     private var lastMove = 0.0
     private let statsLabel = Readout(labelWithString: "")
     private let quality = NSPopUpButton()
+    private let interactiveItem = NSMenuItem(title: "交互", action: nil, keyEquivalent: "")
+    private let smoothItem = NSMenuItem(title: "平稳", action: nil, keyEquivalent: "")
     private var smooth = false
     private var pending: [(frame: VideoFrame, due: Double)] = []
     private var clock = PlaybackClock()
@@ -507,6 +509,7 @@ final class Viewer: NSObject, NSWindowDelegate, ViewerWindow {
 
     private var scrollX = 0.0, scrollY = 0.0
     var closed: (() -> Void)?
+    var connectionChanged: ((Bool) -> Void)?
     var disconnected: (() -> Void)?
     var hasEnded: Bool { ended }
     var deviceID: String
@@ -642,12 +645,40 @@ final class Viewer: NSObject, NSWindowDelegate, ViewerWindow {
         draw(next.frame)
         if !pending.isEmpty && scheduled == nil { drain() }
     }
-    @objc private func switchPacing(_ sender: NSButton) {
-        smooth.toggle()
+    private func updatePacingChecks() {
+        interactiveItem.state = smooth ? .off : .on
+        smoothItem.state = smooth ? .on : .off
+    }
+    @objc private func switchPacing(_ sender: NSMenuItem) {
+        let wantsSmooth = sender === smoothItem
+        guard wantsSmooth != smooth else { return }
+        smooth = wantsSmooth
         metal.displaySyncEnabled = !smooth
-        sender.title = smooth ? "平稳" : "交互"
+        updatePacingChecks()
         resetPlayback()
         resume()
+    }
+    private func makeViewMenu() -> NSPopUpButton {
+        let button = NSPopUpButton(frame: .zero, pullsDown: true)
+        button.controlSize = .small
+        button.addItem(withTitle: "视图")
+        interactiveItem.toolTip = "优先降低键鼠操作延迟。"
+        smoothItem.toolTip = "通过短缓冲吸收 Wi-Fi 抖动。"
+        for item in [interactiveItem, smoothItem] {
+            item.target = self
+            item.action = #selector(switchPacing(_:))
+            button.menu?.addItem(item)
+        }
+        updatePacingChecks()
+        button.menu?.addItem(.separator())
+        let native = NSMenuItem(title: "原始像素", action: #selector(matchPixels), keyEquivalent: "")
+        native.toolTip = "按屏幕实际像素匹配窗口。屏幕空间不足时缩小到可用尺寸。"
+        native.target = self
+        button.menu?.addItem(native)
+        let stats = NSMenuItem(title: "统计", action: #selector(toggleData(_:)), keyEquivalent: "")
+        stats.target = self
+        button.menu?.addItem(stats)
+        return button
     }
     private func installControls() {
         for (rate, label) in LANQuality.choices {
@@ -659,16 +690,7 @@ final class Viewer: NSObject, NSWindowDelegate, ViewerWindow {
         quality.action = #selector(changeQuality)
         quality.controlSize = .small
         quality.toolTip = "动态调整 Windows 目标码率，目标帧率 60 fps"
-        let native = NSButton(title: "原始像素", target: self, action: #selector(matchPixels))
-        let data = NSButton(title: "统计", target: self, action: #selector(toggleData))
-        native.toolTip = "按屏幕实际像素匹配窗口。屏幕空间不足时放大到可用尺寸。"
-        let pacing = NSButton(title: smooth ? "平稳" : "交互", target: self, action: #selector(switchPacing(_:)))
-        pacing.toolTip = "点击切换。交互优先降低延迟，平稳通过短缓冲吸收 Wi-Fi 抖动。"
-        for control in [native, data, pacing] {
-            control.controlSize = .small
-            control.bezelStyle = .rounded
-        }
-        let tools = NSStackView(views: [quality, pacing, native, data])
+        let tools = NSStackView(views: [quality, makeViewMenu()])
         tools.spacing = 5
         tools.edgeInsets = NSEdgeInsets(top: 0, left: 2, bottom: 0, right: 10)
         tools.setFrameSize(NSSize(width: tools.fittingSize.width, height: 26))
@@ -701,8 +723,9 @@ final class Viewer: NSObject, NSWindowDelegate, ViewerWindow {
             ])
         resume()
     }
-    @objc private func toggleData() {
+    @objc private func toggleData(_ sender: NSMenuItem) {
         statsLabel.isHidden.toggle()
+        sender.state = statsLabel.isHidden ? .off : .on
         resume()
     }
     @objc private func matchPixels() {
@@ -855,8 +878,10 @@ final class Viewer: NSObject, NSWindowDelegate, ViewerWindow {
             firstFrame.reset()
             presented = false
         }
+        let wasConnected = connected
         connected = phase == "connected"
         authorized = auth
+        if connected != wasConnected { connectionChanged?(connected) }
         if !connected {
             hint.isHidden = false
             hint.stringValue = phase == "reconnecting" ? "网络中断，正在重新连接…" : "正在连接 Windows…"

@@ -3,6 +3,7 @@ import Foundation
 
 @MainActor final class TestWindow: ViewerWindow {
     var hasEnded = false
+    var connectionChanged: ((Bool) -> Void)?
     var disconnected: (() -> Void)?
     var closed: (() -> Void)?
     var reveals = 0
@@ -15,6 +16,17 @@ import Foundation
 }
 
 @main struct Regression {
+    static func checkDeviceSelection() {
+        let first = Device(id: "a", name: "PC", since: 2)
+        let second = Device(id: "b", name: "PC", since: 1)
+        let replacement = Device(id: "c", name: "PC", since: 3)
+        precondition(resolvedDevice(nil, in: [first, second])?.id == first.id)
+        precondition(resolvedDevice(second.id, in: [first, second])?.id == second.id)
+        precondition(resolvedDevice(second.id, in: [first])?.id == first.id)
+        precondition(resolvedDevice(second.id, in: [replacement, first])?.id == replacement.id)
+        precondition(resolvedDevice(first.id, in: []) == nil)
+    }
+
     static func checkSignalPairing() throws {
         let decoder = JSONDecoder()
         let oss = try decoder.decode(Response.self, from: Data(#"{"status":"ready","local":"mac"}"#.utf8))
@@ -53,6 +65,7 @@ import Foundation
 
     @MainActor static func main() throws {
         signal(SIGPIPE, SIG_IGN)
+        checkDeviceSelection()
         try checkSignalPairing()
         for mode in [SessionMode.watch, .control] {
             let d = Device(id: "fixture", name: "peer", since: 1)
@@ -72,8 +85,14 @@ import Foundation
             precondition(windows.isEmpty)
             controller.pending = nil
             controller.connect(d, mode: mode)
+            precondition(controller.session?.status == "连接中")
+            windows[0].connectionChanged?(true)
+            precondition(controller.session?.status == "查看中")
+            windows[0].connectionChanged?(false)
+            precondition(controller.session?.status == "连接中")
             controller.retry(d)
             windows[0].fail()
+            precondition(controller.session?.status == "已断开")
             controller.busy = true
             controller.retry(d)
             controller.busy = false
@@ -84,7 +103,9 @@ import Foundation
             precondition(windows[0].reveals == 1 && modes == [mode])
             controller.retry(d)
             precondition(modes == [mode, mode])
+            windows[0].connectionChanged?(true)
             windows[0].fail()
+            precondition(controller.session?.status == "连接中")
             precondition(controller.session?.ended == false)
             windows[1].close()
             precondition(controller.viewing == nil)
