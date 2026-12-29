@@ -55,6 +55,9 @@ interface ControlPort {
     fun sendPresent3(value: Present3, arrivalNs: Long)
     fun sendMappedPointer(value: MappedPointer)
     fun sendInputEvent2(value: InputEvent2)
+    fun sendWheel(id: PresentationId, dx: Int, dy: Int) {
+        if (dx != 0 || dy != 0) sendInputEvent2(InputEvent2(id, kind = "wheel", wheelX = dx, wheelY = dy))
+    }
     fun submitForeground(challenge: ULong, id: PresentationId, issuedNs: Long)
     fun bindTextTarget(editor: ULong, present: ULong)
     fun submitTextCommit(frozen: LocalEditor.Frozen, present: ULong)
@@ -396,7 +399,9 @@ class ControllerClient(
 
     override fun sendInputEvent2(value: InputEvent2) = edge(value.id) {
         it.sendViewerFrame(WireCodec.inputEvent2Frame(value))
-        if (value.down) heldKeys.add(value.code) else heldKeys.remove(value.code)
+        if (value.kind == "key") {
+            if (value.down) heldKeys.add(value.code) else heldKeys.remove(value.code)
+        }
     }
 
     override fun submitForeground(challenge: ULong, id: PresentationId, issuedNs: Long) =

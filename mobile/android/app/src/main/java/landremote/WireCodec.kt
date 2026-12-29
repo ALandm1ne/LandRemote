@@ -98,8 +98,17 @@ data class MappedPointer(val id: PresentationId, val x: Int, val y: Int, val but
     }
 }
 
-data class InputEvent2(val id: PresentationId, val code: Int, val down: Boolean) {
-    init { require(code in 1..255) }
+/** Closed key/wheel union shared with viewerwire. Wheel deltas are signed Windows units. */
+data class InputEvent2(
+    val id: PresentationId, val code: Int = 0, val down: Boolean = false,
+    val kind: String = "key", val wheelX: Int = 0, val wheelY: Int = 0,
+) {
+    init {
+        require(
+            kind == "key" && code in 1..255 && wheelX == 0 && wheelY == 0 ||
+                kind == "wheel" && code == 0 && !down && (wheelX != 0 || wheelY != 0)
+        )
+    }
 }
 
 sealed interface ControllerMessage
@@ -308,8 +317,10 @@ object WireCodec {
         frame(KIND_MAPPED_POINTER, json(*id.fields(), "x" to x, "y" to y, "button" to button, "down" to down))
     }
 
-    fun inputEvent2Frame(value: InputEvent2) = value.run {
-        frame(KIND_INPUT_EVENT2, json(*id.fields(), "kind" to "key", "code" to code, "down" to down, "x" to 0, "y" to 0))
+    fun inputEvent2Frame(value: InputEvent2) = frame(KIND_INPUT_EVENT2, encodeInputEvent2(value))
+
+    fun encodeInputEvent2(value: InputEvent2) = value.run {
+        json(*id.fields(), "kind" to kind, "code" to code, "down" to down, "x" to wheelX, "y" to wheelY)
     }
 
     fun clearInputFrame() = frame(KIND_CLEAR_INPUT, "{}")

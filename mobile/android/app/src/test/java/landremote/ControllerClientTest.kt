@@ -22,6 +22,7 @@ class ControllerClientTest : ControllerClient.Listener {
     private val closed = CountDownLatch(1)
     private val presented = CountDownLatch(1)
     private val written = CountDownLatch(2)
+    private val inputFrames = CopyOnWriteArrayList<String>()
     private val bindRequested = CountDownLatch(1)
     private var blockPresent: CountDownLatch? = null
     private var offered: AU2Packet? = null
@@ -59,7 +60,11 @@ class ControllerClientTest : ControllerClient.Listener {
                     presented.countDown()
                     blockPresent?.await(3, TimeUnit.SECONDS)
                 }
-                56, 60 -> written.countDown()
+                56 -> written.countDown()
+                60 -> {
+                    inputFrames.add(frame.decodeToString(8))
+                    written.countDown()
+                }
             }
         }
 
@@ -325,6 +330,7 @@ class ControllerClientTest : ControllerClient.Listener {
         assertTrue(acked.await(3, TimeUnit.SECONDS))
         events.onState(activeEvent)
         client.sendInputEvent2(InputEvent2(id, 5, true))
+        client.sendWheel(id, 120, -120)
         client.sendMappedPointer(MappedPointer(id, 0, 0, 1, true))
         client.bindTextTarget(1uL, 1uL)
         client.sendClearInput()
@@ -345,6 +351,7 @@ class ControllerClientTest : ControllerClient.Listener {
         client.present(PresentReceipt(true, true, true, 1280, 720, 8uL, 0, 0, 9uL, 7), 1)
         client.sendClearInput()
         client.sendInputEvent2(InputEvent2(id, 4, true))
+        client.sendWheel(id, 0, 120)
         client.close()
         assertTrue(closed.await(3, TimeUnit.SECONDS))
         assertEquals(listOf("frame-32", "frame-5"), calls.filter { it.startsWith("frame-") })
@@ -384,6 +391,60 @@ class ControllerClientTest : ControllerClient.Listener {
             assertTrue(bindRequested.await(3, TimeUnit.SECONDS))
             assertEquals(listOf("frame-32", "frame-37", "frame-60", "frame-56", "frame-56", "frame-60"),
                 calls.filter { it.startsWith("frame-") })
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test fun wheelIsOrderedWithKeysAndNeedsNoReleaseOnPause() {
+        val client = desktop()
+        try {
+            val ctrl = InputEvent2(id, 0xe0, true)
+            client.sendInputEvent2(ctrl)
+            client.sendWheel(id, 0, 0)
+            client.sendWheel(id, -25, 90)
+            assertTrue(written.await(3, TimeUnit.SECONDS))
+            client.pauseInput()
+            client.bindTextTarget(1uL, 1uL)
+            assertTrue(bindRequested.await(3, TimeUnit.SECONDS))
+            val expected = listOf(ctrl, InputEvent2(id, kind = "wheel", wheelX = -25, wheelY = 90),
+                ctrl.copy(down = false))
+            assertEquals(expected.map(WireCodec::encodeInputEvent2), inputFrames.toList())
+            assertFalse("frame-5" in calls)
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test fun localPauseDiscardsQueuedScrollBeforeResumingOnFreshPresentation() {
+        val blocked = CountDownLatch(1)
+        blockPresent = blocked
+        val client = desktop()
+        try {
+            client.sendWheel(id, 0, -120)
+            client.pauseInput()
+            val next = id.copy(presentId = 2uL, auSeq = 9uL)
+            val receipt = PresentReceipt(true, true, true, 1280, 720, 9uL, 0, 0, 9uL, 7)
+            client.sendPresent3(Present3(receipt, next), 1L)
+            client.sendWheel(next, 120, 0)
+            client.bindTextTarget(1uL, next.presentId)
+            blocked.countDown()
+            assertTrue(bindRequested.await(3, TimeUnit.SECONDS))
+            val expected = InputEvent2(next, kind = "wheel", wheelX = 120)
+            assertEquals(listOf(WireCodec.encodeInputEvent2(expected)), inputFrames.toList())
+            assertFalse("frame-5" in calls)
+        } finally {
+            blocked.countDown()
+            client.close()
+        }
+    }
+
+    @Test fun staleWheelPresentationIsNeverForwarded() {
+        val client = desktop()
+        try {
+            client.sendWheel(id.copy(presentId = 2uL), -1, 0)
+            assertEquals("control_denied", replies.poll(3, TimeUnit.SECONDS)?.error)
+            assertTrue(inputFrames.isEmpty())
         } finally {
             client.close()
         }

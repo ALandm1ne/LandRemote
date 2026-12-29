@@ -360,6 +360,32 @@ class WireCodecTest {
         rejects { InputEvent2(id, 256, true) }
     }
 
+    @Test fun wheelUsesSignedAxesAndTheSamePresentationHeaderAsKeys() {
+        for ((dx, dy) in listOf(-120 to 0, 0 to 1, 12 to -480, Int.MIN_VALUE to Int.MAX_VALUE)) {
+            val wheel = InputEvent2(id, kind = "wheel", wheelX = dx, wheelY = dy)
+            val frame = WireCodec.inputEvent2Frame(wheel)
+            assertEquals(WireCodec.encodeInputEvent2(wheel), frame.decodeToString(8))
+            assertTrue(frame.size <= 8 + 1024)
+            val record = body(frame, 60, 13)
+            assertEquals("wheel", record.getString("kind"))
+            assertEquals(0, record.get("code"))
+            assertEquals(false, record.get("down"))
+            assertEquals(dx, record.get("x"))
+            assertEquals(dy, record.get("y"))
+            assertEquals(id.auSeq.toString(), record.getString("auSeq"))
+        }
+    }
+
+    @Test fun inputUnionRejectsMixedUnknownAndEmptyEvents() {
+        rejects { InputEvent2(id, kind = "wheel") }
+        rejects { InputEvent2(id, kind = "wheel", code = 4, wheelX = 1) }
+        rejects { InputEvent2(id, kind = "wheel", down = true, wheelY = -1) }
+        rejects { InputEvent2(id, kind = "relative", wheelX = 3) }
+        rejects { InputEvent2(id, 0, false) }
+        rejects { InputEvent2(id, 4, true, wheelX = 1) }
+        rejects { InputEvent2(id, 4, false, wheelY = -1) }
+    }
+
     @Test fun explicitDesktopAndBoundTextOnly() {
         val peer = "a".repeat(64)
         assertEquals(WireCodec.connect(peer), WireCodec.connect(peer, SessionMode.READ_ONLY))
