@@ -12,6 +12,7 @@ import (
 
 	"landremote/internal/clientcore"
 	"landremote/internal/inputwire"
+	"landremote/internal/media"
 	"landremote/internal/rendezvous"
 	"landremote/internal/viewerwire"
 )
@@ -25,6 +26,7 @@ type Client struct {
 	callbacks           int
 	drained, done       chan struct{}
 	hardware            clientcore.DecodeLimits
+	render              media.PresentAttestationCaps
 	profile             string
 	store               *mobileStore
 	ports               *livePorts
@@ -115,6 +117,7 @@ func (c *Client) status() string {
 			state = "connecting"
 		}
 	}
+	viewOnly := c.sink == nil || !c.sink.control
 	foreground, profile, verified := c.foreground, c.profile, c.hardware.Verified
 	c.mu.Unlock()
 	data, _ := json.Marshal(struct {
@@ -124,7 +127,7 @@ func (c *Client) status() string {
 		Foreground bool   `json:"foreground"`
 		Profile    string `json:"profile"`
 		Verified   bool   `json:"verified"`
-	}{true, state, true, foreground, profile, verified})
+	}{true, state, viewOnly, foreground, profile, verified})
 	return string(data)
 }
 
@@ -218,10 +221,19 @@ func (c *Client) Request(requestJSON string) string {
 		c.profile = *profile
 	case "connect":
 		var peer string
-		if len(fields) != 1 || json.Unmarshal(fields["peer"], &peer) != nil || peer == "" {
+		if json.Unmarshal(fields["peer"], &peer) != nil || peer == "" {
 			return invalid
 		}
-		return c.connect(peer)
+		switch {
+		case len(fields) == 1 || len(fields) == 2 && string(fields["read_only"]) == "true":
+			return c.connect(peer, false)
+		case len(fields) == 3 && string(fields["read_only"]) == "false" && string(fields["control_mode"]) == `"desktop"`:
+			return c.connect(peer, true)
+		default:
+			return invalid
+		}
+	case "set_render_caps", "submit_foreground", "bind_text_target", "cancel_text_target":
+		return c.controlRequest(cmd, fields)
 	case "configure_signal", "get_signal_config", "import_signal_config", "list_peers", "upsert_peer", "revoke_peer", "confirm_pair", "pair":
 		return c.manage(cmd, fields)
 	case "submit_present":
@@ -239,6 +251,9 @@ func (c *Client) Request(requestJSON string) string {
 		}
 		return readOnly
 	case "submit_text_commit":
+		if len(fields) != 1 {
+			return c.controlRequest(cmd, fields)
+		}
 		var text string
 		if len(fields) != 1 || json.Unmarshal(fields["text"], &text) != nil || inputwire.ValidateSafeTextInput([]byte(text)) != nil {
 			return invalid
@@ -448,7 +463,7 @@ func (c *Client) manage(cmd string, fields map[string]json.RawMessage) string {
 	return success
 }
 
-func (c *Client) connect(peer string) string {
+func (c *Client) connect(peer string, control bool) string {
 	c.mu.Lock()
 	if c.closing {
 		c.mu.Unlock()
@@ -488,11 +503,21 @@ func (c *Client) connect(peer string) string {
 		c.mu.Unlock()
 		return `{"ok":false,"error":"not_ready"}`
 	}
+	if control && (!c.render.ReliableRenderReceipt || !c.render.SupportsReorderID) {
+		c.mu.Unlock()
+		return `{"ok":false,"error":"uncertified_render"}`
+	}
 	sink := newSink(c, c.hardware)
+	sink.control, sink.render = control, c.render
 	c.sink = sink
 	c.activePeer = peer
 	network := c.network
-	req := clientcore.Request{PeerID: peer, ProfileID: c.profile, Hardware: c.hardware, Sink: sink}
+	req := clientcore.Request{PeerID: peer, ProfileID: c.profile, Hardware: c.hardware, Sink: sink, ReadOnly: !control}
+	if control {
+		req.ControlMode = "desktop"
+		req.PresentAttestationCaps = c.render
+		req.OnControl = sink.controlEvent
+	}
 	c.mu.Unlock()
 
 	release := func() {
@@ -585,7 +610,6 @@ func (c *Client) Close() error {
 		return nil
 	}
 	c.closing = true
-	c.cancel()
 	c.foreground = false
 	network := c.network
 	inCallback := c.callbacks != 0 || c.store != nil && c.store.secrets.calls.Load() != 0
@@ -594,6 +618,7 @@ func (c *Client) Close() error {
 	}
 	c.mu.Unlock()
 	c.runtime.Disconnect()
+	c.cancel()
 	finish := func() {
 		c.runtime.Close()
 		c.work.Wait()

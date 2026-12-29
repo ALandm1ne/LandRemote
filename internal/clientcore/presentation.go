@@ -19,6 +19,7 @@ var ErrPresentation = errors.New("controller: no current rendered frame")
 // delivered stores no pixels. Both clocks in a receipt are echoes, never
 // freshness inputs. Only the locally recorded monotonic arrival counts.
 type delivered struct {
+	geometry              media.SourceGeometry
 	id                    media.AUIdentity
 	received              time.Time
 	tag                   media.FrameTag
@@ -28,6 +29,7 @@ type delivered struct {
 }
 
 type Shown struct {
+	geometry  media.SourceGeometry
 	ID        media.AUIdentity
 	PresentID uint64
 	received  time.Time
@@ -76,7 +78,11 @@ func (p *Presentation) record(au media.AccessUnit, arrival time.Time, width, hei
 	if p.closed {
 		return
 	}
-	p.history[p.next] = delivered{id: au.ID, received: arrival, tag: au.Tag, tagged: au.Tagged, receivedNS: au.ReceivedNS, captureNS: au.CaptureNS, width: width, height: height}
+	var geometry media.SourceGeometry
+	if au.SourceGeometry != nil {
+		geometry = *au.SourceGeometry
+	}
+	p.history[p.next] = delivered{geometry: geometry, id: au.ID, received: arrival, tag: au.Tag, tagged: au.Tagged, receivedNS: au.ReceivedNS, captureNS: au.CaptureNS, width: width, height: height}
 	p.next = (p.next + 1) % len(p.history)
 }
 
@@ -93,6 +99,19 @@ func (p *Presentation) expire(now time.Time) {
 func (p *Presentation) Present(r viewerwire.PresentReceipt, now time.Time) (Shown, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.presentLocked(r, nil, now)
+}
+
+func (p *Presentation) present3(r viewerwire.Present3, now time.Time) (Shown, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !r.PresentationID.Valid() || r.AUSeq != r.Seq || r.GeometryRevision != r.Epoch || r.PresentID <= p.serial {
+		return Shown{}, ErrPresentation
+	}
+	return p.presentLocked(r.PresentReceipt, &r.PresentationID, now)
+}
+
+func (p *Presentation) presentLocked(r viewerwire.PresentReceipt, mobile *viewerwire.PresentationID, now time.Time) (Shown, error) {
 	if p.closed {
 		return Shown{}, ErrRetired
 	}
@@ -118,8 +137,15 @@ func (p *Presentation) Present(r viewerwire.PresentReceipt, now time.Time) (Show
 			p.revoked = true
 			return Shown{}, err
 		}
+		if mobile != nil {
+			if p.revoked || d.geometry.SourceRevision != mobile.SourceRevision || d.geometry.DisplayRevision != mobile.DisplayRevision ||
+				d.tagged && (!d.geometry.Valid() || d.tag.Epoch == 0 || d.tag.Serial == 0 || d.tag.Proof == [16]byte{} || d.tag.Serial <= p.shown.tag.Serial) {
+				return Shown{}, ErrPresentation
+			}
+			n = mobile.PresentID
+		}
 		p.serial = n
-		p.shown = Shown{ID: id, PresentID: n, received: d.received, tag: d.tag}
+		p.shown = Shown{geometry: d.geometry, ID: id, PresentID: n, received: d.received, tag: d.tag}
 		return p.shown, nil
 	}
 	return Shown{}, ErrPresentation

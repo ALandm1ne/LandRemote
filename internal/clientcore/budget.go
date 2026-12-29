@@ -5,6 +5,7 @@ import (
 	"sync"
 
 	"landremote/internal/media"
+	"landremote/internal/rendezvous"
 )
 
 type DecodeBudget = media.DecodeBudget
@@ -75,6 +76,12 @@ type CapabilityHistory struct {
 }
 type Capabilities struct {
 	VideoV2, FrameProof, OrdinaryOnly, MobileForeground, TextInput, TextTarget bool
+}
+
+// OrdinaryOnly is recorded only after the complete mandatory bundle
+// (including geometry and lease) has survived all four signed legs.
+func controlCapabilities(s rendezvous.MobileScope) Capabilities {
+	return Capabilities{VideoV2: true, FrameProof: true, OrdinaryOnly: s.OrdinaryOnly, MobileForeground: true, TextInput: s.Text, TextTarget: s.Text}
 }
 
 func (h *CapabilityHistory) Observe(pair PairGeneration, c Capabilities) error {

@@ -47,6 +47,9 @@ func (s *Session) finish(err error) {
 	s.presentation.close()
 	sendBye := s.helloSent
 	s.mu.Unlock()
+	if s.control != nil {
+		s.control.fence()
+	}
 	start := time.Now()
 	s.cancel()
 	go s.drain(start, sendBye)
@@ -88,6 +91,10 @@ func (s *Session) drain(start time.Time, sendBye bool) {
 		// Never reuse the transport while a non-cooperative worker survives.
 		if !joined {
 			r.closed = true
+		}
+		if s.control != nil && joined {
+			r.presentFloor = s.control.presentFloor
+			r.editorFloor = s.control.editorFloor
 		}
 		r.current = nil
 	}
