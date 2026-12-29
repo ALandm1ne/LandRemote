@@ -109,6 +109,9 @@ Item {
             const list = findChild(page, "deviceList")
             verify(findChild(page, "emptyStateTitle").visible)
             verify(!findChild(page, "emptyDesktopArt"))
+            verify(findChild(page, "emptyPairButton").visible)
+            verify(!findChild(page, "addDeviceButton").visible)
+            verify(!findChild(page, "emptyRefresh"))
             page.devices = [{deviceId: "peer", name: "工作站", phase: "ready"}]
             page.selectedId = "peer"
             tryVerify(() => findChild(page, "deviceAction").visible && !!list.itemAtIndex(0))
@@ -339,6 +342,17 @@ Item {
             mouseClick(toggle)
             compare(clipboard.count, 2)
             compare(transfer.count, 0)
+        }
+        function test_detailHeaderWrap() {
+            harness.width = 540
+            page.selectedId = "peer"
+            page.devices = [{deviceId: "peer", name: "工作站".repeat(9), phase: "waiting"}]
+            const title = findChild(page, "detailName")
+            const action = findChild(page, "deviceAction")
+            compare(findChild(page, "deviceStatus").tone, "neutral")
+            waitForRendering(page)
+            verify(!title.truncated && action.width >= action.implicitWidth)
+            verify(action.mapToItem(page, 0, 0).y >= title.mapToItem(page, 0, title.height).y)
         }
         function test_compactPrimaryAction() {
             const originalWidth = harness.width, originalHeight = harness.height

@@ -344,7 +344,7 @@ Views.KleinDialog {
         implicitHeight: 28
         onClicked: {
             serviceConfirmDialog.action = serviceAction
-            serviceConfirmDialog.title = qsTr("确认%1？").arg(text)
+            serviceConfirmDialog.title = qsTr("%1？").arg(text)
             serviceConfirmDialog.open()
         }
     }
@@ -751,10 +751,10 @@ Views.KleinDialog {
         }
     }
     Views.KleinDialog {
+        dialogRole: "alert"
         id: serviceConfirmDialog
         objectName: "serviceConfirmDialog"
         property string action: ""
-        width: Math.min(422, settings.width - 32)
         contentItem: ColumnLayout {
             spacing: 12
             Views.PlainLabel {
@@ -771,32 +771,32 @@ Views.KleinDialog {
             SettingHint {
                 text: serviceConfirmDialog.action === "restart"
                     ? qsTr("仅在无法连接后台服务时请求管理员授权。")
-                    : qsTr("点击「确认」后，系统将请求管理员授权。")
+                    : qsTr("系统将请求管理员授权。")
             }
-            RowLayout {
-                Layout.fillWidth: true; spacing: 8
-                Item { Layout.fillWidth: true }
-                Views.ViewButton {
-                    objectName: "serviceConfirmButton"; text: qsTr("确认")
-                    variant: "primary"
-                    enabled: settings.canManageService
-                    onClicked: {
-                        serviceConfirmDialog.close()
-                        settings.bridge.manageService(serviceConfirmDialog.action)
-                    }
-                }
-                Views.ViewButton {
-                    objectName: "serviceCancelButton"; text: qsTr("取消")
-                    onClicked: serviceConfirmDialog.close()
+        }
+        footer: Views.KleinDialogActions {
+            Views.ViewButton {
+                objectName: "serviceCancelButton"; text: qsTr("取消")
+                onClicked: serviceConfirmDialog.close()
+            }
+            Views.ViewButton {
+                objectName: "serviceConfirmButton"
+                text: serviceConfirmDialog.action === "install" ? qsTr("安装并启动")
+                    : serviceConfirmDialog.action === "restart" ? qsTr("重启服务") : qsTr("启动服务")
+                variant: "primary"
+                enabled: settings.canManageService
+                onClicked: {
+                    serviceConfirmDialog.close()
+                    settings.bridge.manageService(serviceConfirmDialog.action)
                 }
             }
         }
     }
     Views.KleinDialog {
+        dialogRole: "alert"
         id: peerConfirmDialog
         objectName: "peerConfirmDialog"
         property string action: ""
-        width: Math.min(430, settings.width - 32)
         contentItem: ColumnLayout {
             spacing: 12
             Views.PlainLabel {
@@ -805,30 +805,29 @@ Views.KleinDialog {
                     ? qsTr("此操作将永久替换本机设备密钥、清空全部已配对设备并自动重启工作台。保留当前信令配置。其他设备需重新配对才能连接。")
                     : qsTr("此操作将立即断开当前远控会话，撤销并移除所有已配对设备及专属偏好。保留本机设备身份和信令配置。")
             }
-            RowLayout {
-                Layout.fillWidth: true; spacing: 8
-                Item { Layout.fillWidth: true }
-                Views.ViewButton {
-                    objectName: "peerCancelButton"; text: qsTr("取消")
-                    onClicked: peerConfirmDialog.close()
-                }
-                Views.ViewButton {
-                    objectName: "peerConfirmButton"
-                    text: peerConfirmDialog.action === "reset-local-identity" ? qsTr("确认重置") : qsTr("确认清空")
-                    variant: "danger"
-                    enabled: peerConfirmDialog.action === "reset-local-identity"
-                        ? settings.canResetIdentity : settings.canManagePeers
-                    onClicked: {
-                        const op = peerConfirmDialog.action
-                        peerConfirmDialog.close()
-                        if (op === "reset-local-identity") settings.bridge.resetLocalIdentity()
-                        else if (op === "clear-all-peers") settings.bridge.clearAllPeers()
-                    }
+        }
+        footer: Views.KleinDialogActions {
+            Views.ViewButton {
+                objectName: "peerCancelButton"; text: qsTr("取消")
+                onClicked: peerConfirmDialog.close()
+            }
+            Views.ViewButton {
+                objectName: "peerConfirmButton"
+                text: peerConfirmDialog.action === "reset-local-identity" ? qsTr("重置身份") : qsTr("清空配对")
+                role: "destructive"
+                enabled: peerConfirmDialog.action === "reset-local-identity"
+                    ? settings.canResetIdentity : settings.canManagePeers
+                onClicked: {
+                    const op = peerConfirmDialog.action
+                    peerConfirmDialog.close()
+                    if (op === "reset-local-identity") settings.bridge.resetLocalIdentity()
+                    else if (op === "clear-all-peers") settings.bridge.clearAllPeers()
                 }
             }
         }
     }
     Views.KleinDialog {
+        dialogRole: "alert"
         id: unsaved
         property var previousFocus: null
         onAboutToShow: previousFocus = settings.parent.Window.window.activeFocusItem
@@ -837,39 +836,35 @@ Views.KleinDialog {
             previousFocus = null
         }
         objectName: "unsavedChangesDialog"
-        width: Math.min(410, settings.width - 32)
         title: qsTr("是否保存对设置的改动？")
         contentItem: ColumnLayout {
-            spacing: 14
+            spacing: Views.Theme.spaceMD
             Views.PlainLabel {
                 Layout.fillWidth: true; wrapMode: Text.Wrap
                 color: Views.Theme.secondary
                 text: qsTr("放弃后，所有选项卡中尚未保存的改动都将丢失。")
             }
-            Rule {}
-            RowLayout {
-                Layout.fillWidth: true; spacing: 8
-                Item { Layout.fillWidth: true }
-                Views.ViewButton {
-                    objectName: "unsavedSaveButton"; text: qsTr("保存并关闭"); variant: "primary"
-                    enabled: settings.canSave
-                    onClicked: {
-                        unsaved.close()
-                        settings.save(false, true)
-                    }
+        }
+        footer: Views.KleinDialogActions {
+            Views.ViewButton {
+                objectName: "unsavedDiscardButton"; text: qsTr("放弃改动")
+                role: "destructive"
+                onClicked: {
+                    unsaved.close()
+                    settings.close()
                 }
-                Views.ViewButton {
-                    objectName: "unsavedDiscardButton"; text: qsTr("放弃改动")
-                    variant: "danger"
-                    onClicked: {
-                        unsaved.close()
-                        settings.close()
-                    }
-                }
-                Views.ViewButton {
-                    objectName: "unsavedCancelButton"; text: qsTr("取消")
-                    variant: "secondary"
-                    onClicked: unsaved.close()
+            }
+            Views.ViewButton {
+                objectName: "unsavedCancelButton"; text: qsTr("取消")
+                variant: "secondary"
+                onClicked: unsaved.close()
+            }
+            Views.ViewButton {
+                objectName: "unsavedSaveButton"; text: qsTr("保存并关闭"); variant: "primary"
+                enabled: settings.canSave
+                onClicked: {
+                    unsaved.close()
+                    settings.save(false, true)
                 }
             }
         }

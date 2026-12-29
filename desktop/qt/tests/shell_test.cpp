@@ -3269,9 +3269,19 @@ private slots:
             QTRY_COMPARE(app.bridge.devices().size(), scenario == "empty" ? 0 : scenario == "matrix-four" ? 4 : 1);
             if (scenario != "empty") QVERIFY(w->setProperty("selectedId", "synthetic-id"));
             if (scenario == "matrix-inbound") {
-                theme(app, true);
                 QTRY_VERIFY(app.visible("inboundStatus"));
-                capture(w, "workbench-dark-inbound");
+                for (const bool dark : {false, true}) {
+                    theme(app, dark);
+                    const QString mode = dark ? "dark" : "light";
+                    capture(w, "workbench-" + mode + "-inbound");
+                    w->close();
+                    QTRY_VERIFY(app.visible("closeConfirmDialog"));
+                    capture(w, "close-" + mode + "-inbound");
+                    QVERIFY(click(w, "closeCancelButton"));
+                    w->resize(540, 500);
+                    capture(w, "workbench-" + mode + "-inbound-narrow");
+                    w->resize(960, 640);
+                }
             } else {
                 const QString suffix = scenario == "empty" ? "empty" : scenario == "matrix-four" ? "4dev" : "1dev";
                 capture(w, "workbench-light-" + suffix);
@@ -3336,6 +3346,15 @@ private slots:
                 capture(w, "pair-light");
                 theme(app, true);
                 capture(w, "pair-dark");
+                QVERIFY(click(w, "pairTransportDirect"));
+                QVERIFY(click(w, "pairRoleHost"));
+                QVERIFY(click(w, "pairStartButton"));
+                QTRY_VERIFY(app.visible("pairCopyCodeButton"));
+                capture(w, "pair-dark-waiting");
+                theme(app, false);
+                capture(w, "pair-light-waiting");
+                QTest::keyClick(w, Qt::Key_Escape);
+                QTRY_VERIFY(!app.visible("pairDeviceDialog") && !app.bridge.busy());
             }
             stop(app);
         }
@@ -3359,7 +3378,12 @@ private slots:
             QTRY_VERIFY(item("fileManagerProgress.9007199254740993")
                         && item("fileManagerProgress.9007199254740993")->property("value").toDouble() > 0);
             capture(w, "filemanager-light");
+            w->resize(540, 500);
+            capture(w, "filemanager-light-narrow");
             theme(app, true);
+            QVERIFY(click(w, "fileManagerRemoteTab"));
+            capture(w, "filemanager-dark-narrow");
+            w->resize(960, 640);
             QTRY_VERIFY(item("remoteFileManagerRoot.computer") && item("remoteFileManagerRoot.computer")->isEnabled());
             QVERIFY(QMetaObject::invokeMethod(item("remoteFileManagerRoot.computer"), "click"));
             QTRY_VERIFY(item("remoteFileManagerEntry.D:"));
@@ -3458,6 +3482,23 @@ private slots:
         QCOMPARE(text("fileManagerUpload"), "上传到被控端");
         QCOMPARE(text("fileManagerDownload"), "下载到主控端");
         saveFixtureImage(window, "file-manager-light.png");
+        auto *folder = item("remoteFileManagerEntry.Documents");
+        auto *remoteFile = item("remoteFileManagerEntry.remote.txt");
+        QVERIFY(folder && remoteFile);
+        QTRY_VERIFY(folder->width() > 0 && remoteFile->y() > folder->y());
+        QTest::mouseClick(window, Qt::LeftButton, {}, centerOf(folder));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::ControlModifier, centerOf(remoteFile));
+        QTRY_VERIFY(text("remoteFileManagerHeading").contains("已选 2 项"));
+        QVERIFY(!enabled("fileManagerDelete"));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::ControlModifier, centerOf(remoteFile));
+        QVERIFY(folder->property("selected").toBool() && !remoteFile->property("selected").toBool());
+        QTest::mouseClick(window, Qt::LeftButton, {}, centerOf(remoteFile));
+        QVERIFY(!folder->property("selected").toBool() && remoteFile->property("selected").toBool());
+        QTest::mouseClick(window, Qt::LeftButton, Qt::ShiftModifier, centerOf(folder));
+        QVERIFY(text("remoteFileManagerHeading").contains("已选 2 项"));
+        QTest::mouseClick(window, Qt::LeftButton, {}, centerOf(remoteFile));
+        QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+        QVERIFY(text("remoteFileManagerHeading").contains("已选 2 项"));
 
         QVERIFY(activate("localFileManagerEntry.local.txt"));
         QTRY_VERIFY(enabled("fileManagerUpload"));
@@ -3513,11 +3554,21 @@ private slots:
         QVERIFY(activate("remoteFileManagerEntry.Renamed"));
         QVERIFY(activate("fileManagerDelete"));
         QCOMPARE(app.fixture.operations().count("file-manager-delete"), 0);
-        QVERIFY(activate("fileManagerPromptCancel"));
+        QTRY_VERIFY(app.visible("fileManagerDeleteAlert"));
+        QVERIFY(!item("fileManagerPromptField"));
+        QVERIFY(text("fileManagerDeleteTarget").contains("Renamed"));
+        QVERIFY(text("fileManagerDeleteTarget").contains(dialog->property("deviceName").toString()));
+        saveFixtureImage(window, "file-manager-delete.png");
+        QVERIFY(activate("fileManagerRecursiveDelete"));
+        QVERIFY(activate("fileManagerDeleteCancel"));
         QVERIFY(item("remoteFileManagerEntry.Renamed"));
         QVERIFY(activate("fileManagerDelete"));
-        QVERIFY(activate("fileManagerPromptConfirm"));
+        QTRY_VERIFY(item("fileManagerRecursiveDelete"));
+        QVERIFY(!item("fileManagerRecursiveDelete")->property("checked").toBool());
+        QVERIFY(activate("fileManagerDeleteConfirm"));
         QTRY_VERIFY(!item("remoteFileManagerEntry.Renamed"));
+        QCOMPARE(app.fixture.requests("file-manager-delete").size(), 1);
+        QVERIFY(!app.fixture.requests("file-manager-delete").first()["recursive"].toBool());
 
         QVERIFY(choice->setProperty("currentIndex", 1));
         QCOMPARE(dialog->property("conflictPolicy").toString(), "overwrite");
@@ -3570,8 +3621,15 @@ private slots:
         window->resize(540, 500);
         app.bridge.setThemeMode("dark");
         QTRY_COMPARE(app.bridge.themeMode(), "dark");
-        QVERIFY(item("fileManagerLocalPath")->width() > 20);
-        QVERIFY(item("fileManagerRemotePath")->width() > 20);
+        QTRY_VERIFY(item("fileManagerLocalTab") && item("fileManagerRemoteTab"));
+        QVERIFY(activate("fileManagerLocalTab"));
+        QTRY_VERIFY(item("fileManagerLocalPath") && item("fileManagerLocalPath")->width() > 300);
+        QVERIFY(!item("fileManagerRemotePath"));
+        QVERIFY(text("fileManagerUploadStatus").contains("上传至远程设备"));
+        QVERIFY(activate("fileManagerRemoteTab"));
+        QTRY_VERIFY(item("fileManagerRemotePath") && item("fileManagerRemotePath")->width() > 300);
+        QVERIFY(!item("fileManagerLocalPath"));
+        QVERIFY(text("fileManagerDownloadStatus").contains("C:/QA"));
         saveFixtureImage(window, "file-manager-dark-narrow.png");
 
         // Reopening with two completed transfers must only list each pane once.
@@ -3579,6 +3637,7 @@ private slots:
         QTRY_VERIFY(!window->property("otherModal").toBool());
         QVERIFY(click(window, "openFileManagerBtn"));
         QTRY_VERIFY(enabled("localFileManagerEntry.remote.txt"));
+        QVERIFY(activate("fileManagerRemoteTab"));
         QTRY_VERIFY(enabled("remoteFileManagerEntry.local.txt"));
         QCOMPARE(app.fixture.operations().count("file-manager-list-local"), localLists + 3);
         QCOMPARE(app.fixture.operations().count("file-manager-list-remote"), remoteLists + 2);
@@ -3593,6 +3652,11 @@ private slots:
         QVERIFY(!enabled("fileManagerClearTasks"));
         QVERIFY(enabled("fileManagerTaskToggle.9007199254740994"));
         QCOMPARE(text("fileManagerTaskCancel.9007199254740994"), "放弃传输");
+        QCOMPARE(text("fileManagerTaskToggle.9007199254740994"), "继续");
+        auto *error = item("fileManagerTaskError.9007199254740994");
+        QVERIFY(error && error->property("selectByMouse").toBool() && error->property("readOnly").toBool());
+        QVERIFY(text("fileManagerTaskError.9007199254740994").contains("连接已中断"));
+        saveFixtureImage(window, "file-manager-error.png");
         QVERIFY(activate("fileManagerTaskCancel.9007199254740994"));
         QTRY_COMPARE(text("fileManagerTaskState.9007199254740994"), "已取消");
         QVERIFY(activate("fileManagerClearTasks"));
@@ -3872,7 +3936,13 @@ private slots:
         QCOMPARE(b.bridgeMode(), "service-controller");
         QVERIFY(!b.ownedHostAvailable() && b.hostObservable() && b.hostManageable());
         QVERIFY(b.canDisconnect() && ui.visible("endInbound") && ui.visible("localHostStatus"));
-        QCOMPARE(w->findChild<QObject *>("endInbound")->property("text").toString(), "断开入站");
+        QCOMPARE(w->findChild<QObject *>("endInbound")->property("text").toString(), "停止共享");
+        w->close();
+        QTRY_VERIFY(ui.visible("closeConfirmDialog"));
+        QVERIFY(w->findChild<QObject *>("closePromptMessage")->property("text").toString().contains("不会停止当前屏幕共享"));
+        QCOMPARE(w->findChild<QObject *>("closeExitButton")->property("role").toString(), "secondary");
+        QTest::keyClick(w, Qt::Key_Escape);
+        QTRY_VERIFY(!ui.visible("closeConfirmDialog") && w->isVisible());
         QVERIFY(!ui.visible("managedView") && ui.visible("deviceList"));
         w->setProperty("selectedId", "synthetic-id");
         QTRY_VERIFY(ui.visible("deviceAction"));
@@ -4092,7 +4162,9 @@ private slots:
             saveFixtureImage(w, "settings-compact.png");
             QVERIFY(click(w, "settingsDoneButton"));
         }
+        QVERIFY(w->setProperty("reducedMotion", true));
         QVERIFY(click(w, "themeToggleButton"));
+        QVERIFY(!overlay->isVisible());
         QTRY_COMPARE(ui.bridge.themeMode(), "light");
         if (qEnvironmentVariableIntValue("LANDREMOTE_QT_TEST_IMAGES") == 1) {
             QTRY_VERIFY(!overlay->isVisible());
@@ -4196,27 +4268,29 @@ private slots:
         Workbench ui("denied-setting"); auto *w = ui.window; QVERIFY(w);
         QTRY_VERIFY(ui.bridge.preferencesAvailable());
         w->close();
-        QVERIFY(click(w, "closeRememberSwitch"));
+        QVERIFY(click(w, "closeRememberCheckbox"));
         QVERIFY(click(w, "closeHideButton"));
         w->close(); // must not dismiss while waiting
         QVERIFY(ui.visible("closeConfirmDialog") && w->isVisible());
         QTRY_VERIFY(ui.visible("closeRetryButton"));
         QVERIFY(ui.visible("closeSaveStatus") && !ui.bridge.closeModeConfigured());
+        QVERIFY(!ui.visible("closeExitButton") && !ui.visible("closeHideButton"));
+        QVERIFY(ui.visible("closeOnceButton") && ui.visible("closeCancelButton"));
         saveFixtureImage(w, "close-save-failure.png");
         QVERIFY(click(w, "closeRetryButton"));
-        QVERIFY(!ui.visible("closeOnceButton") && !click(w, "closeRememberSwitch"));
+        QVERIFY(!ui.visible("closeOnceButton") && !click(w, "closeRememberCheckbox"));
         QTRY_VERIFY(ui.visible("closeOnceButton"));
         QCOMPARE(ui.fixture.operations().count("set-close-mode"), 2);
         QVERIFY(click(w, "closeOnceButton"));
         QVERIFY(!w->isVisible() && !ui.bridge.closeModeConfigured());
         w->show(); w->close();
         QTRY_VERIFY(ui.visible("closeConfirmDialog"));
-        QVERIFY(!w->findChild<QQuickItem *>("closeRememberSwitch")->property("checked").toBool());
+        QVERIFY(!w->findChild<QQuickItem *>("closeRememberCheckbox")->property("checked").toBool());
         QVERIFY(!ui.visible("closeSaveStatus"));
         QCOMPARE(ui.fixture.operations().count("set-close-mode"), 2);
-        QVERIFY(click(w, "closeRememberSwitch") && click(w, "closeExitButton"));
+        QVERIFY(click(w, "closeRememberCheckbox") && click(w, "closeExitButton"));
         QTRY_VERIFY(ui.visible("closeRetryButton"));
-        QVERIFY(click(w, "closeRememberSwitch"));
+        QVERIFY(click(w, "closeRememberCheckbox"));
         QVERIFY(!ui.visible("closeSaveStatus") && !ui.visible("closeRetryButton") && !ui.visible("closeOnceButton"));
         QVERIFY(click(w, "closeHideButton"));
         QVERIFY(!w->isVisible() && !ui.bridge.closeModeConfigured());
@@ -4263,18 +4337,23 @@ private slots:
         QVERIFY(button && !ui.bridge.closeModeConfigured());
         QTest::mouseClick(w, Qt::LeftButton, {}, centerOf(button));
         QTRY_VERIFY(ui.visible("closeConfirmDialog"));
-        auto *toggle = w->findChild<QQuickItem *>("closeRememberSwitch");
+        auto *toggle = w->findChild<QQuickItem *>("closeRememberCheckbox");
         QVERIFY(toggle && toggle->isVisible() && !toggle->property("checked").toBool());
         if (scenario == "workbench" && hide && !remember) saveFixtureImage(w, "close-prompt.png");
-        QVERIFY(click(w, "closeRememberSwitch") && toggle->property("checked").toBool());
+        QVERIFY(click(w, "closeRememberCheckbox") && toggle->property("checked").toBool());
         QVERIFY(click(w, "closeCancelButton"));
         QVERIFY(w->isVisible() && !ui.visible("closeConfirmDialog") && !ui.bridge.closeModeConfigured());
         if (scenario == "slow") ui.bridge.refresh();
         w->close(); // same close event as Alt+F4
         QTRY_VERIFY(ui.visible("closeConfirmDialog"));
         QVERIFY(!toggle->property("checked").toBool());
-        if (remember) QVERIFY(click(w, "closeRememberSwitch"));
-        QVERIFY(click(w, hide ? "closeHideButton" : "closeExitButton"));
+        if (remember) QVERIFY(click(w, "closeRememberCheckbox"));
+        if (hide && !remember) {
+            w->findChild<QQuickItem *>("closeExitButton")->forceActiveFocus();
+            QTest::keyClick(w, Qt::Key_Return);
+        } else {
+            QVERIFY(click(w, hide ? "closeHideButton" : "closeExitButton"));
+        }
         if (remember) {
             QVERIFY(w->isVisible() && ui.visible("closeSaveStatus") && !toggle->isEnabled());
             QVERIFY(!click(w, "closeHideButton") && !click(w, "closeExitButton") && !click(w, "closeCancelButton"));
@@ -4348,6 +4427,12 @@ private slots:
         QVERIFY(status && revoke && end && confirm && allow && trayStatus && trayRevoke && trayEnd);
         QCOMPARE(status->property("text").toString(), "本机屏幕共享中");
         QCOMPARE(trayStatus->text(), status->property("text").toString());
+        QVERIFY(!trayStatus->isEnabled());
+        QVERIFY(trayStatus->inherits("QWidgetAction"));
+        QCOMPARE(trayRevoke->text(), "切换为仅观看");
+        QCOMPARE(trayEnd->text(), "停止共享");
+        QCOMPARE(trayRevoke->text(), revoke->property("text").toString());
+        QCOMPARE(trayEnd->text(), end->property("text").toString());
         QVERIFY(revoke->property("visible").toBool() && revoke->property("enabled").toBool());
         QVERIFY(trayRevoke->isEnabled() && trayEnd->isEnabled());
         b.setControlPolicy("invalid");
@@ -4904,8 +4989,16 @@ private slots:
             saveFixtureImage(w, prefix + "idle.png");
             QVERIFY(click(w, "pairRoleHost"));
             QVERIFY(ui.visible("pairListenPortField"));
+            auto *port = w->findChild<QQuickItem *>("pairListenPortField");
+            QVERIFY(port && port->setProperty("text", "65536"));
+            QVERIFY(ui.visible("pairPortError") && !click(w, "pairStartButton"));
+            port->setProperty("text", "19443");
+            QTest::mouseClick(w, Qt::LeftButton, {}, QPoint(5, 80));
+            QVERIFY(ui.visible("pairDeviceDialog"));
             QVERIFY(click(w, "pairStartButton"));
             QTRY_VERIFY(ui.visible("pairCopyCodeButton"));
+            QTest::mouseClick(w, Qt::LeftButton, {}, QPoint(5, 80));
+            QVERIFY(ui.visible("pairDeviceDialog"));
             auto *generated = w->findChild<QQuickItem *>("pairGeneratedCode");
             auto *endpoint = w->findChild<QQuickItem *>("pairEndpointField");
             QVERIFY(generated && endpoint && generated->isVisible() && endpoint->isVisible());
@@ -4918,6 +5011,7 @@ private slots:
             QVERIFY(ui.bridge.pairState()["code"].toString().isEmpty());
             QVERIFY(click(w, "pairRetryButton"));
             QTRY_VERIFY(ui.visible("pairRoleController"));
+            QCOMPARE(port->property("text").toString(), "19443");
             QTRY_VERIFY(!ui.bridge.busy());
             QVERIFY(click(w, "pairRoleController"));
             code->forceActiveFocus();
@@ -4931,6 +5025,7 @@ private slots:
             QVERIFY(addr->property("text").toString().isEmpty());
             QTRY_VERIFY(start->isEnabled());
             addr->setProperty("text", "not-an-addr");
+            QVERIFY(ui.visible("pairAddressError"));
             QVERIFY(!start->isEnabled());
             QTest::keyClick(w, Qt::Key_Return);
             QTRY_VERIFY(addr->hasActiveFocus());
@@ -4938,6 +5033,17 @@ private slots:
             QVERIFY(addr->hasActiveFocus());
             addr->setProperty("text", "[fd00::1]:19443");
             QVERIFY(start->isEnabled());
+            if (empty) {
+                addr->setProperty("text", "offline.local:19443");
+                QVERIFY(click(w, "pairStartButton"));
+                QTRY_VERIFY(ui.visible("pairRetryButton"));
+                QCOMPARE(w->findChild<QObject *>("pairResultMessage")->property("text").toString(), "无法连接到目标设备。");
+                QVERIFY(click(w, "pairRetryButton"));
+                QTRY_VERIFY(code->hasActiveFocus() && !ui.bridge.busy());
+                QVERIFY(code->property("text").toString().isEmpty());
+                QCOMPARE(addr->property("text").toString(), "offline.local:19443");
+                code->setProperty("text", "ABCD-EFGH-JKLM-NPQR");
+            }
             addr->setProperty("text", "studio.local:19443");
             QVERIFY(start->isEnabled());
             if (empty) QTest::keyClick(w, Qt::Key_Return);
@@ -4945,7 +5051,17 @@ private slots:
             QTRY_VERIFY(ui.visible("pairSasText"));
             QCOMPARE(w->findChild<QObject *>("pairSasText")->property("text").toString(), "024681");
             saveFixtureImage(w, prefix + "paired.png");
-            QVERIFY(click(w, "pairDoneButton"));
+            QVERIFY(ui.visible("pairMismatchButton"));
+            if (empty) {
+                QVERIFY(click(w, "pairDoneButton"));
+            } else {
+                QVERIFY(click(w, "pairMismatchButton"));
+                QTRY_VERIFY(ui.visible("unpairDeviceDialog") && !ui.bridge.busy());
+                QVERIFY(click(w, "confirmUnpairButton"));
+                QTRY_COMPARE(ui.fixture.requests("unpair-device").size(), 1);
+                QCOMPARE(ui.fixture.requests("unpair-device").first()["deviceId"].toString(),
+                         QStringLiteral("0123456789ab") + QString(52, 'a'));
+            }
             QTRY_VERIFY(!ui.visible("pairDeviceDialog") && !ui.bridge.busy());
             QCOMPARE(ui.bridge.pairState()["phase"].toString(), "idle");
             QVERIFY(ui.fixture.operations().contains("refresh"));
@@ -5493,9 +5609,9 @@ private slots:
         QCOMPARE(save->property("text").toString(), "保存并关闭");
         QCOMPARE(discard->property("text").toString(), "放弃改动");
         QCOMPARE(back->property("text").toString(), "取消");
-        QCOMPARE(discard->property("variant").toString(), "danger");
+        QCOMPARE(discard->property("variant").toString(), "destructive");
         QCOMPARE(back->property("variant").toString(), "secondary");
-        QTRY_VERIFY(save->x() < discard->x() && discard->x() < back->x());
+        QTRY_VERIFY(discard->x() < back->x() && back->x() < save->x());
         if (!managed) saveFixtureImage(w, "unsaved-changes.png");
         QVERIFY(click(w, "unsavedCancelButton"));
         QTRY_VERIFY(!ui.visible("unsavedChangesDialog"));

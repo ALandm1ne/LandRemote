@@ -19,7 +19,7 @@ Item {
         || (vScroll.visible && (vScroll.hovered || vScroll.pressed))
     readonly property real titleHeight: root.titleBarVisible ? viewerTitleBar.height : 0
     readonly property real captionEnd: quickSettingsButton.x
-    readonly property rect maximizeButtonRect: Qt.rect(windowButtons.x + maximize.x, 0, maximize.width, maximize.height)
+    readonly property rect maximizeButtonRect: windowButtons.maximizeButtonRect
 
     component ShortcutButton: Views.ViewButton {
         required property string actionKey
@@ -149,28 +149,6 @@ Item {
             : !root.reconnecting && stats.width && stats.height ? stats.width + "×" + stats.height : "—×—"
         muted: !!client.session.audioMuted || media.audioVolume === 0
     }
-    component WindowButton: AbstractButton {
-        id: action
-        required property string glyph
-        implicitWidth: root.width < 520 ? 34 : 44
-        implicitHeight: viewerTitleBar.height - 1
-        hoverEnabled: true
-        readonly property bool held: down || (action === maximize && root.maximizePressed)
-        readonly property bool hot: hovered || held || visualFocus || (action === maximize && root.maximizeHovered)
-        background: Rectangle {
-            color: !action.hot ? "transparent"
-                : action.glyph === "close" ? (action.held ? Views.Theme.dangerPressed : Views.Theme.dangerSolid)
-                : action.held ? Views.Theme.pressedSurface : Views.Theme.rowSelected
-            border.color: action.visualFocus ? Views.Theme.accent : "transparent"
-        }
-        contentItem: Item {
-            UtilityIcon {
-                anchors.centerIn: parent
-                glyph: action.glyph
-                ink: action.hot && glyph === "close" ? Views.Theme.primaryText : Views.Theme.ink
-            }
-        }
-    }
     Rectangle {
         id: viewerTitleBar
         objectName: "viewerTitleBar"
@@ -245,24 +223,13 @@ Item {
             }
             onClicked: chrome.openMenu(quickSettingsMenu)
         }
-        Row {
+        WindowControls {
             id: windowButtons
             anchors.right: parent.right
-            WindowButton {
-                objectName: "minimizeButton"; text: qsTr("最小化"); glyph: "minimize"
-                onClicked: root.showMinimized()
-            }
-            WindowButton {
-                id: maximize
-                objectName: "maximizeButton"
-                glyph: root.visibility === Window.Maximized ? "restore" : "maximize"
-                text: root.visibility === Window.Maximized ? qsTr("还原") : qsTr("最大化")
-                onClicked: root.toggleMaximized()
-            }
-            WindowButton {
-                objectName: "closeButton"; text: qsTr("关闭"); glyph: "close"
-                onClicked: root.finish(true)
-            }
+            targetWindow: root
+            buttonWidth: root.width < 520 ? 34 : 44
+            buttonHeight: viewerTitleBar.height - 1
+            onCloseRequested: root.finish(true)
         }
     }
 

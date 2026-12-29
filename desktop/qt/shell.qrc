@@ -6,6 +6,7 @@
     <file>ui/ThemeToggleButton.qml</file>
     <file>ui/ClosePromptDialog.qml</file>
     <file>ui/FileManagerDialog.qml</file>
+    <file>ui/WindowControls.qml</file>
     <file>ui/UtilityIcon.qml</file>
     <file alias="qt/ui/UtilityIcon.qml">ui/UtilityIcon.qml</file>
     <file>ui/MediaPrefsEditor.qml</file>

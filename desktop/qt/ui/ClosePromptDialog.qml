@@ -9,17 +9,20 @@ Views.KleinDialog {
     required property var bridge
     required property var shell
     objectName: "closeConfirmDialog"
-    title: qsTr("关闭 LandRemote 主窗口")
-    width: Math.min(456, parent.width - 32)
+    dialogRole: "alert"
+    title: qsTr("关闭主窗口？")
+    readonly property bool losesSharing: bridge.canDisconnect && bridge.ownedHostAvailable
+    property bool saveFailed: false
     property bool rememberChoice: false
     property bool saving: false
     property string choice: ""
     property string errorText: ""
     property var previousFocus: null
     closePolicy: saving ? Popup.NoAutoClose : Popup.CloseOnEscape
-    onRememberChoiceChanged: if (!rememberChoice) errorText = ""
+    onRememberChoiceChanged: if (!rememberChoice) { saveFailed = false; errorText = "" }
     onAboutToShow: {
         previousFocus = prompt.parent.Window.window.activeFocusItem
+        saveFailed = false
         rememberChoice = false
         errorText = ""
         choice = ""
@@ -28,6 +31,13 @@ Views.KleinDialog {
         if (previousFocus && previousFocus.visible) previousFocus.forceActiveFocus()
         previousFocus = null
     }
+    function safeDefault() {
+        if (saving) return
+        if (saveFailed || !shell.trayAvailable) dismiss()
+        else confirm("hide")
+    }
+    Shortcut { sequence: "Return"; enabled: prompt.visible; autoRepeat: false; onActivated: prompt.safeDefault() }
+    Shortcut { sequence: "Enter"; enabled: prompt.visible; autoRepeat: false; onActivated: prompt.safeDefault() }
     function dismiss() { if (!saving) close() }
     function confirm(mode) {
         if (saving) return
@@ -43,6 +53,7 @@ Views.KleinDialog {
         if (saving) return
         choice = mode
         errorText = ""
+        saveFailed = false
         saving = true
         bridge.setCloseMode(mode)
     }
@@ -63,30 +74,33 @@ Views.KleinDialog {
             prompt.saving = false
             if (ok && prompt.bridge.closeModeConfigured && prompt.bridge.closeMode === prompt.choice)
                 prompt.execute()
-            else prompt.errorText = qsTr("未能保存关闭偏好，请重试或仅本次执行。")
+            else {
+                prompt.saveFailed = true
+                prompt.errorText = qsTr("未能保存“%1”偏好。请重试或仅本次执行。")
+                    .arg(prompt.choice === "exit" ? qsTr("退出应用") : qsTr("隐藏到托盘"))
+            }
         }
     }
     contentItem: ColumnLayout {
-        spacing: 10
+        spacing: Views.Theme.spaceMD
         Views.PlainLabel {
+            objectName: "closePromptMessage"
             Layout.fillWidth: true
             wrapMode: Text.Wrap
             lineHeight: 1.2
-            text: prompt.shell.trayAvailable ? qsTr("隐藏到系统托盘后，LandRemote 会继续在后台运行。")
-                : qsTr("系统托盘不可用。关闭窗口将退出应用。")
+            text: (prompt.shell.trayAvailable ? qsTr("隐藏到系统托盘后，应用将在后台继续运行。")
+                                              : qsTr("系统托盘不可用。关闭窗口将退出应用。"))
+                + (prompt.bridge.canDisconnect
+                   ? "\n" + (prompt.shell.trayAvailable ? qsTr("隐藏窗口不会停止当前屏幕共享。") : qsTr("本机正在共享屏幕。"))
+                     + (prompt.losesSharing ? qsTr("退出应用将停止共享。") : "")
+                   : "")
         }
-        Views.KleinGroup {
-            caption: qsTr("勾选后将保存为默认关闭行为，随时可在「设置 → 常规与权限」中更改。")
-            Views.KleinSwitch {
-                objectName: "closeRememberSwitch"
-                Layout.fillWidth: true
-                Layout.preferredHeight: 38
-                text: qsTr("记住我的选择，下次不再询问")
-                trailingIndicator: true
-                checked: prompt.rememberChoice
-                enabled: !prompt.saving
-                onToggled: prompt.rememberChoice = checked
-            }
+        Views.KleinCheckbox {
+            objectName: "closeRememberCheckbox"
+            text: qsTr("记住我的选择，下次不再询问")
+            checked: prompt.rememberChoice
+            enabled: !prompt.saving
+            onToggled: prompt.rememberChoice = checked
         }
         Views.PlainLabel {
             objectName: "closeSaveStatus"
@@ -96,43 +110,42 @@ Views.KleinDialog {
             text: prompt.saving ? qsTr("正在保存…") : prompt.errorText
             color: prompt.saving ? Views.Theme.secondary : Views.Theme.danger
         }
-        RowLayout {
-            visible: !!prompt.errorText
-            Views.ViewButton {
-                objectName: "closeRetryButton"
-                text: qsTr("重试")
-                onClicked: prompt.save(prompt.choice)
-            }
-            Views.ViewButton {
-                objectName: "closeOnceButton"
-                text: qsTr("仅本次执行")
-                enabled: prompt.choice !== "hide" || prompt.shell.trayAvailable
-                onClicked: prompt.execute()
-            }
+    }
+    footer: Views.KleinDialogActions {
+        enabled: !prompt.saving
+        Views.ViewButton {
+            objectName: "closeExitButton"
+            visible: !prompt.saveFailed
+            text: qsTr("退出应用")
+            role: prompt.losesSharing ? "destructive" : "secondary"
+            onClicked: prompt.confirm("exit")
         }
-        Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Views.Theme.line }
-        RowLayout {
-            Layout.fillWidth: true; spacing: 8
-            Views.ViewButton {
-                objectName: "closeExitButton"; text: qsTr("直接退出应用")
-                variant: "danger"
-                enabled: !prompt.saving
-                onClicked: prompt.confirm("exit")
-            }
-            Item { Layout.fillWidth: true }
-            Views.ViewButton {
-                objectName: "closeCancelButton"; text: qsTr("取消")
-                variant: prompt.shell.trayAvailable ? "quiet" : "primary"
-                enabled: !prompt.saving
-                onClicked: prompt.dismiss()
-            }
-            Views.ViewButton {
-                objectName: "closeHideButton"; text: qsTr("隐藏到系统托盘")
-                variant: "primary"
-                visible: prompt.shell.trayAvailable
-                enabled: visible && !prompt.saving
-                onClicked: prompt.confirm("hide")
-            }
+        Views.ViewButton {
+            objectName: "closeCancelButton"
+            text: qsTr("取消")
+            onClicked: prompt.dismiss()
+        }
+        Views.ViewButton {
+            objectName: "closeHideButton"
+            visible: !prompt.saveFailed && prompt.shell.trayAvailable
+            text: qsTr("隐藏到托盘")
+            role: "primary"
+            onClicked: prompt.confirm("hide")
+        }
+        Views.ViewButton {
+            objectName: "closeOnceButton"
+            visible: prompt.saveFailed
+            text: qsTr("仅本次执行")
+            enabled: prompt.choice !== "hide" || prompt.shell.trayAvailable
+            onClicked: prompt.execute()
+        }
+        Views.ViewButton {
+            objectName: "closeRetryButton"
+            visible: prompt.saveFailed
+            text: qsTr("重试保存")
+            role: "primary"
+            enabled: prompt.choice !== "hide" || prompt.shell.trayAvailable
+            onClicked: prompt.save(prompt.choice)
         }
     }
 }

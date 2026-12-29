@@ -12,6 +12,9 @@ Item {
 
     function pathFor(name) {
         switch (name) {
+        case "moon": return "M9.5 2.3C4.7 2.9 1.5 7.7 3 12.4C5 18.7 14.4 19.5 17.5 12.5C11.5 14 6.8 8.3 9.5 2.3Z"
+        case "sun": return "M14 10a4 4 0 1 1-8 0 4 4 0 1 1 8 0M10 1.5v2M10 16.5v2M1.5 10h2M16.5 10h2"
+            + "M4 4l1.4 1.4M14.6 14.6L16 16M4 16l1.4-1.4M14.6 5.4L16 4"
         case "gear":
             let path = ""
             for (let i = 0; i < 8; ++i) {
@@ -60,6 +63,7 @@ Item {
     Canvas {
         id: drawing
         anchors.centerIn: parent
+        anchors.alignWhenCentered: false
         renderTarget: Canvas.Image
         width: Math.round(icon.side * Screen.devicePixelRatio)
         height: width
