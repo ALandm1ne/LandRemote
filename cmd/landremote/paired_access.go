@@ -425,6 +425,15 @@ func (h *pairedHostInput) sharingRevision(station func() bool) uint64 {
 		(a.execution != nil && !a.execution.Allows(executeSharing)) {
 		return 0
 	}
+	// Foreground, source and route revocations can precede desktop or
+	// policy changes. Check them here as well as in the lease worker.
+	if h.scope.OrdinaryOnly {
+		m := h.mobile
+		if !h.scope.FileTransfer || h.active == nil || m == nil || m.execution.Closed() ||
+			!m.route() || m.source.reply(m.now(), 1).State != media.LeaseRunning {
+			return 0
+		}
+	}
 	return a.state.Revision
 }
 

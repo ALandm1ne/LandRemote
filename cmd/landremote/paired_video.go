@@ -894,6 +894,45 @@ func (cur *activeVideoHostEpoch) clearActiveEpoch(reason string) {
 	}
 }
 
+func (b *sharingBackend) hostFeatures(h rendezvous.VideoHello, mode string) peerFeatures {
+	if b == nil || mode == "" || h.ReadOnly {
+		return peerFeatures{}
+	}
+	if h.HasMobileFields() {
+		return peerFeatures{Files: mode == "desktop" && h.FileTransfer && h.FileTransferVersion == fileTransferVersionV2 &&
+			b.fileTransferVersion(true) == fileTransferVersionV2}
+	}
+	return peerFeatures{Clipboard: h.Clipboard, Files: h.FileTransfer}
+}
+
+func (cfg *PairedVideoHostConfig) hostSharingEpoch(ctx context.Context, peer string, scope rendezvous.MobileScope,
+	ready rendezvous.VideoReady, caps map[string]bool, desktop func() uint64,
+) *sharingEpoch {
+	clipOn := ready.Clipboard && caps["clipboard"]
+	filesOn := ready.FileTransfer && caps[rendezvous.CapFileTransfer]
+	filesV2 := filesOn && ready.FileTransferVersion == fileTransferVersionV2 && caps[rendezvous.CapFileTransferV2]
+	if scope.OrdinaryOnly {
+		clipOn = false
+		filesOn = scope.FileTransfer && filesV2 && cfg.Sharing.fileTransferVersion(true) == fileTransferVersionV2
+	}
+	if cfg.Sharing == nil || !clipOn && !filesOn {
+		return nil
+	}
+	dir := filepath.Dir(cfg.Store.path)
+	s := newSharingEpoch(ctx, cfg.Sharing, preferencesFor(dir, peer), desktop, clipOn, filesOn, false)
+	// newSharingEpoch refreshes the peer's preferences. Decline the optional
+	// mobile stream in the Answer when file sharing is locally disabled.
+	if scope.OrdinaryOnly && !s.prefs.current.Load().features.Files {
+		s.stop()
+		return nil
+	}
+	s.v2 = clipOn && ready.ClipboardVersion == clipboardwire.Version2 && caps["clipboard_v2"]
+	s.lazyFiles = s.v2 && filesOn && ready.ClipboardLazyFiles
+	s.filesV2 = filesV2
+	s.hostDir = dir
+	return s
+}
+
 func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error {
 	if !validControlMode(cfg.ControlMode) {
 		return errControlMode
@@ -1683,6 +1722,14 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 						reject("mobile_scope_changed")
 						continue
 					}
+					// Validate the signed retry before narrowing can erase a
+					// forbidden clipboard or unversioned transfer request.
+					if hp.HasMobileFields() {
+						if _, err := rendezvous.MobileReadyScope(hp, previous.ready); err != nil {
+							reject("mobile_scope_changed")
+							continue
+						}
+					}
 					hp = agreedVideoCapabilities(hp, previous.ready)
 					// Retries retain the original signed session metadata.
 					hp.AppVersion = previous.peerVersion
@@ -1697,10 +1744,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					mode = ""
 				}
 				displayOn := hp.Display && mode == "desktop" && cfg.Source == "desktop" && cfg.Display != nil
-				features := peerFeatures{}
-				if !hp.HasMobileFields() && mode != "" && cfg.Sharing != nil {
-					features = peerFeatures{hp.Clipboard, hp.FileTransfer}
-				}
+				features := cfg.Sharing.hostFeatures(hp, mode)
 				version := cfg.Sharing.clipboardVersion(features.Clipboard && hp.ClipboardVersion == clipboardwire.Version2)
 				ready := rendezvous.VideoReady{AppVersion: localAppVersion(), VideoReadyPayload: rendezvous.VideoReadyPayload{Display: displayOn, ControlMode: mode, Audio: audioOn, Clipboard: features.Clipboard, ClipboardVersion: version, FileTransfer: features.Files, FileTransferVersion: cfg.Sharing.fileTransferVersion(features.Files && hp.FileTransferVersion == fileTransferVersionV2)},
 					ClipboardLazyFiles: hp.ClipboardLazyFiles && version == clipboardwire.Version2 && features.Files,
@@ -2062,18 +2106,15 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					display = newDisplayChannel()
 				}
 				var share *sharingEpoch
-				clipOn, filesOn := hello.ready.Clipboard && payload.Caps["clipboard"], hello.ready.FileTransfer && payload.Caps["file_transfer"]
-				if hostIn != nil && (clipOn || filesOn) {
-					share = newSharingEpoch(epCtx, cfg.Sharing, preferencesFor(filepath.Dir(cfg.Store.path), msg.From), func() uint64 {
+				if hostIn != nil {
+					share = cfg.hostSharingEpoch(epCtx, msg.From, mobileScope, hello.ready, payload.Caps, func() uint64 {
 						if !inputBound.Load() || !mediaAuthorized(localEP) {
 							return 0
 						}
 						return hostIn.sharingRevision(cfg.Sharing.interactiveStation)
-					}, clipOn, filesOn, false)
-					share.v2 = clipOn && hello.ready.ClipboardVersion == clipboardwire.Version2 && payload.Caps["clipboard_v2"]
-					share.lazyFiles = share.v2 && filesOn && hello.ready.ClipboardLazyFiles
-					share.filesV2 = filesOn && hello.ready.FileTransferVersion == fileTransferVersionV2 && payload.Caps["file_transfer_v2"]
-					share.hostDir = filepath.Dir(cfg.Store.path)
+					})
+				}
+				if share != nil {
 					share.localGeometry = func() dropGeometry {
 						hostIn.mu.Lock()
 						defer hostIn.mu.Unlock()
@@ -2098,7 +2139,11 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 								(!mobileScope.OrdinaryOnly || d.Protocol() == "" && !d.Negotiated()) && display.bind(epCtx, d) {
 								return
 							}
-							if share == nil || d.Transport() != pc.SCTP() || !share.bind(d) {
+							// Desktop sharing also accepts legacy file drops. A
+							// mobile grant authorizes only the v2 manager channel.
+							if share == nil || d.Transport() != pc.SCTP() ||
+								mobileScope.OrdinaryOnly && (d.Label() != transfer.ChannelLabelV2 || d.Protocol() != "" || d.Negotiated()) ||
+								!share.bind(d) {
 								_ = d.Close()
 							}
 							return
@@ -2226,6 +2271,10 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					}
 					if mobileScope.OrdinaryOnly && aTrack == nil {
 						delete(ansCaps, rendezvous.CapAudio)
+					}
+					if mobileScope.OrdinaryOnly && share == nil {
+						delete(ansCaps, rendezvous.CapFileTransfer)
+						delete(ansCaps, rendezvous.CapFileTransferV2)
 					}
 					ansEnv, err := rendezvous.SignEnvelope(cfg.Identity, s.peerID, rendezvous.KindAnswer, s.sessionID, s.epoch, env.Attempt,
 						rendezvous.SDPPayload{SDP: full.SDP, ControlMode: mode, Caps: ansCaps, VideoV2: (*rendezvous.VideoSDPV2)(hello.ready.VideoV2)}, cfg.Now())

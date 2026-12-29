@@ -28,7 +28,7 @@ import (
 const (
 	fileManagerTaskLimit     = 64
 	fileManagerDirTimeout    = 10 * time.Second
-	fileManagerTextLimit     = 4096
+	fileManagerTextLimit     = transfer.MaxControlV2Bytes
 	fileManagerGrantInterval = 50 * time.Millisecond
 	fileManagerIdleTimeout   = 2 * time.Minute
 	fileManagerPrepLimit     = 30 * time.Minute
@@ -137,22 +137,7 @@ type fileManagerOutcome struct {
 	err    error
 }
 
-type fileManagerControl struct {
-	Op             string                  `json:"op"`
-	TransferID     uint64                  `json:"transferId,omitempty"`
-	RemotePath     string                  `json:"remotePath,omitempty"`
-	ConflictPolicy transfer.ConflictPolicy `json:"conflictPolicy,omitempty"`
-	Cancel         bool                    `json:"cancel,omitempty"`
-	Attempt        string                  `json:"attempt,omitempty"`
-	Total          int64                   `json:"total,omitempty"`
-	Hashed         int64                   `json:"hashed,omitempty"`
-	ID             uint64                  `json:"id,omitempty"`
-	Chunks         uint64                  `json:"chunks,omitempty"`
-	Available      bool                    `json:"available,omitempty"`
-	MultiDrive     bool                    `json:"multiDrive,omitempty"`
-	Home           string                  `json:"home,omitempty"`
-	QuickRoots     []fileManagerQuickRoot  `json:"quickRoots,omitempty"`
-}
+type fileManagerControl = transfer.ControlV2
 
 type fileManagerFrame struct {
 	data     []byte
@@ -1565,7 +1550,7 @@ func (v *pairedTransferV2) runNextTask() bool {
 		err = transfer.ErrPermissionDenied
 	case a.task.discard:
 		if a.task.Direction == "upload" {
-			err = v.dc.Send(fileManagerPacket(transfer.ResumeCancelFrame, a.id, nil))
+			err = v.dc.Send(transfer.CancelFrameV2(a.id))
 		} else if a.task.checkpoint.TransferID != 0 {
 			err = v.discardCheckpoint(g, fileManagerCheckpoint{root: filepath.Dir(a.task.LocalPath), query: a.task.checkpoint}, false)
 		}
@@ -1577,7 +1562,7 @@ func (v *pairedTransferV2) runNextTask() bool {
 		if err != nil && errors.Is(context.Cause(a.ctx), errFileManagerCancelled) {
 			// The engine sends cancel after a query. Also handle cancellation
 			// during the prehash of a resumed attempt.
-			if sendErr := v.dc.Send(fileManagerPacket(transfer.ResumeCancelFrame, a.id, nil)); sendErr != nil {
+			if sendErr := v.dc.Send(transfer.CancelFrameV2(a.id)); sendErr != nil {
 				err = errFileManagerFailed
 			}
 		}
