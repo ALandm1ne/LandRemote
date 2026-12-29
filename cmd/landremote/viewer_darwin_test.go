@@ -3,10 +3,12 @@ package main
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/netip"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"landremote/internal/input"
@@ -198,8 +200,14 @@ func TestMacSharedPeerStore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, e := s.List(); e == nil {
-		t.Fatal("viewer ignored pairing lock")
+	if _, e := s.List(); !errors.Is(e, peerstate.ErrStateUnavailable) {
+		t.Fatal("viewer did not report pairing lock", e)
+	}
+	if _, err := rv.LoadOrCreateIdentity(dir); err != nil {
+		t.Fatal(err)
+	}
+	if e := viewerSession(t.Context(), dir, r.DeviceID, true, 20, "h264"); e == nil || e.Error() != "state_busy" {
+		t.Fatal("viewer did not report busy state", e)
 	}
 	if err := peerstate.UpsertLocked(rv.NewPeerStore(dir), r); err != nil {
 		t.Fatal(err)
@@ -248,22 +256,130 @@ func TestMacLANResample(t *testing.T) {
 		t.Fatal("failed to rediscover", err)
 	}
 }
+
+func TestMacDiscoveryRetriesOpen(t *testing.T) {
+	viewer, err := rv.NewEphemeralIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	host, err := rv.NewEphemeralIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := openPeerStore(filepath.Join(t.TempDir(), "state"))
+	if err := store.Upsert(rv.PeerRecord{DeviceID: host.DeviceID, Role: rv.RoleHost, PairedAt: 1,
+		PubKey: base64.StdEncoding.EncodeToString(host.Public)}); err != nil {
+		t.Fatal(err)
+	}
+	rec, _, err := store.CheckAllowed(host.DeviceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		c, err := newDirectSignalClient(t.Context(), viewer, store, rv.ProfileConfig{}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.probing[host.DeviceID] = true // keep the follow-up TCP status dial out of this test
+		in, out := make(chan []byte, 8), make(chan []byte, 8)
+		original := openLANTransport
+		defer func() { openLANTransport = original }()
+		defer c.Close()
+		attempts := 0
+		openLANTransport = func(rv.SignalProfile, ...netip.Addr) (rv.LANPacketTransport, error) {
+			attempts++
+			if attempts == 1 {
+				return nil, errors.New("interface not ready")
+			}
+			return inMemoryLAN{in, out}, nil
+		}
+		service := rv.NewLANDiscoveryService(host, func() ([]rv.PeerRecord, error) {
+			return []rv.PeerRecord{{DeviceID: viewer.DeviceID, Role: rv.RoleController, Revoked: new(bool),
+				PubKey: base64.StdEncoding.EncodeToString(viewer.Public)}}, nil
+		})
+		service.Port = 51270
+		service.AllowAddr = netip.Addr.IsLoopback
+		c.workers.Go(func() { _ = service.Run(c.ctx, inMemoryLAN{out, in}) })
+		start := time.Now()
+		select {
+		case <-startViewerDiscovery(c, rec):
+			if attempts != 2 || time.Since(start) != 2*time.Second || c.hint(host.DeviceID).Port() != service.Port {
+				t.Fatal("unexpected discovery retry", attempts, time.Since(start), c.hint(host.DeviceID))
+			}
+		case <-time.After(4 * time.Second):
+			t.Fatal("viewer missed initial discovery retry")
+		}
+	})
+}
+
+func checkMacFirstPresentation(t *testing.T, p *qtViewerPipe, budget *connectBudget) {
+	t.Helper()
+	p.acked = true
+	p.history[1] = qtVideoMeta{seq: 1, received: 100, tagged: true}
+	q := &qtPresentation{epoch: 1}
+	ctl := winmedia.SinkControl{Frame: func([]byte, bool, winmedia.FrameTag, bool) error { return nil }}
+	present := func(epoch uint64, received int64, shown bool) {
+		t.Helper()
+		msg := qtPresent2Msg{Shown: shown, Active: shown, Tagged: true, Width: 1920, Height: 1080,
+			Seq: 1, ReceivedNS: received, Epoch: epoch, ConfigID: p.configID}
+		if err := p.handle(qtJSON(qtPresent2, msg), q, ctl, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	present(2, 100, true)
+	present(1, 99, true)
+	present(1, 100, false)
+	if budget.timer == nil {
+		t.Fatal("invalid receipt cleared deadline")
+	}
+	present(1, 100, true)
+	if budget.timer != nil || budget.expired {
+		t.Fatal("presentation did not clear deadline")
+	}
+}
+
 func TestMacConnectDeadline(t *testing.T) {
-	var budget connectBudget
-	timeout := make(chan struct{}, 2)
-	notify := func() { timeout <- struct{}{} }
-	budget.arm(time.Hour, notify)
-	if budget.clear() {
-		t.Fatal("healthy session expired")
-	}
-	budget.arm(10*time.Millisecond, notify)
-	budget.arm(time.Hour, notify)
-	select {
-	case <-timeout:
-	case <-time.After(time.Second):
-		t.Fatal("retry reset the deadline")
-	}
-	if !budget.clear() {
-		t.Fatal("timeout not recorded")
+	for _, name := range []string{"initial", "reconnect"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var budget connectBudget
+				defer budget.clear()
+				timeout := make(chan time.Time, 1)
+				stop := func() { timeout <- time.Now() }
+				p := newQtViewerPipe(nil, qtViewerSession{})
+				p.version = 2
+				var cfg PairedVideoControllerConfig
+				budget.bind(p, &cfg, stop, func() {})
+				p.configure(&cfg, t.TempDir())
+				connect := func(epoch uint64) {
+					cfg.OnNegotiatedFormat(epoch, rv.BaselineH264VideoFormat())
+					cfg.OnConnected(epoch, videoPath{}, "")
+				}
+				deadline := 30 * time.Second
+				budget.arm(deadline, stop)
+				if name == "reconnect" {
+					connect(1)
+					checkMacFirstPresentation(t, p, &budget)
+					cfg.OnTearDown("rtp_timeout")
+					p.onPresented(1) // late callback from the detached epoch
+					deadline = 35 * time.Second
+				}
+				start := time.Now()
+				for epoch := uint64(2); epoch <= 4; epoch++ {
+					connect(epoch)
+					time.Sleep(8 * time.Second)
+					cfg.OnTearDown("rtp_timeout")
+				}
+				connect(5)
+				select {
+				case expired := <-timeout:
+					if expired.Sub(start) != deadline || !budget.clear() {
+						t.Fatal("wrong expiry", expired.Sub(start))
+					}
+				case <-time.After(deadline - time.Since(start) + time.Second):
+					t.Fatal("connections without presentation extended the deadline")
+				}
+			})
+		})
 	}
 }

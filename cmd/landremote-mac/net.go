@@ -203,6 +203,16 @@ func discover(ctx context.Context, links []link, hint, code string) (netip.AddrP
 		}
 		return false
 	}
+	var sources []netip.Addr
+	for _, l := range links {
+		if ip := l.local.Addr(); ip.Is4() {
+			sources = append(sources, ip)
+		}
+	}
+	const unavailable = "局域网发现未启动。请连接 Wi-Fi 或以太网，并允许本地网络访问。"
+	if len(sources) == 0 {
+		return empty, errors.New(unavailable)
+	}
 	t, err := rv.OpenLANTransport(rv.LANDiscoveryPort, func(ip netip.Addr) bool {
 		for _, l := range links {
 			if l.local.Addr() == ip {
@@ -210,9 +220,9 @@ func discover(ctx context.Context, links []link, hint, code string) (netip.AddrP
 			}
 		}
 		return allow(ip)
-	})
+	}, sources...)
 	if err != nil {
-		return empty, errors.New("局域网发现未启动。请连接 Wi-Fi 或以太网，并允许本地网络访问。")
+		return empty, errors.New(unavailable)
 	}
 	defer t.Close()
 	if target.IsValid() {

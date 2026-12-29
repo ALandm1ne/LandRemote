@@ -27,9 +27,22 @@ import Foundation
                 modes.append(chosen)
                 return window
             }
+            controller.busy = true
+            controller.connect(d, mode: mode)
+            controller.busy = false
+            controller.pending = Response(status: "verify")
+            controller.connect(d, mode: mode)
+            precondition(windows.isEmpty)
+            controller.pending = nil
             controller.connect(d, mode: mode)
             controller.retry(d)
             windows[0].fail()
+            controller.busy = true
+            controller.retry(d)
+            controller.busy = false
+            controller.pending = Response(status: "verify")
+            controller.retry(d)
+            controller.pending = nil
             controller.reveal()
             precondition(windows[0].reveals == 1 && modes == [mode])
             controller.retry(d)
@@ -65,6 +78,14 @@ import Foundation
         precondition(timer.tick(waiting: false, now: 12) == .none)
         precondition(timer.tick(waiting: true, now: 15) == .none)
         precondition(timer.tick(waiting: true, now: 26) == .timeout)
+        let pump = VideoPump(frame: { _ in }, request: {}, failure: { _ in })
+        pump.setGeneration(1)
+        var delivered = 0
+        pump.ifCurrent(1) { delivered += 1 }
+        pump.setGeneration(2)
+        pump.ifCurrent(1) { fatalError("stale decode callback") }
+        pump.ifCurrent(2) { delivered += 1 }
+        precondition(delivered == 2)
         let queue = BoundedQueue("test.bounded", capacity: 1)
         let block = DispatchSemaphore(value: 0)
         let done = DispatchSemaphore(value: 0)

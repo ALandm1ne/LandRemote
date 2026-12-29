@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"landremote/internal/peerstate"
 	rv "landremote/internal/rendezvous"
 )
 
@@ -32,7 +33,10 @@ func startViewerDiscovery(c *directSignalClient, rec rv.PeerRecord) <-chan struc
 	found := make(chan struct{}, 1)
 	service := rv.NewLANDiscoveryService(c.id, func() ([]rv.PeerRecord, error) {
 		current, _, err := c.store.CheckAllowed(rec.DeviceID)
-		if err != nil || !samePair(rec, current) {
+		if err != nil {
+			return nil, err
+		}
+		if !samePair(rec, current) {
 			return nil, rv.ErrPeerRevoked
 		}
 		return []rv.PeerRecord{current}, nil
@@ -153,6 +157,26 @@ func (b *connectBudget) clear() bool {
 	return b.expired
 }
 
+// A verified connection can still deliver no usable video. Keep the original
+// deadline across retries until the viewer presents a new frame.
+func (b *connectBudget) bind(pipe *qtViewerPipe, cfg *PairedVideoControllerConfig, stop, reconnect func()) {
+	pipe.onPresented = func(epoch uint64) {
+		// Teardown can race the callback after presentation releases pipe.mu.
+		pipe.mu.Lock()
+		defer pipe.mu.Unlock()
+		if pipe.epoch == epoch && pipe.state.Phase == "connected" && !pipe.detached {
+			b.clear()
+		}
+	}
+	cfg.OnTearDown = func(reason string) {
+		switch reason {
+		case "ip_changed", "link_lost", "rtp_timeout", "format_rejected":
+			b.arm(35*time.Second, stop)
+			reconnect()
+		}
+	}
+}
+
 func viewerSession(ctx context.Context, dir, peer string, readOnly bool, rate uint32, codec string) error {
 	id, err := rv.LoadExistingIdentity(dir)
 	if err != nil {
@@ -160,6 +184,9 @@ func viewerSession(ctx context.Context, dir, peer string, readOnly bool, rate ui
 	}
 	store := openPeerStore(dir)
 	rec, _, err := store.CheckAllowed(peer)
+	if errors.Is(err, peerstate.ErrStateUnavailable) {
+		return errors.New("state_busy")
+	}
 	if err != nil || rec.Role != rv.RoleHost || rec.DeviceID != peer {
 		return errors.New("unpaired")
 	}
@@ -247,28 +274,23 @@ func viewerSession(ctx context.Context, dir, peer string, readOnly bool, rate ui
 	cfg := PairedVideoControllerConfig{BindMedia: quality.bind, Identity: id, Store: store, PeerID: peer, Client: route,
 		DisableAudio: true, Visible: true, CaptureKeyboard: !readOnly, ReadOnly: readOnly, Redact: true,
 		DisplayConfig: defaultPeerDisplayConfig(), SampleEndpoint: sampler.sample, OSNotify: changes, PollInterval: 2 * time.Second,
-		OnConnected: func(uint64, videoPath, string) { budget.clear() },
-		OnTearDown: func(reason string) {
-			switch reason {
-			case "ip_changed", "link_lost", "rtp_timeout", "format_rejected":
-				budget.arm(35*time.Second, stopView)
-				refresh()
-				// A dead TCP connection may still be cached. The next signed offer
-				// must use the latest LAN hint and the current v0.3.1 dial policy.
-				client.mu.Lock()
-				var old []*rv.DirectConn
-				for k, dc := range client.conns {
-					if k.peer == peer {
-						old = append(old, dc)
-					}
-				}
-				client.mu.Unlock()
-				for _, dc := range old {
-					dc.Close()
-				}
-			}
-		},
 	}
+	budget.bind(pipe, &cfg, stopView, func() {
+		refresh()
+		// A dead TCP connection may still be cached. The next signed offer
+		// must use the latest LAN hint and the current v0.3.1 dial policy.
+		client.mu.Lock()
+		var old []*rv.DirectConn
+		for k, dc := range client.conns {
+			if k.peer == peer {
+				old = append(old, dc)
+			}
+		}
+		client.mu.Unlock()
+		for _, dc := range old {
+			dc.Close()
+		}
+	})
 	pipe.configure(&cfg, dir)
 	telemetry := cfg.OnVideoMetrics
 	cfg.OnVideoMetrics = func(bytes, drops int64, rtt float64) {

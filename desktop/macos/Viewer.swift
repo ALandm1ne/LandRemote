@@ -46,18 +46,39 @@ final class BoundedQueue {
 final class VideoPump: @unchecked Sendable {
     private let queue = BoundedQueue("landremote.decode", capacity: 6)
     private let decoder = VideoDecoder()
+    private let generationLock = NSLock()
+    private var currentGeneration = 0
+    // VideoDecoder calls back synchronously on the serial decode queue.
     private var installed: Int?
     init(
         frame: @escaping (VideoFrame) -> Void, request: @escaping () -> Void,
         failure: @escaping (String) -> Void
     ) {
-        decoder.output = frame
-        decoder.requestKey = request
-        decoder.error = failure
+        decoder.output = { [weak self] image in
+            self?.ifCurrent(image.generation) { frame(image) }
+        }
+        decoder.requestKey = { [weak self] in
+            guard let self else { return }
+            self.ifCurrent(self.installed, request)
+        }
+        decoder.error = { [weak self] message in
+            guard let self else { return }
+            self.ifCurrent(self.installed) { failure(message) }
+        }
+    }
+    func setGeneration(_ gen: Int) {
+        generationLock.withLock { currentGeneration = gen }
+    }
+    // Serialize callback delivery with generation changes, never with decoding.
+    func ifCurrent(_ generation: Int?, _ action: () -> Void) {
+        generationLock.withLock {
+            if generation == currentGeneration { action() }
+        }
     }
     func push(_ data: Data, config: VideoConfig, generation: Int) -> Bool {
         queue.submit { [self] in
             autoreleasepool {
+                guard generationLock.withLock({ generation == currentGeneration }) else { return }
                 if installed != generation {
                     decoder.reset()
                     decoder.config = config
@@ -232,6 +253,7 @@ final class Stream: @unchecked Sendable {
                     }
                     config = nil
                     generation += 1
+                    decoder.setGeneration(generation)
                     let ok =
                         cfg.supported
                         && (!cfg.hevc
@@ -255,6 +277,7 @@ final class Stream: @unchecked Sendable {
                 {
                     if phase != previous {
                         generation += 1
+                        decoder.setGeneration(generation)
                         previous = phase
                         config = nil
                     }
@@ -288,6 +311,7 @@ final class Stream: @unchecked Sendable {
         }
         if text.contains("viewer: network") { message = "没有可用的局域网路由，请检查 Wi-Fi、以太网或 VPN。" }
         if text.contains("viewer: revoked") { message = "Windows 已撤销授权，请在被控端核对设备权限。" }
+        if text.contains("viewer: state_busy") { message = "设备列表正在刷新或配对，请稍后重试。" }
         if text.contains("viewer: unpaired") { message = "配对记录已失效，请刷新设备列表。" }
         if text.contains("viewer: failed_auth") {
             message = "设备认证未通过。请在 Windows 核对设备身份及授权，不要自动重新配对。"

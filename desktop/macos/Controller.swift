@@ -46,6 +46,7 @@ final class Controller: ObservableObject {
     @Published var devices = [Device]()
     @Published var busy = false
     @Published var pending: Response?
+    var managingDevices: Bool { busy || pending != nil }
     @Published var message = ""
     @Published var failed = false
     private var viewer: (any ViewerWindow)?
@@ -61,12 +62,12 @@ final class Controller: ObservableObject {
     var viewing: String? { session?.deviceID }
     func reveal() { viewer?.show() }
     func retry(_ device: Device) {
-        guard session?.deviceID == device.id, let mode = session?.retryMode else { return }
+        guard !managingDevices, session?.deviceID == device.id, let mode = session?.retryMode else { return }
         viewer?.close()
         connect(device, mode: mode)
     }
     func connect(_ device: Device, mode: SessionMode) {
-        guard viewer == nil, session == nil else { return }
+        guard !managingDevices, viewer == nil, session == nil else { return }
         guard let next = createViewer(device, mode) else {
             report("此 Mac 无法初始化 Metal。")
             return
@@ -278,7 +279,7 @@ struct Workspace: View {
                     model.message = ""
                 } label: {
                     Label("配对新设备", systemImage: "plus")
-                }.disabled(model.viewing != nil)
+                }.disabled(model.managingDevices || model.viewing != nil)
             }
             ForEach(model.devices) { device in
                 Divider()
@@ -300,7 +301,7 @@ struct Workspace: View {
                             .buttonStyle(.borderedProminent).controlSize(.large)
                         Button("只读观察") { model.connect(device, mode: .watch) }
                     }
-                }.disabled(model.viewing != nil && model.viewing != device.id)
+                }.disabled(model.managingDevices || (model.viewing != nil && model.viewing != device.id))
             }
             Divider()
             HStack {
@@ -380,7 +381,7 @@ struct Workspace: View {
             Label("本机身份", systemImage: "laptopcomputer").font(.callout)
             Text(model.local.isEmpty ? "未就绪" : model.local).font(.caption.monospaced()).textSelection(.enabled)
                 .foregroundStyle(.secondary)
-        }.padding(18).disabled(model.busy || model.pending != nil)
+        }.padding(18).disabled(model.managingDevices)
     }
 
     private var form: some View {

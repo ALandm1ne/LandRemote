@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode"
@@ -140,6 +141,7 @@ func serve(ctx context.Context, dir string, in io.Reader, out io.Writer) {
 		fail("设备目录不可用或另一个配对窗口正在使用，请稍后重试。")
 		return
 	}
+	unlock = sync.OnceFunc(unlock)
 	defer unlock()
 	store := rv.NewPeerStore(dir)
 	if _, err := store.List(); err != nil {
@@ -214,6 +216,7 @@ func serve(ctx context.Context, dir string, in io.Reader, out io.Writer) {
 		fail("无法读取设备记录。")
 		return
 	}
+	unlock()
 	r := reply{Network: networkSummary(ctx), Status: "ready", Local: rv.ShortID(id.DeviceID)}
 	for _, p := range records {
 		if p.Role == rv.RoleHost && !p.IsRevoked() {
