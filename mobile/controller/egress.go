@@ -54,7 +54,10 @@ func (p mobileDialPolicy) DialContext(parent context.Context, network, address s
 	targets := []netip.Addr{ip}
 	if !literal {
 		targets, err = net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-		if err != nil || len(targets) == 0 {
+		if err != nil {
+			return nil, err
+		}
+		if len(targets) == 0 {
 			return nil, rendezvous.ErrEgressUnverified
 		}
 		// Some resolvers represent A records as IPv4-mapped addresses.

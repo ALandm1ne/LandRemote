@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -316,6 +317,43 @@ func failure(err error) string {
 	}
 }
 
+const (
+	pairCodeInvalid   = `{"ok":false,"error":"pair_code_invalid"}`
+	pairNetworkDenied = `{"ok":false,"error":"pair_network_denied"}`
+)
+
+// Never return server text, endpoint details or native errors over the bridge.
+func pairFailure(err error) string {
+	switch {
+	case errors.Is(err, rendezvous.ErrEgressDenied), errors.Is(err, rendezvous.ErrEgressUnverified),
+		errors.Is(err, os.ErrPermission), errors.Is(err, context.Canceled):
+		return pairNetworkDenied
+	case errors.Is(err, errPairRejected), errors.Is(err, rendezvous.ErrWrongRecipient):
+		return pairCodeInvalid
+	case errors.Is(err, rendezvous.ErrBadSignature), errors.Is(err, rendezvous.ErrClockSkew),
+		errors.Is(err, rendezvous.ErrReplayedNonce), errors.Is(err, rendezvous.ErrStaleEpoch):
+		return `{"ok":false,"error":"pair_failed"}`
+	}
+	switch rendezvous.ClassifyTransportError(err) {
+	case rendezvous.FailureCredential:
+		return `{"ok":false,"error":"pair_auth_failed"}`
+	case rendezvous.FailureSecurity:
+		return `{"ok":false,"error":"pair_tls_failed"}`
+	case rendezvous.FailureAvailability, rendezvous.FailureNetwork:
+		return `{"ok":false,"error":"pair_timeout"}`
+	}
+	if errors.Is(err, errStoreLocked) || errors.Is(err, errSecretUnavailable) || errors.Is(err, rendezvous.ErrNoSignalProfile) {
+		return failure(err)
+	}
+	// pairReplyError and VerifyPairMessage expose these exact errors without sentinels.
+	switch err.Error() {
+	case "pair failed: pair_slot_not_found", "pair failed: invalid_pair_join",
+		"pair: invalid pairing code MAC", "pair: pairing code authentication failed":
+		return pairCodeInvalid
+	}
+	return `{"ok":false,"error":"pair_failed"}`
+}
+
 // Serialize pairing and changes to the trust store. Neither network I/O
 // nor calls into the native secret store run under the callback lock.
 func (c *Client) manage(cmd string, fields map[string]json.RawMessage) string {
@@ -420,10 +458,13 @@ func (c *Client) manage(cmd string, fields map[string]json.RawMessage) string {
 	case "pair":
 		args, ok := stringArgs(fields, "code", "host_hint")
 		code, hint := args["code"], args["host_hint"]
-		if _, err := rendezvous.NormalizePairCode(code); !ok || err != nil || len(code) > 64 ||
+		if _, present := args["code"]; !ok || !present || len(code) > 64 ||
 			strings.IndexFunc(code, unicode.IsControl) >= 0 || len(hint) > 260 ||
 			hint != "" && !deviceID(hint) && !rendezvous.ValidDirectPairAddr(hint) {
 			return invalid
+		}
+		if _, err := rendezvous.NormalizePairCode(code); err != nil {
+			return pairCodeInvalid
 		}
 		ctx, cancel := context.WithTimeout(c.ctx, 15*time.Second)
 		defer cancel()
@@ -434,10 +475,13 @@ func (c *Client) manage(cmd string, fields map[string]json.RawMessage) string {
 			if c.ctx.Err() != nil {
 				return closed
 			}
-			if errors.Is(err, errStoreLocked) || errors.Is(err, errSecretUnavailable) || errors.Is(err, rendezvous.ErrNoSignalProfile) {
-				return failure(err)
+			if network.ctx.Err() != nil {
+				return pairNetworkDenied
 			}
-			return `{"ok":false,"error":"pair_failed"}`
+			if ctx.Err() != nil {
+				err = ctx.Err()
+			}
+			return pairFailure(err)
 		}
 		if err = s.checkUnlocked(); err != nil {
 			return failure(err)
@@ -446,7 +490,7 @@ func (c *Client) manage(cmd string, fields map[string]json.RawMessage) string {
 			return closed
 		}
 		if network.ctx.Err() != nil {
-			return `{"ok":false,"error":"pair_failed"}`
+			return pairNetworkDenied
 		}
 		if err = s.pairPeer(result.Peer, result.SAS); err != nil {
 			return failure(err)

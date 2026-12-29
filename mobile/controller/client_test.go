@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,7 +16,9 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"landremote/internal/clientcore"
 	"landremote/internal/media"
@@ -594,6 +597,137 @@ func TestMobileSignalRouteAndRotation(t *testing.T) {
 	}
 }
 
+func TestPairFailureCodes(t *testing.T) {
+	private := errors.New("wss://example.invalid/?token=secret C:\\private")
+	for _, tc := range []struct {
+		err  error
+		code string
+	}{
+		{&rendezvous.TransportError{Class: rendezvous.FailureCredential, Err: private}, "pair_auth_failed"},
+		{&rendezvous.TransportError{Class: rendezvous.FailureSecurity, Err: private}, "pair_tls_failed"},
+		{context.DeadlineExceeded, "pair_timeout"},
+		{&rendezvous.TransportError{Class: rendezvous.FailureNetwork, Err: private}, "pair_timeout"},
+		{fmt.Errorf("dial: %w", rendezvous.ErrEgressDenied), "pair_network_denied"},
+		{rendezvous.ErrEgressUnverified, "pair_network_denied"},
+		{context.Canceled, "pair_network_denied"},
+		{errPairRejected, "pair_code_invalid"},
+		{errors.New("pair failed: pair_slot_not_found"), "pair_code_invalid"},
+		{errors.New("pair failed: pair_slot_not_found secret"), "pair_failed"},
+		{rendezvous.ErrBadSignature, "pair_failed"},
+		{errStoreLocked, "store_locked"},
+		{private, "pair_failed"},
+	} {
+		if pairFailure(tc.err) != fmt.Sprintf(`{"ok":false,"error":%q}`, tc.code) {
+			t.Errorf("expected sanitized %s", tc.code)
+		}
+	}
+}
+
+func TestPairSignalingDiagnostics(t *testing.T) {
+	c := openStoredClient(t, t.TempDir(), newMemorySecrets())
+	if c.Request(`{"command":"pair","code":"invalid"}`) != pairCodeInvalid {
+		t.Fatal("invalid local code")
+	}
+	code, err := rendezvous.GeneratePairCode()
+	loopbackCheck(t, err)
+	request := fmt.Sprintf(`{"command":"pair","code":%q}`, code)
+	const auth = `{"ok":false,"error":"pair_auth_failed"}`
+	const token = "private-test-token"
+	srv := rendezvous.NewServer(rendezvous.ServerConfig{EnrollmentToken: token})
+	var status atomic.Int32
+	entered := make(chan struct{})
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if code := status.Load(); code == -1 {
+			close(entered)
+			<-r.Context().Done()
+			return
+		} else if code != 0 {
+			http.Error(w, token, int(code))
+			return
+		}
+		srv.Handler().ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	defer srv.CloseAll()
+	url := "wss://" + server.Listener.Addr().String() + "/v1/ws"
+	pin := rendezvous.CertFingerprint(server.Certificate())
+	profile := rendezvous.SignalProfile{Mode: rendezvous.ModeSignalServer, URL: url,
+		TLSPolicy: rendezvous.TLSPinnedCert, CertPinSHA256: pin}
+	for _, tc := range []struct {
+		status      int32
+		required    bool
+		token, want string
+	}{
+		{0, true, "", auth},
+		{http.StatusUnauthorized, false, "", auth},
+		{http.StatusForbidden, false, "rejected", auth},
+		{http.StatusServiceUnavailable, false, "", `{"ok":false,"error":"pair_timeout"}`},
+		{0, false, "rejected", auth},
+		{0, true, token, pairCodeInvalid},
+	} {
+		status.Store(tc.status)
+		profile.TokenRequired = tc.required
+		saveLoopbackProfile(t, c.store.stateDir, profile)
+		if c.Request(fmt.Sprintf(`{"command":"configure_signal","url":%q,"cert_pin":%q,"token":%q}`, url, pin, tc.token)) != success {
+			t.Fatal("configure signal")
+		}
+		if got := c.Request(request); got != tc.want {
+			t.Errorf("expected %s", tc.want)
+		}
+	}
+	// Withdraw the network while the server is holding the upgrade open.
+	status.Store(-1)
+	done := make(chan string, 1)
+	go func() { done <- c.Request(request) }()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("upgrade did not start")
+	}
+	if c.Request(revokeNetwork) != success {
+		t.Fatal("network revocation")
+	}
+	select {
+	case reply := <-done:
+		if reply != pairNetworkDenied {
+			t.Fatal("lost network during pairing")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("revocation did not interrupt pairing")
+	}
+	if c.Request(request) != pairNetworkDenied {
+		t.Fatal("revoked network")
+	}
+}
+
+func TestPairDirectHostRejectsWrongCode(t *testing.T) {
+	c := openStoredClient(t, t.TempDir(), newMemorySecrets())
+	id, err := rendezvous.NewEphemeralIdentity()
+	loopbackCheck(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	listening := make(chan string, 1)
+	done := make(chan error, 1)
+	go func() {
+		_, err := rendezvous.RunDirectPairHost(ctx, rendezvous.DirectPairHostConfig{
+			Identity: id, ListenAddr: "127.0.0.1:0", Code: "AAAA-AAAA-AAAA-AAAA",
+			OnListening: func(addr net.Addr, _ string) { listening <- addr.String() },
+		})
+		done <- err
+	}()
+	select {
+	case addr := <-listening:
+		reply := c.Request(fmt.Sprintf(`{"command":"pair","code":"BBBB-BBBB-BBBB-BBBB","host_hint":%q}`, addr))
+		cancel()
+		<-done
+		if reply != pairCodeInvalid {
+			t.Fatal("expected rejected direct pairing code")
+		}
+	case err := <-done:
+		t.Fatal("listener stopped", err)
+	}
+}
+
 func TestMobilePairRejectsWrongCertificateBeforeUpgrade(t *testing.T) {
 	c := openStoredClient(t, t.TempDir(), newMemorySecrets())
 	server := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
@@ -610,7 +744,7 @@ func TestMobilePairRejectsWrongCertificateBeforeUpgrade(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Request(fmt.Sprintf(`{"command":"pair","code":%q}`, code)) != `{"ok":false,"error":"pair_failed"}` {
+	if c.Request(fmt.Sprintf(`{"command":"pair","code":%q}`, code)) != `{"ok":false,"error":"pair_tls_failed"}` {
 		t.Fatal("expected a sanitized pairing failure")
 	}
 	if peers, err := c.store.List(); err != nil || len(peers) != 0 {

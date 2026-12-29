@@ -5,7 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -591,7 +593,9 @@ func (s *mobileStore) route(id, peer string) (signalRoute, error) {
 			r.server.Token = token
 		}
 		if !oneTime && p.TokenRequired && r.server.Token == "" {
-			return r, errStoreLocked
+			// Keep the store contract for non-pair callers, but distinguish
+			// an absent credential from a failed Keychain/Keystore read.
+			return r, &rendezvous.TransportError{Class: rendezvous.FailureCredential, Err: errStoreLocked}
 		}
 	case rendezvous.ModeDirectEndpoint, rendezvous.ModeVirtualMesh:
 		r.direct = p.Endpoints[0]
@@ -632,6 +636,8 @@ func (r signalRoute) directPairConfig(a *networkAuthority, addr, code string) (r
 	return cfg, err
 }
 
+var errPairRejected = errors.New("pair rejected")
+
 // A one-time slot never inherits an unrelated route's credentials or TLS.
 func (s *mobileStore) pair(ctx context.Context, a *networkAuthority, profile, code, hint string) (rendezvous.PairResult, error) {
 	var result rendezvous.PairResult
@@ -654,6 +660,13 @@ func (s *mobileStore) pair(ctx context.Context, a *networkAuthority, profile, co
 			return result, configErr
 		}
 		result, err = rendezvous.RunDirectPairController(ctx, cfg)
+		// A direct host closes the stream without sending its proof on a wrong code.
+		// Never attribute a TLS handshake EOF to the pairing code.
+		var transport *rendezvous.TransportError
+		if err != nil && !errors.As(err, &transport) && (errors.Is(err, io.EOF) ||
+			rendezvous.ClassifyTransportError(err) == rendezvous.FailureCredential) {
+			return result, errPairRejected
+		}
 	case r.server.URL != "":
 		result, err = rendezvous.RunPairController(ctx, r.wssConfig(a), code, "")
 	default:

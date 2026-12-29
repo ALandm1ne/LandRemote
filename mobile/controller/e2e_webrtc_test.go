@@ -113,7 +113,7 @@ func pairLoopback(t *testing.T, ctx context.Context, c *Client, cfg rendezvous.C
 	// OnlineCount becomes visible just before the host's PAIR_OPEN can
 	// arrive. A join that wins that race leaves the single-use slot intact.
 	// Retry only while RunPairHost is still waiting for the controller.
-	for retries := 0; srv != nil && response == `{"ok":false,"error":"pair_failed"}` && retries < 2; retries++ {
+	for retries := 0; srv != nil && response == pairCodeInvalid && retries < 2; retries++ {
 		select {
 		case r := <-done:
 			t.Fatal("pairing host returned before a successful join", r.err)
