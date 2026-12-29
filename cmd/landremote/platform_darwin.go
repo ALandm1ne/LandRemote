@@ -4,13 +4,16 @@ import (
 	"context"
 	"errors"
 	"io"
-	rv "landremote/internal/rendezvous"
 	"net"
 	"net/netip"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
+
+	"landremote/internal/peerstate"
+	rv "landremote/internal/rendezvous"
 )
 
 // Only physical IPv4 LAN interfaces are eligible for viewer sessions.
@@ -137,3 +140,17 @@ func bridge(context.Context, videoEndpoints, io.Reader, io.Writer) error { retur
 func psArgs(string) []string                                             { return nil }
 
 const viewerWait = 2 * time.Minute
+
+// Serialise local goroutines as well as the independent pairing helper.
+func lockStore(path string) (func(), error) {
+	otherPolicyWrite.Lock()
+	if filepath.Base(path) != "paired-peers.json" {
+		return otherPolicyWrite.Unlock, nil
+	}
+	unlock, err := peerstate.LockControllerDir(filepath.Dir(path))
+	if err != nil {
+		otherPolicyWrite.Unlock()
+		return nil, err
+	}
+	return func() { unlock(); otherPolicyWrite.Unlock() }, nil
+}

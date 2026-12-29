@@ -30,8 +30,3 @@ func publishPolicyIf(from, to string, allowed func() bool) error {
 	}
 	return publishPolicy(from, to)
 }
-
-func lockStore(string) (func(), error) {
-	otherPolicyWrite.Lock()
-	return otherPolicyWrite.Unlock, nil
-}

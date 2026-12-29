@@ -1,6 +1,6 @@
 //go:build darwin || linux
 
-package main
+package peerstate
 
 import (
 	"errors"
@@ -8,8 +8,8 @@ import (
 	"syscall"
 )
 
-// Lock the directory across helpers, including the interval awaiting SAS.
-func lockState(dir string) (func(), error) {
+// LockControllerDir locks the directory across helpers, including the interval awaiting SAS.
+func LockControllerDir(dir string) (func(), error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}

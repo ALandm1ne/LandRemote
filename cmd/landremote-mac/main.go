@@ -17,6 +17,7 @@ import (
 	"time"
 	"unicode"
 
+	"landremote/internal/peerstate"
 	rv "landremote/internal/rendezvous"
 )
 
@@ -134,7 +135,7 @@ func serve(ctx context.Context, dir string, in io.Reader, out io.Writer) {
 		fail("请求格式无效。")
 		return
 	}
-	unlock, err := lockState(dir)
+	unlock, err := peerstate.LockControllerDir(dir)
 	if err != nil {
 		fail("设备目录不可用或另一个配对窗口正在使用，请稍后重试。")
 		return
@@ -200,7 +201,7 @@ func serve(ctx context.Context, dir string, in io.Reader, out io.Writer) {
 			}
 		}
 		current, err := rv.LoadExistingIdentity(dir)
-		if err != nil || current.DeviceID != id.DeviceID || ctx.Err() != nil || store.Upsert(peer) != nil {
+		if err != nil || current.DeviceID != id.DeviceID || ctx.Err() != nil || peerstate.UpsertLocked(store, peer) != nil {
 			fail("本机保存失败。请在 Windows 端核对设备状态。")
 			return
 		}
