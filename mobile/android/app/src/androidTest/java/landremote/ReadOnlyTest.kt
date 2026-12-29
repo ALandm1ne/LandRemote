@@ -22,9 +22,9 @@ class ReadOnlyTest {
     @get:Rule val compose = createAndroidComposeRule<MainActivity>()
 
     @Test fun launchesCoveredWithoutRestoringIntentOrInput() {
-        compose.onNodeWithText("只读观察").assertIsDisplayed()
+        val home = if (ControllerBinding.factory == null) "只读观察" else "我的设备"
+        compose.onNodeWithText(home).assertIsDisplayed()
         if (ControllerBinding.factory == null) compose.onNodeWithText("只读连接").assertIsNotEnabled()
-        else compose.onNodeWithText("我的设备").assertIsDisplayed()
         compose.onNodeWithText("断开").assertDoesNotExist()
         compose.onNodeWithText("发送文字").assertDoesNotExist()
         compose.runOnIdle {
@@ -33,7 +33,7 @@ class ReadOnlyTest {
             assertTrue((activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE) != 0)
         }
         compose.activityRule.scenario.recreate()
-        compose.onNodeWithText("只读观察").assertIsDisplayed()
+        compose.onNodeWithText(home).assertIsDisplayed()
         compose.onNodeWithText("断开").assertDoesNotExist()
         compose.runOnIdle { assertTrue(compose.activity.viewer.covered) }
     }

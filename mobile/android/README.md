@@ -1,6 +1,6 @@
 # LandRemote Android controller
 
-This arm64 viewer targets Android 35 and runs on API 26 or later. It uses a secure SurfaceView and a hardware H.264 decoder. Each new connection defaults to **只读观察**. Desktop control requires explicit selection before connecting. Automatic reconnect and cellular fallback remain disabled.
+This arm64 viewer targets Android 35 and runs on API 26 or later. It uses a secure SurfaceView and a hardware H.264 decoder. Choose **进入桌面** or **仅观看** on the paired computer each time. The app never restores control authorization. Automatic reconnect and cellular fallback remain disabled.
 
 ## Pair and view
 
@@ -10,18 +10,21 @@ Rebuild the AAR from the current `mobile/controller` package. The bound app uses
 2. Enter a `wss://` server and optionally a SHA-256 certificate pin. Enter a token only in the masked field. Saving an empty token clears the configured credential.
 3. On Wi-Fi, choose **配对新设备** and enter the host's code. An optional hint can specify the host's full 64-character lowercase hexadecimal ID or a one-time direct `host:port`. A direct pairing address does not configure a permanent signal server.
 4. Compare all six SAS digits with the host before connecting. Go saves the peer when pairing succeeds. If the digits differ or you missed the comparison, revoke the peer and pair again.
-5. Identify the computer by its name and ID prefix. Use **重命名** to change its local label, **只读连接** to view it or **撤销** to block it. These actions use the full device ID.
+5. Identify the computer by its name and ID prefix. Use **重命名** to change its local label, **仅观看** to view it or **撤销** to block it. These actions use the full device ID.
 
 The vault checks the user and keyguard lock state on every platform version. On API 28 and later, new master keys also request `setUnlockedDeviceRequired(true)`. API 26–27 rely on the app's lock checks.
 
 ## Desktop control alpha
 
-Choose **触控控制** and **请求触控控制** for a paired Windows host. This requires a verified H.264 High 5.2 hardware surface candidate. Input stays disabled until the host grants ordinary desktop control, the source is live, a tagged frame is visible and Go verifies foreground presence. Locking, leaving the app, entering multi-window or PiP, changing network, or touching with a second finger ends the control session. Reconnect explicitly.
+**进入桌面** requires a verified H.264 High 5.2 hardware surface candidate. Input stays disabled until the host grants ordinary desktop control, the source is live, a tagged frame is visible and Go verifies foreground presence. Locking, leaving the app, losing focus, entering multi-window or PiP, or changing network ends the session. Reconnect explicitly.
 
-- Touch once to position the local ring. Slide one finger to move it. Tap again to click or use **左键** and **右键**. **拖动** applies to one contact and expires after five seconds.
-- **快捷键** sends physical HID edges. Modifiers apply to one shortcut. Ctrl+V uses the remote computer's own paste action. The app does not read the Android clipboard.
-- **文字** waits for a bound target. Only **发送文字** submits the local draft, up to 64 UTF-16 units and 256 UTF-8 bytes. If the result is unconfirmed, check the host. The app never retries a commit.
-- IME and toolbar resizing pause input, discard pending gestures and release held edges. A fresh render in the new layout is required before continuing. Wave B2 treats Kind 5 as terminal, so the resize path uses explicit releases and keeps the authenticated session open.
+- Drag **≡** to move the handle. Open **操作** to rotate, change input settings, replay the guide, enable the HUD or disconnect. **仅观看** within an authorized session suspends local input. A connection started with **仅观看** has no coordinator and cannot switch to control.
+- Below 600 dp smallest width the default is **鼠标指针**. Slide to move the ring, tap or double-tap to click, and hold to right-click. Hold the second tap to drag or hold a floating left button and move another finger. Pull the side wheel away from center for continuous scrolling. **屏触控** maps taps and drags directly and is the tablet default. These choices, floating button visibility and wheel side are saved per peer.
+- In both modes, tap with two fingers to right-click or move them together to scroll on either axis. Pinch for local 1–4× zoom and move the center during the pinch to pan. Only the part of the video inside the verified surface clip accepts desktop input. Use **重置缩放** to fit again.
+- **键盘** opens **输入法**, **快捷键** and **电脑键盘**. The first tab waits for a bound target. Only **发送文字** submits the local draft, up to 64 UTF-16 units and 256 UTF-8 bytes. If the result is unconfirmed, check the host. The app never retries a commit.
+- ShortcutItem stores the display combo, label and command. Keep any future editor behind the same whole-chord checks. Modifiers apply to one key. Caps Lock locally inverts Shift for PC letters because raw lock-key edges lack a verified lock snapshot. Ctrl+V uses the remote computer's own paste action. The app does not read the Android clipboard.
+- Rotation, inset and drawer changes pause input and release held edges. A fresh render under the new layout is required before continuing. Kind 5 is terminal and reserved for revocation. Pinch updates are coalesced between presentations.
+- **网络 HUD** counts presentations in the last second. Frame age starts at local AU arrival. Decode age covers arrival through decoder output release, including queue time. The reported FPS cap is the local thermal and power budget. The VPN badge reflects the pinned Wi-Fi path. Future Go RTT, throughput and loss belong in nullable TransportStats and stay absent until measured.
 
 ## Build on a provisioned machine
 
@@ -55,7 +58,7 @@ Keep AAR, APK, caches, keystore material, and local SDK paths out of source cont
 
 Run `node mobile/android/verify.mjs` from the repository root with Node 20+ and PowerShell. The script reads source files and Git status without updating the index. Git checks cover only `mobile/android/`. It checks the file inventory, UTF-8 and LF, Kotlin delimiters, manifest XML, Go tags, all 21 command names and their request shapes including the two read-only input probes, peer and pairing replies, `NewClientWithSecrets`, the four `SecretStore` methods, LE offsets and the mobile golden AU. It also replays all viewport samples with an independent formula.
 
-These are static checks. The JVM tests exercise the command flows and vault encryption with a test key and simulated lock state. Gradle resolves the shared viewport, viewer and Unicode fixtures directly from `testdata`. On a bound device, verify AndroidKeyStore lock behavior, the same controller ID after restart, token rotation, SAS comparison, read-only playback and rejection after revocation. Keep credentials and codes out of test reports.
+These are static checks. They also check desktop and read-only entry, local fences, the wheel union, touch routing, shortcut cards and HUD wiring. The JVM tests exercise the command flows and vault encryption with a test key and simulated lock state. Gradle resolves the shared viewport, viewer and Unicode fixtures directly from `testdata`. On a bound device, verify AndroidKeyStore lock behavior, the same controller ID after restart, token rotation, SAS comparison, read-only playback and rejection after revocation. Keep credentials and codes out of test reports.
 
 - Kind 31 is M1's complete identity-first AU2 frame. Only its envelope is shared with the desktop corpus. The callback copies before returning. Overload tells Go to drop to IDR and request recovery.
 - The decoder reserves a hardware component before ACK. M1 sends the first IDR only after ACK. Its Annex-B SPS and PPS become separate codec-specific buffers. The decoder strips them from the picture and joins output to render callbacks via a 64-entry synthetic PTS table. S1 returns ConfigAck and Present2 only. Control uses ConfigAck, Present3, MappedPointer, InputEvent2 and ClearInput. Its PTS table retires the generation if a slot would be overwritten. API 26–28 requires an explicit vendor component allowlist. API 29+ checks the hardware flags. No software fallback is used.

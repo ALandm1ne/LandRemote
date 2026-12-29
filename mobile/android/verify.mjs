@@ -14,7 +14,8 @@ const expected = [
     'app/build.gradle.kts', 'app/src/main/AndroidManifest.xml', 'README.md', 'verify.mjs',
     ...('WireCodec ViewportGeometry FrameTable TouchMapper KeyboardMapper InputGate LocalEditor ' +
         'EditorConnection ControllerClient VideoDecoder ViewerSurface ForegroundOwner KeyStoreAdapter ' +
-        'NetworkObserver ThermalBudget ActionBar MainActivity ControlCoordinator ShortcutBar').split(' ').map(name => file(name)),
+        'NetworkObserver ThermalBudget ActionBar MainActivity ControlCoordinator ShortcutBar ' +
+        'DesktopSession SessionChrome SessionStats FloatingMouse KeyboardDrawer').split(' ').map(name => file(name)),
     ...'WireCodec ViewportGeometry FrameTable TouchMapper KeyboardMapper InputGate LocalEditor ControllerClient KeyStoreAdapter NetworkAndProbe ControlCoordinator ShortcutBar'
         .split(' ').map(name => file(name + 'Test', 'test')),
     file('ControllerBinding', 'bound'), file('ControllerBinding', 'unbound'),
@@ -498,4 +499,54 @@ for (const name of ['prepend', 'indicLinker', 'indicConsonant', 'spacingExclusio
 assert(read('internal/hid/usage.go').includes('KeyboardPage = 0x07'))
 assert(files.get(file('KeyboardMapper')).includes('KEYBOARD_PAGE = 0x07'))
 console.log('Keyboard page and', intervals, 'supplemental Unicode intervals matched Go.')
+
+// Android's two connection buttons must stay distinct, including after a local pause.
+const source = name => files.get(file(name))
+const coordinator = source('ControlCoordinator')
+const viewer = source('ViewerSurface')
+const prefs = source('DesktopSession')
+const chrome = source('SessionChrome')
+const shortcuts = source('ShortcutBar')
+const keyboard = source('KeyboardDrawer')
+const policy = source('ForegroundOwner')
+const gesture = source('TouchMapper')
+const layout = source('ViewportGeometry')
+assert(!/SYSTEM_ALERT_WINDOW|TYPE_APPLICATION_OVERLAY|ClipboardManager/.test([...files]
+    .filter(([name]) => name.startsWith('app/src/main/')).map(([, text]) => text).join('\n')))
+assert.match(source('ActionBar'), /connect\(SessionMode\.CONTROL_DESKTOP\)[^]*?"进入桌面"[^]*?connect\(SessionMode\.READ_ONLY\)[^]*?"仅观看"/)
+assert(screen.includes('PeerActions(') && !screen.includes('selectedMode'))
+assert(prefs.includes('smallestWidth >= 600') && prefs.includes('owner == null') &&
+    prefs.includes('"$peer.floating", true') && prefs.includes('"$peer.onLeft", false'))
+assert.match(part(screen, 'override fun onConfigurationChanged', 'override fun onDestroy'), /foreground\.refresh\(\).*viewer\.fenceLayout\(\)/)
+assert(policy.includes('!activity.isInPictureInPictureMode') && policy.includes('!activity.isInMultiWindowMode') &&
+    policy.includes('if (!hasFocus) deny()') && policy.includes('Intent.ACTION_SCREEN_OFF'))
+assert.equal(coordinator.split('port.sendClearInput()').length, 2)
+assert(part(coordinator, 'fun revoke()', 'private fun stop(').includes('port.sendClearInput()'))
+assert(part(coordinator, 'private fun pause(', 'fun cancel()').includes('port.pauseInput()'))
+assert(!part(callbacks, 'override fun pauseInput()', 'override fun sendClearInput()').includes('clearInputFrame'))
+assert.match(coordinator, /!blocked && !pinching && phase == "active"[^]*?gate\.mayAct/)
+assert(viewer.includes('frame.arrivalNs < request.earliestNs') && viewer.includes('request.geometry.localClip') &&
+    viewer.includes('video.getLocalVisibleRect(local)') && viewer.includes('setSecure(true)'))
+assert(layout.includes('coerceIn(1.0, 4.0)') && layout.includes('intersect(raster, layout.canvas)'))
+assert(gesture.includes('Kind.PINCH') && gesture.includes('Kind.WHEEL') && gesture.includes('InputMode.DIRECT'))
+assert.match(viewer, /mouse\.route\(event\)[^]*?filterNot \{ mouse\.owns[^]*?owner\.touch\(action, fingers/)
+assert(source('FloatingMouse').includes('host.removeCallbacks(tick)'))
+assert(wire.includes('kind == "wheel" && code == 0 && !down && (wheelX != 0 || wheelY != 0)'))
+assert(wire.includes('"x" to wheelX, "y" to wheelY') && callbacks.includes('if (value.kind == "key")'))
+assert.match(part(coordinator, 'internal fun scroll(', 'fun touch('), /current\(\) \?: return[^]*?coerceIn\(-480, 480\)[^]*?port\.sendWheel/)
+assert.deepEqual(Array.from(shortcuts.matchAll(/ShortcutItem\((CAPS|"[^"]+"), "([^"]+)"/g),
+    ([, key, label]) => [key === 'CAPS' ? 'Caps Lock' : JSON.parse(key), label]), [
+    ['Caps Lock', '大小写锁定'], ['Ctrl+C', '复制'], ['Ctrl+V', '粘贴'], ['Ctrl+X', '剪切'],
+    ['Ctrl+A', '全选'], ['Ctrl+Z', '撤销'], ['Ctrl+S', '保存'], ['Win', '开始'],
+    ['Win+D', '显示桌面'], ['Win+Tab', '切换窗口'], ['Win+Shift+S', '截图'], ['Alt+Tab', '切换应用'],
+])
+assert(shortcuts.includes('KeyboardMapper.safeChord(keys)') && shortcuts.includes('keys.asReversed()'))
+for (const label of ['输入法', '快捷键', '电脑键盘', '组合键模式', 'EditorBar(', 'owner.clearModifiers()']) {
+    assert(keyboard.includes(label), label)
+}
+for (const label of ['操作', '键盘', 'Win+D', 'Win+Tab', '退出远控', '旋转屏幕', '仅观看', '重置缩放',
+    '网络 HUD', '鼠标指针', '屏触控', '显示悬浮鼠标键', '操控指南', 'VPN 绕行']) assert(chrome.includes(label), label)
+assert(viewer.includes('stats.presented(frame,') && source('FrameTable').includes('slot.frame.decodedNs = nowNs'))
+assert(source('SessionStats').includes('val transport: TransportStats? = null'))
+console.log('Desktop entry, local pause, wheel, pinch, secure controls, keyboard cards and local HUD contracts passed.')
 console.log('Static checks only. No Kotlin, Gradle, native or device tests executed by this script.')
