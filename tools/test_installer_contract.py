@@ -11,7 +11,7 @@ import unittest
 TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parent
 POWERSHELL = shutil.which('powershell.exe') or shutil.which('pwsh')
-VERSION = '0.3.4'
+VERSION = '0.3.5'
 
 
 def installer_source(b2):

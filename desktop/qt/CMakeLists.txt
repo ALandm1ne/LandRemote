@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(landremote_qt VERSION 0.3.4 LANGUAGES CXX)
+project(landremote_qt VERSION 0.3.5 LANGUAGES CXX)
 set(LANDREMOTE_VERSION "${PROJECT_VERSION}" CACHE STRING "LandRemote application version")
 set(LANDREMOTE_COMMIT "" CACHE STRING "LandRemote source revision")
 if(NOT WIN32)
