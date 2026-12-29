@@ -6,9 +6,10 @@ struct ControlStatus: View {
     @ObservedObject var control: DesktopControl
 
     var body: some View {
+        let authorized = control.ready || control.systemActionsReady
         HStack(spacing: 6) {
-            Image(systemName: control.ready ? "cursorarrow" : "lock.fill")
-            Text(control.ready ? "控制中" : "验证中").fontWeight(.semibold)
+            Image(systemName: authorized ? "cursorarrow" : "lock.fill")
+            Text(authorized ? "控制中" : "验证中").fontWeight(.semibold)
             if !control.notice.isEmpty { Text(control.notice) }
             else if control.dragArmed { Text("单指拖动，抬手松开") }
             else if control.ready && !control.positioned {
@@ -16,7 +17,7 @@ struct ControlStatus: View {
             }
         }
         .lineLimit(1).minimumScaleFactor(0.8)
-        .foregroundStyle(control.ready ? Palette.accent : Palette.muted)
+        .foregroundStyle(authorized ? Palette.accent : Palette.muted)
     }
 }
 
@@ -90,7 +91,7 @@ private struct DesktopBar: View {
                     }
                     key("文字") { control.openEditor() }.disabled(!control.canOpen)
                     key("按键编辑") {
-                        control.setLocalPanelOpen(true)
+                        control.setLocalPanel(.shortcutEditor)
                         showShortcuts = true
                     }
                     Divider().frame(height: 24)
@@ -108,7 +109,7 @@ private struct DesktopBar: View {
                 .opacity(control.ready && !control.textBusy ? 1 : 0.45)
             }
             .fixedSize(horizontal: false, vertical: true)
-            .sheet(isPresented: $showShortcuts, onDismiss: { control.setLocalPanelOpen(false) }) {
+            .sheet(isPresented: $showShortcuts, onDismiss: { control.setLocalPanel(nil) }) {
                 ShortcutEditor(store: $store)
             }
         }

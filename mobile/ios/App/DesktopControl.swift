@@ -17,12 +17,13 @@ import LandRemoteCore
     private var sourceFloor: UInt64 = 0
     private var displayFloor: UInt64 = 0
     private let peer: String
-    private(set) var localPanelOpen = false
+    enum LocalPanel { case settings, shortcutEditor }
+    private var localPanel: LocalPanel?
+    var localPanelOpen: Bool { localPanel != nil }
     var waitingForDisplay: Bool { transition.awaitingConfig }
     private var textEnabled = false
     private var retired = false
     private var dragStart: UInt64?
-    private var shortcuts = ShortcutBar()
     private var keyboard = KeyboardMapper()
     private var editor = LocalEditor()
     private var target: UInt64?
@@ -33,10 +34,13 @@ import LandRemoteCore
     var unresolved: Bool { pending != nil || notice == Self.unknown }
 
     @Published private(set) var ready = false
+    @Published private(set) var systemActionsReady = false
     @Published private(set) var directTouch: Bool
     @Published private(set) var positioned = false
     @Published private(set) var dragArmed = false
-    @Published private(set) var selected = Set<String>()
+    @Published private var shortcuts = ShortcutBar()
+    var selected: Set<String> { shortcuts.selected }
+    var lockRequest: UUID? { shortcuts.lockRequest }
     @Published private(set) var canOpen = false
     @Published private(set) var editing: UInt64?
     @Published private(set) var textBusy = false
@@ -67,11 +71,11 @@ import LandRemoteCore
         describeMode()
     }
 
-    func setLocalPanelOpen(_ open: Bool) {
-        guard !retired, open != localPanelOpen else { return }
-        localPanelOpen = open
+    func setLocalPanel(_ panel: LocalPanel?) {
+        guard !retired, panel != localPanel else { return }
+        localPanel = panel
         pause()
-        if open {
+        if localPanelOpen {
             closeEditor()
             canvas?.resignFirstResponder()
         }
@@ -89,13 +93,16 @@ import LandRemoteCore
             time >= lease.received && time - lease.received < 2_000_000_000
     }
 
-    private func current() -> PresentationID? {
+    // The settings sheet can issue fixed actions only. Every other input
+    // producer needs the canvas, and the shortcut editor allows neither.
+    private func current(systemAction: Bool = false) -> PresentationID? {
+        guard localPanel == (systemAction ? .settings : nil) else { return nil }
         let time = now
         if let start = dragStart, time < start || time - start >= 5_000_000_000 {
             pause()
             return nil
         }
-        guard visible, !localPanelOpen, transition.permitsInput, let shown,
+        guard visible, transition.permitsInput, let shown,
               live(shown, time), gate.allowsInput(at: time) else { return nil }
         return shown
     }
@@ -157,7 +164,7 @@ import LandRemoteCore
             }
             if transition.phase(phase) {
                 discardDisplay()
-            } else if ready && phase != "active" {
+            } else if (ready || systemActionsReady) && phase != "active" {
                 pause()
                 closeEditor()
             }
@@ -229,8 +236,10 @@ import LandRemoteCore
         guard !retired else { return }
         if canvas?.fullWindow != true { stop("分屏或窗口变化，已停止控制。"); return }
         let allowed = current() != nil
-        if ready && !allowed { pause(); closeEditor() }
+        let actions = current(systemAction: true) != nil
+        if (ready && !allowed) || (systemActionsReady && !actions) { pause(); closeEditor() }
         if ready != allowed { ready = allowed }
+        if systemActionsReady != actions { systemActionsReady = actions }
         let open = allowed && textEnabled && target == nil && !keyboard.holding && !dragArmed
         if canOpen != open { canOpen = open }
         if allowed && target == nil && canvas?.isFirstResponder == false { canvas?.becomeFirstResponder() }
@@ -240,10 +249,10 @@ import LandRemoteCore
         shown = nil
         keyboard.neutralize()
         shortcuts.cancel()
-        selected = []
         dragStart = nil
         dragArmed = false
         ready = false
+        systemActionsReady = false
         positioned = false
         canOpen = false
         canvas?.neutralize()
@@ -307,8 +316,7 @@ import LandRemoteCore
         }
         let edge = down ? keyboard.keyDown(code) : keyboard.keyUp(code)
         if let edge {
-            shortcuts.cancel()
-            if !selected.isEmpty { selected = [] }
+            if !selected.isEmpty { shortcuts.cancel() }
             session.input(.key(edge.usage, down: edge.down), id: id)
             refresh()
         }
@@ -319,15 +327,28 @@ import LandRemoteCore
         guard target == nil, !keyboard.holding, !dragArmed, canvas?.tracking == false,
               let id = current() else { return }
         let edges = shortcuts.press(name)
-        selected = shortcuts.selected
         for edge in edges { session.input(edge, id: id) }
+    }
+
+    func systemAction(_ action: SystemAction) {
+        guard systemActionsReady, let id = current(systemAction: true) else { refresh(); return }
+        for edge in shortcuts.systemAction(action) { session.input(edge, id: id) }
+    }
+
+    func cancelLock() {
+        if lockRequest != nil { shortcuts.cancel() }
+    }
+
+    func confirmLock(_ request: UUID) {
+        // Never reuse the presentation or the input grant from the first tap.
+        guard systemActionsReady, let id = current(systemAction: true) else { cancelLock(); refresh(); return }
+        for edge in shortcuts.confirmLock(request) { session.input(edge, id: id) }
     }
 
     func openEditor() {
         guard canOpen, target == nil, canvas?.tracking == false, let id = current(),
               editor.editorGeneration < .max else { return }
         shortcuts.cancel()
-        selected = []
         notice = "正在确认远端输入位置…"
         target = editor.editorGeneration
         textBusy = true

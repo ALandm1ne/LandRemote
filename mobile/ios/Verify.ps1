@@ -133,6 +133,7 @@ $keychain = $ios['App/KeychainAdapter.swift']
 $events = Read-Source 'mobile/controller/events.go'
 $mediaGo = Read-Source 'mobile/controller/media_control.go'
 $displayGo = Read-Source 'mobile/controller/display_control.go'
+$peerGo = Read-Source 'mobile/controller/peer_status.go'
 $sink = Read-Source 'mobile/controller/sink.go'
 $header = Read-Source 'internal/viewerwire/header.go'
 $au = Read-Source 'internal/viewerwire/au.go'
@@ -178,7 +179,9 @@ function Test-Schema([string]$name, [string]$go, [int]$expected, [string]$goName
         $coding = if ($swift.Contains('"' + $key + '"')) {
             Require-Match $swift ('(\w+)\s*=\s*"' + $key + '"')
         } else { $key }
-        $swiftType = if ($key -eq 'orientation' -and $type -eq 'string') { 'DisplayOrientation' } else { $goTypes[$type] }
+        $swiftType = if ($key -eq 'orientation' -and $type -eq 'string') { 'DisplayOrientation' }
+                     elseif ($name -eq 'PeerStatusSnapshot' -and $key -eq 'state' -and $type -eq 'string') { 'PeerAvailabilityState' }
+                     else { $goTypes[$type] }
         Require-Condition ($coding -ieq $key.Replace('_','') -and $properties.ContainsKey($coding) -and
             $properties[$coding] -ceq $swiftType) "$name.$key coding key or type"
     }
@@ -197,6 +200,7 @@ Test-Schema ControllerStatus $client 6
 Test-Schema DecodeLimits (Read-Source 'internal/clientcore/budget.go') 10
 Test-Schema DecodeBudget (Read-Source 'internal/media/limits.go') 9
 Test-Schema PeerRecord (Read-Source 'internal/rendezvous/identity.go') 8
+Test-Schema PeerStatusSnapshot $peerGo 6 peerStatus
 Test-Schema PresentationID (Read-Source 'internal/viewerwire/presentation_v3.go') 8
 Test-Schema SessionNetworkStats $mediaGo 18 sessionStatsResponse
 Test-Schema DisplayStateSnapshot $displayGo 20 displayState
@@ -222,7 +226,7 @@ $management = 'configure_signal','get_signal_config','import_signal_config','con
 $control = 'set_render_caps','submit_foreground','bind_text_target','cancel_text_target'
 $commands = [ordered]@{
     set_network='network'; get_signal_config=''; import_signal_config='bundle,token'; confirm_pair='peer_id'
-    status=''; disconnect=''; set_budget='budget'; set_profile='profile'; connect='peer,read_only,control_mode'
+    status=''; probe_peer_statuses=''; disconnect=''; set_budget='budget'; set_profile='profile'; connect='peer,read_only,control_mode'
     stats=''; set_media_prefs='target_bitrate_mbps,max_fps'; set_audio='enabled,muted'
     set_display_enabled='enabled,peer_id'; get_display_state=''; restore_display=''
     set_super_screen='enabled,width,height,dpi,orientation,cutout_avoidance,remember,mobile_safe_area'
@@ -232,9 +236,15 @@ $commands = [ordered]@{
     bind_text_target='editorGeneration,presentId'; cancel_text_target='editorGeneration'
     configure_signal='url,cert_pin,token'; list_peers=''; upsert_peer='peer'; revoke_peer='peer_id'; pair='code,host_hint'
 }
-$optionalCommands = @('probe_peer_statuses')
-Require-Condition ($client.Contains('fields["command"]') -and $dispatch.Count -eq (28 + $optionalCommands.Count)) 'Request dispatch'
-Compare-Names (@($commands.Keys) + $optionalCommands) @($dispatch.Keys) 'Go dispatch'
+Require-Condition ($client.Contains('fields["command"]') -and $dispatch.Count -eq 29) 'Request dispatch'
+Compare-Names @($commands.Keys) @($dispatch.Keys) 'Go dispatch'
+$statusReply = Require-Match $peerGo '(?s)func peerStatusesJSON\(statuses \[\]peerStatus\).*?json.Marshal\(struct \{(.*?)\}'
+Compare-Names @('ok','statuses') @([regex]::Matches($statusReply, 'json:"(\w+)"') | ForEach-Object { $_.Groups[1].Value }) 'Peer status reply'
+Require-Condition ($dispatch['probe_peer_statuses'].Contains('return c.probePeerStatuses()') -and
+    $statusReply -cmatch 'Statuses\s+\[\]peerStatus\s+\x60json:"statuses"' -and
+    $wire.Contains('scanner.check(keys: ["ok", "statuses"])') -and
+    $wire.Contains('decoder.decode(StatusesReply.self, from: data).statuses') -and
+    $native.Contains('start(.probePeerStatuses, network: network)')) 'Peer status probe and reply'
 Compare-Names @('set_display_enabled','get_display_state','set_super_screen','restore_display') @($displayHandlers.Keys) 'Display commands'
 foreach ($name in $displayHandlers.Keys) {
     Require-Condition ($dispatch[$name] -ceq 'return c.displayRequest(cmd, fields)') "Go dispatch $name"
@@ -324,7 +334,7 @@ foreach ($command in 'list_peers','pair') {
         $wire.Contains("decoder.decode($type.self, from: data)")) "$command Swift reply"
 }
 Require-Condition ($client -cmatch 'success\s+= \x60\{"ok":true\}\x60') 'Go success reply'
-$screen = $ios['App/App.swift']
+$screen = $ios['App/App.swift'] + $ios['App/DeviceHome.swift']
 $wireTests = $ios['Tests/LandRemoteCoreTests/WireCodecTests.swift']
 foreach ($operation in 'getSignalConfig','importSignalConfig','confirmPair','configureSignal','listPeers','upsertPeer','revokePeer','pair') {
     Require-Condition ($screen.Contains(".$operation") -and
@@ -409,7 +419,7 @@ foreach ($selector in 'onState(_ stateJSON: String?)','onVideoConfig(_ configJSO
 foreach ($signature in 'func NewClientWithSecrets(stateDir string, secrets SecretStore, events Events) (*Client, error)','Request(requestJSON string) string','SetForeground(active bool) error','Close() error','SendViewerFrame(frame []byte) error') {
     Require-Condition (($client+$sink).Contains($signature)) $signature
 }
-Write-Output 'PASS 12 Go schemas, 28 request commands, media, display, peer and pairing replies, NewClientWithSecrets, SecretStore and gomobile signatures'
+Write-Output 'PASS 13 Go schemas, 29 request commands, media, display, peer, status and pairing replies, NewClientWithSecrets, SecretStore and gomobile signatures'
 
 Require-Condition ($header.Contains('HeaderSize = 8') -and $wire.Contains('headerSize = 8') -and
     $au.Contains('AU2HeaderSize = 48') -and $wire.Contains('au2HeaderSize = 48')) 'Header sizes'
@@ -614,3 +624,25 @@ Require-Condition ($screen -match '\u8fdb\u5165\u684c\u9762' -and $screen -match
     $diagnostics.Contains('NetworkHUD') -and $settings.Contains('1...300') -and
     ($ios.Keys | Where-Object { $_ -match '\.(swift|mm|h)$' } | ForEach-Object { $ios[$_] }) -join '' -notmatch 'UIPasteboard|NSPasteboard') 'Mobile session surface and media controls'
 Write-Output 'PASS Opus packet, playback, diagnostics, thermal cap, per-peer input, shortcuts and Super Screen source checks'
+
+$availability = $ios['Sources/LandRemoteCore/PeerStatus.swift']
+$statusTests = $ios['Tests/LandRemoteCoreTests/PeerStatusTests.swift']
+foreach ($state in 'ready','busy','restricted','online','offline','unknown') {
+    Require-Condition ($peerGo.Contains('"' + $state + '"') -and $availability.Contains('.' + $state) -and
+        $statusTests.Contains('"' + $state + '"')) "Peer availability $state"
+}
+Require-Condition ($life -cmatch '(?s)case \.pair, \.probePeerStatuses:.*?guard let network.*?submit\(\.setNetwork\(network\).*?submit\(\.setProfile\(""\)' -and
+    $screen.Contains('.task(id: probeKey)') -and $screen.Contains('15_000_000_000') -and
+    $screen.Contains('probe?.cancel(revokeNetwork: true)') -and $screen.Contains('self.probe === current') -and
+    $screen.Contains('DisclosureGroup(') -and $screen.Contains('list.deviceGroups(statuses:') -and
+    $screen.Contains('DeviceHome(peer:') -and $screen.Contains('TouchMode.load(peer:') -and
+    $screen.Contains('RemoteSound.save(enabled:') -and $screen.Contains('.setDisplayEnabled(enabled: false, peerID:')) 'Peer refresh and device home'
+$actions = Require-Match $ios['Sources/LandRemoteCore/Shortcuts.swift'] '(?s)enum SystemAction: [^{]+\{(.*?)var keys:'
+$chords = @([regex]::Matches($actions, 'case \w+ = "([^"]+)"') | ForEach-Object { $_.Groups[1].Value })
+Compare-Names @('Win+D','Win+Tab','Alt+Tab','Win+Shift+S','Win+L') $chords 'System quick actions'
+Require-Condition ($settings.Contains('if owner.mode == .desktop, let control = owner.control') -and
+    $settings.Contains('SystemAction.allCases') -and $settings.Contains('control.confirmLock(request)') -and
+    $settings -cmatch '\u786e\u5b9a\u9501\u5b9a\u88ab\u63a7\u7535\u8111\uff1f\u9501\u5b9a\u540e\u79fb\u52a8\u7aef\u63a7\u5236\u5c06\u6682\u505c\u3002' -and
+    $desktop.Contains('current(systemAction: true)') -and $keyboard.Contains('guard lockRequest == request') -and
+    $keyboard.Contains('confirmedLock && keys == [0xe3, 0x0f]')) 'Desktop action and lock confirmation guards'
+Write-Output 'PASS peer status refresh, device groups, device home preferences and five guarded system actions'

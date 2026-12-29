@@ -42,4 +42,16 @@ final class KeyboardMapperTests: XCTestCase {
         XCTAssertEqual(keyboard.keyUp(4, device: 2)?.down, false)
         XCTAssertTrue(keyboard.neutralize().isEmpty)
     }
+
+    func testPhysicalKeysCannotLockInEitherOrder() {
+        for win in [0xe3, 0xe7] {
+            for (first, second) in [(win, 0x0f), (0x0f, win)] {
+                var keyboard = KeyboardMapper()
+                XCTAssertNotNil(keyboard.keyDown(first))
+                XCTAssertNil(keyboard.keyDown(second))
+                XCTAssertNil(keyboard.keyUp(second))
+                XCTAssertEqual(keyboard.neutralize().map(\.usage), [UInt16(first)])
+            }
+        }
+    }
 }

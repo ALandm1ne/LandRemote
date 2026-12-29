@@ -72,3 +72,14 @@ public enum TouchMode: String {
         defaults.set(rawValue, forKey: "input.mode." + peer)
     }
 }
+
+/// Keep the existing per-peer mute key shared by setup and the live player.
+public enum RemoteSound {
+    public static func enabled(peer: String, defaults: UserDefaults = .standard) -> Bool {
+        !defaults.bool(forKey: "session.muted." + peer)
+    }
+
+    public static func save(enabled: Bool, peer: String, defaults: UserDefaults = .standard) {
+        defaults.set(!enabled, forKey: "session.muted." + peer)
+    }
+}

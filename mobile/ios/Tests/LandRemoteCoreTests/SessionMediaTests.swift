@@ -64,6 +64,13 @@ final class SessionMediaTests: XCTestCase {
         TouchMode.pointer.save(peer: "a", defaults: defaults)
         XCTAssertEqual(TouchMode.load(peer: "a", pad: true, defaults: defaults), .pointer)
         XCTAssertEqual(TouchMode.load(peer: "b", pad: true, defaults: defaults), .direct)
+        XCTAssertTrue(RemoteSound.enabled(peer: "a", defaults: defaults))
+        RemoteSound.save(enabled: false, peer: "a", defaults: defaults)
+        XCTAssertTrue(defaults.bool(forKey: "session.muted.a"))
+        XCTAssertFalse(RemoteSound.enabled(peer: "a", defaults: defaults))
+        XCTAssertTrue(RemoteSound.enabled(peer: "b", defaults: defaults))
+        RemoteSound.save(enabled: true, peer: "a", defaults: defaults)
+        XCTAssertTrue(RemoteSound.enabled(peer: "a", defaults: defaults))
         var choice = ScreenChoice()
         choice.dpi = 150
         choice.resolution = .qhd

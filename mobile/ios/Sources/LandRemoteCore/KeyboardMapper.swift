@@ -1,3 +1,5 @@
+import Foundation
+
 /// Translate physical UIKeyboardHIDUsage.rawValue. Never infer keys from
 /// localized characters, modifierFlags, or the current keyboard layout.
 public struct KeyboardMapper {
@@ -14,9 +16,11 @@ public struct KeyboardMapper {
     // UIKit's single logical keyboard when it cannot disambiguate devices.
     private var owners: [UInt16: Set<UInt64>] = [:]
     private var order: [UInt16] = []
+    private let confirmedLock: Bool
     public private(set) var modifiers: UInt8 = 0
 
-    public init() {}
+    public init() { self.init(confirmedLock: false) }
+    fileprivate init(confirmedLock: Bool) { self.confirmedLock = confirmedLock }
     public var holding: Bool { !order.isEmpty }
 
     /// internal/hid.KeyboardUsage, excluding the three lock-state keys.
@@ -45,7 +49,10 @@ public struct KeyboardMapper {
         if (usage == 0x4C || owners[0x4C] != nil) && next & 0x11 != 0 && next & 0x44 != 0 {
             return nil // Never synthesize Ctrl + Alt + Delete.
         }
-        if (usage == 0x15 || owners[0x15] != nil) && next & 0x88 != 0 { return nil } // Win+R
+        if next & 0x88 != 0 {
+            if usage == 0x15 || owners[0x15] != nil { return nil } // Win+R
+            if !confirmedLock && (usage == 0x0f || owners[0x0f] != nil) { return nil } // Win+L
+        }
         if (usage == 0x29 || owners[0x29] != nil) && next & 0x11 != 0 && next & 0x22 != 0 {
             return nil // Ctrl+Shift+Esc
         }
@@ -129,8 +136,30 @@ public struct ShortcutBar {
     ]
 
     public private(set) var selected = Set<String>()
+    public private(set) var lockRequest: UUID?
     public init() {}
-    public mutating func cancel() { selected.removeAll() }
+    public mutating func cancel() {
+        selected.removeAll()
+        lockRequest = nil
+    }
+
+    public mutating func systemAction(_ action: SystemAction) -> [DesktopInput] {
+        guard lockRequest == nil else { return [] }
+        selected.removeAll()
+        if action == .lock {
+            lockRequest = UUID()
+            return []
+        }
+        return Self.edges(action.keys) ?? []
+    }
+
+    /// Consume only the exact prompt that was shown, even after cancellation
+    /// and a second lock request. Never add Win+L to the editable allowlist.
+    public mutating func confirmLock(_ request: UUID) -> [DesktopInput] {
+        guard lockRequest == request else { return [] }
+        lockRequest = nil
+        return Self.edges(SystemAction.lock.keys, confirmedLock: true) ?? []
+    }
 
     public static func ordered(_ names: [String]) -> [String] {
         names.filter { modifiers[$0] != nil } + names.filter { modifiers[$0] == nil }
@@ -138,14 +167,14 @@ public struct ShortcutBar {
 
     /// Build every edge locally before returning any. Storage, the visual
     /// editor and dispatch all use this path, including the hardware filters.
-    private static func edges(_ names: [String]) -> [DesktopInput]? {
+    private static func edges(_ names: [String], confirmedLock: Bool = false) -> [DesktopInput]? {
         guard (1...4).contains(names.count) else { return nil }
         let keys = ordered(names).compactMap { usages[$0] }
         guard keys.count == names.count, Set(keys).count == keys.count else { return nil }
         if keys.contains(0xe3) {
-            guard windowsActions.contains(Set(keys)) else { return nil }
+            guard windowsActions.contains(Set(keys)) || (confirmedLock && keys == [0xe3, 0x0f]) else { return nil }
         } else if keys.allSatisfy({ $0 >= 0xe0 }) { return nil }
-        var keyboard = KeyboardMapper()
+        var keyboard = KeyboardMapper(confirmedLock: confirmedLock)
         var result: [DesktopInput] = []
         for code in keys {
             guard let edge = keyboard.keyDown(code) else { return nil }
@@ -162,6 +191,7 @@ public struct ShortcutBar {
     }
 
     public mutating func press(_ name: String) -> [DesktopInput] {
+        guard lockRequest == nil else { return [] }
         if Self.modifiers[name] != nil {
             if !selected.insert(name).inserted { selected.remove(name) }
             return []
