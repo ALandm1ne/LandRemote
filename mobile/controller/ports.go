@@ -42,6 +42,7 @@ type videoPeer struct {
 	stop      func()
 	track     atomic.Pointer[webrtc.TrackRemote]
 	units     chan media.AccessUnit
+	telemetry *peerTelemetry
 }
 
 func (factory peerFactory) Open(ctx context.Context, c clientcore.ApprovedConnectionContext) (clientcore.Peer, func(), error) {
@@ -102,7 +103,9 @@ func (factory peerFactory) Open(ctx context.Context, c clientcore.ApprovedConnec
 	p := &videoPeer{
 		control: c.Control, pc: pc, dtls: tr.Receiver().Transport(), policy: policy, level: f.Level,
 		connected: make(chan struct{}), stopped: make(chan struct{}), units: make(chan media.AccessUnit),
+		telemetry: newPeerTelemetry(),
 	}
+	p.telemetry.setTransport(local)
 	p.stop = sync.OnceFunc(func() { close(p.stopped) })
 	connected := sync.OnceFunc(func() { close(p.connected) })
 	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
@@ -126,6 +129,7 @@ func (factory peerFactory) Open(ctx context.Context, c clientcore.ApprovedConnec
 	// longer-lived reader and closes Pion outside callbacks to unblock ReadRTP.
 	var workers sync.WaitGroup
 	var result clientcore.Peer = p
+	var onLease func(*rtcp.ApplicationDefined) bool
 	if c.Control {
 		ip, err := openInput(p)
 		if err != nil {
@@ -133,10 +137,25 @@ func (factory peerFactory) Open(ctx context.Context, c clientcore.ApprovedConnec
 			return nil, nil, err
 		}
 		result = ip
+		onLease = ip.handleLease
+	}
+	var prefs *mediaPrefs
+	if factory.live != nil {
+		factory.live.activePeer.Store(p)
+		prefs = factory.live.prefs
+	}
+	workers.Go(func() {
+		select {
+		case <-ready:
+			p.readRTCP(tr.Receiver(), onLease)
+		case <-p.stopped:
+		}
+	})
+	if prefs != nil {
 		workers.Go(func() {
 			select {
 			case <-ready:
-				ip.readLeases(tr.Receiver())
+				p.runMediaFeedback(prefs)
 			case <-p.stopped:
 			}
 		})
@@ -154,7 +173,13 @@ func (factory peerFactory) Open(ctx context.Context, c clientcore.ApprovedConnec
 		case <-p.stopped:
 		}
 	})
-	return result, func() { p.stop(); workers.Wait() }, nil
+	return result, func() {
+		if factory.live != nil {
+			factory.live.activePeer.CompareAndSwap(p, nil)
+		}
+		p.stop()
+		workers.Wait()
+	}, nil
 }
 
 func allowedRemote(p clientcore.NetworkPolicySnapshot, addr netip.AddrPort) bool {
@@ -394,7 +419,13 @@ func (p *videoPeer) readRTP(t *webrtc.TrackRemote, limit int) {
 		if err != nil || packet.PayloadType != 96 || packet.SSRC != uint32(t.SSRC()) {
 			return
 		}
+		if p.telemetry != nil {
+			p.telemetry.recordPacket(packet.SequenceNumber, len(packet.Payload))
+		}
 		if au, ok := assembler.push(packet); ok {
+			if p.telemetry != nil && len(au.Data) > 0 {
+				p.telemetry.recordFrame()
+			}
 			// This unbuffered handoff feeds clientcore's sole bounded queue.
 			// Its receiver unwraps the timestamp and strips the private SEI.
 			select {
@@ -682,7 +713,9 @@ func (s *mobileStore) pair(ctx context.Context, a *networkAuthority, profile, co
 // of the client, but bind a fresh policy and transport for each connect.
 // The client reserves activePeer until the session and its BYE have drained.
 type livePorts struct {
-	current atomic.Pointer[liveConnection]
+	current    atomic.Pointer[liveConnection]
+	activePeer atomic.Pointer[videoPeer]
+	prefs      *mediaPrefs
 }
 
 type liveConnection struct {
