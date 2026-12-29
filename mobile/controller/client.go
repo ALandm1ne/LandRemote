@@ -28,6 +28,8 @@ type Client struct {
 	profile             string
 	store               *mobileStore
 	ports               *livePorts
+	network             *networkAuthority
+	networkRevision     uint64 // advances on every approval and explicit revocation
 	ctx                 context.Context
 	cancel              context.CancelFunc
 	work                sync.WaitGroup
@@ -71,7 +73,7 @@ func NewClientWithSecrets(stateDir string, secrets SecretStore, events Events) (
 	live := &livePorts{}
 	c := newClient(events, clientcore.Ports{
 		Identity: store.identity, Secrets: &store.secrets, Repository: store,
-		Policy: live, Signal: live, Factory: peerFactory{},
+		Policy: live, Signal: live, Factory: peerFactory{live: live},
 	})
 	c.store, c.ports = store, live
 	return c, nil
@@ -87,16 +89,31 @@ func validateClient(stateDir string, events Events) error {
 func newClient(events Events, ports clientcore.Ports) *Client {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Client{events: events, runtime: clientcore.NewRuntime(ports), ctx: ctx, cancel: cancel,
-		drained: make(chan struct{}), done: make(chan struct{})}
+		network: newAuthority(0, nil), drained: make(chan struct{}), done: make(chan struct{})}
 }
 
 func (c *Client) status() string {
 	c.mu.Lock()
 	state := "idle"
 	if c.closing {
-		state = "closed"
+		select {
+		case <-c.done:
+			state = "closed"
+		default:
+			state = "closing"
+		}
+	} else if c.managing {
+		state = "managing"
 	} else if s := c.runtime.Current(); s != nil {
 		state = string(s.State())
+		if state == "closed" {
+			state = "closing"
+		}
+	} else if c.activePeer != "" {
+		state = "closing"
+		if c.sink != nil && !c.sink.stopped {
+			state = "connecting"
+		}
 	}
 	foreground, profile, verified := c.foreground, c.profile, c.hardware.Verified
 	c.mu.Unlock()
@@ -119,10 +136,13 @@ const (
 	success  = `{"ok":true}`
 )
 
-// Request accepts a command and its specific arguments. configure_signal
-// accepts wss://, tcp-tls:// or explicitly signed-only tcp:// endpoints.
+// Request accepts a command and its specific arguments. set_network installs
+// a newer native network approval, or revokes it with null. configure_signal
+// accepts wss://, tcp-tls:// or signed-only tcp:// endpoints, and "" resets
+// the override. import_signal_config takes a desktop bundle as a JSON string.
 // A pair host_hint can pin the expected host ID or specify a one-time
-// direct host:port. Run pairing off the UI thread. No command changes
+// direct host:port. Run pairing off the UI thread and call confirm_pair only
+// after comparing the returned SAS with the host. No command changes
 // host permissions. Errors never echo credentials or native diagnostics.
 func (c *Client) Request(requestJSON string) string {
 	if len(requestJSON) > viewerwire.MaxJSON {
@@ -149,6 +169,11 @@ func (c *Client) Request(requestJSON string) string {
 			return invalid
 		}
 		return c.status()
+	case "set_network":
+		if len(fields) != 1 {
+			return invalid
+		}
+		return c.setNetwork(fields["network"])
 	case "disconnect":
 		if len(fields) != 0 {
 			return invalid
@@ -197,7 +222,7 @@ func (c *Client) Request(requestJSON string) string {
 			return invalid
 		}
 		return c.connect(peer)
-	case "configure_signal", "list_peers", "upsert_peer", "revoke_peer", "pair":
+	case "configure_signal", "get_signal_config", "import_signal_config", "list_peers", "upsert_peer", "revoke_peer", "confirm_pair", "pair":
 		return c.manage(cmd, fields)
 	case "submit_present":
 		if len(fields) != 1 {
@@ -257,6 +282,8 @@ func failure(err error) string {
 		return `{"ok":false,"error":"secret_store_unavailable"}`
 	case errors.Is(err, errStoreLocked):
 		return `{"ok":false,"error":"store_locked"}`
+	case errors.Is(err, errSASUnconfirmed):
+		return `{"ok":false,"error":"sas_unconfirmed"}`
 	case errors.Is(err, rendezvous.ErrPeerRevoked):
 		return `{"ok":false,"error":"peer_revoked"}`
 	case errors.Is(err, rendezvous.ErrPeerUnknown):
@@ -286,13 +313,13 @@ func (c *Client) manage(cmd string, fields map[string]json.RawMessage) string {
 		c.mu.Unlock()
 		return failure(errSecretUnavailable)
 	}
-	if c.managing || c.activePeer != "" && (cmd == "configure_signal" || cmd == "pair") {
+	if c.managing || c.activePeer != "" && (cmd == "configure_signal" || cmd == "import_signal_config" || cmd == "pair") {
 		c.mu.Unlock()
 		return busy
 	}
 	c.managing = true
 	c.work.Add(1)
-	profile := c.profile
+	profile, network := c.profile, c.network
 	c.mu.Unlock()
 	defer func() {
 		c.mu.Lock()
@@ -311,23 +338,40 @@ func (c *Client) manage(cmd string, fields map[string]json.RawMessage) string {
 	switch cmd {
 	case "configure_signal":
 		args, ok := stringArgs(fields, "url", "cert_pin", "token")
-		if !ok || args["url"] == "" {
+		if _, present := args["url"]; !ok || !present {
 			return invalid
 		}
-		return failure(s.configureSignal(args["url"], args["cert_pin"], args["token"]))
+		return failure(s.configureSignal(signalSettings{URL: args["url"], CertPin: args["cert_pin"]}, args["token"], false))
+	case "get_signal_config":
+		if len(fields) != 0 {
+			return invalid
+		}
+		return s.signalSummary()
+	case "import_signal_config":
+		args, ok := stringArgs(fields, "bundle", "token")
+		if !ok {
+			return invalid
+		}
+		cfg, err := importedSignal([]byte(args["bundle"]))
+		if err != nil {
+			return invalid
+		}
+		token, supplied := args["token"]
+		return failure(s.configureSignal(cfg, token, !supplied))
 	case "list_peers":
 		if len(fields) != 0 {
 			return invalid
 		}
-		peers, err := s.List()
+		peers, pending, err := s.directory()
 		if err != nil {
 			return failure(err)
 		}
 		data, _ := json.Marshal(struct {
-			OK       bool                    `json:"ok"`
-			DeviceID string                  `json:"device_id"`
-			Peers    []rendezvous.PeerRecord `json:"peers"`
-		}{true, s.identity.DeviceID, peers})
+			OK         bool                    `json:"ok"`
+			DeviceID   string                  `json:"device_id"`
+			Peers      []rendezvous.PeerRecord `json:"peers"`
+			PendingSAS map[string]string       `json:"pending_sas,omitempty"`
+		}{true, s.identity.DeviceID, peers, pending})
 		return string(data)
 	case "upsert_peer":
 		var peer rendezvous.PeerRecord
@@ -345,11 +389,14 @@ func (c *Client) manage(cmd string, fields map[string]json.RawMessage) string {
 			return failure(err)
 		}
 		c.stopPeer(peer.DeviceID)
-	case "revoke_peer":
+	case "revoke_peer", "confirm_pair":
 		args, ok := stringArgs(fields, "peer_id")
 		id := args["peer_id"]
 		if !ok || !deviceID(id) {
 			return invalid
+		}
+		if cmd == "confirm_pair" {
+			return failure(s.confirmPair(id))
 		}
 		if _, err := s.SetRevoked(id, true, 0); err != nil {
 			return failure(err)
@@ -365,7 +412,9 @@ func (c *Client) manage(cmd string, fields map[string]json.RawMessage) string {
 		}
 		ctx, cancel := context.WithTimeout(c.ctx, 15*time.Second)
 		defer cancel()
-		result, err := s.pair(ctx, profile, code, hint)
+		stop := context.AfterFunc(network.ctx, cancel)
+		defer stop()
+		result, err := s.pair(ctx, network, profile, code, hint)
 		if err != nil {
 			if c.ctx.Err() != nil {
 				return closed
@@ -381,7 +430,10 @@ func (c *Client) manage(cmd string, fields map[string]json.RawMessage) string {
 		if c.ctx.Err() != nil {
 			return closed
 		}
-		if err = s.pairPeer(result.Peer); err != nil {
+		if network.ctx.Err() != nil {
+			return `{"ok":false,"error":"pair_failed"}`
+		}
+		if err = s.pairPeer(result.Peer, result.SAS); err != nil {
 			return failure(err)
 		}
 		data, _ := json.Marshal(struct {
@@ -402,6 +454,7 @@ func (c *Client) connect(peer string) string {
 		c.mu.Unlock()
 		return closed
 	}
+	revision := c.networkRevision
 	c.work.Add(1)
 	c.mu.Unlock()
 	defer c.work.Done()
@@ -421,6 +474,12 @@ func (c *Client) connect(peer string) string {
 		c.mu.Unlock()
 		return closed
 	}
+	// The native secret store may yield to a network change while checking
+	// trust. A request for the original path cannot adopt a new one.
+	if revision != c.networkRevision || c.network.ctx.Err() != nil {
+		c.mu.Unlock()
+		return failure(rendezvous.ErrNoSignalProfile)
+	}
 	if c.sink != nil || c.activePeer != "" || c.managing {
 		c.mu.Unlock()
 		return busy
@@ -432,6 +491,7 @@ func (c *Client) connect(peer string) string {
 	sink := newSink(c, c.hardware)
 	c.sink = sink
 	c.activePeer = peer
+	network := c.network
 	req := clientcore.Request{PeerID: peer, ProfileID: c.profile, Hardware: c.hardware, Sink: sink}
 	c.mu.Unlock()
 
@@ -446,7 +506,7 @@ func (c *Client) connect(peer string) string {
 	var session *clientcore.Session
 	var err error
 	if c.store != nil {
-		err = c.ports.open(c.ctx, c.store, &req)
+		err = c.ports.open(c.ctx, network, c.store, &req)
 	}
 	c.mu.Lock()
 	if err == nil {
@@ -525,18 +585,20 @@ func (c *Client) Close() error {
 		return nil
 	}
 	c.closing = true
+	c.cancel()
 	c.foreground = false
+	network := c.network
 	inCallback := c.callbacks != 0 || c.store != nil && c.store.secrets.calls.Load() != 0
 	if c.callbacks == 0 {
 		close(c.drained)
 	}
 	c.mu.Unlock()
 	c.runtime.Disconnect()
-	c.cancel()
 	finish := func() {
 		c.runtime.Close()
 		c.work.Wait()
 		<-c.drained
+		network.revoke()
 		c.mu.Lock()
 		c.events = nil
 		c.sink = nil

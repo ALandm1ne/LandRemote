@@ -27,12 +27,12 @@ type Request struct {
 // Epoch and input state are owned by the session worker. No port call,
 // wait or callback runs under an application lock.
 type Runtime struct {
-	mu      sync.Mutex
-	ports   Ports
-	history CapabilityHistory
-	epoch   uint64
-	current *Session
-	closed  bool
+	mu         sync.Mutex
+	ports      Ports
+	history    CapabilityHistory
+	generation uint64
+	current    *Session
+	closed     bool
 }
 
 func NewRuntime(ports Ports) *Runtime {
@@ -42,9 +42,8 @@ func NewRuntime(ports Ports) *Runtime {
 	return &Runtime{ports: ports}
 }
 
-// Start reserves a single epoch before starting any I/O. The returned
-// session reports asynchronous failures through Wait. A reconnect always
-// uses a fresh session ID, sink, authenticated path and epoch.
+// Start reserves a new local generation before starting any I/O. A reconnect
+// has its own session ID, decoder lifetime and authenticated path.
 func (r *Runtime) Start(parent context.Context, req Request) (*Session, error) {
 	if err := parent.Err(); err != nil {
 		return nil, err
@@ -69,13 +68,12 @@ func (r *Runtime) Start(parent context.Context, req Request) (*Session, error) {
 		r.mu.Unlock()
 		return nil, ErrBusy
 	}
-	// Reserve one further epoch for the terminal BYE.
-	if r.epoch >= math.MaxUint64-1 {
+	if r.generation == math.MaxUint64 {
 		r.mu.Unlock()
 		return nil, ErrRetired
 	}
-	r.epoch++
-	s := &Session{runtime: r, req: req, id: id, epoch: r.epoch, state: Authorizing,
+	r.generation++
+	s := &Session{runtime: r, req: req, id: id, epoch: r.generation, state: Authorizing,
 		replay: rendezvous.NewReplayGuard(), done: make(chan struct{}), workerDone: make(chan struct{})}
 	s.ctx, s.cancel = context.WithCancel(parent)
 	r.current = s

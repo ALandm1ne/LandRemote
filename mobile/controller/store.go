@@ -43,14 +43,17 @@ type mobileStore struct {
 	secrets  secretStoreBridge
 }
 
+var errSASUnconfirmed = errors.New("controller: unconfirmed SAS")
+
 var _ clientcore.PeerRepository = (*mobileStore)(nil)
 
 // The public device ID binds this directory to the key in native storage.
 // Once provisioned a missing key must never be interpreted as first use.
 type peerSnapshot struct {
-	Version  int                              `json:"version"`
-	DeviceID string                           `json:"device_id"`
-	Peers    map[string]rendezvous.PeerRecord `json:"peers"`
+	Version    int                              `json:"version"`
+	DeviceID   string                           `json:"device_id"`
+	Peers      map[string]rendezvous.PeerRecord `json:"peers"`
+	PendingSAS map[string]string                `json:"pending_sas,omitempty"`
 }
 
 func openStore(stateDir string, secrets SecretStore) (*mobileStore, error) {
@@ -89,7 +92,7 @@ func openStore(stateDir string, secrets SecretStore) (*mobileStore, error) {
 	peersMu.Lock()
 	defer peersMu.Unlock()
 	if fresh {
-		err = s.writeJSON(peerFile, peerSnapshot{1, s.identity.DeviceID, make(map[string]rendezvous.PeerRecord)})
+		err = s.writeJSON(peerFile, peerSnapshot{Version: 1, DeviceID: s.identity.DeviceID, Peers: make(map[string]rendezvous.PeerRecord)})
 	} else {
 		_, err = s.readPeers()
 	}
@@ -172,22 +175,53 @@ func (s *mobileStore) readPeers() (peerSnapshot, error) {
 			return peerSnapshot{}, rendezvous.ErrStoreCorrupt
 		}
 	}
+	for id, sas := range data.PendingSAS {
+		r, ok := data.Peers[id]
+		if !ok || r.IsRevoked() || !validSAS(sas) {
+			return peerSnapshot{}, rendezvous.ErrStoreCorrupt
+		}
+	}
 	return data, nil
 }
 
+func validSAS(sas string) bool { return len(sas) == 6 && strings.Trim(sas, "0123456789") == "" }
+
 func (s *mobileStore) List() ([]rendezvous.PeerRecord, error) {
+	peers, _, err := s.directory()
+	return peers, err
+}
+
+func (s *mobileStore) directory() ([]rendezvous.PeerRecord, map[string]string, error) {
 	peersMu.Lock()
 	defer peersMu.Unlock()
 	data, err := s.readPeers()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	out := make([]rendezvous.PeerRecord, 0, len(data.Peers))
 	for _, r := range data.Peers {
 		out = append(out, r)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].DeviceID < out[j].DeviceID })
-	return out, nil
+	return out, data.PendingSAS, nil
+}
+
+func (s *mobileStore) confirmPair(id string) error {
+	peersMu.Lock()
+	defer peersMu.Unlock()
+	data, err := s.readPeers()
+	if err != nil {
+		return err
+	}
+	r, ok := data.Peers[id]
+	if !ok {
+		return rendezvous.ErrPeerUnknown
+	}
+	if r.IsRevoked() {
+		return rendezvous.ErrPeerRevoked
+	}
+	delete(data.PendingSAS, id)
+	return s.writeJSON(peerFile, data)
 }
 
 func (s *mobileStore) CheckAllowed(id string) (rendezvous.PeerRecord, ed25519.PublicKey, error) {
@@ -207,20 +241,27 @@ func (s *mobileStore) CheckAllowed(id string) (rendezvous.PeerRecord, ed25519.Pu
 	if r.IsRevoked() {
 		return r, nil, rendezvous.ErrPeerRevoked
 	}
+	if _, pending := data.PendingSAS[id]; pending {
+		return r, nil, errSASUnconfirmed
+	}
 	pub, err := r.PublicKey()
 	return r, pub, err
 }
 
 func (s *mobileStore) Upsert(r rendezvous.PeerRecord) error {
-	return s.savePeer(r, false)
+	return s.savePeer(r, "")
 }
 
 // Only a newly authenticated pairing can supersede a local revocation.
-func (s *mobileStore) pairPeer(r rendezvous.PeerRecord) error {
-	return s.savePeer(r, true)
+func (s *mobileStore) pairPeer(r rendezvous.PeerRecord, sas string) error {
+	if !validSAS(sas) {
+		return errInvalidRequest
+	}
+	return s.savePeer(r, sas)
 }
 
-func (s *mobileStore) savePeer(r rendezvous.PeerRecord, paired bool) error {
+func (s *mobileStore) savePeer(r rendezvous.PeerRecord, sas string) error {
+	paired := sas != ""
 	if !s.validPeer(r) || paired && r.IsRevoked() {
 		return errInvalidRequest
 	}
@@ -236,6 +277,14 @@ func (s *mobileStore) savePeer(r rendezvous.PeerRecord, paired bool) error {
 	}
 	if old.RevokedEpoch == math.MaxUint64 || !r.IsRevoked() && max(r.RevokedEpoch, old.RevokedEpoch+1) == math.MaxUint64 {
 		return rendezvous.ErrPeerRevoked
+	}
+	if paired {
+		if data.PendingSAS == nil {
+			data.PendingSAS = make(map[string]string)
+		}
+		data.PendingSAS[r.DeviceID] = sas
+	} else if r.IsRevoked() {
+		delete(data.PendingSAS, r.DeviceID)
 	}
 	r.RevokedEpoch = max(r.RevokedEpoch, old.RevokedEpoch+1)
 	data.Peers[r.DeviceID] = r
@@ -258,6 +307,7 @@ func (s *mobileStore) SetRevoked(id string, revoked bool, epoch uint64) (rendezv
 	}
 	r.Revoked, r.RevokedEpoch = &revoked, max(epoch, r.RevokedEpoch+1)
 	data.Peers[id] = r
+	delete(data.PendingSAS, id)
 	return r, s.writeJSON(peerFile, data)
 }
 
@@ -283,6 +333,7 @@ func (s *mobileStore) UpdateHint(verified rendezvous.PeerRecord, ip string) erro
 type signalSettings struct {
 	URL      string `json:"url"`
 	CertPin  string `json:"cert_pin,omitempty"`
+	TLSName  string `json:"tls_name,omitempty"`
 	TokenRef string `json:"token_ref,omitempty"`
 }
 
@@ -291,6 +342,9 @@ func (cfg signalSettings) valid(hasToken bool) bool {
 		return false
 	}
 	scheme, addr, _ := strings.Cut(cfg.URL, "://")
+	if cfg.TLSName != "" && (scheme != rendezvous.TransportTCPTLS || !rendezvous.ValidEndpointHost(cfg.TLSName)) {
+		return false
+	}
 	switch scheme {
 	case rendezvous.TransportTCP, rendezvous.TransportTCPTLS:
 		if hasToken || !rendezvous.ValidDirectPairAddr(addr) {
@@ -331,34 +385,38 @@ func (s *mobileStore) readSignal() (signalSettings, error) {
 	if errors.Is(err, os.ErrNotExist) {
 		return signalSettings{}, nil
 	}
-	if err != nil || !cfg.valid(cfg.TokenRef != "") {
+	if err != nil || cfg.URL != "" && !cfg.valid(cfg.TokenRef != "") {
 		return signalSettings{}, rendezvous.ErrStoreCorrupt
 	}
 	return cfg, nil
 }
 
-func (s *mobileStore) signalConfig() (rendezvous.SignalConfig, string, error) {
-	signalMu.Lock()
-	cfg, err := s.readSignal()
-	signalMu.Unlock()
+func (s *mobileStore) signalConfig() (signalSettings, string, error) {
+	cfg, source, err := s.activeSignal()
 	if err != nil {
-		return rendezvous.SignalConfig{}, "", err
+		return signalSettings{}, "", err
 	}
-	out := rendezvous.SignalConfig{URL: cfg.URL, CertPin: cfg.CertPin}
+	if source == "builtin" {
+		return cfg, defaultSignalToken, nil
+	}
 	if cfg.TokenRef == "" {
-		return out, "", nil
+		return cfg, "", nil
 	}
 	token, err := s.secrets.Get(context.Background(), cfg.secretKey())
 	defer clear(token)
 	if err != nil || len(token) == 0 {
-		return rendezvous.SignalConfig{}, "", errStoreLocked
+		return signalSettings{}, "", errStoreLocked
 	}
-	return out, string(token), nil
+	return cfg, string(token), nil
 }
 
-func (s *mobileStore) configureSignal(url, pin, token string) error {
-	cfg := signalSettings{URL: url, CertPin: pin}
-	if !cfg.valid(token != "") || len(token) > 4096 || strings.TrimSpace(token) != token || strings.IndexFunc(token, unicode.IsControl) >= 0 {
+func validToken(token string) bool {
+	return len(token) <= 4096 && strings.TrimSpace(token) == token && strings.IndexFunc(token, unicode.IsControl) < 0
+}
+
+func (s *mobileStore) configureSignal(cfg signalSettings, token string, preserve bool) error {
+	reset := cfg == (signalSettings{}) && token == ""
+	if !reset && !cfg.valid(token != "") || !validToken(token) {
 		return errInvalidRequest
 	}
 	if err := s.checkUnlocked(); err != nil {
@@ -379,17 +437,20 @@ func (s *mobileStore) configureSignal(url, pin, token string) error {
 	}
 	signalMu.Lock()
 	old, err := s.readSignal()
+	if err == nil && preserve && token == "" && old.URL == cfg.URL && old.CertPin == cfg.CertPin {
+		cfg.TokenRef = old.TokenRef
+	}
 	if err == nil {
 		err = s.writeJSON(signalFile, cfg)
 	}
 	signalMu.Unlock()
 	if err != nil {
-		if cfg.TokenRef != "" {
+		if token != "" && cfg.TokenRef != "" {
 			_ = s.secrets.Delete(ctx, cfg.secretKey())
 		}
 		return err
 	}
-	if old.TokenRef != "" {
+	if old.TokenRef != "" && old.TokenRef != cfg.TokenRef {
 		_ = s.secrets.Delete(ctx, old.secretKey())
 	}
 	return nil

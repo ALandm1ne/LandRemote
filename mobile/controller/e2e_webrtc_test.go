@@ -133,20 +133,31 @@ func pairLoopback(t *testing.T, ctx context.Context, c *Client, cfg rendezvous.C
 		OK       bool
 		DeviceID string `json:"device_id"`
 		Peers    []rendezvous.PeerRecord
+		Pending  map[string]string `json:"pending_sas"`
 	}
 	loopbackCheck(t, json.Unmarshal([]byte(c.Request(`{"command":"list_peers"}`)), &listing))
 	if !listing.OK || len(listing.Peers) != 1 || listing.Peers[0].DeviceID != paired.PeerID ||
 		listing.DeviceID != resultHost.Peer.DeviceID || resultHost.Peer.Role != rendezvous.RoleController || paired.SAS != resultHost.SAS {
 		t.Fatal("paired identities or short authentication strings disagree")
 	}
+	if listing.Pending[paired.PeerID] != paired.SAS || c.Request(fmt.Sprintf(`{"command":"connect","peer":%q}`, paired.PeerID)) != `{"ok":false,"error":"sas_unconfirmed"}` {
+		t.Fatal("unconfirmed pairing was not gated")
+	}
+	if c.Request(fmt.Sprintf(`{"command":"confirm_pair","peer_id":%q}`, paired.PeerID)) != success || strings.Contains(c.Request(`{"command":"list_peers"}`), "pending_sas") {
+		t.Fatal("SAS confirmation did not clear the gate")
+	}
 	return resultHost.Peer, listing.Peers[0]
 }
 
-func connectLoopback(t *testing.T, c *Client, dir, hostID string, profile rendezvous.SignalProfile) *clientcore.Session {
+func saveLoopbackProfile(t *testing.T, dir string, profile rendezvous.SignalProfile) {
 	t.Helper()
 	profile.ID, profile.Name = "loopback", "Loopback"
 	profile.AllowedCIDRs = []string{"127.0.0.0/8"}
 	loopbackCheck(t, rendezvous.NewProfileStore(dir).Save(rendezvous.ProfileConfig{DefaultProfileID: profile.ID, Profiles: []rendezvous.SignalProfile{profile}}))
+}
+func connectLoopback(t *testing.T, c *Client, dir, hostID string, profile rendezvous.SignalProfile) *clientcore.Session {
+	t.Helper()
+	saveLoopbackProfile(t, dir, profile)
 	if c.Request(`{"command":"set_profile","profile":"loopback"}`) != success || !strings.Contains(c.Request(budgetRequest), `"ok":true`) {
 		t.Fatal("profile or verified budget rejected")
 	}
@@ -210,18 +221,23 @@ type loopbackEvent struct {
 }
 
 func TestMobileControllerEndToEndWebRTCH264Loopback(t *testing.T) {
+	runVideoLoopback(t, false, true)
+}
+
+func TestUntaggedReadOnlyHostWSS(t *testing.T) {
+	runVideoLoopback(t, false, false)
+}
+
+func TestUntaggedReadOnlyHostDirect(t *testing.T) {
+	runVideoLoopback(t, true, false)
+}
+
+func runVideoLoopback(t *testing.T, direct, tagged bool) {
 	t.Cleanup(func() { checkLoopbackDrain(t) })
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	const token = "mobile-loopback-enrollment"
-	srv := rendezvous.NewServer(rendezvous.ServerConfig{EnrollmentToken: token})
-	tls := httptest.NewTLSServer(srv.Handler())
-	defer tls.Close()
-	defer srv.CloseAll()
 	hostID, err := rendezvous.NewEphemeralIdentity()
 	loopbackCheck(t, err)
-	cfg := rendezvous.ClientConfig{URL: "wss://" + tls.Listener.Addr().String() + "/v1/ws",
-		Token: token, CertPin: rendezvous.CertFingerprint(tls.Certificate()), Identity: hostID}
 
 	video := make(chan loopbackEvent, 8)
 	submits := 0
@@ -240,49 +256,83 @@ func TestMobileControllerEndToEndWebRTCH264Loopback(t *testing.T) {
 	c, err := NewClientWithSecrets(dir, newMemorySecrets(), events)
 	loopbackCheck(t, err)
 	defer c.Close()
-	if c.Request(fmt.Sprintf(`{"command":"configure_signal","url":%q,"cert_pin":%q,"token":%q}`, cfg.URL, cfg.CertPin, token)) != success {
-		t.Fatal("configure_signal failed")
+	var controller rendezvous.PeerRecord
+	var session *clientcore.Session
+	var receive func() rendezvous.RelayMessage
+	var send func(rendezvous.Envelope) error
+	var host *rendezvous.Client
+	var srv *rendezvous.Server
+	if direct {
+		controller, _ = pairLoopback(t, ctx, c, rendezvous.ClientConfig{Identity: hostID}, nil)
+		listener, profile := directLoopback(t, ctx, hostID, controller.DeviceID)
+		defer listener.Close()
+		session = connectLoopback(t, c, dir, hostID.DeviceID, profile)
+		conn, err := listener.Accept()
+		loopbackCheck(t, err)
+		defer conn.Close()
+		receive = func() rendezvous.RelayMessage {
+			e, err := conn.ReadEnvelope()
+			loopbackCheck(t, err)
+			return rendezvous.RelayMessage{From: e.From, Envelope: e}
+		}
+		send = conn.WriteEnvelope
+	} else {
+		token, err := rendezvous.RandomHex(16)
+		loopbackCheck(t, err)
+		srv = rendezvous.NewServer(rendezvous.ServerConfig{EnrollmentToken: token})
+		tls := httptest.NewTLSServer(srv.Handler())
+		defer tls.Close()
+		defer srv.CloseAll()
+		cfg := rendezvous.ClientConfig{URL: "wss://" + tls.Listener.Addr().String() + "/v1/ws", Token: token, CertPin: rendezvous.CertFingerprint(tls.Certificate()), Identity: hostID}
+		if c.Request(fmt.Sprintf(`{"command":"configure_signal","url":%q,"cert_pin":%q,"token":%q}`, cfg.URL, cfg.CertPin, token)) != success {
+			t.Fatal("configure_signal failed")
+		}
+		profile := rendezvous.SignalProfile{Mode: rendezvous.ModeSignalServer, URL: cfg.URL, TLSPolicy: rendezvous.TLSPinnedCert, CertPinSHA256: cfg.CertPin, TokenRequired: true}
+		saveLoopbackProfile(t, dir, profile)
+		controller, _ = pairLoopback(t, ctx, c, cfg, srv)
+		host, err = rendezvous.StartClient(ctx, cfg)
+		loopbackCheck(t, err)
+		defer host.Close()
+		loopbackCheck(t, host.WaitConnected(ctx))
+		session = connectLoopback(t, c, dir, hostID.DeviceID, profile)
+		receive = func() rendezvous.RelayMessage {
+			select {
+			case msg := <-host.Incoming():
+				return msg
+			case <-ctx.Done():
+				t.Fatalf("session %s: %v", session.State(), ctx.Err())
+				return rendezvous.RelayMessage{}
+			}
+		}
+		send = func(e rendezvous.Envelope) error { return host.SendRelay(controller.DeviceID, e) }
 	}
-	controller, _ := pairLoopback(t, ctx, c, cfg, srv)
-	t.Log("Pinned WSS and Ed25519 pairing verified on both peers")
 	pub, err := controller.PublicKey()
 	loopbackCheck(t, err)
-	host, err := rendezvous.StartClient(ctx, cfg)
-	loopbackCheck(t, err)
-	defer host.Close()
-	loopbackCheck(t, host.WaitConnected(ctx))
-	session := connectLoopback(t, c, dir, hostID.DeviceID, rendezvous.SignalProfile{Mode: rendezvous.ModeSignalServer,
-		URL: cfg.URL, TLSPolicy: rendezvous.TLSPinnedCert, CertPinSHA256: cfg.CertPin, TokenRequired: true})
 	var id string
 	var epoch uint64
 	read := func(kind string, dst any) rendezvous.Envelope {
 		t.Helper()
-		select {
-		case msg := <-host.Incoming():
-			e := msg.Envelope
-			loopbackCheck(t, rendezvous.VerifyEnvelope(e, pub, controller.DeviceID, hostID.DeviceID, time.Now()))
-			if id == "" {
-				id, epoch = e.SessionID, e.Epoch
-			}
-			want := epoch
-			if kind == rendezvous.KindBye {
-				want++
-			}
-			if msg.From != controller.DeviceID || e.Kind != kind || e.SessionID != id || e.Epoch != want {
-				t.Fatalf("unexpected %s envelope while waiting for %s", e.Kind, kind)
-			}
-			loopbackCheck(t, json.Unmarshal(e.Payload, dst))
-			return e
-		case <-ctx.Done():
-			t.Fatalf("awaiting %s, session %s", kind, session.State())
-			return rendezvous.Envelope{}
+		msg := receive()
+		e := msg.Envelope
+		loopbackCheck(t, rendezvous.VerifyEnvelope(e, pub, controller.DeviceID, hostID.DeviceID, time.Now()))
+		if id == "" {
+			id, epoch = e.SessionID, 1
 		}
+		want := epoch
+		if kind == rendezvous.KindBye {
+			want++
+		}
+		if msg.From != controller.DeviceID || e.Kind != kind || e.SessionID != id || e.Epoch != want {
+			t.Fatalf("unexpected %s envelope while waiting for %s", e.Kind, kind)
+		}
+		loopbackCheck(t, json.Unmarshal(e.Payload, dst))
+		return e
 	}
 	reply := func(e rendezvous.Envelope, kind string, payload any) {
 		t.Helper()
 		signed, err := rendezvous.SignEnvelope(hostID, controller.DeviceID, kind, id, epoch, e.Attempt, payload, time.Now())
 		loopbackCheck(t, err)
-		loopbackCheck(t, host.SendRelay(controller.DeviceID, signed))
+		loopbackCheck(t, send(signed))
 	}
 	var hello rendezvous.VideoHello
 	e := read(rendezvous.KindHello, &hello)
@@ -322,7 +372,7 @@ func TestMobileControllerEndToEndWebRTCH264Loopback(t *testing.T) {
 	loopbackWait(t, ctx, "verified path", func() bool { return session.State() == clientcore.AwaitIDR })
 	t.Log("Authenticated ICE/DTLS path verified for one recvonly H.264 track")
 
-	present, idr := streamLoopback(t, ctx, c, session, track, video, epoch, f)
+	present, idr := streamLoopback(t, ctx, c, session, track, video, epoch, f, tagged)
 	checkLoopbackPLI(t, sender)
 	c.mu.Lock()
 	sink, owner, ports := c.sink, c.runtime, c.ports
@@ -339,13 +389,15 @@ func TestMobileControllerEndToEndWebRTCH264Loopback(t *testing.T) {
 	if len(video) != 0 || session.State() != clientcore.Closed || owner.Current() != nil || ports.current.Load() != nil {
 		t.Fatal("delivery or session survived background and close")
 	}
-	host.Close()
-	loopbackWait(t, ctx, "all WSS clients closed", func() bool { return srv.OnlineCount() == 0 })
+	if host != nil {
+		host.Close()
+		loopbackWait(t, ctx, "all WSS clients closed", func() bool { return srv.OnlineCount() == 0 })
+	}
 	t.Log("Overload PLI, background fence, signed BYE and closed session verified")
 }
 
 func streamLoopback(t *testing.T, ctx context.Context, c *Client, session *clientcore.Session, track *webrtc.TrackLocalStaticRTP,
-	video <-chan loopbackEvent, epoch uint64, f rendezvous.VideoFormat) ([]byte, media.AccessUnit) {
+	video <-chan loopbackEvent, epoch uint64, f rendezvous.VideoFormat, tagged bool) ([]byte, media.AccessUnit) {
 	next := func() loopbackEvent {
 		t.Helper()
 		select {
@@ -373,11 +425,16 @@ func streamLoopback(t *testing.T, ctx context.Context, c *Client, session *clien
 	for i, clean := range [][]byte{idr, delta, delta2} {
 		seq := uint64(i + 1)
 		tag := media.FrameTag{Epoch: epoch, Serial: seq, Proof: [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}}
-		wire, err := media.AttachFrameTag(clean, tag)
-		loopbackCheck(t, err)
+		wire := clean
+		var err error
+		if tagged {
+			wire, err = media.AttachFrameTag(clean, tag)
+			loopbackCheck(t, err)
+		}
 		payloads := payloader.Payload(128, wire)
-		if i == 0 && (len(payloads) < 4 || payloads[0][0]&31 != 24 || payloads[1][0]&31 != 6 || payloads[2][0]&31 != 28) {
-			t.Fatal("test must exercise STAP-A, single SEI and FU-A")
+		if i == 0 && (len(payloads) < 4 || payloads[0][0]&31 != 24 ||
+			tagged && (payloads[1][0]&31 != 6 || payloads[2][0]&31 != 28) || !tagged && payloads[1][0]&31 != 28) {
+			t.Fatal("unexpected H.264 packetization")
 		}
 		ts := uint32(0xfffffff0) + uint32(i)*1500
 		for j, data := range payloads {
@@ -402,13 +459,13 @@ func streamLoopback(t *testing.T, ctx context.Context, c *Client, session *clien
 		au, err := viewerwire.DecodeAU2(packet)
 		loopbackCheck(t, err)
 		want := media.AUIdentity{Epoch: epoch, ConfigID: 1, Seq: seq}
-		if au.ID != want || au.RawRTP90k != ts || au.Keyframe != (i == 0) || !au.Tagged || au.Tag != (media.FrameTag{}) ||
+		if au.ID != want || au.RawRTP90k != ts || au.Keyframe != (i == 0) || au.Tagged != tagged || au.Tag != (media.FrameTag{}) ||
 			bytes.Contains(packet, tag.Proof[:]) || !bytes.Equal(au.Data, clean) {
 			t.Fatalf("incorrect identity, timing, frame bytes or exposed proof at sequence %d", seq)
 		}
 		if i == 0 {
 			first = au
-			body, err := json.Marshal(viewerwire.PresentReceipt{Shown: true, Active: true, Tagged: true, Width: config.VisibleW, Height: config.VisibleH,
+			body, err := json.Marshal(viewerwire.PresentReceipt{Shown: true, Active: true, Tagged: tagged, Width: config.VisibleW, Height: config.VisibleH,
 				Seq: seq, Epoch: epoch, ConfigID: config.ConfigID, ReceivedNS: au.ReceivedNS, CaptureNS: au.CaptureNS})
 			loopbackCheck(t, err)
 			present = frame(viewerwire.KindPresent2, string(body))
@@ -416,7 +473,7 @@ func streamLoopback(t *testing.T, ctx context.Context, c *Client, session *clien
 			loopbackWait(t, ctx, "Present2 accepted", func() bool { return session.State() == clientcore.Streaming })
 		}
 	}
-	t.Logf("ConfigAck 32 → AU 31 → Present2 33, epoch %d config 1 sequences 1–3, STAP-A/FU-A and stripped SEI verified", epoch)
+	t.Logf("ConfigAck, Annex-B STAP-A/FU-A and Present2 verified, tagged=%v", tagged)
 	return present, first
 }
 
@@ -435,6 +492,51 @@ func checkLoopbackPLI(t *testing.T, sender *webrtc.RTPSender) {
 	}
 }
 
+func directLoopback(t *testing.T, ctx context.Context, id *rendezvous.Identity, controllerID string) (*rendezvous.DirectListener, rendezvous.SignalProfile) {
+	t.Helper()
+	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	loopbackCheck(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	deadline, _ := ctx.Deadline()
+	loopbackCheck(t, ln.SetDeadline(deadline))
+	listener, err := rendezvous.NewDirectListener(ln, rendezvous.DirectConfig{
+		Identity: id, IOTimeout: 3 * time.Second, ReadTimeout: 10 * time.Second, AuthorizePeer: func(peer string) bool { return peer == controllerID },
+	})
+	loopbackCheck(t, err)
+	addr := ln.Addr().(*net.TCPAddr)
+	return listener, rendezvous.SignalProfile{Mode: rendezvous.ModeDirectEndpoint, Endpoints: []rendezvous.DirectEndpointSpec{
+		{Host: addr.IP.String(), Port: addr.Port, Transport: rendezvous.TransportTCP},
+	}}
+}
+
+func TestNetworkRevocationStopsSession(t *testing.T) {
+	t.Cleanup(func() { checkLoopbackDrain(t) })
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	id, err := rendezvous.NewEphemeralIdentity()
+	loopbackCheck(t, err)
+	dir := t.TempDir()
+	c := openStoredClient(t, dir, newMemorySecrets())
+	controller, _ := pairLoopback(t, ctx, c, rendezvous.ClientConfig{Identity: id}, nil)
+	listener, profile := directLoopback(t, ctx, id, controller.DeviceID)
+	session := connectLoopback(t, c, dir, id.DeviceID, profile)
+	conn, err := listener.Accept()
+	loopbackCheck(t, err)
+	defer conn.Close()
+	hello, err := conn.ReadEnvelope()
+	loopbackCheck(t, err)
+	if hello.Kind != rendezvous.KindHello || c.Request(revokeNetwork) != success {
+		t.Fatal("failed to revoke during HELLO")
+	}
+	if state := session.State(); state != clientcore.Closing && state != clientcore.Closed {
+		t.Fatal("revocation did not fence active session")
+	}
+	loopbackWait(t, ctx, "revoked session drain", func() bool { return strings.Contains(c.status(), `"state":"idle"`) })
+	if c.ports.current.Load() != nil || c.Request(fmt.Sprintf(`{"command":"connect","peer":%q}`, id.DeviceID)) != `{"ok":false,"error":"signal_unavailable"}` {
+		t.Fatal("revoked client reused a transport or fell back to OS discovery")
+	}
+}
+
 func TestMobileControllerDirectRevocationDuringHello(t *testing.T) {
 	t.Cleanup(func() { checkLoopbackDrain(t) })
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -449,30 +551,34 @@ func TestMobileControllerDirectRevocationDuringHello(t *testing.T) {
 
 	// The one-shot pairing listener is gone. Move the same identity to a
 	// fresh endpoint and hold the signed HELLO open while revoking it.
-	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	loopbackCheck(t, err)
-	defer ln.Close()
-	deadline, _ := ctx.Deadline()
-	loopbackCheck(t, ln.SetDeadline(deadline))
-	listener, err := rendezvous.NewDirectListener(ln, rendezvous.DirectConfig{
-		Identity: id, IOTimeout: 3 * time.Second,
-		AuthorizePeer: func(peer string) bool { return peer == controller.DeviceID },
-	})
-	loopbackCheck(t, err)
-	addr := ln.Addr().(*net.TCPAddr)
-	if c.Request(fmt.Sprintf(`{"command":"configure_signal","url":"tcp://%s"}`, addr)) != success {
-		t.Fatal("direct signal configuration rejected")
+	listener, profile := directLoopback(t, ctx, id, controller.DeviceID)
+	if c.Request(fmt.Sprintf(`{"command":"configure_signal","url":"tcp://%s"}`, listener.Addr())) != success {
+		t.Fatal("direct configuration")
 	}
-	profile := rendezvous.SignalProfile{Mode: rendezvous.ModeDirectEndpoint, Endpoints: []rendezvous.DirectEndpointSpec{
-		{Host: addr.IP.String(), Port: addr.Port, Transport: rendezvous.TransportTCP},
-	}}
+	first := connectLoopback(t, c, dir, id.DeviceID, profile)
+	initial, err := listener.Accept()
+	loopbackCheck(t, err)
+	defer initial.Close()
+	hello, err := initial.ReadEnvelope()
+	loopbackCheck(t, err)
+	if hello.Kind != rendezvous.KindHello || hello.Epoch != 1 {
+		t.Fatal("initial HELLO")
+	}
+	c.disconnect()
+	bye, err := initial.ReadEnvelope()
+	loopbackCheck(t, err)
+	if bye.Kind != rendezvous.KindBye || bye.Epoch != 2 {
+		t.Fatal("initial BYE")
+	}
+	loopbackCheck(t, first.Wait())
+	loopbackWait(t, ctx, "first signal drained", func() bool { return strings.Contains(c.status(), `"state":"idle"`) })
 	session := connectLoopback(t, c, dir, id.DeviceID, profile)
 	conn, err := listener.Accept()
 	loopbackCheck(t, err)
 	defer conn.Close()
 	e, err := conn.ReadEnvelope()
 	loopbackCheck(t, err)
-	if e.Kind != rendezvous.KindHello || e.From != controller.DeviceID || session.State() != clientcore.Negotiating {
+	if e.Kind != rendezvous.KindHello || e.Epoch != 1 || e.SessionID == hello.SessionID || e.From != controller.DeviceID || session.State() != clientcore.Negotiating {
 		t.Fatal("expected authenticated direct HELLO")
 	}
 	if c.Request(fmt.Sprintf(`{"command":"revoke_peer","peer_id":%q}`, id.DeviceID)) != success {

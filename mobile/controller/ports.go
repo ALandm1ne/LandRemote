@@ -19,7 +19,6 @@ import (
 	"github.com/pion/ice/v4"
 	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
-	"github.com/pion/transport/v5/stdnet"
 	"github.com/pion/webrtc/v4"
 
 	"landremote/internal/clientcore"
@@ -27,91 +26,7 @@ import (
 	"landremote/internal/rendezvous"
 )
 
-// Each connection samples the current interfaces against its selected profile.
-// A saved LAN hint is never authority to bind or send ICE checks.
-type networkPolicy struct{ profile rendezvous.SignalProfile }
-
-func (n networkPolicy) Resolve(ctx context.Context, id string) (clientcore.NetworkPolicySnapshot, error) {
-	var snapshot clientcore.NetworkPolicySnapshot
-	p := n.profile
-	if id != p.ID || len(p.ICEServers) != 0 {
-		return snapshot, clientcore.ErrNegotiation
-	}
-	mode := clientcore.LegacyLAN
-	if id != "" {
-		mode = clientcore.Configured
-	}
-	// The OS-neutral interface API cannot attest that a NIC is physical.
-	// Use an explicit LAN allowlist instead of marking unknown adapters trusted.
-	if len(p.AllowedInterfaces)+len(p.AllowedCIDRs) == 0 {
-		p.AllowedInterfaces = []string{"en[0-9]*", "eth[0-9]*", "enp[0-9]*", "ens[0-9]*", "wl[ao]*", "wi-fi", "ethernet"}
-	}
-	filter, err := rendezvous.NewCandidateFilter(rendezvous.CandidatePolicy{
-		AllowedInterfaces: p.AllowedInterfaces, AllowedCIDRs: p.AllowedCIDRs, AllowProxyTUN: p.AllowProxyTUN,
-	})
-	if err != nil {
-		return snapshot, err
-	}
-	// Only an explicitly local-only profile may bind the loopback interface.
-	loopback := id != "" && !p.AllowProxyTUN && len(p.AllowedInterfaces) == 0 &&
-		slices.Equal(p.AllowedCIDRs, []string{"127.0.0.0/8"})
-	// Use the same interface discovery as Pion, including its Android
-	// adapter. Re-enumerate on every connection, never cache mobile IPs.
-	nw, err := stdnet.NewNet()
-	if err != nil {
-		return snapshot, err
-	}
-	interfaces, err := nw.Interfaces()
-	if err != nil {
-		return snapshot, err
-	}
-	for _, nic := range interfaces {
-		if err := ctx.Err(); err != nil {
-			return snapshot, err
-		}
-		if nic.Flags&net.FlagUp == 0 || (nic.Flags&net.FlagLoopback != 0) != loopback {
-			continue
-		}
-		addrs, err := nic.Addrs()
-		if err != nil {
-			continue
-		}
-		for _, addr := range addrs {
-			prefix, err := netip.ParsePrefix(addr.String())
-			ip := prefix.Addr()
-			if err != nil || ip.Is4In6() {
-				continue
-			}
-			if loopback {
-				if !ip.Is4() || !ip.IsLoopback() {
-					continue
-				}
-			} else if !ip.IsPrivate() || !filter.Evaluate(rendezvous.Candidate{Interface: nic.Name, IP: ip}).Allow {
-				continue
-			}
-			allow := func(ap netip.AddrPort) bool {
-				a := ap.Addr()
-				if ap.Port() == 0 || a.BitLen() != ip.BitLen() {
-					return false
-				}
-				if loopback {
-					return a == ip
-				}
-				return a.IsPrivate() && filter.AllowsPeerAddress(a)
-			}
-			snapshot = clientcore.NetworkPolicySnapshot{Mode: mode, ProfileID: id, Interface: nic.Name, LocalEndpoint: ip, CandidateFilter: allow}
-			if ip.Is4() {
-				return snapshot, nil
-			}
-		}
-	}
-	if !snapshot.LocalEndpoint.IsValid() {
-		return snapshot, clientcore.ErrNegotiation
-	}
-	return snapshot, nil
-}
-
-type peerFactory struct{}
+type peerFactory struct{ live *livePorts }
 
 type videoPeer struct {
 	pc        *webrtc.PeerConnection
@@ -126,7 +41,7 @@ type videoPeer struct {
 	units     chan media.AccessUnit
 }
 
-func (peerFactory) Open(ctx context.Context, c clientcore.ApprovedConnectionContext) (clientcore.Peer, func(), error) {
+func (factory peerFactory) Open(ctx context.Context, c clientcore.ApprovedConnectionContext) (clientcore.Peer, func(), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
@@ -137,6 +52,15 @@ func (peerFactory) Open(ctx context.Context, c clientcore.ApprovedConnectionCont
 		return nil, nil, clientcore.ErrNegotiation
 	}
 	var settings webrtc.SettingEngine
+	if factory.live != nil {
+		link := factory.live.current.Load()
+		if link == nil || link.authority.ctx.Err() != nil {
+			return nil, nil, rendezvous.ErrEgressUnverified
+		}
+		if nw := link.authority.native; nw != nil {
+			settings.SetNet(nw)
+		}
+	}
 	network := webrtc.NetworkTypeUDP4
 	if local.Is6() {
 		network = webrtc.NetworkTypeUDP6
@@ -530,6 +454,7 @@ type signalRoute struct {
 	profile rendezvous.SignalProfile
 	server  rendezvous.ClientConfig
 	direct  rendezvous.DirectEndpointSpec
+	tlsName string
 }
 
 func (s *mobileStore) route(id, peer string) (signalRoute, error) {
@@ -541,7 +466,15 @@ func (s *mobileStore) route(id, peer string) (signalRoute, error) {
 	if err != nil {
 		return r, rendezvous.ErrNoSignalProfile
 	}
-	pub, token, err := s.signalConfig()
+	var pub signalSettings
+	var token string
+	oneTime := rendezvous.ValidDirectPairAddr(peer)
+	if oneTime {
+		// Never fetch a permanent relay credential for a one-time TCP slot.
+		pub, _, err = s.activeSignal()
+	} else {
+		pub, token, err = s.signalConfig()
+	}
 	if err != nil {
 		return r, err
 	}
@@ -564,7 +497,7 @@ func (s *mobileStore) route(id, peer string) (signalRoute, error) {
 				return r, rendezvous.ErrNoSignalProfile
 			}
 			r.direct = rendezvous.DirectEndpointSpec{Host: host, Port: number, Transport: scheme}
-			r.server.CertPin = pub.CertPin
+			r.server.CertPin, r.tlsName = pub.CertPin, pub.TLSName
 		}
 		return r, nil
 	}
@@ -604,13 +537,13 @@ func (s *mobileStore) route(id, peer string) (signalRoute, error) {
 		if pub.URL == p.URL && pub.CertPin == p.CertPinSHA256 {
 			r.server.Token = token
 		}
-		if p.TokenRequired && r.server.Token == "" {
+		if !oneTime && p.TokenRequired && r.server.Token == "" {
 			return r, errStoreLocked
 		}
 	case rendezvous.ModeDirectEndpoint, rendezvous.ModeVirtualMesh:
 		r.direct = p.Endpoints[0]
 		if pub.URL == r.direct.Transport+"://"+r.address() {
-			r.server.CertPin = pub.CertPin
+			r.server.CertPin, r.tlsName = pub.CertPin, pub.TLSName
 		}
 	default:
 		return r, rendezvous.ErrNoSignalProfile
@@ -622,32 +555,54 @@ func (r signalRoute) address() string {
 	return net.JoinHostPort(r.direct.Host, strconv.Itoa(r.direct.Port))
 }
 
-// An explicit host:port selects the one-time direct pairing slot. A full
-// device ID instead verifies the host returned by the configured service.
-// A pairing port is never silently reused as a permanent signal address.
-func (s *mobileStore) pair(ctx context.Context, profile, code, hint string) (rendezvous.PairResult, error) {
+func (r signalRoute) serverName() string {
+	if r.tlsName != "" {
+		return r.tlsName
+	}
+	return r.direct.Host
+}
+
+// Each route builds the same egress policy for pairing and session traffic.
+func (r signalRoute) wssConfig(a *networkAuthority) rendezvous.ClientConfig {
+	cfg := r.server
+	cfg.DialPolicy = mobileDialPolicy{networkPolicy: networkPolicy{r.profile, a}, allowPublic: true}
+	return cfg
+}
+
+func (r signalRoute) directPairConfig(a *networkAuthority, addr, code string) (rendezvous.DirectPairControllerConfig, error) {
+	cfg := rendezvous.DirectPairControllerConfig{Identity: r.server.Identity, Code: code, Addr: addr,
+		DialPolicy: mobileDialPolicy{networkPolicy: networkPolicy{r.profile, a}, directPair: true}}
+	var err error
+	if r.direct.Transport == rendezvous.TransportTCPTLS && r.address() == addr {
+		cfg.TLSConfig, err = rendezvous.ClientTLSConfig(r.server.CertPin, r.serverName())
+	}
+	return cfg, err
+}
+
+// A one-time slot never inherits an unrelated route's credentials or TLS.
+func (s *mobileStore) pair(ctx context.Context, a *networkAuthority, profile, code, hint string) (rendezvous.PairResult, error) {
 	var result rendezvous.PairResult
+	direct := rendezvous.ValidDirectPairAddr(hint)
 	r, err := s.route(profile, hint)
 	if err != nil {
-		return result, err
+		if !direct {
+			return result, err
+		}
+		r = signalRoute{server: rendezvous.ClientConfig{Identity: s.identity}}
 	}
 	switch {
-	case rendezvous.ValidDirectPairAddr(hint) || r.direct.Host != "":
+	case direct || r.direct.Host != "":
 		addr := r.address()
-		if rendezvous.ValidDirectPairAddr(hint) {
+		if direct {
 			addr = hint
 		}
-		cfg := rendezvous.DirectPairControllerConfig{Identity: s.identity, Code: code, Addr: addr}
-		if r.direct.Transport == rendezvous.TransportTCPTLS {
-			host, _, _ := net.SplitHostPort(addr)
-			cfg.TLSConfig, err = rendezvous.ClientTLSConfig(r.server.CertPin, host)
-			if err != nil {
-				return result, err
-			}
+		cfg, configErr := r.directPairConfig(a, addr, code)
+		if configErr != nil {
+			return result, configErr
 		}
 		result, err = rendezvous.RunDirectPairController(ctx, cfg)
 	case r.server.URL != "":
-		result, err = rendezvous.RunPairController(ctx, r.server, code, "")
+		result, err = rendezvous.RunPairController(ctx, r.wssConfig(a), code, "")
 	default:
 		return result, rendezvous.ErrNoSignalProfile
 	}
@@ -665,12 +620,13 @@ type livePorts struct {
 }
 
 type liveConnection struct {
-	policy clientcore.NetworkPolicySnapshot
-	server *rendezvous.Client
-	direct *directSignal
+	authority *networkAuthority
+	policy    clientcore.NetworkPolicySnapshot
+	server    *rendezvous.Client
+	direct    *directSignal
 }
 
-func (p *livePorts) open(ctx context.Context, s *mobileStore, req *clientcore.Request) error {
+func (p *livePorts) open(ctx context.Context, a *networkAuthority, s *mobileStore, req *clientcore.Request) error {
 	if err := s.checkUnlocked(); err != nil {
 		return err
 	}
@@ -683,20 +639,20 @@ func (p *livePorts) open(ctx context.Context, s *mobileStore, req *clientcore.Re
 		return err
 	}
 	req.ProfileID = route.profile.ID
-	policy, err := (networkPolicy{profile: route.profile}).Resolve(ctx, req.ProfileID)
+	policy, err := (networkPolicy{profile: route.profile, authority: a}).Resolve(ctx, req.ProfileID)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 	if err != nil {
 		return rendezvous.ErrNoSignalProfile
 	}
-	link := &liveConnection{policy: policy}
+	link := &liveConnection{policy: policy, authority: a}
 	switch {
 	case route.server.URL != "":
 		// Keep the authenticated socket alive through the terminal signed BYE.
-		link.server, err = rendezvous.StartClient(context.Background(), route.server)
+		link.server, err = rendezvous.StartClient(a.ctx, route.wssConfig(a))
 	case route.direct.Host != "":
-		link.direct, err = newDirectSignal(s, rec, route)
+		link.direct, err = newDirectSignal(s, rec, route, a)
 	default:
 		return rendezvous.ErrNoSignalProfile
 	}
@@ -721,7 +677,7 @@ func (p *livePorts) close() {
 
 func (p *livePorts) Resolve(ctx context.Context, id string) (clientcore.NetworkPolicySnapshot, error) {
 	link := p.current.Load()
-	if link == nil || id != link.policy.ProfileID {
+	if link == nil || link.authority.ctx.Err() != nil || id != link.policy.ProfileID {
 		return clientcore.NetworkPolicySnapshot{}, clientcore.ErrNegotiation
 	}
 	return link.policy, ctx.Err()
@@ -801,20 +757,25 @@ type directSignal struct {
 	done     chan struct{}
 }
 
-func newDirectSignal(s *mobileStore, rec rendezvous.PeerRecord, r signalRoute) (*directSignal, error) {
-	dialer, err := rendezvous.NewDirectDialer(rendezvous.DirectConfig{
-		Identity: s.identity, ReadTimeout: 24 * time.Hour, IOTimeout: 2 * time.Second,
+func (r signalRoute) directConfig(s *mobileStore, rec rendezvous.PeerRecord, a *networkAuthority) rendezvous.DirectConfig {
+	return rendezvous.DirectConfig{
+		DialPolicy: mobileDialPolicy{networkPolicy: networkPolicy{r.profile, a}},
+		Identity:   s.identity, ReadTimeout: 24 * time.Hour, IOTimeout: 2 * time.Second,
 		AuthorizePeer: func(id string) bool {
 			current, _, err := s.CheckAllowed(id)
 			return err == nil && rec.DeviceID == id && rec.PubKey == current.PubKey &&
 				rec.PairedAt == current.PairedAt && rec.RevokedEpoch == current.RevokedEpoch
 		},
-	})
+	}
+}
+
+func newDirectSignal(s *mobileStore, rec rendezvous.PeerRecord, r signalRoute, a *networkAuthority) (*directSignal, error) {
+	dialer, err := rendezvous.NewDirectDialer(r.directConfig(s, rec, a))
 	if err != nil {
 		return nil, err
 	}
 	if r.direct.Transport == rendezvous.TransportTCPTLS {
-		dialer.TLSConfig, err = rendezvous.ClientTLSConfig(r.server.CertPin, r.direct.Host)
+		dialer.TLSConfig, err = rendezvous.ClientTLSConfig(r.server.CertPin, r.serverName())
 		if err != nil {
 			return nil, err
 		}

@@ -59,7 +59,7 @@ func (s *Session) drain(start time.Time, sendBye bool) {
 		go func() {
 			defer close(sent)
 			p := s.runtime.ports
-			env, err := rendezvous.SignEnvelope(p.Identity, s.req.PeerID, rendezvous.KindBye, s.id, s.epoch+1, 0,
+			env, err := rendezvous.SignEnvelope(p.Identity, s.req.PeerID, rendezvous.KindBye, s.id, wireEpoch+1, 0,
 				rendezvous.ByePayload{Reason: rendezvous.ByeLocalClose}, p.Clock.Now())
 			if err == nil && ctx.Err() == nil {
 				_ = p.Signal.SendRelayContext(ctx, s.req.PeerID, env)

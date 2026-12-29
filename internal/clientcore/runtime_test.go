@@ -69,6 +69,13 @@ func (l *testLink) Incoming() <-chan rendezvous.RelayMessage { return l.incoming
 func (l *testLink) Watch(string)                             {}
 func (l *testLink) WaitConnected(context.Context) error      { return nil }
 func (l *testLink) SendRelayContext(ctx context.Context, peer string, e rendezvous.Envelope) error {
+	want := uint64(1)
+	if e.Kind == rendezvous.KindBye {
+		want++
+	}
+	if e.Epoch != want {
+		return rendezvous.ErrStaleEpoch
+	}
 	if err := rendezvous.VerifyEnvelope(e, l.client.Public, l.client.DeviceID, peer, time.Now()); err != nil {
 		return err
 	}

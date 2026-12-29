@@ -27,11 +27,15 @@ const (
 	Closed       State = "closed"
 )
 
+// Signaling epochs are scoped to a random session ID. The host expects HELLO
+// at 1. This runtime starts a new session for every reconnect.
+const wireEpoch uint64 = 1
+
 type Session struct {
 	runtime          *Runtime
 	req              Request
 	id               string
-	epoch            uint64
+	epoch            uint64 // local decoder/receipt generation, never sent to the host
 	ctx              context.Context
 	cancel           context.CancelFunc
 	replay           *rendezvous.ReplayGuard
@@ -87,7 +91,7 @@ func (s *Session) send(ctx context.Context, kind string, payload any) error {
 	if kind == rendezvous.KindOffer {
 		attempt = 1
 	}
-	env, err := rendezvous.SignEnvelope(p.Identity, s.req.PeerID, kind, s.id, s.epoch, attempt, payload, p.Clock.Now())
+	env, err := rendezvous.SignEnvelope(p.Identity, s.req.PeerID, kind, s.id, wireEpoch, attempt, payload, p.Clock.Now())
 	if err != nil {
 		return err
 	}
@@ -116,10 +120,10 @@ func (s *Session) verify(msg rendezvous.RelayMessage, pub ed25519.PublicKey) err
 	if err := s.replay.CheckNonce(msg.From, s.id, env.Nonce, now); err != nil {
 		return err
 	}
-	if env.Kind == rendezvous.KindBye && env.Epoch >= s.epoch {
+	if env.Kind == rendezvous.KindBye && env.Epoch >= wireEpoch {
 		return ErrClosed
 	}
-	if env.Epoch != s.epoch {
+	if env.Epoch != wireEpoch {
 		return rendezvous.ErrStaleEpoch
 	}
 	return nil
@@ -216,7 +220,7 @@ func (s *Session) connect() error {
 	if err = s.transition(Connecting); err != nil {
 		return err
 	}
-	peer, release, err := p.Factory.Open(ctx, ApprovedConnectionContext{PeerID: rec.DeviceID, SessionID: s.id, Epoch: s.epoch, Policy: policy, LocalEndpoint: policy.LocalEndpoint, SelectedFormat: f})
+	peer, release, err := p.Factory.Open(ctx, ApprovedConnectionContext{PeerID: rec.DeviceID, SessionID: s.id, Epoch: wireEpoch, Policy: policy, LocalEndpoint: policy.LocalEndpoint, SelectedFormat: f})
 	if release != nil {
 		defer release()
 	}

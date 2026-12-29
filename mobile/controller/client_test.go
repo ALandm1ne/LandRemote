@@ -470,7 +470,7 @@ func TestMobileControllerRevokedPeerRejected(t *testing.T) {
 		c.Close()
 		c = openStoredClient(t, dir, secrets)
 	}
-	if c.store.pairPeer(rec) != nil || pinned().IsRevoked() || pinned().RevokedEpoch <= revoked.RevokedEpoch ||
+	if c.store.pairPeer(rec, "001234") != nil || pinned().IsRevoked() || pinned().RevokedEpoch <= revoked.RevokedEpoch ||
 		upsert(atRevoke) != refused || c.store.UpdateHint(atRevoke, "192.168.1.2") == nil {
 		t.Fatal("re-pair did not fence off old credentials")
 	}
@@ -509,7 +509,7 @@ func TestMobileSignalConfigurationBindsTokenToDestination(t *testing.T) {
 	c.Close()
 	c = openStoredClient(t, dir, secrets)
 	cfg, got, err := c.store.signalConfig()
-	if err != nil || cfg.URL != "wss://host/ws" || cfg.TokenFile != "" || got != token {
+	if err != nil || cfg.URL != "wss://host/ws" || cfg.TokenRef == "" || got != token {
 		t.Fatal("protected signal config not restored")
 	}
 	files, err := os.ReadDir(dir)
@@ -538,6 +538,9 @@ func TestMobileSignalConfigurationBindsTokenToDestination(t *testing.T) {
 		}
 		checkPublic(raw)
 		if file.Name() == signalFile {
+			if bytes.Contains(raw, []byte("token_file")) {
+				t.Fatal("desktop token file reference persisted")
+			}
 			raw = bytes.ReplaceAll(raw, []byte("wss://host"), []byte("wss://changed"))
 			if err := os.WriteFile(filepath.Join(dir, signalFile), raw, 0600); err != nil {
 				t.Fatal(err)
@@ -598,6 +601,8 @@ func TestMobilePairRejectsWrongCertificateBeforeUpgrade(t *testing.T) {
 	}))
 	defer server.Close()
 	address := "wss://" + server.Listener.Addr().String() + "/v1/ws"
+	saveLoopbackProfile(t, c.store.stateDir, rendezvous.SignalProfile{Mode: rendezvous.ModeSignalServer,
+		URL: address, TLSPolicy: rendezvous.TLSPinnedCert, CertPinSHA256: strings.Repeat("a", 64)})
 	if c.Request(fmt.Sprintf(`{"command":"configure_signal","url":%q,"cert_pin":%q}`, address, strings.Repeat("a", 64))) != success {
 		t.Fatal("invalid fixture")
 	}

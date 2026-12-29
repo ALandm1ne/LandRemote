@@ -145,6 +145,9 @@ func TestConcurrentCloseOwnership(t *testing.T) {
 	if !owned {
 		t.Fatal("dropped callback owner before drain")
 	}
+	if !strings.Contains(c.status(), `"state":"closing"`) {
+		t.Fatal("close reported completion with an outstanding callback")
+	}
 	select {
 	case <-c.done:
 		t.Fatal("drain finished while callback active")
@@ -159,6 +162,9 @@ func TestConcurrentCloseOwnership(t *testing.T) {
 	unblock()
 	awaitSignal(t, submitted)
 	assertDrained(t, c)
+	if !strings.Contains(c.status(), `"state":"closed"`) {
+		t.Fatal("missing final close acknowledgement")
+	}
 }
 
 func TestReentrantClose(t *testing.T) {
