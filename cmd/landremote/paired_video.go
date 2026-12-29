@@ -1719,7 +1719,8 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 						}
 					}
 				}
-				if hp.HasMobileFields() && (cfg.Resident != nil && cfg.Resident.execution != nil || cfg.desktopState() != hostOrdinaryDesktop || mobileReady(hp, &ready) != nil) {
+				textEnabled := cfg.CertifyTextTarget != nil || (cfg.Fixture != nil && cfg.Fixture.mobileSetup != nil)
+				if hp.HasMobileFields() && (cfg.Resident != nil && cfg.Resident.execution != nil || cfg.desktopState() != hostOrdinaryDesktop || mobileReady(hp, &ready, textEnabled) != nil) {
 					reject("mobile_scope_unavailable")
 					sendBye(msg.From, env.SessionID, env.Epoch, rendezvous.ByeModeMismatch)
 					continue

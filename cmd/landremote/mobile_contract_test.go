@@ -14,7 +14,10 @@ func mobileHello() rendezvous.VideoHello {
 func TestMobileContractFourLegIntersection(t *testing.T) {
 	h := mobileHello()
 	r := rendezvous.VideoReady{VideoReadyPayload: rendezvous.VideoReadyPayload{ControlMode: "desktop", VideoV2: selectVideo(h.VideoV2, baselineVideoCaps(), true, "mobile")}}
-	if mobileReady(h, &r) != nil {
+	if mobileReady(h, &r, false) != nil || r.TextInputV1 || r.TextTargetV1 {
+		t.Fatal("uncertified host must not advertise mobile text")
+	}
+	if mobileReady(h, &r, true) != nil || !r.TextInputV1 || !r.TextTargetV1 {
 		t.Fatal("ready")
 	}
 	full := rendezvous.MobileScope{OrdinaryOnly: true, Text: true}
