@@ -14,6 +14,7 @@ QtObject {
     readonly property color shadowColor: darkMode ? "#73000000" : "#1F000000"
     readonly property color knobShadow: "#10000000"
     readonly property color knobRim: darkMode ? "#47000000" : "#29000000"
+    readonly property color knobDisabled: darkMode ? "#9399A3" : "#F5F5F7"
     // The off-state boundary is the track in dark mode and its outline in light mode.
     readonly property color switchTrackOff: darkMode ? "#696F7B" : "#898D97"
     readonly property color switchTrackOffHover: darkMode ? "#787E8C" : "#767B86"
@@ -36,7 +37,7 @@ QtObject {
     readonly property color selectedSecondary: darkMode ? "#B8BECA" : "#595960"
     readonly property color placeholderInk: darkMode ? "#8F95A1" : "#68686F"
     readonly property color muted: darkMode ? "#6F7580" : "#86868B"
-    readonly property color scrim: darkMode ? "#9E050608" : "#570E1117"
+    readonly property color scrim: darkMode ? "#70000000" : "#570E1117"
 
     readonly property color primary: darkMode ? "#3465E8" : "#0038C2"
     readonly property color hover: darkMode ? "#3E6DF0" : "#002EA3"
@@ -47,6 +48,8 @@ QtObject {
     readonly property color primaryDisabledBorder: darkMode ? "#2A4078" : "#9DB8F0"
     readonly property color accent: darkMode ? "#4C7BFF" : "#1A56E8"
     readonly property color indicator: darkMode ? accent : primary
+    readonly property color indicatorHover: darkMode ? "#6B93FF" : hover
+    readonly property color focusRing: darkMode ? accentText : accent
     readonly property color accentText: darkMode ? "#8AB0FF" : "#0038C2"
     readonly property color accentSoft: darkMode ? "#1C2744" : "#EBF1FF"
     readonly property color tint: accentSoft
@@ -90,6 +93,19 @@ QtObject {
     readonly property int radius: 7
     readonly property int cardRadius: 10
     readonly property int largeRadius: 12
+
+    readonly property int spaceXS: 4
+    readonly property int spaceSM: 8
+    readonly property int spaceMD: 12
+    readonly property int spaceLG: 16
+    readonly property int spaceXL: 20
+    readonly property int spaceXXL: 24
+    readonly property int compactControlHeight: 28
+    readonly property int controlHeight: 32
+    readonly property int primaryActionHeight: 34
+    readonly property int rowHeight: 42
+    readonly property int dialogPadding: spaceXL
+    readonly property int dialogActionSpacing: spaceSM
 
     readonly property int motion: 100
     readonly property int refreshPeriod: 720

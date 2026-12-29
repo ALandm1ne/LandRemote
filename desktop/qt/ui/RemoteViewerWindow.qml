@@ -24,6 +24,9 @@ Window {
     readonly property bool popupActive: chrome.popupActive
     readonly property bool titleBarVisible: viewer.visibility !== Window.FullScreen
     onTitleBarVisibleChanged: if (!titleBarVisible) chrome.closeAllMenus()
+    function exitFullscreen() {
+        if (!ending && visibility === Window.FullScreen) controller.toggleFullscreen()
+    }
     readonly property bool darkChrome: Views.Theme.darkMode
     onDarkChromeChanged: controller.syncTheme()
     readonly property real captionHeight: popupActive ? 0 : chrome.titleHeight

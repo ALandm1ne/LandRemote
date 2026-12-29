@@ -5,6 +5,8 @@
 #include <QDir>
 #include <QFontDatabase>
 #include <QPainter>
+#include <QLabel>
+#include <QWidgetAction>
 #include <QKeyEvent>
 #include <QPlatformSurfaceEvent>
 #ifdef Q_OS_WIN
@@ -43,11 +45,18 @@ void loadBundledFonts() {
 Shell::Shell(Bridge &backend, Foreground adapter) : bridge(backend), foreground(std::move(adapter)) {
     static const int overlayType = qmlRegisterType<ThemeRevealOverlay>("LandRemote.Chrome", 1, 0, "ThemeRevealOverlay");
     Q_UNUSED(overlayType);
-    status = new QAction(this);
+    auto *header = new QWidgetAction(this);
+    auto *label = new QLabel;
+    label->setObjectName("traySharingHeader");
+    label->setTextFormat(Qt::PlainText);
+    label->setAttribute(Qt::WA_TransparentForMouseEvents);
+    header->setDefaultWidget(label);
+    status = header;
+    connect(status, &QAction::changed, label, [this, label] { label->setText(status->text()); });
     status->setObjectName("trayInboundStatus");
     status->setEnabled(false);
-    revoke = new QAction(tr("撤销键鼠 · 仅观看"), this);
-    disconnectInbound = new QAction(tr("断开本机屏幕共享"), this);
+    revoke = new QAction(tr("切换为仅观看"), this);
+    disconnectInbound = new QAction(tr("停止共享"), this);
     revoke->setObjectName("trayRevoke");
     disconnectInbound->setObjectName("trayDisconnect");
     connect(revoke, &QAction::triggered, this, [this] { bridge.setControlPolicy("read-only"); });
@@ -75,6 +84,9 @@ Shell::Shell(Bridge &backend, Foreground adapter) : bridge(backend), foreground(
         else present(PresentationReason::Interactive);
     });
     toggle->setObjectName("trayToggle");
+    exitViewerFullscreen = menu->addAction(tr("退出远控全屏"), this, &Shell::exitViewerFullscreenRequested);
+    exitViewerFullscreen->setObjectName("trayExitViewerFullscreen");
+    exitViewerFullscreen->setVisible(false);
     menu->addAction(tr("设置…"), this, [this] {
         present(PresentationReason::Interactive);
         if (!exiting) emit settingsRequested();
@@ -145,6 +157,10 @@ void Shell::attach(QQuickWindow *w, bool registerTray)
     checkTray.start(3000);
 }
 
+void Shell::setViewerFullscreen(bool fullscreen) {
+    exitViewerFullscreen->setVisible(fullscreen && !exiting);
+}
+
 void Shell::syncTheme(bool dark) {
     darkMode = dark;
     // QMenu can resolve palette() against the application palette on repolish.
@@ -160,8 +176,10 @@ void Shell::syncTheme(bool dark) {
         "QMenu::item { padding: 7px 22px; border-radius: 5px; color: %2; }"
         "QMenu::item:selected:enabled { background: %4; color: %2; }"
         "QMenu::item:disabled { color: %5; }"
+        "QLabel#traySharingHeader { padding: 7px 22px; color: %6; background: %1;"
+        " font: 13px 'Inter', 'Noto Sans SC', 'Microsoft YaHei UI'; }"
         "QMenu::separator { height: 1px; background: %3; margin: 4px; }")
-        .arg(surface, ink, line, hover, disabled));
+        .arg(surface, ink, line, hover, disabled, dark ? "#9A9FA8" : "#6E6E73"));
 #ifdef Q_OS_WIN
     if (window && window->handle() && QGuiApplication::platformName() == "windows")
         Frameless::applyTheme(reinterpret_cast<HWND>(window->winId()), dark);

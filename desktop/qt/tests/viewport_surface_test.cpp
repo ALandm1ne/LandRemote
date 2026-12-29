@@ -691,7 +691,13 @@ private slots:
         QTRY_VERIFY(c->localUiActive());
         auto *remember = w->findChild<QQuickItem *>("viewerRememberBounds");
         auto *inherit = w->findChild<QQuickItem *>("viewerInheritViewport");
+        auto *details = w->findChild<QObject *>("viewportMenu");
+        auto *link = w->findChild<QQuickItem *>("viewportButton");
+        QVERIFY(details && link && link->isVisible());
         QVERIFY(remember && inherit && !remember->isVisible() && !inherit->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(link, "click"));
+        QTRY_VERIFY(details->property("opened").toBool() && !menu->property("visible").toBool());
+        QVERIFY(c->localUiActive() && !remember->isVisible() && !inherit->isVisible());
         const QJsonObject prefs{{"scaleMode","fit"}, {"edgePanEnabled",false},
                                 {"defaultWindowed",true}, {"rememberWindowBounds",true}};
         c->viewportControls_ = true;
@@ -704,7 +710,7 @@ private slots:
         QVERIFY(QMetaObject::invokeMethod(inherit, "click"));
         QTRY_VERIFY(c->rememberBounds_ && remember->property("checked").toBool());
         QTest::keyClick(w, Qt::Key_Escape);
-        QTRY_VERIFY(!menu->property("visible").toBool());
+        QTRY_VERIFY(!details->property("visible").toBool() && !menu->property("visible").toBool());
         QTRY_VERIFY(item->hasActiveFocus());
         c->displayChanging();
         QVERIFY(veil->isVisible());

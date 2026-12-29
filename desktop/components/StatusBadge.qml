@@ -4,7 +4,8 @@ Rectangle {
     id: badge
     property alias text: label.text
     property string tone: "neutral"
-    property bool pill: false
+    property string mode: "dot"
+    property bool pill: mode === "pill"
     property bool selected: false
     readonly property int inset: pill ? 8 : 0
     readonly property color dotColor: tone === "online" ? Theme.online : tone === "warning" ? Theme.warning
@@ -29,8 +30,8 @@ Rectangle {
         anchors.verticalCenter: parent.verticalCenter
         font.pixelSize: Theme.caption
         font.weight: badge.pill ? Font.Medium : Font.Normal
-        color: badge.selected ? Theme.selectedSecondary : !badge.pill ? Theme.secondary
-            : badge.tone === "online" ? Theme.onlineText : badge.tone === "warning" ? Theme.warningText
-            : badge.tone === "danger" ? Theme.danger : badge.tone === "brand" ? Theme.accentText : Theme.secondary
+        color: badge.tone === "danger" ? Theme.danger : badge.tone === "warning" ? Theme.warningText
+            : badge.selected ? Theme.selectedSecondary : !badge.pill ? Theme.secondary
+            : badge.tone === "online" ? Theme.onlineText : badge.tone === "brand" ? Theme.accentText : Theme.secondary
     }
 }

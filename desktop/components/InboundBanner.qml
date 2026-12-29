@@ -8,19 +8,26 @@ Rectangle {
     required property string status
     required property bool canRevoke
     required property bool busy
+    property bool sharing: true
+    property Component details
     readonly property bool compact: width < 460
+    readonly property bool spanDetails: !sharing || width < 700
     signal revokeRequested()
     signal disconnectRequested()
-    implicitHeight: compact ? 72 : 46
-    color: Theme.warningBg
-    Rectangle { width: parent.width; height: 1; color: Theme.warningBorder }
+    implicitHeight: grid.implicitHeight + (sharing ? 14 : 0)
+    color: sharing ? Theme.warningBg : Theme.sidebar
+    Rectangle { width: parent.width; height: 1; color: banner.sharing ? Theme.warningBorder : Theme.line }
     GridLayout {
-        anchors.fill: parent
-        anchors.leftMargin: 16; anchors.rightMargin: 16
-        anchors.topMargin: 7; anchors.bottomMargin: 7
-        columns: banner.compact ? 1 : 2
+        id: grid
+        anchors.verticalCenter: parent.verticalCenter
+        x: Theme.spaceLG
+        width: parent.width - 2 * x
+        columns: 2
         columnSpacing: 10; rowSpacing: 4
         RowLayout {
+            visible: banner.sharing
+            Layout.row: 0; Layout.column: 0
+            Layout.columnSpan: banner.compact ? 2 : 1
             Layout.fillWidth: true; Layout.minimumWidth: 0
             spacing: 7
             Icons.UtilityIcon { glyph: "shield"; ink: Theme.warning; implicitWidth: 18; implicitHeight: 18 }
@@ -37,21 +44,36 @@ Rectangle {
             Item { Layout.fillWidth: true }
         }
         RowLayout {
+            visible: banner.sharing
+            Layout.row: banner.compact ? 1 : 0
+            Layout.column: banner.compact ? 0 : 1
+            Layout.columnSpan: banner.compact ? 2 : 1
+            Layout.rowSpan: !banner.spanDetails && banner.details ? 2 : 1
             Layout.alignment: Qt.AlignRight
             spacing: 8
             ViewButton {
                 objectName: "revokeInbound"
+                visible: banner.canRevoke
                 enabled: banner.canRevoke && !banner.busy
-                text: qsTr("撤销键鼠")
+                text: qsTr("切换为仅观看")
                 Accessible.description: qsTr("保留屏幕共享，切换为仅观看")
                 onClicked: banner.revokeRequested()
             }
             ViewButton {
                 objectName: "endInbound"
-                enabled: !banner.busy; variant: "danger"
-                text: qsTr("断开入站")
+                enabled: !banner.busy; role: "destructive"
+                text: qsTr("停止共享")
                 onClicked: banner.disconnectRequested()
             }
+        }
+        Loader {
+            visible: !!item
+            Layout.row: !banner.sharing ? 0 : banner.compact ? 2 : 1
+            Layout.column: 0
+            Layout.columnSpan: banner.spanDetails ? 2 : 1
+            Layout.fillWidth: true; Layout.minimumWidth: 0
+            Layout.preferredHeight: banner.sharing ? 24 : 30
+            sourceComponent: banner.details
         }
     }
 }

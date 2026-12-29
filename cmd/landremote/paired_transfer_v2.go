@@ -1795,16 +1795,14 @@ func (v *pairedTransferV2) clearTasks() {
 	defer v.mu.Unlock()
 	keep := v.tasks[:0]
 	for _, t := range v.tasks {
+		// Clearing history must never schedule checkpoint deletion. Failed
+		// transfers stay resumable until the user cancels that specific ID.
 		switch t.State {
 		case "complete", "skipped", "cancelled":
-		case "failed":
-			t.discard = true
-			v.queued = append(v.queued, t)
 		default:
 			keep = append(keep, t)
 		}
 	}
 	clear(v.tasks[len(keep):])
 	v.tasks = keep
-	fileManagerPulse(v.wake)
 }

@@ -73,7 +73,7 @@ Pane {
         }
     }
     function phaseTone(row) {
-        if (row.phase === "waiting" || row.phase === "connecting" || row.phase === "reconnecting"
+        if (row.phase === "reconnecting"
             || (row.phase === "connected" && row.deviceId === viewerDeviceId && viewerMode === "reconnecting"))
             return "warning"
         return row.phase === "ready" || row.phase === "connected" ? "online" : "neutral"
@@ -97,7 +97,7 @@ Pane {
     }
     component Preference: KleinSwitch {
         Layout.fillWidth: true
-        Layout.preferredHeight: 42
+        Layout.preferredHeight: Theme.rowHeight
         trailingIndicator: true
     }
 
@@ -145,7 +145,7 @@ Pane {
                 contentItem: Item {
                     Icons.UtilityIcon { anchors.centerIn: parent; glyph: "plus"; ink: addDevice.foreground }
                 }
-                visible: !page.managedContent
+                visible: !page.managedContent && list.count > 0
                 enabled: page.actionsEnabled
                 Accessible.name: qsTr("配对新设备")
                 ToolTip.visible: hovered || visualFocus
@@ -251,7 +251,7 @@ Pane {
                 visible: !page.horizontalList && !list.count
                 x: 16; y: 48; width: sidebar.width - 32; wrapMode: Text.Wrap
                 color: Theme.secondary; font.pixelSize: Theme.compact
-                text: page.managedContent ? qsTr("设备由系统服务管理") : qsTr("暂无设备 · 点击 + 配对")
+                text: page.managedContent ? qsTr("设备由系统服务管理") : qsTr("暂无设备")
             }
             Loader {
                 id: toolbar
@@ -415,26 +415,15 @@ Pane {
                     text: list.count ? qsTr("选择设备后即可进入桌面或只读观察。")
                                      : qsTr("输入主机的配对码，或生成配对码让其他设备连接本机。")
                 }
-                RowLayout {
+                ViewButton {
+                    objectName: "emptyPairButton"
                     visible: !list.count
-                    Layout.alignment: Qt.AlignHCenter; Layout.topMargin: 12
-                    spacing: 8
-                    ViewButton {
-                        objectName: "emptyPairButton"
-                        primary: true; text: qsTr("配对新设备")
-                        enabled: page.actionsEnabled
-                        onClicked: page.pairRequested()
-                    }
-                    ViewButton {
-                        objectName: "emptyRefresh"
-                        text: qsTr("刷新设备")
-                        enabled: page.refreshEnabled
-                        onClicked: page.refreshRequested()
-                    }
-                    ViewButton {
-                        text: qsTr("打开设置")
-                        onClicked: page.settingsRequested()
-                    }
+                    Layout.alignment: Qt.AlignHCenter
+                    Layout.topMargin: Theme.spaceMD
+                    role: "primary"
+                    text: qsTr("配对新设备")
+                    enabled: page.actionsEnabled
+                    onClicked: page.pairRequested()
                 }
             }
             ScrollView {
@@ -452,15 +441,21 @@ Pane {
                     x: page.gutter
                     width: Math.max(0, Math.min(760, details.availableWidth - 2 * page.gutter))
                     spacing: 0
-                    RowLayout {
+                    GridLayout {
                         Layout.fillWidth: true; Layout.minimumWidth: 0
-                    Layout.preferredHeight: 84
-                        spacing: 8
+                        Layout.topMargin: Theme.spaceLG
+                        Layout.bottomMargin: Theme.spaceLG
+                        columns: width < Math.max(520, detailTitle.implicitWidth + deviceActions.implicitWidth + 24) ? 1 : 2
+                        columnSpacing: Theme.spaceLG
+                        rowSpacing: Theme.spaceMD
                         ColumnLayout {
                             Layout.fillWidth: true; Layout.minimumWidth: 0
                             spacing: 4
                             PlainLabel {
+                                id: detailTitle
                                 objectName: "detailName"
+                                wrapMode: Text.Wrap
+                                elide: Text.ElideNone
                                 Layout.fillWidth: true; Layout.minimumWidth: 0
                                 font.pixelSize: Theme.heading; font.weight: Font.DemiBold
                                 text: page.device ? page.device.name || qsTr("未命名设备") : qsTr("未选择设备")
@@ -493,43 +488,47 @@ Pane {
                                 }
                             }
                         }
-                        ViewButton {
-                            objectName: "deviceAction"
-                            Layout.minimumWidth: 96; Layout.preferredHeight: 34
-                            visible: !!page.device
-                            variant: "primary"
-                            enabled: visible && (page.phase === "ready" || page.phase === "connected")
-                            text: page.phase === "ready" ? qsTr("进入桌面") : page.phase === "connected" ? qsTr("显示窗口")
-                                : page.phase === "waiting" ? qsTr("等待设备就绪") : page.phase === "offline" ? qsTr("设备离线")
-                                : page.phase === "connecting" ? qsTr("正在连接") : page.phase === "reconnecting" ? qsTr("重连中") : qsTr("暂不可用")
-                            onClicked: {
-                                if (page.phase === "ready") page.startRequested(page.selectedId)
-                                else if (page.phase === "connected") page.revealViewerRequested(page.selectedId)
+                        RowLayout {
+                            id: deviceActions
+                            spacing: Theme.spaceSM
+                            ViewButton {
+                                objectName: "deviceAction"
+                                Layout.minimumWidth: 96; Layout.preferredHeight: Theme.primaryActionHeight
+                                visible: !!page.device
+                                variant: "primary"
+                                enabled: visible && (page.phase === "ready" || page.phase === "connected")
+                                text: page.phase === "ready" ? qsTr("进入桌面") : page.phase === "connected" ? qsTr("显示窗口")
+                                    : page.phase === "waiting" ? qsTr("等待设备就绪") : page.phase === "offline" ? qsTr("设备离线")
+                                    : page.phase === "connecting" ? qsTr("正在连接") : page.phase === "reconnecting" ? qsTr("重连中") : qsTr("暂不可用")
+                                onClicked: {
+                                    if (page.phase === "ready") page.startRequested(page.selectedId)
+                                    else if (page.phase === "connected") page.revealViewerRequested(page.selectedId)
+                                }
                             }
-                        }
-                        ViewButton {
-                            objectName: "readOnlyAction"
-                            visible: page.phase === "ready"
-                            Layout.preferredHeight: 34
-                            text: qsTr("只读观察")
-                            onClicked: page.readOnlyRequested(page.selectedId)
-                        }
-                        ViewButton {
-                            objectName: "sendFiles"
-                            visible: page.phase === "connected" && !!page.device
-                                && !!page.device.fileTransfer && !!page.device.canSendFiles
-                            enabled: page.settingsEnabled
-                            Layout.preferredHeight: 34
-                            text: qsTr("发送文件…")
-                            onClicked: page.sendFilesRequested()
-                        }
-                        ViewButton {
-                            objectName: "openFileManagerBtn"
-                            visible: page.phase === "connected" && !!page.device && !!page.device.canFileManager
-                            enabled: page.settingsEnabled
-                            Layout.preferredHeight: 34
-                            text: qsTr("文件管理")
-                            onClicked: page.fileManagerRequested()
+                            ViewButton {
+                                objectName: "readOnlyAction"
+                                visible: page.phase === "ready"
+                                Layout.preferredHeight: Theme.primaryActionHeight
+                                text: qsTr("只读观察")
+                                onClicked: page.readOnlyRequested(page.selectedId)
+                            }
+                            ViewButton {
+                                objectName: "sendFiles"
+                                visible: page.phase === "connected" && !!page.device
+                                    && !!page.device.fileTransfer && !!page.device.canSendFiles
+                                enabled: page.settingsEnabled
+                                Layout.preferredHeight: Theme.primaryActionHeight
+                                text: qsTr("发送文件…")
+                                onClicked: page.sendFilesRequested()
+                            }
+                            ViewButton {
+                                objectName: "openFileManagerBtn"
+                                visible: page.phase === "connected" && !!page.device && !!page.device.canFileManager
+                                enabled: page.settingsEnabled
+                                Layout.preferredHeight: Theme.primaryActionHeight
+                                text: qsTr("文件管理")
+                                onClicked: page.fileManagerRequested()
+                            }
                         }
                     }
                     PlainLabel {
@@ -540,7 +539,7 @@ Pane {
                         Layout.bottomMargin: 10
                         font.pixelSize: Theme.caption
                         wrapMode: Text.Wrap
-                        color: Theme.warning
+                        color: Theme.warningText
                         text: qsTr("对端 Windows 防火墙可能拦截入站连接，请在被控端「设置 → 网络与信令」中修复网络权限。")
                     }
                 KleinGroup {
@@ -568,7 +567,7 @@ Pane {
                         ViewButton {
                             id: media
                             objectName: "deviceMediaSettings"
-                        Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.preferredHeight: 42
+                        Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.preferredHeight: Theme.rowHeight
                         Layout.leftMargin: -8; Layout.rightMargin: -8
                             leftPadding: 8; rightPadding: 8
                             variant: "quiet"; text: qsTr("画质与音频")
@@ -581,7 +580,7 @@ Pane {
                                     horizontalAlignment: Text.AlignRight
                                     text: page.mediaSummary
                                     font.family: Theme.fontFamily
-                                    font.features: ({ "tnum": 1 })
+                                    textRole: "numeric"
                                     color: media.enabled ? Theme.secondary : Theme.muted
                                     font.pixelSize: Theme.compact
                                 }

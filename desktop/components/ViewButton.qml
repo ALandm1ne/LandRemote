@@ -5,10 +5,11 @@ Button {
     id: control
     property bool primary: false
     property bool selected: highlighted
-    property string variant: primary ? "primary" : "secondary"
+    property string role: primary ? "primary" : "secondary"
+    property string variant: role
     readonly property bool dark: variant === "dark"
     readonly property bool solid: variant === "primary" || (dark && selected)
-    readonly property bool danger: variant === "danger" || variant === "quiet-danger"
+    readonly property bool danger: variant === "destructive" || variant === "danger" || variant === "quiet-danger"
     readonly property bool quiet: variant === "quiet" || variant === "ghost" || variant === "quiet-danger"
     readonly property color foreground: {
         if (!enabled) return dark ? Theme.glassSecondary : solid ? Theme.primaryDisabledText : Theme.muted
@@ -18,9 +19,9 @@ Button {
         if (selected) return Theme.accentText
         return quiet && !hovered && !down ? Theme.secondary : Theme.ink
     }
-    implicitHeight: 32
+    implicitHeight: Theme.controlHeight
     padding: 0
-    horizontalPadding: 12
+    horizontalPadding: Theme.spaceMD
     hoverEnabled: true
     font.family: Theme.fontFamily
     font.pixelSize: Theme.compact
@@ -62,13 +63,6 @@ Button {
             if (control.selected) return control.hovered ? Theme.accent : Theme.tintBorder
             return Theme.lineStrong
         }
-        Rectangle {
-            anchors.fill: parent
-            anchors.margins: control.solid ? 2 : 0
-            radius: control.solid ? Theme.smallRadius : Theme.radius
-            visible: control.visualFocus
-            color: "transparent"
-            border.color: control.solid || control.dark ? Theme.primaryText : Theme.accent
-        }
+        KleinFocusRing { focused: control.visualFocus }
     }
 }

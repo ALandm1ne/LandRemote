@@ -29,6 +29,7 @@ Item {
             output.selectedMode = "inherit"
             output.selectedDeviceId = ""
             output.status = "idle"
+            output.activeId = ""
             output.activeName = ""
             output.errorText = ""
             output.supported = true
@@ -69,6 +70,74 @@ Item {
             compare(picker.displayText, "已保存设备（未连接）")
             compare(output.selectedDeviceId, "gone")
             compare(changes.count, 0)
+        }
+        function test_normalOutputFitsOneRow() {
+            const picker = findChild(output, "audioOutputPicker")
+            const caption = findChild(output, "audioOutputCaption")
+            const badge = findChild(output, "audioOutputRouteBadge")
+            output.activeId = "one"
+            for (const state of ["idle", "playing", "active", "follow_default"]) {
+                output.status = state
+                verify(!badge.visible && !caption.visible)
+                tryCompare(output, "implicitHeight", picker.implicitHeight)
+            }
+            output.errorText = "刷新设备失败"
+            tryVerify(() => caption.visible && output.implicitHeight > picker.height)
+            compare(caption.text, output.errorText)
+            output.errorText = ""
+            tryCompare(output, "implicitHeight", picker.implicitHeight)
+        }
+        function test_truncatedDeviceName() {
+            const picker = findChild(output, "audioOutputPicker")
+            const tip = findChild(picker, "comboValueToolTip")
+            verify(tip)
+            tryCompare(picker.contentItem, "truncated", true)
+            compare(tip.contentItem.textFormat, Text.PlainText)
+            compare(tip.contentItem.text, picker.displayText)
+            verify(tip.contentItem.text.includes(output.outputs[0].name))
+            output.activeName = output.outputs[0].name
+            output.status = "fallback"
+            const detail = findChild(output, "audioOutputCaption")
+            const detailTip = findChild(detail, "audioOutputDetailToolTip")
+            tryCompare(detail, "truncated", true)
+            compare(detailTip.contentItem.textFormat, Text.PlainText)
+            verify(detailTip.contentItem.text.includes(output.activeName))
+        }
+        function test_singleSelectionDuringRefresh() {
+            const picker = findChild(output, "audioOutputPicker")
+            mouseClick(picker)
+            tryCompare(output, "popupOpen", true)
+            const list = picker.popup.contentItem
+            tryVerify(() => !!list.itemAtIndex(3))
+            const option = list.itemAtIndex(3)
+            mousePress(option)
+            output.outputs = output.outputs.slice().reverse()
+            mouseRelease(option)
+            tryCompare(output, "popupOpen", false)
+            compare(changes.count, 1)
+            compare(output.selectedDeviceId, "two")
+            tryCompare(picker, "currentIndex", 2)
+        }
+        function test_refreshRetainsSelection() {
+            const picker = findChild(output, "audioOutputPicker")
+            output.selectedDeviceId = "two"
+            output.selectedMode = "pinned"
+            compare(picker.currentIndex, 3)
+            output.outputs = output.outputs.map(d => d.id === "two" ? Object.assign({}, d, {name: "耳机"}) : d)
+            compare(picker.currentIndex, 3)
+            compare(picker.displayText, "耳机")
+            compare(changes.count, 0)
+        }
+        function test_warningDetails() {
+            const caption = findChild(output, "audioOutputCaption")
+            const picker = findChild(output, "audioOutputPicker")
+            for (const state of ["waiting_pinned", "recovering", "unavailable", "fallback", "failed", "no-output"]) {
+                output.status = state
+                tryVerify(() => caption.visible && output.implicitHeight > picker.height)
+                verify(caption.text.length > 0)
+            }
+            output.status = "playing"
+            tryVerify(() => !caption.visible && output.implicitHeight === picker.height)
         }
         function test_status() {
             output.activeName = "扬声器"

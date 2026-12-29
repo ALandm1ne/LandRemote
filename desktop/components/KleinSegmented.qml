@@ -7,6 +7,8 @@ Rectangle {
     required property var model
     required property var currentValue
     property bool compactLabels: false
+    Accessible.role: Accessible.Grouping
+    Accessible.name: model.map(choice => choice.label).join(" / ")
     signal chosen(var value)
     readonly property int currentIndex: model.findIndex(choice => choice.value === currentValue)
     property real firstCellMinimumWidth: 0
@@ -16,7 +18,16 @@ Rectangle {
         if (index <= 0) return 2
         return 2 + Math.round(firstCell + (index - 1) * (span - firstCell) / Math.max(1, model.length - 1))
     }
-    implicitHeight: 32
+    function moveSelection(index, step) {
+        for (let next = index + step; next >= 0 && next < options.count; next += step) {
+            const option = options.objectAt(next)
+            if (!option || !option.enabled) continue
+            option.forceActiveFocus(Qt.TabFocusReason)
+            chosen(option.modelData.value)
+            return
+        }
+    }
+    implicitHeight: Theme.controlHeight
     implicitWidth: 84 * model.length + 4
     radius: Theme.radius
     color: Theme.segmentedTrack
@@ -42,6 +53,7 @@ Rectangle {
         Behavior on width { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
     }
     Instantiator {
+        id: options
         model: track.model
         // The old delegate survives until deleteLater. Detach it immediately
         // when a monitor change rebuilds the available frame rates.
@@ -55,9 +67,12 @@ Rectangle {
             objectName: modelData.objectName || ""
             enabled: modelData.enabled !== false
             highlighted: selected
+            Accessible.role: Accessible.RadioButton
             Accessible.name: modelData.label
             Accessible.checkable: true
             Accessible.checked: selected
+            Keys.onLeftPressed: track.moveSelection(index, -1)
+            Keys.onRightPressed: track.moveSelection(index, 1)
             x: track.boundary(index)
             y: 2
             width: track.boundary(index + 1) - x
@@ -87,7 +102,7 @@ Rectangle {
                 radius: Theme.smallRadius
                 color: option.down ? Theme.pressedSurface
                      : option.hovered && !option.selected ? Theme.hoverSurface : "transparent"
-                border.color: option.visualFocus ? Theme.accent : "transparent"
+                KleinFocusRing { focused: option.visualFocus; cornerRadius: Theme.smallRadius }
             }
         }
     }

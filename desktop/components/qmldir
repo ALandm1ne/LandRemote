@@ -1,11 +1,20 @@
 singleton Theme 1.0 Theme.qml
+singleton TransferFormat 1.0 TransferFormat.qml
+KleinComboBox 1.0 KleinComboBox.qml
+KleinToolTip 1.0 KleinToolTip.qml
+KleinDisclosure 1.0 KleinDisclosure.qml
 AudioOutputSelector 1.0 AudioOutputSelector.qml
+ControlCenterContent 1.0 ControlCenterContent.qml
 DeviceWorkspace 1.0 DeviceWorkspace.qml
+DisplayControls 1.0 DisplayControls.qml
 InboundBanner 1.0 InboundBanner.qml
 KleinGroup 1.0 KleinGroup.qml
 KleinSegmented 1.0 KleinSegmented.qml
 KleinSurface 1.0 KleinSurface.qml
 KleinDialog 1.0 KleinDialog.qml
+KleinDialogActions 1.0 KleinDialogActions.qml
+KleinCheckbox 1.0 KleinCheckbox.qml
+KleinFocusRing 1.0 KleinFocusRing.qml
 KleinField 1.0 KleinField.qml
 KleinProgress 1.0 KleinProgress.qml
 KleinSlider 1.0 KleinSlider.qml

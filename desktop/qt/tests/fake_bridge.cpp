@@ -368,9 +368,10 @@ public:
                 uploadBytes = 0;
                 resumed = false;
             } else if (op == "file-manager-download") {
-                // Hold the first attempt in preparation. The retry has received its first chunk.
-                downloadBytes = downloadState == "cancelled" ? 128 * 1024 : 0;
-                downloadState = "running";
+                // First attempt prepares, retry progresses, a subsequent download
+                // fails with a resumable prefix alongside the completed upload.
+                downloadBytes = downloadState.isEmpty() ? 0 : 128 * 1024;
+                downloadState = downloadState == "complete" ? "failed" : "running";
             } else if (op == "file-manager-task-action") {
                 const auto action = request["action"].toString();
                 const auto id = request["transferId"].toInteger();
@@ -428,7 +429,8 @@ private:
     static QJsonObject task(qint64 id, const QString &direction, const QString &name, const QString &state, int bytes)
     {
         return {{"id", QString::number(id)}, {"direction", direction}, {"fileName", name}, {"state", state},
-                {"bytesTotal", total}, {"bytesTransferred", bytes}, {"bytesPerSecond", state == "running" ? 256 * 1024 : 0}};
+                {"bytesTotal", total}, {"bytesTransferred", bytes}, {"bytesPerSecond", state == "running" ? 256 * 1024 : 0},
+                {"error", state == "failed" ? "连接已中断。请检查网络后继续传输。" : ""}};
     }
 
     void finishLater(QJsonObject &response, const QString &op, const QString &device)
@@ -585,6 +587,7 @@ int main(int argc, char **argv)
         idlePair["notice"] = scenario == "b2-approval" ? "请先申请操作员权限。" : "配对由系统服务管理，保存设备需要管理员批准。";
     }
     auto pairing = idlePair;
+    QString pairedDevice;
     QSet<QString> removedPeers;
     std::string line;
     while (std::getline(std::cin, line)) {
@@ -647,12 +650,16 @@ int main(int argc, char **argv)
                 pairing["expiresInSec"] = 119;
                 if (req["transport"] == "direct")
                     pairing["directEndpoints"] = QJsonArray{"studio.local:19443", "studio.mesh:19443"};
+            } else if (req["directAddr"] == "offline.local:19443") {
+                pairing["phase"] = "failed";
+                pairing["error"] = "无法连接到目标设备。";
             } else {
                 if (req["code"] != "ABCDEFGHJKLMNPQR" || (req["transport"] == "direct" && req["directAddr"] != "studio.local:19443")) return 7;
                 pairing["phase"] = "paired";
                 pairing["sas"] = "024681";
                 pairing["peerName"] = "工作站";
                 pairing["peerId"] = "0123456789ab";
+                pairedDevice = pairing["peerId"].toString() + QString(52, 'a');
             }
         } else if (b2 && op == "snapshot" && pairing["phase"] == "connecting") {
             pairing["phase"] = "approval-pending";
@@ -747,6 +754,11 @@ int main(int argc, char **argv)
         QJsonObject reply{{"v", 1}, {"ok", !busy && !transient}, {"code", busy ? "resident-in-use" : transient ? "unavailable" : "ok"},
             {"devices", scenario == "empty" ? QJsonArray{} : QJsonArray{row}}, {"host", "测试主机"}, {"message", busy ? "已有管理者" : transient ? "稍后再试" : "测试快照"},
             {"canDisconnect", inbound}, {"closeMode", mode}};
+        if (!pairedDevice.isEmpty()) {
+            auto devices = reply["devices"].toArray();
+            devices.append(QJsonObject{{"deviceId", pairedDevice}, {"name", "工作站"}, {"phase", "ready"}});
+            reply["devices"] = devices;
+        }
         if (op == "get-diag-config")
             reply["diagConfig"] = QJsonObject{{"uploadUrl",""},{"hasToken",false},{"defaultExportDir","C:/Downloads"}};
         if (scenario == "service-action-stopped") reply["message"] = "主机诊断\n连接状态";

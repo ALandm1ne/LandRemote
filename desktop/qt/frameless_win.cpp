@@ -151,6 +151,14 @@ thread_local QHash<HWND, Chrome *> frames;
 
 QRect pixels(RECT r) { return {r.left, r.top, r.right - r.left, r.bottom - r.top}; }
 
+void syncMotionPreference(QQuickWindow *window)
+{
+    BOOL animations = TRUE;
+    if (window && window->metaObject()->indexOfProperty("reducedMotion") >= 0
+        && SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0))
+        window->setProperty("reducedMotion", !animations);
+}
+
 void maximizeArea(RECT &r)
 {
     MONITORINFO info{sizeof(info)};
@@ -406,6 +414,7 @@ LRESULT CALLBACK chromeProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR 
         }
         const auto generation = guarded ? guarded->layoutGeneration : 0;
         const auto result = DefSubclassProc(hwnd, msg, wp, lp);
+        if (msg == WM_SETTINGCHANGE && guarded) syncMotionPreference(guarded->window);
         if (relayout && guarded) {
             // Wait for screen, DPR and geometry notifications from this turn.
             // Repeated transitions invalidate earlier queued completions.
@@ -479,6 +488,7 @@ void Frameless::attach(QQuickWindow *window)
         return;
     }
     frames.insert(hwnd, chrome);
+    syncMotionPreference(window);
     window->installEventFilter(chrome);
     // Quick may update the cursor during frame-synchronous input without a CursorChange.
     QObject::connect(window, &QQuickWindow::afterAnimating, chrome, &Chrome::restoreResizeCursorIfNeeded);

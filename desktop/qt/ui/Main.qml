@@ -17,13 +17,14 @@ ApplicationWindow {
     flags: Qt.Window | Qt.FramelessWindowHint | Qt.WindowMinMaxButtonsHint | Qt.WindowSystemMenuHint
     readonly property real captionHeight: bar.height
     readonly property bool conflictingModal: closePrompt.visible || deviceMedia.visible || sendDialog.visible || endInbound.visible
-        || unpairDialog.visible || managedPair.visible || fileManagerDialog.visible || pairDialog.visible || managedPair.visible || settings.conflictingModal
+        || unpairDialog.visible || managedPair.visible || fileManagerDialog.visible || pairDialog.visible || settings.conflictingModal
     readonly property bool updateConfirmVisible: updateConfirmDialog.visible
     readonly property bool otherModal: conflictingModal || updateConfirmVisible
     readonly property bool hasModal: settings.visible || otherModal
     readonly property real captionEnd: hasModal ? 0 : actions.x
     readonly property rect maximizeButtonRect: hasModal ? Qt.rect(0, 0, 0, 0)
-        : Qt.rect(windowButtons.x + maximize.x, windowButtons.y + maximize.y, maximize.width, maximize.height)
+        : windowButtons.maximizeButtonRect
+    property bool reducedMotion: false
     property bool maximizeHovered: false
     property bool maximizePressed: false
     readonly property bool darkChrome: Views.Theme.darkMode
@@ -197,6 +198,8 @@ ApplicationWindow {
         if (!id) blockInstall(qsTr("无法开始安装，请重新确认更新。"))
     }
     property var viewer: null
+    readonly property bool viewerFullscreen: !!viewer && viewer.visibility === Window.FullScreen
+    onViewerFullscreenChanged: shell.setViewerFullscreen(viewerFullscreen)
     Component {
         id: viewerFactory
         RemoteViewerWindow {
@@ -295,6 +298,9 @@ ApplicationWindow {
     }
     Connections {
         target: root.shell
+        function onExitViewerFullscreenRequested() {
+            if (root.viewerFullscreen) root.viewer.exitFullscreen()
+        }
         function onShuttingDown() {
             root.showUpdatesAfterModal = false
             root.clearUpdateIntent()
@@ -314,7 +320,7 @@ ApplicationWindow {
         if (settings.visible) { settings.done(); return }
         if (deviceMedia.visible) { deviceMedia.close(); return }
         if (sendDialog.visible) { sendDialog.close(); return }
-        if (fileManagerDialog.visible) { fileManagerDialog.close(); return }
+        if (fileManagerDialog.visible) { fileManagerDialog.requestClose(); return }
         if (pairDialog.visible) { pairDialog.close(); return }
         if (unpairDialog.visible) { unpairDialog.close(); return }
         if (managedPair.visible) { managedPair.close(); return }
@@ -327,16 +333,23 @@ ApplicationWindow {
     FileManagerDialog { id: fileManagerDialog; bridge: root.bridge }
     PairDeviceDialog {
         id: pairDialog; bridge: root.bridge
+        onUnpairRequested: (id, name) => {
+            // Closing resets the one-time code and refreshes the trusted device list.
+            pairDialog.close()
+            unpairDialog.peerId = id
+            unpairDialog.peerName = name
+            unpairDialog.open()
+        }
         onOpenSettingsRequested: pageIndex => {
             pairDialog.close()
             settings.showPage(pageIndex)
         }
     }
     Views.KleinDialog {
+        dialogRole: "alert"
         id: managedPair
         objectName: "managedPairDialog"
         title: qsTr("通过系统服务配对")
-        width: Math.min(460, parent.width - 32)
         readonly property var info: root.bridge.pairState
         readonly property bool confirming: info.phase === "approval-pending"
         readonly property bool terminal: ["committed", "cancelled", "failed"].includes(info.phase)
@@ -375,27 +388,26 @@ ApplicationWindow {
                 font.family: Views.Theme.monoFontFamily; font.pixelSize: Views.Theme.title
                 text: managedPair.info.sas || managedPair.info.code || ""
             }
-            RowLayout {
-                Layout.alignment: Qt.AlignRight
-                Views.ViewButton {
-                    text: managedPair.info.active ? qsTr("取消配对") : qsTr("关闭")
-                    enabled: !root.bridge.busy && managedPair.info.phase !== "committing"
-                    onClicked: managedPair.close()
-                }
-                Views.ViewButton {
-                    objectName: "managedStartPairButton"
-                    visible: managedPair.info.phase === "idle"
-                    enabled: !!managedPair.info.canPairServer && !root.accessBlocked && !root.bridge.busy && !managedPair.approving
-                    variant: "primary"; text: qsTr("生成配对码")
-                    onClicked: root.bridge.startPair({role: "host", transport: "signal_server"})
-                }
-                Views.ViewButton {
-                    objectName: "managedConfirmPairButton"
-                    visible: managedPair.confirming
-                    enabled: !root.accessBlocked && !root.bridge.busy && !managedPair.approving
-                    variant: "primary"; text: qsTr("安全码一致，请求管理员确认")
-                    onClicked: root.bridge.confirmPair()
-                }
+        }
+        footer: Views.KleinDialogActions {
+            Views.ViewButton {
+                text: managedPair.info.active ? qsTr("取消配对") : qsTr("关闭")
+                enabled: !root.bridge.busy && managedPair.info.phase !== "committing"
+                onClicked: managedPair.close()
+            }
+            Views.ViewButton {
+                objectName: "managedStartPairButton"
+                visible: managedPair.info.phase === "idle"
+                enabled: !!managedPair.info.canPairServer && !root.accessBlocked && !root.bridge.busy && !managedPair.approving
+                variant: "primary"; text: qsTr("生成配对码")
+                onClicked: root.bridge.startPair({role: "host", transport: "signal_server"})
+            }
+            Views.ViewButton {
+                objectName: "managedConfirmPairButton"
+                visible: managedPair.confirming
+                enabled: !root.accessBlocked && !root.bridge.busy && !managedPair.approving
+                variant: "primary"; text: qsTr("安全码一致，请求管理员确认")
+                onClicked: root.bridge.confirmPair()
             }
         }
     }
@@ -411,28 +423,6 @@ ApplicationWindow {
         sequence: "F5"
         enabled: workspace.refreshEnabled && !root.hasModal
         onActivated: root.bridge.refresh()
-    }
-    component WindowButton: AbstractButton {
-        id: action
-        required property string glyph
-        implicitWidth: 46
-        implicitHeight: bar.height
-        hoverEnabled: true
-        readonly property bool held: down || (action === maximize && root.maximizePressed)
-        readonly property bool hot: hovered || held || visualFocus || (action === maximize && root.maximizeHovered)
-        background: Rectangle {
-            color: !action.hot ? "transparent"
-                : action.glyph === "close" ? (action.held ? Views.Theme.dangerPressed : Views.Theme.dangerSolid)
-                : action.held ? Views.Theme.pressedSurface : Views.Theme.rowSelected
-            border.color: action.visualFocus ? Views.Theme.accent : "transparent"
-        }
-        contentItem: Item {
-            UtilityIcon {
-                anchors.centerIn: parent
-                glyph: action.glyph
-                ink: action.hot && glyph === "close" ? Views.Theme.primaryText : Views.Theme.ink
-            }
-        }
     }
     header: Rectangle {
         id: bar
@@ -539,10 +529,11 @@ ApplicationWindow {
                 }
             }
             ThemeToggleButton {
+                reducedMotion: root.reducedMotion
                 enabled: root.bridge.preferencesAvailable && !root.bridge.busy && !reveal.visible
                 onClicked: {
                     const point = mapToItem(reveal, width / 2, height / 2)
-                    reveal.captureAndReveal(point.x, point.y)
+                    if (!root.reducedMotion) reveal.captureAndReveal(point.x, point.y)
                     root.pendingTheme = Views.Theme.darkMode ? "light" : "dark"
                     root.bridge.setThemeMode(root.pendingTheme)
                 }
@@ -576,41 +567,31 @@ ApplicationWindow {
             width: topUpdateButton.width; height: topUpdateButton.height
             HoverHandler { id: backgroundCheckHover }
         }
-        Row {
+        WindowControls {
             id: windowButtons
             anchors.right: parent.right
-            WindowButton {
-                objectName: "minimizeButton"; text: qsTr("最小化"); glyph: "minimize"
-                onClicked: root.showMinimized()
-            }
-            WindowButton {
-                id: maximize
-                objectName: "maximizeButton"
-                glyph: root.visibility === Window.Maximized ? "restore" : "maximize"
-                text: root.visibility === Window.Maximized ? qsTr("还原") : qsTr("最大化")
-                onClicked: root.toggleMaximized()
-            }
-            WindowButton {
-                objectName: "closeButton"; text: qsTr("关闭"); glyph: "close"
-                onClicked: root.close()
-            }
+            targetWindow: root
+            buttonWidth: 46
+            buttonHeight: bar.height
+            onCloseRequested: root.close()
         }
         Rectangle { anchors.bottom: parent.bottom; height: 1; width: parent.width; color: Views.Theme.line }
     }
 
     component ManagedBanner: Rectangle {
+        property bool waiting: false
         property alias text: label.text
         width: parent.width
         implicitHeight: label.implicitHeight + 16
-        color: Views.Theme.accentSoft
+        color: waiting ? Views.Theme.inset : Views.Theme.warningBg
         Views.PlainLabel {
             id: label
             anchors.centerIn: parent
             width: parent.width - 32
             wrapMode: Text.Wrap; elide: Text.ElideNone
-            color: Views.Theme.accentText; font.pixelSize: Views.Theme.compact
+            color: parent.waiting ? Views.Theme.secondary : Views.Theme.warningText; font.pixelSize: Views.Theme.compact
         }
-        Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Views.Theme.tintBorder }
+        Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: parent.waiting ? Views.Theme.line : Views.Theme.warningBorder }
     }
     Column {
         id: serviceNotices
@@ -627,8 +608,9 @@ ApplicationWindow {
         }
         ManagedBanner {
             objectName: "managedApprovalBanner"
+            waiting: true
             visible: root.bridge.managedMode && root.bridge.approvalPending
-            text: qsTr("正在等待管理员通过 Windows 用户账户控制 (UAC) 批准请求（%1）。仍可断开共享或撤销控制。")
+            text: qsTr("正在等待管理员通过 Windows 用户账户控制 (UAC) 批准请求（%1）。仍可停止共享或切换为仅观看。")
                 .arg(root.bridge.approvalStatus || qsTr("待批准"))
         }
     }
@@ -642,6 +624,8 @@ ApplicationWindow {
                 spacing: 8
                 Views.PlainLabel {
                     objectName: "managedTitle"
+                    color: root.startFailed ? Views.Theme.danger
+                        : root.accessBlocked || root.conflict ? Views.Theme.warningText : Views.Theme.ink
                     Layout.fillWidth: true
                     horizontalAlignment: Text.AlignHCenter
                     text: root.startFailed ? qsTr("后台系统服务启动失败")
@@ -743,19 +727,9 @@ ApplicationWindow {
         id: statusFooter
         Rectangle {
             implicitHeight: status.implicitHeight; color: Views.Theme.sidebar
-            Rectangle { width: parent.width; height: 1; color: Views.Theme.line }
             ColumnLayout {
                 id: status
                 width: parent.width; spacing: 0
-                Views.InboundBanner {
-                    Layout.fillWidth: true
-                    visible: root.bridge.canDisconnect
-                    status: root.bridge.inboundStatus
-                    canRevoke: root.bridge.canRevokeControl
-                    busy: root.bridge.busy
-                    onRevokeRequested: root.bridge.setControlPolicy("read-only")
-                    onDisconnectRequested: endInbound.open()
-                }
                 RowLayout {
                     id: attempt
                     readonly property bool canTry: workspace.device?.canAttemptViewer === true
@@ -765,7 +739,8 @@ ApplicationWindow {
                     Views.PlainLabel {
                         objectName: "managedViewerHint"
                         Layout.fillWidth: true; Layout.minimumWidth: 0
-                        wrapMode: Text.Wrap; color: Views.Theme.secondary; font.pixelSize: Views.Theme.compact
+                        wrapMode: Text.Wrap; color: attempt.canTry ? Views.Theme.secondary : Views.Theme.warningText
+                        font.pixelSize: Views.Theme.compact
                         text: attempt.canTry ? qsTr("设备在线状态未知，可尝试连接。") : qsTr("系统服务暂不允许连接此设备。")
                     }
                     Views.ViewButton {
@@ -781,7 +756,6 @@ ApplicationWindow {
                         onClicked: root.bridge.startDevice(root.selectedId, true)
                     }
                 }
-                Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Views.Theme.line }
                 RowLayout {
                     id: progressRow
                     readonly property var info: root.bridge.transfer
@@ -795,10 +769,13 @@ ApplicationWindow {
                     }
                     Views.KleinProgress {
                         objectName: "transferProgress"; Layout.preferredWidth: root.narrow ? 68 : 140
+                        indeterminate: !!progressRow.info.active && !(progressRow.info.bytesTotal > 0)
                         value: progressRow.info.bytesTotal > 0 ? progressRow.info.bytesTransferred / progressRow.info.bytesTotal : progressRow.info.state === "complete" ? 1 : 0
                     }
                     Views.PlainLabel {
-                        text: (progressRow.info.bytesTransferred || 0) + " / " + (progressRow.info.bytesTotal || 0) + " B"
+                        textRole: "numeric"
+                        text: Views.TransferFormat.size(progressRow.info.bytesTransferred || 0) + " / "
+                            + Views.TransferFormat.size(progressRow.info.bytesTotal)
                         font.pixelSize: Views.Theme.caption; color: Views.Theme.secondary
                     }
                     Views.ViewButton {
@@ -806,82 +783,88 @@ ApplicationWindow {
                         enabled: !root.bridge.busy; onClicked: root.bridge.cancelTransfer()
                     }
                 }
-                RowLayout {
+                Views.InboundBanner {
                     Layout.fillWidth: true
-                    Layout.preferredHeight: 30
-                    Layout.leftMargin: 16; Layout.rightMargin: 16
-                    spacing: 6
-                    Views.StatusBadge {
-                        objectName: "serviceBadge"
-                        text: root.serviceStatus
-                        tone: root.serviceTone
-                    }
-                    Views.ViewButton {
-                        id: serviceLink
-                        objectName: "serviceWarningLink"
-                        visible: !root.bridge.serviceRunning && root.bridge.updateEnabled && !root.conflict
-                        variant: "quiet"
-                        implicitHeight: 24
-                        horizontalPadding: 6
-                        text: qsTr("恢复系统服务")
-                        contentItem: Views.PlainLabel {
-                            text: serviceLink.text
-                            font.pixelSize: Views.Theme.caption
-                            color: Views.Theme.warning
-                            verticalAlignment: Text.AlignVCenter
+                    sharing: root.bridge.canDisconnect
+                    status: root.bridge.inboundStatus
+                    canRevoke: root.bridge.canRevokeControl
+                    busy: root.bridge.busy
+                    onRevokeRequested: root.bridge.setControlPolicy("read-only")
+                    onDisconnectRequested: endInbound.open()
+                    details: RowLayout {
+                        spacing: 6
+                        Views.StatusBadge {
+                            objectName: "serviceBadge"
+                            text: root.serviceStatus
+                            tone: root.serviceTone
                         }
-                        onClicked: settings.showPage(0)
-                    }
-                    Views.PlainLabel {
-                        objectName: "localHostStatus"
-                        visible: root.bridge.hostObservable
-                        Layout.minimumWidth: 0
-                        Layout.maximumWidth: firewallLink.visible ? 160 : root.narrow ? 210 : 360
-                        elide: Text.ElideRight
-                        font.pixelSize: Views.Theme.caption; color: Views.Theme.secondary
-                        text: root.bridge.host ? qsTr("· %1").arg(root.bridge.host) : qsTr("· 后台服务")
-                    }
-                    Views.ViewButton {
-                        id: firewallLink
-                        objectName: "firewallWarningLink"
-                        readonly property string status: root.bridge.firewallStatus.status || ""
-                        visible: status === "blocked_auto" || status === "missing_allow" || status === "blocked_custom"
-                        variant: "quiet"
-                        implicitHeight: 24
-                        horizontalPadding: 6
-                        text: status === "blocked_custom" ? qsTr("防火墙策略受限 · 查看") : qsTr("防火墙可能拦截入站 · 去修复")
-                        contentItem: Views.PlainLabel {
-                            text: firewallLink.text
-                            font.pixelSize: Views.Theme.caption
-                            color: Views.Theme.warning
-                            verticalAlignment: Text.AlignVCenter
-                        }
-                        onClicked: settings.showPage(2)
-                    }
-                    Views.PlainLabel {
-                        id: feedback
-                        objectName: "feedback"
-                        Layout.fillWidth: true; Layout.minimumWidth: 0
-                        font.pixelSize: Views.Theme.caption; color: Views.Theme.secondary
-                        horizontalAlignment: Text.AlignRight
-                        readonly property string rawText: root.bridge.busy ? qsTr("正在处理请求…")
-                            : root.managed ? "" : root.bridge.message
-                                || (root.bridge.canDisconnect ? "" : root.bridge.inboundStatus)
-                        text: rawText.replace(/\r?\n/g, " · ")
-                        maximumLineCount: 1
-                        elide: Text.ElideRight
-                        HoverHandler { id: feedbackHover }
-                        ToolTip {
-                            objectName: "feedbackToolTip"
-                            visible: feedbackHover.hovered && (feedback.truncated || feedback.text !== feedback.rawText)
-                            text: feedback.rawText
-                            delay: 550
-                            width: Math.min(implicitWidth, root.width - 32)
+                        Views.ViewButton {
+                            id: serviceLink
+                            objectName: "serviceWarningLink"
+                            visible: !root.bridge.serviceRunning && root.bridge.updateEnabled && !root.conflict
+                            variant: "quiet"
+                            implicitHeight: 24
+                            horizontalPadding: 6
+                            text: qsTr("恢复系统服务")
                             contentItem: Views.PlainLabel {
-                                text: feedback.rawText; wrapMode: Text.Wrap; elide: Text.ElideNone; font.pixelSize: Views.Theme.caption
+                                text: serviceLink.text
+                                font.pixelSize: Views.Theme.caption
+                                color: Views.Theme.warningText
+                                verticalAlignment: Text.AlignVCenter
                             }
-                            background: Rectangle {
-                                color: Views.Theme.surface; border.color: Views.Theme.lineStrong; radius: Views.Theme.radius
+                            onClicked: settings.showPage(0)
+                        }
+                        Views.PlainLabel {
+                            objectName: "localHostStatus"
+                            visible: root.bridge.hostObservable
+                            Layout.minimumWidth: 0
+                            Layout.maximumWidth: firewallLink.visible ? 160 : root.narrow ? 210 : 360
+                            elide: Text.ElideRight
+                            font.pixelSize: Views.Theme.caption; color: Views.Theme.secondary
+                            text: root.bridge.host ? qsTr("· %1").arg(root.bridge.host) : qsTr("· 后台服务")
+                        }
+                        Views.ViewButton {
+                            id: firewallLink
+                            objectName: "firewallWarningLink"
+                            readonly property string status: root.bridge.firewallStatus.status || ""
+                            visible: status === "blocked_auto" || status === "missing_allow" || status === "blocked_custom"
+                            variant: "quiet"
+                            implicitHeight: 24
+                            horizontalPadding: 6
+                            text: status === "blocked_custom" ? qsTr("防火墙策略受限 · 查看") : qsTr("防火墙可能拦截入站 · 去修复")
+                            contentItem: Views.PlainLabel {
+                                text: firewallLink.text
+                                font.pixelSize: Views.Theme.caption
+                                color: Views.Theme.warningText
+                                verticalAlignment: Text.AlignVCenter
+                            }
+                            onClicked: settings.showPage(2)
+                        }
+                        Views.PlainLabel {
+                            id: feedback
+                            objectName: "feedback"
+                            Layout.fillWidth: true; Layout.minimumWidth: 0
+                            font.pixelSize: Views.Theme.caption; color: Views.Theme.secondary
+                            horizontalAlignment: Text.AlignRight
+                            readonly property string rawText: root.bridge.busy ? qsTr("正在处理请求…")
+                                : root.managed ? "" : root.bridge.message
+                                    || (root.bridge.canDisconnect ? "" : root.bridge.inboundStatus)
+                            text: rawText.replace(/\r?\n/g, " · ")
+                            maximumLineCount: 1
+                            elide: Text.ElideRight
+                            HoverHandler { id: feedbackHover }
+                            ToolTip {
+                                objectName: "feedbackToolTip"
+                                visible: feedbackHover.hovered && (feedback.truncated || feedback.text !== feedback.rawText)
+                                text: feedback.rawText
+                                delay: 550
+                                width: Math.min(implicitWidth, root.width - 32)
+                                contentItem: Views.PlainLabel {
+                                    text: feedback.rawText; wrapMode: Text.Wrap; elide: Text.ElideNone; font.pixelSize: Views.Theme.caption
+                                }
+                                background: Rectangle {
+                                    color: Views.Theme.surface; border.color: Views.Theme.lineStrong; radius: Views.Theme.radius
+                                }
                             }
                         }
                     }
@@ -964,13 +947,13 @@ ApplicationWindow {
         }
     }
     Views.KleinDialog {
+        dialogRole: "alert"
         id: unpairDialog; objectName: "unpairDeviceDialog"
         property string peerId: ""
         property string peerName: ""
-        width: Math.min(430, root.width - 40)
         title: qsTr("解除配对？")
         contentItem: ColumnLayout {
-            spacing: 14
+            spacing: Views.Theme.spaceMD
             RowLayout {
                 Layout.fillWidth: true; spacing: 8
                 Views.PlainLabel {
@@ -991,34 +974,32 @@ ApplicationWindow {
                 color: Views.Theme.secondary
                 text: qsTr("将立即断开与该设备的连接、移除本机信任及专属偏好。如需再次使用，需要重新配对。")
             }
-            RowLayout {
-                Layout.fillWidth: true; spacing: 8
-                Item { Layout.fillWidth: true }
-                Views.ViewButton { objectName: "cancelUnpairButton"; text: qsTr("取消"); onClicked: unpairDialog.close() }
-                Views.ViewButton {
-                    objectName: "confirmUnpairButton"; text: qsTr("解除配对"); variant: "danger"
-                    enabled: root.bridge.controllerAvailable && !root.bridge.busy && !!unpairDialog.peerId
-                    onClicked: {
-                        const target = unpairDialog.peerId
-                        unpairDialog.close()
-                        root.bridge.unpairDevice(target)
-                    }
+        }
+        footer: Views.KleinDialogActions {
+            Views.ViewButton { objectName: "cancelUnpairButton"; text: qsTr("取消"); onClicked: unpairDialog.close() }
+            Views.ViewButton {
+                objectName: "confirmUnpairButton"; text: qsTr("解除配对"); role: "destructive"
+                enabled: root.bridge.controllerAvailable && !root.bridge.busy && !!unpairDialog.peerId
+                    && root.bridge.devices.some(row => row.deviceId === unpairDialog.peerId)
+                onClicked: {
+                    const target = unpairDialog.peerId
+                    unpairDialog.close()
+                    root.bridge.unpairDevice(target)
                 }
             }
         }
     }
     Views.KleinDialog {
+        dialogRole: "alert"
         id: endInbound; objectName: "endInboundDialog"
-        width: Math.min(416, root.width - 40)
-        title: qsTr("断开本机屏幕共享？")
+        title: qsTr("停止共享屏幕？")
         contentItem: ColumnLayout {
-            spacing: 16
+            spacing: Views.Theme.spaceMD
             Views.PlainLabel { Layout.fillWidth: true; wrapMode: Text.Wrap; text: qsTr("这会结束对方对本机的观看和控制，不会关闭你正在查看的其他设备。") }
-            RowLayout {
-                Item { Layout.fillWidth: true }
-                Views.ViewButton { text: qsTr("取消"); onClicked: endInbound.close() }
-                Views.ViewButton { objectName: "confirmDisconnect"; text: qsTr("断开入站"); variant: "danger"; enabled: root.bridge.canDisconnect && !root.bridge.busy; onClicked: { endInbound.close(); root.bridge.disconnectSession() } }
-            }
+        }
+        footer: Views.KleinDialogActions {
+            Views.ViewButton { text: qsTr("取消"); onClicked: endInbound.close() }
+            Views.ViewButton { objectName: "confirmDisconnect"; text: qsTr("停止共享"); role: "destructive"; enabled: root.bridge.canDisconnect && !root.bridge.busy; onClicked: { endInbound.close(); root.bridge.disconnectSession() } }
         }
     }
     SettingsDialog {
@@ -1036,11 +1017,11 @@ ApplicationWindow {
         }
     }
     Views.KleinDialog {
+        dialogRole: "alert"
         id: updateConfirmDialog
         objectName: "updateConfirmDialog"
         property string summary
         property var previousFocus: null
-        width: Math.min(460, root.width - 32)
         title: qsTr("安装更新并断开远程连接？")
         closePolicy: Popup.CloseOnEscape
         onAboutToShow: previousFocus = root.activeFocusItem
@@ -1056,7 +1037,7 @@ ApplicationWindow {
             previousFocus = null
         }
         contentItem: ColumnLayout {
-            spacing: 14
+            spacing: Views.Theme.spaceMD
             Views.PlainLabel {
                 objectName: "updateSessionSummary"
                 Layout.fillWidth: true; Layout.minimumWidth: 0
@@ -1069,21 +1050,18 @@ ApplicationWindow {
                 color: Views.Theme.secondary
                 text: qsTr("点击「继续安装」后，将先请求 Windows 管理员授权。授权通过后会自动断开当前远程连接、恢复本机显示器并重启 LandRemote 与系统服务。如果你正在远程操作本机，请在断开前完成管理员授权，更新完成后稍等片刻即可重新连接。")
             }
-            Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Views.Theme.line }
-            RowLayout {
-                Layout.fillWidth: true; spacing: 10
-                Item { Layout.fillWidth: true }
-                Views.ViewButton {
-                    objectName: "updateConfirmCancelButton"; text: qsTr("取消")
-                    Layout.preferredWidth: 86
-                    onClicked: root.clearUpdateIntent()
-                }
-                Views.ViewButton {
-                    objectName: "updateConfirmProceedButton"; text: qsTr("继续安装"); variant: "primary"
-                    enabled: updateConfirmDialog.visible && !root.bridge.busy && !root.updateInfo.revalidating
-                        && root.updateInfo.state === "ready" && root.intentMatches()
-                    onClicked: root.applyPreflight(true)
-                }
+        }
+        footer: Views.KleinDialogActions {
+            Views.ViewButton {
+                objectName: "updateConfirmCancelButton"; text: qsTr("取消")
+                Layout.preferredWidth: 86
+                onClicked: root.clearUpdateIntent()
+            }
+            Views.ViewButton {
+                objectName: "updateConfirmProceedButton"; text: qsTr("继续安装"); variant: "primary"
+                enabled: updateConfirmDialog.visible && !root.bridge.busy && !root.updateInfo.revalidating
+                    && root.updateInfo.state === "ready" && root.intentMatches()
+                onClicked: root.applyPreflight(true)
             }
         }
     }

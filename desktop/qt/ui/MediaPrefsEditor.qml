@@ -18,6 +18,8 @@ ColumnLayout {
     property bool inSession: false
     property var stats: ({})
     readonly property bool formatControls: quality && (!inSession || prefs.videoCodec !== undefined)
+    readonly property int bitrate: prefs.bitrateMbps || 0
+    readonly property int fpsCap: prefs.fpsCap || 0
     readonly property int targetFps: (stats.requestedFpsCap ?? prefs.fpsCap) || stats.monitorRefreshHz || monitorRefreshHz
     readonly property var fpsChoices: {
         const hz = monitorRefreshHz > 0 ? monitorRefreshHz : 60
@@ -26,12 +28,12 @@ ColumnLayout {
         return [0, ...rates.sort((a, b) => a - b)]
     }
     signal edited(var change)
-    spacing: 10
+    spacing: Views.Theme.spaceMD
 
     component PropertyRow: RowLayout {
         Layout.fillWidth: true
-        Layout.preferredHeight: 42
-        spacing: 10
+        Layout.preferredHeight: Views.Theme.rowHeight
+        spacing: Views.Theme.spaceSM
     }
     component Divider: Rectangle {
         Layout.fillWidth: true
@@ -45,134 +47,151 @@ ColumnLayout {
         color: Views.Theme.secondary
         font.pixelSize: Views.Theme.caption
     }
-    component Readout: Views.PlainLabel {
-        Layout.preferredWidth: 80
-        horizontalAlignment: Text.AlignRight
-        font.pixelSize: Views.Theme.compact
-        font.weight: Font.DemiBold
-    }
     component Choices: Views.KleinSegmented {
-        id: choices
         required property var values
         required property var labels
         required property var current
         property var shortLabels: labels
-        property bool stretch: false
-        compactLabels: stretch
-        Layout.fillWidth: stretch
-        Layout.preferredWidth: stretch ? 1 : 210
+        Layout.preferredWidth: 210
         Layout.minimumWidth: 0
         currentValue: current
         model: values.map((value, i) => ({
             value: value, label: labels[i] ?? "", shortLabel: shortLabels[i] ?? ""
         }))
     }
-    component CustomValue: PropertyRow {
-        id: custom
+    component NumberField: Views.KleinField {
+        id: field
         required property int minimum
         required property int maximum
-        required property string label
-        required property string unit
-        required property string fieldName
+        required property int current
+        readonly property string readout: current ? String(current) : ""
         signal applied(int value)
-        spacing: 8
-        Views.PlainLabel {
-            Layout.fillWidth: true; font.pixelSize: Views.Theme.compact
-            color: Views.Theme.secondary; text: custom.label
+        signal editEnded()
+        Layout.preferredWidth: 72
+        Layout.preferredHeight: Views.Theme.compactControlHeight
+        horizontalAlignment: TextInput.AlignRight
+        validator: IntValidator { bottom: field.minimum; top: field.maximum; locale: "C" }
+        inputMethodHints: Qt.ImhDigitsOnly
+        color: acceptableInput || !text ? Views.Theme.ink : Views.Theme.danger
+        placeholderText: minimum + "–" + maximum
+        Accessible.description: qsTr("范围 %1 到 %2，按回车确认").arg(minimum).arg(maximum)
+        // Changes from the slider or a preset replace the readout. Unrelated
+        // telemetry updates must leave an in-progress edit alone.
+        onReadoutChanged: text = readout
+        Component.onCompleted: text = readout
+        function finish(accept) {
+            const value = Number(text)
+            if (accept && visible && acceptableInput && Number.isInteger(value) && value !== current)
+                applied(value)
+            text = readout
+            editEnded()
         }
-        Views.KleinField {
-            id: field
-            objectName: custom.fieldName
-            Layout.preferredWidth: 80
-            Layout.preferredHeight: 28
-            horizontalAlignment: TextInput.AlignRight
-            Accessible.name: custom.label + " (" + custom.unit + ")"
-            placeholderText: custom.minimum + "–" + custom.maximum
-            validator: IntValidator { bottom: custom.minimum; top: custom.maximum; locale: "C" }
-            inputMethodHints: Qt.ImhDigitsOnly
-            function commit() {
-                if (acceptableInput && Number.isInteger(Number(text))) {
-                    custom.applied(Number(text))
-                    clear()
-                }
-            }
-            onAccepted: commit()
+        onAccepted: finish(true)
+        onActiveFocusChanged: {
+            if (activeFocus) selectAll()
+            else finish(true)
         }
-        Caption {
-            Layout.fillWidth: false; Layout.preferredWidth: 36
-            text: custom.unit
-        }
-        Views.ViewButton {
-            text: qsTr("应用")
-            implicitHeight: 28
-            enabled: field.acceptableInput
-            onClicked: field.commit()
-        }
+        Keys.onEscapePressed: finish(false)
     }
 
     Views.KleinGroup {
         title: qsTr("画质与帧率")
         visible: editor.quality
+        Views.KleinSwitch {
+            objectName: "autoBitrate"
+            Layout.fillWidth: true
+            Layout.preferredHeight: Views.Theme.rowHeight
+            trailingIndicator: true
+            text: qsTr("自动码率")
+            checked: !editor.bitrate
+            property int manualRate: 30
+            onVisibleChanged: if (!visible) manualRate = 30
+            onToggled: {
+                if (checked) manualRate = editor.bitrate
+                editor.edited({bitrateMbps: checked ? 0 : manualRate})
+            }
+        }
+        Choices {
+            objectName: "bitratePresets"
+            visible: editor.bitrate > 0
+            Accessible.name: qsTr("常用码率")
+            Layout.fillWidth: true
+            Layout.preferredWidth: 1
+            values: [15, 30, 50]
+            labels: values.map(rate => rate + " Mbps")
+            current: editor.bitrate
+            onChosen: rate => editor.edited({bitrateMbps: rate})
+        }
         PropertyRow {
-            Views.PlainLabel { text: qsTr("画面码率") }
+            visible: editor.bitrate > 0
+            Layout.topMargin: Views.Theme.spaceXS
             Views.KleinSlider {
                 id: rateSlider; objectName: "targetBitrate"
                 Layout.fillWidth: true; Layout.minimumWidth: 60
-                Accessible.name: qsTr("预期码率")
+                Accessible.name: qsTr("预期码率 (Mbps)")
                 from: 1; to: 300; stepSize: 1; live: false
-                value: Math.max(1, editor.prefs.bitrateMbps || 0)
-                opacity: editor.prefs.bitrateMbps === 0 && !pressed ? 0.45 : 1
+                value: Math.max(1, editor.bitrate)
                 function commit() {
                     const rate = valueAt(position)
-                    if (rate !== editor.prefs.bitrateMbps) editor.edited({bitrateMbps: rate})
+                    if (rate !== editor.bitrate) editor.edited({bitrateMbps: rate})
                 }
                 onPressedChanged: if (!pressed) commit()
                 onMoved: if (!pressed) commit()
             }
-            Readout {
-                text: rateSlider.pressed ? rateSlider.valueAt(rateSlider.position) + " Mbps"
-                    : editor.prefs.bitrateMbps ? editor.prefs.bitrateMbps + " Mbps" : qsTr("自动")
+            NumberField {
+                objectName: "customBitrate"
+                Accessible.name: qsTr("自定义码率 (Mbps)")
+                minimum: rateSlider.from
+                maximum: rateSlider.to
+                current: rateSlider.pressed ? rateSlider.valueAt(rateSlider.position) : editor.bitrate
+                onApplied: value => editor.edited({bitrateMbps: value})
             }
-        }
-        Choices {
-            Layout.preferredHeight: 32
-            stretch: true
-            values: [0, 8, 15, 30, 50, 100, 200, 300]
-            labels: [qsTr("自动 (0)"), "8M", "15M", "30M", "50M", "100M", "200M", "300M"]
-            shortLabels: values.map(rate => rate ? String(rate) : qsTr("自动"))
-            current: editor.prefs.bitrateMbps
-            onChosen: rate => editor.edited({bitrateMbps: rate})
-        }
-        CustomValue {
-            minimum: 1; maximum: 300; label: qsTr("自定义码率"); unit: "Mbps"; fieldName: "customBitrate"
-            onApplied: value => editor.edited({bitrateMbps: value})
+            Caption { Layout.fillWidth: false; text: "Mbps" }
         }
         Caption {
-            Layout.bottomMargin: 4
+            Layout.bottomMargin: Views.Theme.spaceXS
+            textRole: "numeric"
             text: (editor.measuredMbps < 0 ? "" : qsTr("实测 %1 Mbps · ").arg(editor.measuredMbps.toFixed(1)))
-                + qsTr("自动模式按分辨率和帧率调整，最高 60 Mbps。")
+                + (editor.bitrate ? qsTr("手动范围 1–300 Mbps") : qsTr("按分辨率和帧率调整，最高 60 Mbps。"))
         }
 
-        Divider { visible: editor.quality }
+        Divider {}
         PropertyRow {
-            Views.PlainLabel { text: qsTr("帧率上限") }
-            Caption { text: editor.monitorRefreshHz > 0 ? qsTr("本机 %1 Hz").arg(editor.monitorRefreshHz) : "" }
-            Readout { text: editor.prefs.fpsCap ? editor.prefs.fpsCap + " fps" : qsTr("匹配本机") }
+            Views.PlainLabel { text: qsTr("帧率上限"); Layout.fillWidth: true }
+            Views.KleinComboBox {
+                id: fpsPicker
+                objectName: "fpsPicker"
+                Accessible.name: qsTr("帧率上限")
+                Layout.preferredWidth: 210
+                Layout.minimumWidth: 0
+                model: editor.fpsChoices.map(rate => ({
+                    value: rate,
+                    label: rate ? rate + " fps" : editor.monitorRefreshHz > 0
+                        ? qsTr("匹配本机 (%1 Hz)").arg(editor.monitorRefreshHz) : qsTr("匹配本机")
+                })).concat([{value: -1, label: qsTr("自定义…")}])
+                property bool editingCustom: false
+                readonly property bool custom: editingCustom || !editor.fpsChoices.includes(editor.fpsCap)
+                currentIndex: model.findIndex(option => option.value === (custom ? -1 : editor.fpsCap))
+                onVisibleChanged: if (!visible) editingCustom = false
+                onActivated: index => {
+                    editingCustom = model[index].value === -1
+                    if (editingCustom) customFps.forceActiveFocus(Qt.TabFocusReason)
+                    else editor.edited({fpsCap: model[index].value})
+                }
+            }
         }
-        Choices {
-            Layout.preferredHeight: 32
-            stretch: true
-            firstCellMinimumWidth: 64
-            values: editor.fpsChoices
-            labels: values.map(rate => rate ? rate + " fps" : editor.monitorRefreshHz > 0
-                ? qsTr("匹配本机 (%1 Hz)").arg(editor.monitorRefreshHz) : qsTr("匹配本机"))
-            shortLabels: values.map(rate => rate ? String(rate) : qsTr("匹配本机"))
-            current: editor.prefs.fpsCap
-            onChosen: fps => editor.edited({fpsCap: fps})
-        }
-        CustomValue {
-            minimum: 15; maximum: 240; label: qsTr("自定义帧率"); unit: "fps"; fieldName: "customFps"
-            onApplied: value => editor.edited({fpsCap: value})
+        PropertyRow {
+            visible: fpsPicker.custom
+            Views.PlainLabel { text: qsTr("自定义帧率"); Layout.fillWidth: true }
+            NumberField {
+                id: customFps; objectName: "customFps"
+                Accessible.name: qsTr("自定义帧率 (fps)")
+                minimum: 15; maximum: 240
+                current: editor.fpsCap
+                onApplied: value => editor.edited({fpsCap: value})
+                onEditEnded: fpsPicker.editingCustom = false
+            }
+            Caption { Layout.fillWidth: false; text: "fps" }
         }
         Caption {
             visible: editor.quality && editor.monitorRefreshHz > 0 && editor.prefs.fpsCap > editor.monitorRefreshHz
@@ -201,6 +220,7 @@ ColumnLayout {
             visible: editor.formatControls
             Views.PlainLabel { Layout.fillWidth: true; text: qsTr("视频编码") }
             Choices {
+                Accessible.name: qsTr("视频编码")
                 values: ["auto", "h264", "hevc"]
                 labels: [qsTr("自动"), "H.264", "HEVC"]
                 current: editor.prefs.videoCodec || "auto"
@@ -211,6 +231,7 @@ ColumnLayout {
             visible: editor.quality
             Views.PlainLabel { Layout.fillWidth: true; text: qsTr("编码策略") }
             Choices {
+                Accessible.name: qsTr("编码策略")
                 values: ["auto", "software"]; labels: [qsTr("硬件优先"), qsTr("兼容软编 (H.264)")]
                 shortLabels: [qsTr("硬件优先"), qsTr("兼容软编")]
                 current: editor.prefs.encoderMode
@@ -252,8 +273,12 @@ ColumnLayout {
         verticalPadding: 8
         PropertyRow {
             visible: editor.audio && editor.showOutputSelector
-            Layout.preferredHeight: Math.max(40, peerOutput.implicitHeight + 6)
-            Views.PlainLabel { text: qsTr("播放设备"); Layout.fillWidth: true }
+            Layout.preferredHeight: Math.max(Views.Theme.rowHeight, peerOutput.implicitHeight + Views.Theme.spaceSM)
+            Views.PlainLabel {
+                text: qsTr("播放设备")
+                Layout.fillWidth: true
+                Layout.minimumWidth: implicitWidth
+            }
             Views.AudioOutputSelector {
                 id: peerOutput; objectName: "peerAudioOutput"
                 Layout.preferredWidth: 300; Layout.minimumWidth: 0
@@ -266,6 +291,7 @@ ColumnLayout {
                 outputs: editor.outputBridge?.audioOutputs || []
                 busy: !!editor.outputBridge?.busy
                 status: editor.outputState.status || "idle"
+                activeId: editor.outputState.activeId || ""
                 activeName: editor.outputState.activeName || ""
                 errorText: editor.outputState.error || editor.outputBridge?.audioOutputError || ""
                 onChosen: id => editor.edited({audioOutputDeviceId: id})
@@ -283,6 +309,7 @@ ColumnLayout {
                 }
             }
             Choices {
+                Accessible.name: qsTr("音频缓冲")
                 values: ["low", "balanced", "smooth"]
                 labels: [qsTr("低延迟 (40–80ms)"), qsTr("均衡 (60–120ms)"), qsTr("流畅抗抖 (100–200ms)")]
                 shortLabels: [qsTr("低延迟"), qsTr("均衡"), qsTr("流畅抗抖")]
@@ -290,20 +317,20 @@ ColumnLayout {
                 onChosen: mode => editor.edited({audioJitterMode: mode})
             }
         }
-        Divider { visible: editor.audio }
+        Divider {}
         PropertyRow {
-            Views.PlainLabel { text: qsTr("Opus 码率") }
-            Caption { text: qsTr("默认 128 kbps") }
-            Readout { text: (editor.prefs.audioBitrateKbps || 128) + " kbps" }
-        }
-        Choices {
-            Layout.preferredHeight: 32
-            stretch: true
-            values: [64, 96, 128, 192, 256, 320, 510]
-            labels: ["64 kbps", "96 kbps", qsTr("128 kbps (默认)"), "192 kbps", "256 kbps", "320 kbps", "510 kbps"]
-            shortLabels: values.map(rate => String(rate))
-            current: editor.prefs.audioBitrateKbps || 128
-            onChosen: rate => editor.edited({audioBitrateKbps: rate})
+            Views.PlainLabel { text: qsTr("Opus 码率"); Layout.fillWidth: true }
+            Views.KleinComboBox {
+                objectName: "opusPicker"
+                Accessible.name: qsTr("Opus 码率")
+                Layout.preferredWidth: 210
+                Layout.minimumWidth: 0
+                model: [64, 96, 128, 192, 256, 320, 510].map(rate => ({
+                    value: rate, label: rate === 128 ? qsTr("128 kbps (默认)") : rate + " kbps"
+                }))
+                currentIndex: model.findIndex(option => option.value === (editor.prefs.audioBitrateKbps || 128))
+                onActivated: index => editor.edited({audioBitrateKbps: model[index].value})
+            }
         }
     }
 }
