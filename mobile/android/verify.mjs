@@ -219,8 +219,9 @@ const displayCommands = {
     restore_display: [], get_display_state: [],
 }
 const names = [...dispatch.keys()].flatMap(k => JSON.parse('[' + k + ']'))
-assert.equal(names.length, 29)
-assert.deepEqual(names.sort(), Object.keys({ ...commands, ...controlCommands, ...mediaCommands, ...displayCommands }).sort())
+const goOnly = ['set_transfer_enabled', 'transfer_list_dir', 'transfer_upload', 'transfer_download', 'transfer_cancel', 'transfer_status']
+assert.equal(names.length, 29 + goOnly.length)
+assert.deepEqual(names.sort(), [...Object.keys({ ...commands, ...controlCommands, ...mediaCommands, ...displayCommands }), ...goOnly].sort())
 const encodedRequests = Array.from(wire.matchAll(/"command" to "(\w+)"([^]*?)(?=\n    (?:\}|(?:internal |private )?fun ))/g),
     match => [match[1], encodeKeys(match[2])])
 function shape(command, args) {
@@ -260,7 +261,7 @@ for (const [command, args] of Object.entries(commands)) {
     if (!strings) assert(branch.includes('len(fields) != ' + args.length), command + ' Go arity')
     if (command.startsWith('submit_') && command !== 'submit_present') assert(branch.includes('return readOnly'))
 }
-assert.deepEqual(encodedRequests.map(([name]) => name).sort(), [...names, 'connect', 'submit_text_commit'].sort())
+assert.deepEqual(encodedRequests.map(([name]) => name).sort(), [...names.filter(name => !goOnly.includes(name)), 'connect', 'submit_text_commit'].sort())
 const response = part(wire, 'fun decodeResponse(', '\n    }')
 const media = read('mobile/controller/media_control.go')
 const display = read('mobile/controller/display_control.go')

@@ -17,6 +17,7 @@ type videoSink struct {
 	owner    *Client
 	control  bool
 	display  *displayControl
+	transfer *transferControl
 	render   media.PresentAttestationCaps
 	hardware clientcore.DecodeLimits
 	events   chan clientcore.ViewerEvent
@@ -52,10 +53,17 @@ func (s *videoSink) Reset(epoch uint64) {
 		}
 	}
 }
+func (s *videoSink) stopLocked() {
+	s.stopped = true
+	if s.transfer != nil {
+		s.transfer.stop()
+	}
+}
+
 func (s *videoSink) Close() error {
 	c := s.owner
 	c.mu.Lock()
-	s.stopped = true
+	s.stopLocked()
 	if c.sink == s {
 		c.sink = nil
 	}
@@ -117,7 +125,7 @@ func (s *videoSink) Submit(au media.AccessUnit) error {
 		return clientcore.ErrOverloaded
 	default:
 		c.mu.Lock()
-		s.stopped = true
+		s.stopLocked()
 		c.mu.Unlock()
 		return clientcore.ErrClosed
 	}
