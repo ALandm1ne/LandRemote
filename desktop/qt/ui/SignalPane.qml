@@ -57,6 +57,7 @@ Item {
     readonly property int stage: showReport && result.profileId === current.id ? stages.indexOf(result.stage) : -1
     readonly property var errors: ({
         dns_failed: qsTr("无法解析主机名"), tcp_failed: qsTr("无法连接目标端口"),
+        egress_denied: qsTr("当前网卡或网段策略不允许此连接"), egress_unverified: qsTr("无法验证出站网卡路由"),
         tls_failed: qsTr("TLS 连接失败"), ca_verification_failed: qsTr("证书未通过系统验证"),
         pin_mismatch: qsTr("证书指纹不匹配"), ws_upgrade_failed: qsTr("服务器未接受 WebSocket 握手"),
         auth_rejected: qsTr("服务器拒绝鉴权"), auth_failed: qsTr("鉴权交换失败"),

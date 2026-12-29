@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -34,7 +35,7 @@ func lanAddressFilter(p rendezvous.SignalProfile) func(netip.Addr) bool {
 	}
 }
 
-func openProfileLAN(p rendezvous.SignalProfile) (rendezvous.LANPacketTransport, error) {
+func openProfileLAN(p rendezvous.SignalProfile, bound ...netip.Addr) (rendezvous.LANPacketTransport, error) {
 	f, err := profileFilter(p)
 	if err != nil {
 		return nil, err
@@ -43,15 +44,17 @@ func openProfileLAN(p rendezvous.SignalProfile) (rendezvous.LANPacketTransport, 
 	if err != nil {
 		return nil, err
 	}
-	local := make(map[netip.Addr]bool)
-	for _, row := range rows {
-		local[row.IP] = f.Evaluate(row.Candidate).Allow
-	}
 	allowed := lanAddressFilter(p)
-	return rendezvous.OpenLANTransport(rendezvous.LANDiscoveryPort, func(ip netip.Addr) bool {
-		ok, ours := local[ip]
-		return (!ours || ok) && allowed(ip)
-	})
+	var sources []netip.Addr
+	for _, row := range rows {
+		if (len(bound) == 0 || slices.Contains(bound, row.IP)) && f.Evaluate(row.Candidate).Allow && allowed(row.IP) {
+			sources = append(sources, row.IP)
+		}
+	}
+	if len(sources) == 0 {
+		return nil, ErrEgressDenied
+	}
+	return rendezvous.OpenLANTransport(rendezvous.LANDiscoveryPort, allowed, sources...)
 }
 
 func hasLANPeer(dir string) bool {
@@ -132,16 +135,31 @@ func companionFilter(p rendezvous.SignalProfile, rows []adapterCandidate) func(n
 }
 
 func listenLANCompanion(p rendezvous.SignalProfile) net.Listener {
-	// adapterCandidates returns preferred unicast addresses on up adapters.
+	if testing.Testing() {
+		ln, err := net.Listen("tcp4", lanListenAddr(0))
+		if err == nil {
+			return lanListener{ln, companionFilter(p, nil)}
+		}
+		return nil
+	}
+	s, err := networkInventory()
+	if err != nil {
+		return nil
+	}
+	// Discovery only supports private IPv4. Do not open extra listeners
+	// on interfaces the UDP transport cannot advertise.
 	var rows []adapterCandidate
-	if !testing.Testing() {
-		rows, _ = adapterCandidates() // fail closed without a matching prefix
+	s.Sources = slices.DeleteFunc(s.Sources, func(a adapterSource) bool { return !privateIPv4(a.IP) })
+	for _, a := range s.Sources {
+		c := rendezvous.Candidate{IP: a.IP, Interface: a.Interface, Description: a.Description, Physical: a.Physical}
+		rows = append(rows, adapterCandidate{c, int(a.IfIndex), a.PrefixLen})
 	}
 	for _, port := range []int{51270, 0} {
-		if testing.Testing() && port != 0 {
-			continue
+		addr, policy, err := approvedListen(s, p, lanListenAddr(port))
+		if err != nil {
+			return nil
 		}
-		if ln, err := net.Listen("tcp4", lanListenAddr(port)); err == nil {
+		if ln, err := policy.Listen(context.Background(), "tcp", addr); err == nil {
 			return lanListener{ln, companionFilter(p, rows)}
 		}
 	}
@@ -186,10 +204,20 @@ func (c *directSignalClient) UpdateLANHint(peer string, addr netip.AddrPort) {
 	}
 }
 
-func (c *directSignalClient) startLAN(port uint16) {
+func lanSources(addrs boundAddresses) []netip.Addr {
+	var ips []netip.Addr
+	for _, a := range addrs {
+		ips = append(ips, a.Addr().Unmap())
+	}
+	return ips
+}
+
+func (c *directSignalClient) startLAN(addrs boundAddresses) {
 	s := rendezvous.NewLANDiscoveryService(c.id, c.store.List)
 	p := c.signalProfile("")
-	s.Port = port
+	if len(addrs) > 0 {
+		s.Port = addrs[0].Port()
+	}
 	s.AllowAddr = lanAddressFilter(p)
 	s.OnDiscovered = c.UpdateLANHint
 	s.Online = c.PeerOnline
@@ -197,7 +225,7 @@ func (c *directSignalClient) startLAN(port uint16) {
 	c.rebind = make(chan struct{}, 1)
 	c.workers.Go(func() {
 		for c.ctx.Err() == nil {
-			t, err := openLANTransport(p)
+			t, err := openLANTransport(p, lanSources(addrs)...)
 			if err != nil {
 				select {
 				case <-c.ctx.Done():
@@ -222,28 +250,23 @@ func (c *directSignalClient) startLAN(port uint16) {
 	})
 }
 
-func advertisePair(ctx context.Context, dir string, addr net.Addr, code string) {
-	cfg, err := loadEffectiveProfiles(dir)
-	if err != nil {
+func advertisePair(ctx context.Context, p rendezvous.SignalProfile, addr net.Addr, code string) {
+	addrs := listenerAddresses(addr)
+	if len(addrs) == 0 {
 		return
 	}
-	t, err := openLANTransport(peerProfile(cfg, ""))
+	t, err := openLANTransport(p, lanSources(addrs)...)
 	if err != nil {
 		return
 	}
 	defer t.Close()
-	_ = rendezvous.AdvertiseDirectPairLAN(ctx, t, code, addr.(*net.TCPAddr).Port)
+	_ = rendezvous.AdvertiseDirectPairLAN(ctx, t, code, int(addrs[0].Port()))
 }
 
-func discoverPair(ctx context.Context, dir, code string) (string, error) {
+func discoverPair(ctx context.Context, p rendezvous.SignalProfile, code string) (string, error) {
 	if !lanDiscoveryEnabled {
 		return "", errLANPairDiscovery
 	}
-	cfg, err := loadEffectiveProfiles(dir)
-	if err != nil {
-		return "", errLANPairDiscovery
-	}
-	p := peerProfile(cfg, "")
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	t, err := openLANTransport(p)

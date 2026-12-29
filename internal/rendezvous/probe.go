@@ -12,7 +12,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"strconv"
 	"time"
@@ -63,15 +62,20 @@ func ProbeSignalProfile(ctx context.Context, profile SignalProfile, token string
 // ProbeSignalProfileTLS stops after certificate verification without sending
 // an HTTP request or loading credentials.
 func ProbeSignalProfileTLS(ctx context.Context, profile SignalProfile) ProbeReport {
-	return probeSignalProfile(ctx, profile, "", false, nil)
+	return probeSignalProfile(ctx, profile, "", false, nil, nil)
 }
 
 // ProbeSignalProfileWithProgress publishes a copy before each blocking stage.
 func ProbeSignalProfileWithProgress(ctx context.Context, profile SignalProfile, token string, progress func(ProbeReport)) ProbeReport {
-	return probeSignalProfile(ctx, profile, token, true, progress)
+	return ProbeSignalProfileWithPolicy(ctx, profile, token, progress, nil)
 }
 
-func probeSignalProfile(ctx context.Context, profile SignalProfile, token string, upgrade bool, progress func(ProbeReport)) ProbeReport {
+// ProbeSignalProfileWithPolicy uses the same resolution and socket authority as StartClient.
+func ProbeSignalProfileWithPolicy(ctx context.Context, profile SignalProfile, token string, progress func(ProbeReport), policy DialPolicy) ProbeReport {
+	return probeSignalProfile(ctx, profile, token, true, progress, policy)
+}
+
+func probeSignalProfile(ctx context.Context, profile SignalProfile, token string, upgrade bool, progress func(ProbeReport), policy DialPolicy) ProbeReport {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	r := ProbeReport{Stage: "url_parse"}
@@ -100,12 +104,16 @@ func probeSignalProfile(ctx context.Context, profile SignalProfile, token string
 		return r.failed(ctx, "invalid_pin", err)
 	}
 
-	return probeConnection(ctx, u, cfg, r, profile, token, upgrade, progress)
+	return probeConnection(ctx, u, cfg, r, profile, token, upgrade, progress, policy)
 }
 
 // ProbeDirectEndpoint checks reachability only. No identity, enrollment
 // credential or application bytes are sent on this connection.
 func ProbeDirectEndpoint(ctx context.Context, ep DirectEndpointSpec, progress func(ProbeReport)) ProbeReport {
+	return ProbeDirectEndpointWithPolicy(ctx, ep, progress, nil)
+}
+
+func ProbeDirectEndpointWithPolicy(ctx context.Context, ep DirectEndpointSpec, progress func(ProbeReport), policy DialPolicy) ProbeReport {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if ep.validate() != nil {
@@ -116,29 +124,35 @@ func ProbeDirectEndpoint(ctx context.Context, ep DirectEndpointSpec, progress fu
 	if ep.Transport == TransportTCPTLS {
 		cfg = &tls.Config{MinVersion: tls.VersionTLS13, ServerName: ep.Host}
 	}
-	return probeConnection(ctx, u, cfg, ProbeReport{}, SignalProfile{}, "", false, progress)
+	return probeConnection(ctx, u, cfg, ProbeReport{}, SignalProfile{}, "", false, progress, policy)
 }
 
-func probeConnection(ctx context.Context, u *url.URL, cfg *tls.Config, r ProbeReport, profile SignalProfile, token string, upgrade bool, progress func(ProbeReport)) ProbeReport {
+func probeConnection(ctx context.Context, u *url.URL, cfg *tls.Config, r ProbeReport, profile SignalProfile, token string, upgrade bool, progress func(ProbeReport), policy DialPolicy) ProbeReport {
 	stage := func(name string) {
 		r.Stage = name
 		if progress != nil {
 			progress(r)
 		}
 	}
-	stage("dns")
-	start := time.Now()
-	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", u.Hostname())
-	r.DNSMS = time.Since(start).Milliseconds()
-	if err != nil || len(ips) == 0 {
-		return r.failed(ctx, "dns_failed", err)
+	// As in ProbeV2, DNS belongs to the approved dial and is included in
+	// TCP timing. Do not resolve again or open a second socket for TLS.
+	port := u.Port()
+	if port == "" {
+		port = "443"
 	}
 	stage("tcp")
-	start = time.Now()
-	conn, err := dialProbeIPs(ctx, ips, u.Port())
+	start := time.Now()
+	conn, err := dialStream(ctx, policy, net.JoinHostPort(u.Hostname(), port), nil, nil)
 	r.TCPMS = time.Since(start).Milliseconds()
 	if err != nil {
-		return r.failed(ctx, "tcp_failed", err)
+		switch {
+		case errors.Is(err, ErrEgressDenied):
+			return r.failed(ctx, "egress_denied", err)
+		case errors.Is(err, ErrEgressUnverified):
+			return r.failed(ctx, "egress_unverified", err)
+		default:
+			return r.failed(ctx, "tcp_failed", err)
+		}
 	}
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
@@ -213,25 +227,6 @@ func probeConnection(ctx context.Context, u *url.URL, cfg *tls.Config, r ProbeRe
 	}
 	r.OK, r.Code = true, "ok"
 	return r
-}
-
-// Keep DNS out of TCP timing and leave time for other addresses if the first
-// family is unreachable. The probe context always has an overall deadline.
-func dialProbeIPs(ctx context.Context, ips []netip.Addr, port string) (net.Conn, error) {
-	if port == "" {
-		port = "443"
-	}
-	deadline, _ := ctx.Deadline()
-	var err error
-	for i, ip := range ips {
-		dialer := net.Dialer{Timeout: time.Until(deadline) / time.Duration(len(ips)-i)}
-		var c net.Conn
-		c, err = dialer.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), port))
-		if err == nil || ctx.Err() != nil {
-			return c, err
-		}
-	}
-	return nil, err
 }
 
 // DialWS would create a second connection and lose the HTTP status. Use its

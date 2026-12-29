@@ -50,7 +50,10 @@ type egressProof struct {
 	remote, deny []netip.Prefix
 	self         map[netip.Addr]bool
 	dns          []netip.Addr
-	mesh         bool
+	// Optional approved source of the other family on the same adapter.
+	// Only DNS transport uses it. TCP still requires this proof's source.
+	dnsVia *EgressBinding
+	mesh   bool
 }
 
 func (b EgressBinding) Current() bool {
@@ -525,17 +528,24 @@ func (b EgressBinding) lookupDNS(ctx context.Context, host string) ([]netip.Addr
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
+	resolver := b
+	if via := b.proof.dnsVia; via != nil {
+		if !via.Current() || via.LUID != b.LUID || via.GUID != b.GUID {
+			return nil, ErrEgressUnverified
+		}
+		resolver = *via
+	}
 	for _, server := range b.proof.dns {
-		if !b.allowsIP(server) {
+		if !resolver.allowsIP(server) {
 			continue
 		}
 		dst := netip.AddrPortFrom(server, 53)
-		reply, err := b.queryDNS(ctx, "udp", dst, wire)
+		reply, err := resolver.queryDNS(ctx, "udp", dst, wire)
 		if err != nil {
 			return nil, err
 		}
 		if reply.Truncated && reply.ID == query.ID {
-			reply, err = b.queryDNS(ctx, "tcp", dst, wire)
+			reply, err = resolver.queryDNS(ctx, "tcp", dst, wire)
 			if err != nil {
 				return nil, err
 			}

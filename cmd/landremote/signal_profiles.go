@@ -152,35 +152,45 @@ func loadEffectiveProfiles(dir string) (rendezvous.ProfileConfig, error) {
 }
 
 func resolveSignalSettings(dir, flagURL, flagPin, flagFile string) (string, string, string, error) {
+	cfg, err := pairServerConfig(dir, flagURL, flagPin, flagFile)
+	return cfg.URL, cfg.CertPin, cfg.Token, err
+}
+
+// Keep credentials and interface approval tied to the same snapshot.
+func pairServerConfig(dir, flagURL, flagPin, flagFile string) (rendezvous.ClientConfig, error) {
 	snap, err := rendezvous.NewProfileStore(dir).LoadSnapshot()
 	if err != nil {
-		return "", "", "", errSignalConfig
+		return rendezvous.ClientConfig{}, errSignalConfig
 	}
-	switch snap.State {
-	case rendezvous.ConfigStateAbsent:
-		return resolveProfileSettings(rendezvous.ProfileConfig{}, dir, flagURL, flagPin, flagFile)
-	case rendezvous.ConfigStateDisabled:
-		return "", "", "", errMissingSignal
-	case rendezvous.ConfigStateConfigured:
-		if snap.V1.Version == 1 {
-			return resolveProfileSettings(reconcileBuiltinProfile(snap.V1), dir, flagURL, flagPin, flagFile)
+	if snap.State == rendezvous.ConfigStateDisabled {
+		return rendezvous.ClientConfig{}, errMissingSignal
+	}
+	if snap.State == rendezvous.ConfigStateAbsent || snap.State == rendezvous.ConfigStateConfigured && snap.V1.Version == 1 {
+		cfg := reconcileBuiltinProfile(snap.V1)
+		url, pin, token, err := resolveProfileSettings(cfg, dir, flagURL, flagPin, flagFile)
+		if err != nil {
+			return rendezvous.ClientConfig{}, err
 		}
-	default:
-		return "", "", "", errSignalConfig
+		p := peerProfile(cfg, "")
+		p.URL, p.CertPinSHA256 = url, pin
+		return serverConfig(nil, p, token), nil
+	}
+	if snap.State != rendezvous.ConfigStateConfigured {
+		return rendezvous.ClientConfig{}, errSignalConfig
 	}
 	ctx := context.Background()
 	active, err := standaloneSignalStore(dir).startRuntime(ctx)
 	if err != nil {
-		return "", "", "", errSignalConfig
+		return rendezvous.ClientConfig{}, errSignalConfig
 	}
 	defer active.release()
 	cfg, err := overrideSignalV2(effectiveSignalV2(active.V2.ProfileConfigV2), flagURL, flagPin, strings.TrimSpace(flagFile) != "")
 	if err != nil {
-		return "", "", "", errSignalConfig
+		return rendezvous.ClientConfig{}, errSignalConfig
 	}
 	p, ok := simpleSignalServer(cfg, cfg.DefaultProfileID)
 	if !ok {
-		return "", "", "", errMissingSignal
+		return rendezvous.ClientConfig{}, errMissingSignal
 	}
 	var token string
 	if path := strings.TrimSpace(flagFile); path != "" {
@@ -189,12 +199,12 @@ func resolveSignalSettings(dir, flagURL, flagPin, flagFile string) (string, stri
 		token, err = active.token(ctx, p)
 	}
 	if err != nil {
-		return "", "", "", errSignalSecret
+		return rendezvous.ClientConfig{}, errSignalSecret
 	}
-	return p.URL, p.CertPinSHA256, token, nil
+	return singleServerConfig(nil, p, token), nil
 }
 
-// The existing single-server transport cannot enforce adapter filters,
+// The single-server transport cannot enforce media adapter filters,
 // TURN policy or multi-route budgets. Reject any unsupported plan.
 func singleSignalRoute(cfg rendezvous.ProfileConfigV2, peer string) (rendezvous.SignalProfileV2, bool) {
 	plan, err := rendezvous.ResolveRoutePlan(cfg, peer)
@@ -207,7 +217,7 @@ func singleSignalRoute(cfg rendezvous.ProfileConfigV2, peer string) (rendezvous.
 func simpleSignalServer(cfg rendezvous.ProfileConfigV2, id string) (rendezvous.SignalProfileV2, bool) {
 	physical := rendezvous.EgressPolicyV2{Class: rendezvous.EgressPhysical}
 	for _, p := range cfg.Profiles {
-		if p.ID == id && p.Mode == rendezvous.ModeSignalServer && reflect.DeepEqual(p.SignalEgress, physical) && reflect.DeepEqual(p.MediaEgress, physical) && len(p.ICEServers) == 0 && len(p.MediaPublish) == 0 {
+		if p.ID == id && p.Mode == rendezvous.ModeSignalServer && reflect.DeepEqual(p.MediaEgress, physical) && len(p.ICEServers) == 0 && len(p.MediaPublish) == 0 {
 			return p, true
 		}
 	}

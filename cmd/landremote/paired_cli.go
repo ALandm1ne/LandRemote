@@ -214,7 +214,7 @@ func pairCommand(ctx context.Context, args []string, out io.Writer) error {
 		}
 	} else {
 		var err error
-		cfg.URL, cfg.CertPin, cfg.Token, err = resolveSignalSettings(*stateDir, *wsURL, *certPin, *tokenFile)
+		cfg, err = pairServerConfig(*stateDir, *wsURL, *certPin, *tokenFile)
 		if err != nil {
 			return err
 		}
@@ -251,13 +251,26 @@ func pairCommand(ctx context.Context, args []string, out io.Writer) error {
 	defer cancel()
 	cfg.Identity = id
 	var res rendezvous.PairResult
-	if *listen != "" {
-		res, err = rendezvous.RunDirectPairHost(pctx, rendezvous.DirectPairHostConfig{Identity: id, ListenAddr: *listen, Code: pairCode, Label: *label, TTL: *ttl,
-			OnListening: func(a net.Addr, _ string) {
-				fmt.Fprintf(out, "Listening on %s. Run on controller: landremote pair --role controller --direct-addr <HOST:PORT> --code <CODE>\n", a)
-			}})
-	} else if *addr != "" {
-		res, err = rendezvous.RunDirectPairController(pctx, rendezvous.DirectPairControllerConfig{Identity: id, Addr: *addr, Code: pairCode, Label: *label})
+	if direct {
+		profile, e := directPairProfile(*stateDir)
+		if e != nil {
+			return e
+		}
+		if *listen != "" {
+			host, e := pairHostConfig(profile, id, *listen)
+			if e != nil {
+				return e
+			}
+			host.Code, host.Label, host.TTL = pairCode, *label, *ttl
+			host.OnListening = func(a net.Addr, _ string) {
+				for _, ep := range pairEndpoints(a) {
+					fmt.Fprintf(out, "Listening on %s. Run on controller: landremote pair --role controller --direct-addr <HOST:PORT> --code <CODE>\n", ep)
+				}
+			}
+			res, err = rendezvous.RunDirectPairHost(pctx, host)
+		} else {
+			res, err = rendezvous.RunDirectPairController(pctx, pairControllerConfig(profile, id, *addr, pairCode, *label))
+		}
 	} else if *role == rendezvous.RoleHost {
 		res, err = rendezvous.RunPairHost(pctx, cfg, pairCode, *label, *ttl)
 	} else {
@@ -419,7 +432,7 @@ func startPairedSignal(o residentOptions, id *rendezvous.Identity, store *localP
 			active.release()
 			return nil, errSignalSecret
 		}
-		client, e := rendezvous.StartClient(ctx, rendezvous.ClientConfig{URL: p.URL, CertPin: p.CertPinSHA256, Token: token, Identity: id})
+		client, e := rendezvous.StartClient(ctx, singleServerConfig(id, p, token))
 		if e != nil {
 			active.release()
 			return nil, e

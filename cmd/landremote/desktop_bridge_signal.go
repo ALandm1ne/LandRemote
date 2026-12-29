@@ -154,7 +154,7 @@ func (b *desktopBridge) startSignalProbe(ctx context.Context, settings signalSet
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	s.cancel = cancel
 	initial := signalProbeState{ID: s.probe.ID + 1, Running: true, ProfileID: p.ID}
-	initial.Stage = "dns"
+	initial.Stage = "tcp"
 	s.probe = initial
 	dir := b.dir
 	go func() {
@@ -173,7 +173,7 @@ func (b *desktopBridge) startSignalProbe(ctx context.Context, settings signalSet
 		}
 		progress := func(r rendezvous.ProbeReport) { publish(r, true) }
 		if directMode(p) {
-			publish(rendezvous.ProbeDirectEndpoint(ctx, p.Endpoints[0], progress), false)
+			publish(rendezvous.ProbeDirectEndpointWithPolicy(ctx, p.Endpoints[0], progress, profileDialPolicy{profile: p, direct: true}), false)
 			return
 		}
 		token := strings.TrimSpace(a.Token)
@@ -186,7 +186,7 @@ func (b *desktopBridge) startSignalProbe(ctx context.Context, settings signalSet
 				p.TokenRequired = true
 			}
 		}
-		report := rendezvous.ProbeSignalProfileWithProgress(ctx, p, token, progress)
+		report := rendezvous.ProbeSignalProfileWithPolicy(ctx, p, token, progress, profileDialPolicy{profile: p})
 		publish(report, false)
 	}()
 	return initial, nil
