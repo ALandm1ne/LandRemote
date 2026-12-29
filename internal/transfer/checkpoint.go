@@ -1,6 +1,7 @@
 package transfer
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -11,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -32,10 +34,30 @@ type CheckpointStore struct {
 	jail   *JailRoot
 	drive  string
 	active sync.Map
+
+	// An app-selected download has a private destination independent of
+	// the basename offered by the sender. Other stores use the wire path.
+	downloadName string
+	ctx          context.Context
 }
 
 func NewCheckpointStore(root string) (*CheckpointStore, error) {
 	return NewDriveCheckpointStore(root, "")
+}
+
+// NewDownloadCheckpointStore pins the parent of a single app-selected file.
+// Cancellation interrupts prefix verification and fences publication.
+func NewDownloadCheckpointStore(ctx context.Context, destination string) (*CheckpointStore, error) {
+	name := filepath.Base(destination)
+	if !filepath.IsAbs(destination) || ValidateFileName(name) != nil || isReservedName(name) {
+		return nil, ErrInvalidName
+	}
+	s, err := NewCheckpointStore(filepath.Dir(destination))
+	if err != nil {
+		return nil, err
+	}
+	s.downloadName, s.ctx = name, ctx
+	return s, nil
 }
 
 // NewDriveCheckpointStore binds one already-authorized root to a wire drive.
@@ -100,6 +122,12 @@ func (s *CheckpointStore) begin(q ResumeQuery) (*partial, error) {
 	if target.Drive != s.drive {
 		return nil, ErrPathOutsideRoot
 	}
+	if s.downloadName != "" {
+		if ValidateFileName(target.Rel) != nil {
+			return nil, ErrInvalidName
+		}
+		target.Rel = s.downloadName
+	}
 	path, err := s.jail.resolve(target.Rel, false)
 	if err != nil {
 		return nil, err
@@ -111,6 +139,9 @@ func (s *CheckpointStore) begin(q ResumeQuery) (*partial, error) {
 		return nil, err
 	}
 	name := checkpointName(q)
+	if s.downloadName != "" {
+		name = strings.TrimSuffix(name, ".lrpart") + ".part"
+	}
 	if _, busy := s.active.LoadOrStore(name, true); busy {
 		fs.Close()
 		return nil, errors.New("checkpoint in use")
@@ -218,7 +249,7 @@ func (p *partial) restore() error {
 	if !os.SameFile(info, part) || !singleLink(p.file, info) || info.Size() != cp.ReceivedBytes {
 		return p.reset()
 	}
-	if _, err := io.CopyN(p.digest, p.file, cp.ReceivedBytes); err != nil {
+	if _, err := io.CopyN(p.digest, p.reader(p.file), cp.ReceivedBytes); err != nil {
 		if errors.Is(err, io.EOF) {
 			return p.reset()
 		}
@@ -229,6 +260,25 @@ func (p *partial) restore() error {
 	}
 	p.offset, p.saved = cp.ReceivedBytes, cp.ReceivedBytes
 	return nil
+}
+
+type checkpointReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (r checkpointReader) Read(b []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.r.Read(b)
+}
+
+func (p *partial) reader(r io.Reader) io.Reader {
+	if p.store.ctx != nil {
+		return checkpointReader{p.store.ctx, r}
+	}
+	return r
 }
 
 func (p *partial) sum() string { return hex.EncodeToString(p.digest.Sum(nil)) }
@@ -284,7 +334,7 @@ func (p *partial) verify(sum string) error {
 		return errors.New("file size or SHA-256 mismatch")
 	}
 	h := sha256.New()
-	if _, err := io.Copy(h, io.NewSectionReader(p.file, 0, p.offset)); err != nil {
+	if _, err := io.Copy(h, p.reader(io.NewSectionReader(p.file, 0, p.offset))); err != nil {
 		return err
 	}
 	actual, err := p.file.Stat()
@@ -333,6 +383,9 @@ func (p *partial) commit(sum string, start int64) (ResumeResult, error) {
 		return ResumeResult{}, err
 	}
 	if err := p.verify(sum); err != nil {
+		if p.store.ctx != nil && p.store.ctx.Err() != nil {
+			return ResumeResult{}, err
+		}
 		return ResumeResult{}, errors.Join(err, p.discard())
 	}
 	parent, err := p.store.jail.fs.Stat(filepath.Dir(rel))
@@ -342,6 +395,9 @@ func (p *partial) commit(sum string, start int64) (ResumeResult, error) {
 	pinned, err := p.dir.fs.Stat(".")
 	if err != nil || !os.SameFile(parent, pinned) {
 		return ResumeResult{}, ErrPathOutsideRoot
+	}
+	if p.store.ctx != nil && p.store.ctx.Err() != nil {
+		return ResumeResult{}, p.store.ctx.Err()
 	}
 	if err := p.publish(name, overwrite); err != nil {
 		return ResumeResult{}, err

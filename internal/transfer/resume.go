@@ -45,10 +45,19 @@ type ResumableReceiver struct {
 	current  *partial
 	accepted bool
 	start    int64
+	result   ResumeResult
 }
 
 func NewResumableReceiver(t Transport, store *CheckpointStore, approve func(ResumeQuery) error) *ResumableReceiver {
 	return &ResumableReceiver{t: t, store: store, approve: approve}
+}
+
+// Result reports the locally resolved name even if the final reply was lost.
+// A nonempty RelativePath means publication or an explicit skip succeeded.
+func (r *ResumableReceiver) Result() ResumeResult {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.result
 }
 
 func (r *ResumableReceiver) reply(k FrameType, id uint64, v any) error {
@@ -168,6 +177,12 @@ func (r *ResumableReceiver) Handle(b []byte) (err error) {
 		}
 		// A lost acknowledgement cannot roll back a published file.
 		committed = true
+		r.result = result
+		if r.store.downloadName != "" {
+			// A pull authorizes a wire basename only. Never send the app's
+			// private name (including any conflict suffix) to the host.
+			result.RelativePath, result.Renamed = p.q.RelativePath, false
+		}
 		r.completeResume()
 		return errors.Join(err, r.release(false), r.reply(ResumeResultFrame, id, result))
 	}
@@ -175,6 +190,7 @@ func (r *ResumableReceiver) Handle(b []byte) (err error) {
 }
 
 func (r *ResumableReceiver) query(id uint64, b []byte) error {
+	r.result = ResumeResult{}
 	var q ResumeQuery
 	if decodeV2(b, &q) != nil || q.TransferID != id || q.normalize() != nil {
 		return malformed
@@ -192,13 +208,17 @@ func (r *ResumableReceiver) query(id uint64, b []byte) error {
 	}
 	r.current = p
 	if q.ConflictPolicy == ConflictSkip {
-		exists, err := p.dir.exists(filepath.Base(q.RelativePath))
+		exists, err := p.dir.exists(filepath.Base(p.rel))
 		if err != nil {
 			return err
 		}
 		if exists {
 			if err := r.release(true); err != nil {
 				return err
+			}
+			r.result = ResumeResult{FileID: q.FileID, RelativePath: q.RelativePath, Skipped: true}
+			if r.store.downloadName != "" {
+				r.result.RelativePath = r.store.downloadName
 			}
 			r.completeResume()
 			return r.reply(ResumeOfferFrame, id, ResumeOffer{FileID: q.FileID, Skipped: true})
