@@ -52,6 +52,20 @@ class ReadOnlyTest {
         }
         val client = checkNotNull(factory).open(compose.activity.noBackupFilesDir.absolutePath, events)
         try {
+            fun request(json: String) = WireCodec.decodeResponse(client.request(json))
+            assertEquals(AudioPrefs(true, true), request(WireCodec.setAudio(true, true)).audio)
+            assertEquals(MediaPrefs(14, 60), request(WireCodec.setMediaPrefs(14, 60)).mediaPrefs)
+            assertEquals(MediaPrefs(14, 30), request(WireCodec.setMediaPrefs(maxFps = 30)).mediaPrefs)
+            val stats = checkNotNull(request(WireCodec.stats()).stats)
+            assertFalse(stats.active)
+            assertTrue(stats.audioEnabled && stats.audioMuted)
+            assertEquals(14, stats.targetBitrateMbps)
+            assertEquals(30, stats.requestedFpsCap)
+            assertEquals(ControllerResponse(true), request(WireCodec.setDisplayEnabled(true)))
+            assertEquals(DisplayStateSnapshot(), request(WireCodec.getDisplayState()).display)
+            val screen = SuperScreenRequest(width = 1260, height = 2800)
+            assertEquals("display_unavailable", request(WireCodec.setSuperScreen(screen)).error)
+            assertEquals("display_unavailable", request(WireCodec.restoreDisplay()).error)
             for (active in listOf(true, false)) {
                 client.setForeground(active)
                 val state = WireCodec.decodeStatus(client.request(WireCodec.status()))

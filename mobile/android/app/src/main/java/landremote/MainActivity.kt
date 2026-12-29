@@ -72,7 +72,6 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
     private var desktop by mutableStateOf<DesktopSession?>(null)
     private var viewToken = 0uL
     private var path: NetworkObserver.Path? = null
-    private var requestedFps = 0
     @Volatile private var session: ControllerClient? = null
     private var model by mutableStateOf(ViewerModel())
     private var management by mutableStateOf<ControllerClient?>(null)
@@ -113,7 +112,20 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
         }
         lifecycle.addObserver(foreground)
         thermal = ThermalBudget(applicationContext) { fps ->
-            if (session != null && fps < requestedFps) disconnect("电量或温度限制已变化，请重新连接。")
+            val active = desktop
+            if (active != null) {
+                when (fps) {
+                    0 -> disconnect("温度过高，已停止远控，请稍候冷却后再连接。")
+                    30 -> {
+                        active.throttled = true
+                        session?.setMediaPrefs(maxFps = 30)
+                    }
+                    60 -> {
+                        active.throttled = false
+                        active.selectFps(active.selectedFps, fps)
+                    }
+                }
+            }
             model = model.copy(fps = fps)
         }
         networks = NetworkObserver(applicationContext) { updated ->
@@ -222,6 +234,8 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
                 // Never offer a stale record while reloading after a trust change.
                 directory = null
                 verification = response.pairing
+                if (command is Management.RevokePeer) preferences(command.peerId).rememberDisplay(null)
+                verification?.let { preferences(it.peerId).rememberDisplay(null) }
                 selectedPeer = verification?.peerId
                 val message = when (command) {
                     is Management.ConfigureSignal -> if (command.url.isEmpty()) "已清除自定义信令设置。" else "信令设置已保存。"
@@ -252,7 +266,6 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
         val client = client(network.pinned(networks, factory), mode)
         viewer.mask()
         session = client
-        requestedFps = thermal.fps
         viewer.startSession()
         immersive(true)
         val prefs = preferences(peer)
@@ -275,9 +288,10 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
             )
             viewer.control = control
         }
-        desktop = DesktopSession(viewer, control, prefs)
+        desktop = DesktopSession(viewer, control, prefs, client)
         // Go resolves the default signal profile and any policy bound to this peer.
-        client.start(noBackupFilesDir.absolutePath, peer, "", requestedFps, mode)
+        client.start(noBackupFilesDir.absolutePath, peer, "", thermal.fps, mode,
+            audioEnabled = prefs.audioEnabled, displayEnabled = prefs.displayEnabled)
     }
 
     private fun disconnect(reason: String) {
@@ -324,11 +338,38 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
     }
 
     override fun onControlEvent(source: ControllerClient, event: ControlEvent, receivedNs: Long) {
-        if (session === source && source.mode == SessionMode.CONTROL_DESKTOP) control?.event(event, receivedNs)
+        if (session !== source || source.mode != SessionMode.CONTROL_DESKTOP) return
+        control?.event(event, receivedNs)
+        if (event is ControlStateEvent && event.phase == "display_switching" && control?.waitingForConfig == true) {
+            viewer.beginDisplaySwitch()
+        }
+    }
+
+    override fun onStats(source: ControllerClient, stats: SessionNetworkStats?) {
+        if (session === source) desktop?.network = stats
+    }
+
+    override fun onDisplay(source: ControllerClient, display: DisplayStateSnapshot) {
+        if (session !== source || source.mode != SessionMode.CONTROL_DESKTOP) return
+        desktop?.display?.update(display)
+    }
+
+    override fun onSettingError(source: ControllerClient, setting: String, error: String) {
+        if (session !== source) return
+        val active = desktop ?: return
+        when (setting) {
+            "display" -> active.display.failed(error)
+            "media" -> active.mediaError = "画质设置未生效，请重试。"
+            "audio" -> {
+                if (error == "playback_failed") active.audioUnavailable = true
+                active.audioError = if (active.audioUnavailable) "声音暂不可用，画面可继续使用。"
+                    else "声音设置未生效，请重试。"
+            }
+        }
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (control != null && viewer.physicalKey(event)) return true
+        if (control != null && desktop?.shortcutEditor?.editing != true && viewer.physicalKey(event)) return true
         return super.dispatchKeyEvent(event)
     }
 
@@ -344,6 +385,7 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
 
     override fun configure(source: ControllerClient, config: VideoConfig, budget: DecodeBudget) {
         if (session !== source || !foreground.refresh()) return
+        desktop?.negotiatedFps = budget.maxFps
         if (source.mode == SessionMode.READ_ONLY) {
             viewToken = gate.beginView(config.epoch, config.configId)
             model = model.copy(notice = "正在等待画面…")
@@ -489,9 +531,10 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
                     }
                     if (active?.panel == Panel.KEYBOARD && active.owner != null) {
                         KeyboardDrawer(model.control, active.owner, { active.open(Panel.NONE) },
-                            Modifier.heightIn(max = keyboardLimit))
+                            Modifier.heightIn(max = keyboardLimit), active.shortcutEditor)
                     }
                 }
+                if (active?.panel == Panel.KEYBOARD && active.owner != null) ShortcutOverlay(active.shortcutEditor)
             }
         }
     }

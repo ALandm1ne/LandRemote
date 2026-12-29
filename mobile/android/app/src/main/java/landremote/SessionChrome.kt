@@ -32,6 +32,17 @@ private val chip = RoundedCornerShape(12.dp)
 @Composable
 internal fun SessionChrome(session: DesktopSession, model: ViewerModel, rotate: () -> Unit, exit: () -> Unit) {
     val state = model.control
+    var stats by remember(session) { mutableStateOf(session.viewer.snapshot(session.network)) }
+    LaunchedEffect(session) {
+        while (true) {
+            session.client.pollStats()
+            delay(1_000)
+            // Keep local duration and presentation counters live even if the
+            // transport has temporarily stopped returning samples.
+            stats = session.viewer.snapshot(session.network)
+        }
+    }
+    if (session.owner != null) ObserveScreen(session.display)
     LaunchedEffect(session, state.inputReady, session.panel) {
         if (state.inputReady && session.panel == Panel.NONE && session.prefs.firstGuide) session.open(Panel.GUIDE)
     }
@@ -43,6 +54,7 @@ internal fun SessionChrome(session: DesktopSession, model: ViewerModel, rotate: 
             }
         }, verticalArrangement = Arrangement.spacedBy(4.dp)) {
             val badge = when {
+                session.display.switching -> "正在切换显示模式…"
                 session.owner == null -> "仅观看"
                 session.watch -> "仅观看 · 已暂停输入"
                 state.status == UNKNOWN_TEXT -> UNKNOWN_TEXT
@@ -51,7 +63,9 @@ internal fun SessionChrome(session: DesktopSession, model: ViewerModel, rotate: 
             }
             if (badge.isNotEmpty()) Text(badge, color = palette.secondary, fontSize = 12.sp,
                 modifier = Modifier.background(glass, chip).padding(horizontal = 10.dp, vertical = 5.dp))
-            if (session.hud) NetworkHud(session.viewer, model)
+            if (session.throttled) Text("温控节能 · 30 帧", color = Color(0xFFFFD793), fontSize = 12.sp,
+                modifier = Modifier.background(glass, chip).padding(horizontal = 10.dp, vertical = 5.dp))
+            if (session.prefs.hud) NetworkHud(stats, model)
         }
         if (model.notice.isNotEmpty()) Text(model.notice, Modifier.align(Alignment.Center), color = Color.White)
         if (session.panel == Panel.NONE) {
@@ -71,17 +85,36 @@ internal fun SessionChrome(session: DesktopSession, model: ViewerModel, rotate: 
                 Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .24f)).clickable(onClick = dismiss))
                 val panel = when {
                     guide -> Modifier.align(Alignment.Center).padding(16.dp).widthIn(max = 390.dp)
-                    wide -> Modifier.align(Alignment.CenterEnd).width((maxWidth / 3).coerceAtLeast(268.dp)).fillMaxHeight()
-                    else -> Modifier.align(Alignment.BottomCenter).fillMaxWidth().heightIn(max = maxHeight * .74f)
+                    wide -> Modifier.align(Alignment.CenterEnd).width((maxWidth * .42f).coerceIn(318.dp, 412.dp)).fillMaxHeight()
+                    else -> Modifier.align(Alignment.CenterEnd).widthIn(max = 384.dp).fillMaxSize()
                 }
                 Surface(panel, color = Color(0xEF101A2F), contentColor = Color.White, shape = RoundedCornerShape(20.dp)) {
-                    Column(Modifier.verticalScroll(rememberScrollState()).padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        if (guide) GestureGuide(session, dismiss) else Actions(session, rotate, exit, dismiss)
+                    key(session.page) {
+                        Column(Modifier.verticalScroll(rememberScrollState()).padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            when {
+                                guide -> GestureGuide(session, dismiss)
+                                session.page == SettingsPage.HOME -> Actions(session, rotate, exit, dismiss)
+                                else -> {
+                                    val quality = session.page == SettingsPage.QUALITY
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        TextButton(onClick = { session.page = SettingsPage.HOME }) {
+                                            Text("‹ 返回", color = palette.secondary)
+                                        }
+                                        Text(if (quality) "显示与画质" else "网络状态", Modifier.weight(1f),
+                                            style = MaterialTheme.typography.titleMedium)
+                                        TextButton(onClick = dismiss) { Text("收起", color = palette.secondary) }
+                                    }
+                                    if (quality) QualitySettings(session, stats, model.fps)
+                                    else NetworkSettings(session, stats, model)
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
+        if (session.display.confirming) SuperScreenConfirmation(session.display)
     }
 }
 
@@ -134,8 +167,28 @@ private fun Actions(session: DesktopSession, rotate: () -> Unit, exit: () -> Uni
         TextButton(onClick = dismiss) { Text("收起", color = Color.White) }
     }
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Box(Modifier.weight(1f)) {
+            val sound = when {
+                session.audioUnavailable -> "声音不可用"
+                session.prefs.audioEnabled -> "声音 开"
+                else -> "声音 关"
+            }
+            CardAction(sound, enabled = !session.audioUnavailable, onClick = session::toggleAudio)
+        }
         Box(Modifier.weight(1f)) { CardAction("退出远控", danger = true, onClick = exit) }
         Box(Modifier.weight(1f)) { CardAction("旋转屏幕") { dismiss(); rotate() } }
+    }
+    if (session.audioError.isNotEmpty()) Text(session.audioError, color = palette.error)
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Box(Modifier.weight(1f)) {
+            CardAction("显示与画质") {
+                session.page = SettingsPage.QUALITY
+                session.client.getDisplayState()
+            }
+        }
+        Box(Modifier.weight(1f)) {
+            CardAction("网络状态") { session.page = SettingsPage.NETWORK }
+        }
     }
     if (session.owner != null) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -147,7 +200,6 @@ private fun Actions(session: DesktopSession, rotate: () -> Unit, exit: () -> Uni
             }
         }
     }
-    Setting("网络 HUD", session.hud) { session.hud = it }
     if (session.owner == null) {
         Text("本次连接未请求控制权限。要操作电脑，请退出后选择「进入桌面」。", color = palette.onSurfaceVariant)
         return
@@ -170,7 +222,7 @@ private fun Actions(session: DesktopSession, rotate: () -> Unit, exit: () -> Uni
 }
 
 @Composable
-private fun CardAction(label: String, enabled: Boolean = true, danger: Boolean = false, onClick: () -> Unit) {
+internal fun CardAction(label: String, enabled: Boolean = true, danger: Boolean = false, onClick: () -> Unit) {
     Box(Modifier.fillMaxWidth().clip(chip).background(Color.White.copy(alpha = .08f))
         .clickable(enabled = enabled, onClick = onClick).heightIn(min = 46.dp).padding(horizontal = 4.dp),
         contentAlignment = Alignment.Center) {
@@ -183,7 +235,7 @@ private fun CardAction(label: String, enabled: Boolean = true, danger: Boolean =
 }
 
 @Composable
-private fun Setting(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+internal fun Setting(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
     Row(Modifier.fillMaxWidth().clickable { onChange(!checked) }, verticalAlignment = Alignment.CenterVertically) {
         Text(label, Modifier.weight(1f), fontSize = 14.sp)
         Switch(checked, onCheckedChange = null)
@@ -210,27 +262,112 @@ private fun GestureGuide(session: DesktopSession, done: () -> Unit) {
 }
 
 @Composable
-private fun NetworkHud(viewer: ViewerSurface, model: ViewerModel) {
-    val stats by produceState(viewer.snapshot(), viewer) {
-        while (true) {
-            delay(500)
-            value = viewer.snapshot()
-        }
-    }
-    val s = stats
-    val duration = String.format(Locale.ROOT, "%02d:%02d:%02d", s.seconds / 3600, s.seconds / 60 % 60, s.seconds % 60)
-    val route = if (model.vpnBypassed) "VPN 绕行" else "Wi-Fi"
+private fun NetworkHud(stats: SessionStats, model: ViewerModel) {
+    val network = stats.network
     val text = buildString {
-        append("$duration  $route\n")
-        append("H.264  ${s.width}×${s.height}  ${s.fps} fps\n")
-        append("帧龄 ${s.ageMs ?: "—"} ms  解码 ${s.decodeMs ?: "—"} ms\n")
-        append("温控上限 ${model.fps} fps")
-        s.transport?.let { sample ->
-            sample.rttMs?.let { append("\nRTT $it ms") }
-            sample.mbps?.let { append("  $it Mbps") }
-            sample.lossPercent?.let { append("  丢包 $it%") }
-        }
+        append("${stats.duration}  ${network?.transportPath.orUnknown()}")
+        if (model.vpnBypassed) append(" · VPN 绕行")
+        append("\n${stats.resolution}  ${stats.fps} fps  ${stats.rxMbps.decimal()} Mbps")
+        append("\nRTT ${stats.rttMs ?: "—"} ms  丢包 ${network?.lossPct.decimal()}%")
+        append("\n${network?.capturePath.orUnknown()}  ${stats.codec}")
+        if (model.fps == 30) append("  温控上限 30")
     }
     Text(text, Modifier.background(Color(0xB5091224), chip).padding(8.dp), color = Color.White,
         fontFamily = FontFamily.Monospace, fontSize = 11.sp, lineHeight = 15.sp)
+}
+
+private fun String?.orUnknown() = this?.takeIf { it.isNotBlank() } ?: "—"
+private fun Double?.decimal() = this?.let { String.format(Locale.ROOT, "%.2f", it) } ?: "—"
+private fun Int?.cap(unit: String) = when (this) {
+    null -> "—"
+    0 -> "自动"
+    else -> "$this $unit"
+}
+
+@Composable
+private fun NetworkSettings(session: DesktopSession, s: SessionStats, model: ViewerModel) {
+    val n = s.network
+    Setting("常驻显示网络状态", session.prefs.hud, session.prefs::saveHud)
+    if (n == null) Text("正在等待网络采样…", color = palette.onSurfaceVariant)
+    val sound = when {
+        session.audioError.isNotEmpty() -> "播放不可用"
+        n == null -> "—"
+        !n.audioEnabled -> "未启用"
+        n.audioMuted -> "静音"
+        n.audioActive -> "Opus · 播放中"
+        else -> "已启用 · 等待音轨"
+    }
+    val metrics = listOf(
+        "连接时长" to s.duration, "传输路径" to n?.transportPath.orUnknown(),
+        "本机网络" to if (model.vpnBypassed) "Wi-Fi · VPN 绕行" else model.network,
+        "接收码率" to "${s.rxMbps.decimal()} Mbps", "往返延迟" to "${s.rttMs ?: "—"} ms",
+        "丢包率" to "${n?.lossPct.decimal()}%", "接收帧率" to "${n?.rxFps.decimal()} fps",
+        "实际呈现" to "${s.fps} fps", "编码分辨率" to s.resolution,
+        "画面帧龄" to "${s.ageMs ?: "—"} ms", "接收至解码" to "${s.decodeMs ?: "—"} ms",
+        "目标码率" to n?.targetBitrateMbps.cap("Mbps"), "请求帧率" to n?.requestedFpsCap.cap("fps"),
+        "生效上限" to "${n?.effectiveFpsCap?.takeIf { it > 0 } ?: "—"} fps",
+        "分辨率上限" to "${n?.maxFpsForRes?.takeIf { it > 0 } ?: "—"} fps",
+        "温控与电源上限" to "${model.fps} fps", "采集路径" to n?.capturePath.orUnknown(),
+        "视频编码" to s.codec, "H.264 级别" to (n?.h264Level?.takeIf { it > 0 }?.let { "${it / 10}.${it % 10}" } ?: "—"),
+        "声音" to sound,
+    )
+    metrics.forEach { (label, value) ->
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(label, color = palette.onSurfaceVariant, fontSize = 13.sp)
+            Text(value, fontSize = 13.sp, fontFamily = FontFamily.Monospace)
+        }
+    }
+}
+
+@Composable
+internal fun <T> Choices(
+    choices: List<Pair<T, String>>, selected: T, columns: Int = 2,
+    enabled: (T) -> Boolean = { true }, onSelect: (T) -> Unit,
+) {
+    for (line in choices.chunked(columns)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            for ((value, label) in line) {
+                val available = enabled(value)
+                val chosen = selected == value
+                Box(Modifier.weight(1f).clip(chip)
+                    .background(if (chosen) palette.primary else Color.White.copy(alpha = .08f))
+                    .clickable(enabled = available) { onSelect(value) }
+                    .heightIn(min = 42.dp).padding(4.dp), contentAlignment = Alignment.Center) {
+                    Text(label, fontSize = 13.sp, color = if (available) Color.White else palette.outline)
+                }
+            }
+            repeat(columns - line.size) { Spacer(Modifier.weight(1f)) }
+        }
+    }
+}
+
+private val presets = listOf(0 to "自动 推荐", 8 to "高清 8M", 14 to "超清 14M", 30 to "原画 30M")
+
+@Composable
+private fun QualitySettings(session: DesktopSession, stats: SessionStats, budget: Int) {
+    Text("帧率", color = palette.secondary)
+    Choices(listOf(0 to "自动", 30 to "30 帧", 60 to "60 帧"), session.selectedFps, 3) {
+        session.selectFps(it, budget)
+    }
+    if (budget == 30) Text("当前温控与电源预算最高 30 帧", style = MaterialTheme.typography.bodySmall,
+        color = palette.onSurfaceVariant)
+    if (session.negotiatedFps in 1..59) Text("本次连接协商上限 ${session.negotiatedFps} 帧",
+        style = MaterialTheme.typography.bodySmall, color = palette.onSurfaceVariant)
+    HorizontalDivider(color = palette.outline)
+    var custom by remember { mutableStateOf(presets.none { it.first == session.bitrate }) }
+    var slider by remember(session.bitrate) { mutableFloatStateOf(session.bitrate.takeIf { it > 0 }?.toFloat() ?: 8f) }
+    Choices(listOf(false to "预设画质", true to "自定义码率"), custom) {
+        custom = it
+        if (it && session.bitrate == 0) session.selectBitrate(slider.roundToInt())
+    }
+    if (custom) {
+        Text("${slider.roundToInt()} Mbps", color = palette.secondary, style = MaterialTheme.typography.titleMedium)
+        Slider(value = slider, onValueChange = { slider = it }, valueRange = 2f..100f, steps = 97,
+            onValueChangeFinished = { session.selectBitrate(slider.roundToInt()) })
+    } else Choices(presets, session.bitrate, onSelect = session::selectBitrate)
+    val estimate = trafficPerMinute(if (custom) slider.roundToInt() else session.bitrate, stats.rxMbps)
+    Text("预估消耗：${estimate?.roundToInt() ?: "—"} MB/分钟" + if (session.bitrate == 0) "（实测）" else "",
+        color = palette.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+    if (session.mediaError.isNotEmpty()) Text(session.mediaError, color = palette.error)
+    if (session.owner != null) SuperScreenPanel(session.display)
 }

@@ -15,8 +15,10 @@ const expected = [
     ...('WireCodec ViewportGeometry FrameTable TouchMapper KeyboardMapper InputGate LocalEditor ' +
         'EditorConnection ControllerClient VideoDecoder ViewerSurface ForegroundOwner KeyStoreAdapter ' +
         'NetworkObserver ThermalBudget ActionBar MainActivity ControlCoordinator ShortcutBar ' +
-        'DesktopSession SessionChrome SessionStats FloatingMouse KeyboardDrawer').split(' ').map(name => file(name)),
-    ...'WireCodec ViewportGeometry FrameTable TouchMapper KeyboardMapper InputGate LocalEditor ControllerClient KeyStoreAdapter NetworkAndProbe ControlCoordinator ShortcutBar'
+        'DesktopSession SessionChrome SessionStats FloatingMouse KeyboardDrawer ' +
+        'AudioPlayer ShortcutEditor SuperScreenPanel').split(' ').map(name => file(name)),
+    ...('WireCodec ViewportGeometry FrameTable TouchMapper KeyboardMapper InputGate LocalEditor ControllerClient ' +
+        'KeyStoreAdapter NetworkAndProbe ControlCoordinator ShortcutBar AudioPlayer SuperScreenPanel')
         .split(' ').map(name => file(name + 'Test', 'test')),
     file('ControllerBinding', 'bound'), file('ControllerBinding', 'unbound'),
     file('ReadOnlyTest', 'androidTest'), file('SurfaceProofTest', 'androidTest'), file('ControlSessionTest', 'androidTest'),
@@ -146,7 +148,7 @@ const part = (text, start, end) => {
     return text.slice(a, b)
 }
 const goStruct = (path, name) => part(read(path), 'type ' + name + ' struct {', '\n}')
-const decodeKeys = body => Array.from(body.matchAll(/(?:bool|text|int|unsigned|signed|number|uint64)\("(\w+)"\)/g), m => m[1])
+const decodeKeys = body => Array.from(body.matchAll(/(?:bool|text|int|unsigned|signed|number|uint64|decimalNumber)\("(\w+)"\)/g), m => m[1])
 const encodeKeys = body => Array.from(body.matchAll(/"(\w+)" to /g), m => m[1])
 const records = [
     ['VideoConfig', goStruct('internal/viewerwire/config.go', 'VideoConfig'), 20],
@@ -184,7 +186,7 @@ const management = {
     revoke_peer: ['peer_id'], confirm_pair: ['peer_id'], pair: ['code', 'host_hint'],
 }
 const commands = {
-    status: [], disconnect: [], set_budget: ['budget'], set_profile: ['profile'], set_network: ['network'], connect: ['peer'],
+    status: [], stats: [], disconnect: [], set_budget: ['budget'], set_profile: ['profile'], set_network: ['network'], connect: ['peer'],
     submit_present: ['present'], submit_touch_tap: ['x', 'y'], submit_text_commit: ['text'], ...management,
 }
 const request = part(client, 'func (c *Client) Request(', '\n}')
@@ -207,10 +209,17 @@ const controlCommands = {
 }
 const controlGroup = Object.keys(controlCommands).map(key => JSON.stringify(key)).join(', ')
 assert.equal(dispatch.get(controlGroup)?.trim(), 'return c.controlRequest(cmd, fields)')
-const mediaCommands = ['stats', 'set_media_prefs', 'set_audio', 'set_display_enabled', 'get_display_state', 'set_super_screen', 'restore_display']
+const mediaCommands = {
+    set_media_prefs: ['target_bitrate_mbps', 'max_fps'], set_audio: ['enabled', 'muted'],
+}
+const displayCommands = {
+    set_display_enabled: ['enabled', 'peer_id'],
+    set_super_screen: ['enabled', 'width', 'height', 'dpi', 'orientation', 'cutout_avoidance', 'mobile_safe_area', 'remember'],
+    restore_display: [], get_display_state: [],
+}
 const names = [...dispatch.keys()].flatMap(k => JSON.parse('[' + k + ']'))
-assert.equal(names.length, 21 + mediaCommands.length)
-assert.deepEqual(names.sort(), [...Object.keys(commands), ...Object.keys(controlCommands), ...mediaCommands].sort())
+assert.equal(names.length, 28)
+assert.deepEqual(names.sort(), Object.keys({ ...commands, ...controlCommands, ...mediaCommands, ...displayCommands }).sort())
 const encodedRequests = Array.from(wire.matchAll(/"command" to "(\w+)"([^]*?)(?=\n    (?:\}|(?:internal |private )?fun ))/g),
     match => [match[1], encodeKeys(match[2])])
 function shape(command, args) {
@@ -250,8 +259,63 @@ for (const [command, args] of Object.entries(commands)) {
     if (!strings) assert(branch.includes('len(fields) != ' + args.length), command + ' Go arity')
     if (command.startsWith('submit_') && command !== 'submit_present') assert(branch.includes('return readOnly'))
 }
-assert.deepEqual(encodedRequests.map(([name]) => name).sort(), [...names.filter(n => !mediaCommands.includes(n)), 'connect', 'submit_text_commit'].sort())
+assert.deepEqual(encodedRequests.map(([name]) => name).sort(), [...names, 'connect', 'submit_text_commit'].sort())
 const response = part(wire, 'fun decodeResponse(', '\n    }')
+const media = read('mobile/controller/media_control.go')
+const display = read('mobile/controller/display_control.go')
+const methodName = command => command.replace(/_([a-z])/g, (_, c) => c.toUpperCase())
+const fieldCases = body => Array.from(body.matchAll(/^\t\tcase "(\w+)":/gm), match => match[1])
+for (const cmd of ['stats', ...Object.keys(mediaCommands), ...Object.keys(displayCommands)]) {
+    const call = 'WireCodec.' + methodName(cmd) + '('
+    assert(callbacks.includes(call) && files.get(file('WireCodecTest', 'test')).includes(call), cmd + ' client and codec tests')
+}
+assert(dispatch.get('"stats"').includes('return c.sessionStats()'))
+const statsKeys = tags(goStruct('mobile/controller/media_control.go', 'sessionStatsResponse'))
+const statsDecoder = part(wire, 'fun Fields.stats(', '\n    }')
+assert.equal(statsKeys.length, 18)
+assert.deepEqual(['ok', ...decodeKeys(statsDecoder)], statsKeys)
+assert(statsDecoder.includes('size(18)') && response.includes('stats = this.stats()'))
+for (const [cmd, fields] of Object.entries(mediaCommands)) {
+    shape(cmd, fields)
+    const method = methodName(cmd)
+    assert.equal(dispatch.get(JSON.stringify(cmd))?.trim(), 'return c.' + method + '(fields)')
+    const handler = part(media, 'func (c *Client) ' + method + '(', '\n}')
+    assert(handler.includes('len(fields) == 0 || len(fields) > 2') && handler.includes('default:\n\t\t\treturn invalid'))
+    assert.deepEqual(fieldCases(handler), fields, cmd + ' Go fields')
+    const firstKey = fields[0]
+    const reply = part(response, 'has("' + firstKey + '") -> {', '\n            }')
+    assert(reply.includes('size(3)'))
+    assert.deepEqual(['ok', ...decodeKeys(reply)], tags(handler), cmd + ' reply')
+}
+
+const displayGroup = Object.keys(displayCommands).map(key => JSON.stringify(key)).join(', ')
+assert.equal(dispatch.get(displayGroup)?.trim(), 'return c.displayRequest(cmd, fields)')
+const displayDispatch = branches(part(display, 'func (c *Client) displayRequest(', '\n}'))
+assert.equal(displayDispatch.get('"set_display_enabled"')?.trim(), 'return c.setDisplayEnabled(fields)')
+assert(displayDispatch.get('"set_super_screen"').includes('parseSuperScreen(fields)'))
+assert(displayDispatch.get('"restore_display", "get_display_state"').includes('len(fields) != 0'))
+for (const [cmd, fields] of Object.entries(displayCommands)) shape(cmd, fields)
+const enabled = part(display, 'func (c *Client) setDisplayEnabled(', '\n}')
+assert(enabled.includes('len(f) != 1') && enabled.includes('len(f) != 2'))
+assert.deepEqual(Array.from(enabled.matchAll(/f\["(\w+)"\]/g), m => m[1]), displayCommands.set_display_enabled)
+const superScreen = part(display, 'func parseSuperScreen(', '\n}')
+assert.deepEqual(fieldCases(superScreen).sort(), [...displayCommands.set_super_screen].sort())
+assert(superScreen.includes('len(sides) != 4') && superScreen.includes('f["dpi"] != nil'))
+const displayTags = name => tags(goStruct('mobile/controller/display_control.go', name))
+assert.deepEqual(encodeKeys(part(wire, 'fun setSuperScreen(', 'json("command" to "set_super_screen"')), displayTags('safeInsets'))
+const displayDecoder = part(wire, 'fun Fields.displayState(', '\n    }')
+const displayKeys = Array.from(displayDecoder.matchAll(/(?:bool|int|text|records|ints|obj)\("(\w+)"\)/g), m => m[1])
+const expandedKeys = displayTags('displayState').filter(key => key !== 'event').flatMap(key => {
+    if (key === 'modes') return [key, ...displayTags('displayMode')]
+    if (key === 'mobile_safe_area') return [key, ...displayTags('safeInsets')]
+    return [key]
+})
+assert.deepEqual(displayKeys, expandedKeys, 'Display snapshot and nested modes/insets')
+assert(response.includes('display = displayState(event = false)') && display.includes('d.snapshot("display_state")'))
+assert.match(wire, /if \(text\("event"\) == "display_state"\) return@run displayState\(event = true\)\s+val epoch = id\("epoch"\)/)
+assert.match(callbacks, /state is DisplayStateSnapshot[^]*?mode == SessionMode\.CONTROL_DESKTOP[^]*?onDisplay\(this, state\)/)
+assert(read('internal/clientcore/display.go').includes('c.setPhase("display_switching")') &&
+    wire.includes('"display_switching"') && callbacks.includes('state.phase == "display_switching"'))
 for (const [command, keys] of [['list_peers', ['ok', 'device_id', 'peers', 'pending_sas']], ['pair', ['ok', 'peer_id', 'sas']]]) {
     assert.deepEqual(tags(handlers.get(JSON.stringify(command))), keys, command + ' Go reply')
     for (const key of keys) assert(response.includes('"' + key + '"'), command + ' Kotlin reply ' + key)
@@ -329,13 +393,36 @@ for (const code of ['store_locked', 'secret_store_unavailable', 'peer_revoked', 
     'sas_unconfirmed', 'invalid_request', 'pair_failed', 'busy', 'closed', 'read_only', 'platform_unavailable']) {
     assert(client.includes('"error":"' + code + '"') && screen.includes('"' + code + '" ->'), code)
 }
+const audioEvents = ['OnAudioConfig(configJSON string)', 'OnAudioPacket(packet []byte)']
+assert.deepEqual(part(events, 'type AudioEvents interface {', '\n}').split('\n').slice(1).map(s => s.trim()), audioEvents)
 for (const signature of ['OnState(stateJSON string)', 'OnVideoConfig(configJSON string, budgetJSON string)',
-    'OnVideoAU(packet []byte) int32', 'OnError(code string, message string)']) {
+    'OnVideoAU(packet []byte) int32', 'OnError(code string, message string)', ...audioEvents]) {
     assert(events.includes(signature))
     const fn = signature[0].toLowerCase() + signature.slice(1)
         .replaceAll(' string', ': String').replace(' []byte', ': ByteArray').replace(' int32', ': Int')
     assert(adapter.includes('override fun ' + fn) && callbacks.includes('override fun ' + fn), fn)
 }
+assert(events.includes('func (c *Client) SetAudioEvents(events AudioEvents)'))
+assert(adapter.includes('import controller.AudioEvents') && adapter.includes('object : AudioEvents'))
+assert.match(adapter, /client\.setAudioEvents\(audio\)[^]*?override fun close\(\)[^]*?client\.setAudioEvents\(null\)[^]*?client\.close\(\)/)
+assert(files.get(file('ControllerBinding', 'unbound')).includes('val factory: NativeFactory? = null'))
+const audio = files.get(file('AudioPlayer'))
+const rtp = part(read('mobile/controller/ports.go'), 'func (p *videoPeer) readAudioRTP(', '\n}')
+for (const method of ['onAudioConfig(configJSON)', 'onAudioPacket(packet)']) {
+    assert(adapter.includes('events.' + method) && callbacks.includes('audio.' + method), method)
+}
+assert(rtp.includes('{"codec":"opus","sample_rate":48000,"channels":2,"frame_ms":20}'))
+for (const field of ['codec', 'sample_rate', 'channels', 'frame_ms']) assert(audio.includes('config.get("' + field + '")'))
+for (const marker of ['binary.BigEndian.PutUint16(frame[0:2], packet.SequenceNumber)',
+    'binary.BigEndian.PutUint32(frame[2:6], packet.Timestamp)', 'copy(frame[6:], packet.Payload)', 'ae.OnAudioPacket(frame)']) {
+    assert(rtp.includes(marker), marker)
+}
+assert.match(audio, /ByteOrder\.BIG_ENDIAN[^]*?header\.short\.toInt\(\) and 0xffff[^]*?header\.int\.toLong\(\) and 0xffff_ffffL[^]*?packet\.copyOfRange\(6, packet\.size\)/)
+for (const marker of ['ByteBuffer.allocate(19).order(ByteOrder.LITTLE_ENDIAN)', '"OpusHead"', 'nanos(80_000_000L)',
+    'MediaFormat.MIMETYPE_AUDIO_OPUS', 'AudioFormat.ENCODING_PCM_16BIT', 'AudioTrack.WRITE_NON_BLOCKING']) {
+    assert(audio.includes(marker), marker)
+}
+assert(callbacks.includes('audio.close()'))
 const store = part(secrets, 'type SecretStore interface {', '\n}').split('\n').slice(1).map(line => line.trim())
 assert.deepEqual(store, ['Available() bool', 'Get(key string) ([]byte, error)',
     'Put(key string, value []byte) error', 'Delete(key string) error'])
@@ -357,7 +444,8 @@ for (const [go, kotlin] of [
     ['SendViewerFrame(frame []byte) error', 'client.sendViewerFrame(frame)']
 ]) assert((client + sink).includes(go) && adapter.includes(kotlin), go)
 assert.match(callbacks, /override fun onVideoAU\(packet: ByteArray\): Int \{\s*val arrivalNs = clock\(\)\s*val owned = packet\.copyOf\(\)/)
-console.log('Go schemas, 21 request commands, isolated S1 probes, network, signal, peer and pairing replies, NewClientWithSecrets, SecretStore and binding methods passed.')
+console.log('Go schemas, 28 request commands, isolated S1 probes, network, signal, peer and pairing replies, NewClientWithSecrets, SecretStore and binding methods passed.')
+console.log('Media preferences, telemetry, Opus BE packets, AudioEvents, Super Screen commands and display snapshots passed.')
 
 const header = read('internal/viewerwire/header.go')
 const au = read('internal/viewerwire/au.go')
@@ -546,8 +634,64 @@ for (const label of ['输入法', '快捷键', '电脑键盘', '组合键模式'
     assert(keyboard.includes(label), label)
 }
 for (const label of ['操作', '键盘', 'Win+D', 'Win+Tab', '退出远控', '旋转屏幕', '仅观看', '重置缩放',
-    '网络 HUD', '鼠标指针', '屏触控', '显示悬浮鼠标键', '操控指南', 'VPN 绕行']) assert(chrome.includes(label), label)
+    '常驻显示网络状态', '鼠标指针', '屏触控', '显示悬浮鼠标键', '操控指南', 'VPN 绕行']) assert(chrome.includes(label), label)
 assert(viewer.includes('stats.presented(frame,') && source('FrameTable').includes('slot.frame.decodedNs = nowNs'))
-assert(source('SessionStats').includes('val transport: TransportStats? = null'))
-console.log('Desktop entry, local pause, wheel, pinch, secure controls, keyboard cards and local HUD contracts passed.')
+assert(source('SessionStats').includes('val network: SessionNetworkStats? = null'))
+console.log('Desktop entry, local pause, wheel, pinch, secure controls, keyboard cards and network HUD contracts passed.')
+
+// A live cap is a partial preference update. Only a zero budget should end a session.
+const thermal = part(screen, 'ThermalBudget(applicationContext)', 'NetworkObserver(applicationContext)')
+assert.match(thermal, /\b0\s*->\s*disconnect\s*\(/)
+assert.equal(thermal.match(/\bdisconnect\s*\(/g)?.length, 1, 'Thermal disconnect outside zero budget')
+assert.match(thermal, /\b30\s*->[^]*?setMediaPrefs\(\s*maxFps\s*=\s*30\s*\)/)
+assert.match(thermal, /\b60\s*->[^]*?selectFps\([^)]*selectedFps/)
+assert.match(prefs, /setMediaPrefs\(\s*maxFps\s*=\s*ThermalBudget\.mediaCap\(/)
+assert.match(chrome, /LaunchedEffect\(session\)[^]*?pollStats\(\)\s*delay\(1_?000\)/)
+assert(chrome.includes('session.throttled') && chrome.includes('trafficPerMinute('))
+
+// Capability negotiation is distinct from a confirmed request to change the desktop.
+const startSession = part(callbacks, 'fun start(', 'WireCodec.connect(')
+assert.match(startSession, /mode\s*==\s*SessionMode\.CONTROL_DESKTOP[^]*?WireCodec\.setDisplayEnabled\([^)]*displayEnabled/)
+assert.doesNotMatch(startSession, /setSuperScreen\s*\(/)
+assert.match(prefs, /getBoolean\("\$peer\.displayEnabled",\s*false\)/)
+const panel = source('SuperScreenPanel')
+assert(chrome.includes('SuperScreenConfirmation(') && chrome.includes('ObserveScreen(') && chrome.includes('SuperScreenPanel('))
+for (const label of ['记住此设备设置', '自动恢复物理屏幕', 'SudoVDA', '避开挖孔', '退出超级屏']) assert(panel.includes(label), label)
+assert.match(panel, /!state\.superScreenActive\s*&&\s*!confirming\)\s*return/)
+assert.match(panel, /rememberDevice\s+by\s+remember\([^)]*\)\s*\{\s*mutableStateOf\(false\)/)
+assert.match(panel, /state\.apply\([^)]*rememberDevice\)/)
+assert.match(panel, /avoid:\s*Boolean\s*=\s*false/)
+assert.match(panel, /!avoid\s*->\s*null/)
+assert.match(panel, /rootWindowInsets\?\.displayCutout[^]*?safeInsetLeft[^]*?safeInsetTop[^]*?safeInsetRight[^]*?safeInsetBottom/)
+assert.match(panel, /LaunchedEffect\([^)]*orientation[^]*?delay\(\d+\)\s*state\.layout\(/)
+const follow = part(panel, 'fun followIfNeeded(', 'fun enter(')
+assert(follow.includes('!current.superScreenActive') && follow.includes('!current.sudovdaInstalled'))
+assert.match(follow, /!confirmed\s*&&\s*!current\.remembered/)
+assert.match(follow, /orientation\s*!=\s*"follow"[^]*?lastLayout[^]*?apply\(/)
+const transition = part(coordinator, 'fun switchDisplay(', 'fun event(')
+assert.match(coordinator, /event\.phase\s*==\s*"display_switching"[^]*?switchDisplay\(\)/)
+for (const step of ['pause(false)', 'gate.revoke()', 'geometry.clear()', 'waitingForConfig=true']) {
+    assert(transition.replace(/\s+/g, '').includes(step), step)
+}
+assert.match(part(coordinator, 'fun ready(', 'fun current('), /!displayPending[^]*?phase\s*==\s*"active"[^]*?gate\.mayAct/)
+assert(screen.includes('viewer.beginDisplaySwitch()') && prefs.includes('displayPending('))
+
+// Input stays fenced in the local editor and persisted combos pass the same whitelist as new ones.
+const shortcutEditor = source('ShortcutEditor')
+assert(screen.includes('ShortcutOverlay(') && prefs.includes('!shortcutEditor.editing'))
+for (const action of ['Edit', 'Delete', 'Restore']) assert(keyboard.includes('ShortcutModal.' + action), action)
+assert.match(shortcutEditor, /filesDir,\s*"shortcuts\.json"/)
+assert(shortcutEditor.includes('ShortcutCatalog.load(') && shortcutEditor.includes('.save(file)'))
+assert.match(shortcuts, /keys\.size\s+in\s+1\.\.4/)
+assert.match(shortcuts, /codePointCount\([^)]*\)\s*<=\s*5/)
+const safeChord = part(source('KeyboardMapper'), 'fun safeChord(', 'fun usage(')
+assert.match(safeChord, /!\(\s*ctrl\s*&&\s*alt\s*&&\s*0x4c\s+in\s+keys/)
+for (const lock of ['0x39', '0x47', '0x53']) assert(safeChord.includes(lock), lock + ' lock key')
+const custom = part(shortcuts, 'fun custom(', 'fun decode(')
+assert(custom.includes('ShortcutBar.chordError(') && custom.includes('validName('))
+assert.match(part(shortcuts, 'fun decode(', 'fun load('), /custom\(combo\.split\(/)
+for (const operation of ['encodeToByteArray', 'decodeToString']) {
+    assert.match(shortcuts, new RegExp(operation + '\\(\\s*throwOnInvalidSequence\\s*=\\s*true'))
+}
+console.log('Live thermal caps, display opt-in, rotation, cutout handling, input pause and shortcut storage contracts passed.')
 console.log('Static checks only. No Kotlin, Gradle, native or device tests executed by this script.')

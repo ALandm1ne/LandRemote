@@ -63,6 +63,142 @@ class ControlCoordinatorTest : ControlPort {
         assertTrue(owner.ui.inputReady)
     }
 
+    private fun switchedFrame(config: Long = 8, source: ULong = 4uL, display: ULong = 5uL) {
+        owner.event(FrameGeometryEvent(1uL, config, 3uL, 1uL, false,
+            source, display, 0, 0, 100, 100, 100, 100, PixelRect(0, 0, 100, 100)))
+        owner.rendered(PresentReceipt(true, true, true, 100, 100, 3uL, -1, 9, 1uL, config), now, layout)
+    }
+
+    @Test fun switchingRetiresOldGestureAndRequiresNewLeasePresentationProofAndActive() {
+        active()
+        finger(DOWN)
+        owner.floatingButton(1, true)
+        val before = pointers.size
+        owner.displayPending(true)
+        owner.setLocalInput(true, InputMode.POINTER)
+        owner.shortcut("Enter")
+        assertTrue(keys.isEmpty())
+        owner.event(ControlStateEvent(1uL, "display_switching", false))
+        assertNull(owner.shown)
+        // Windows may take longer than the outgoing generation's expiry.
+        now = 7_000_000_000
+        owner.tick()
+        frame(3)
+        assertEquals(2, frames.size)
+        owner.event(ControlStateEvent(1uL, "waiting_visible_frame", true))
+        owner.configure(1uL, 8)
+        owner.displayPending(false)
+        assertFalse(owner.ui.inputReady)
+        switchedFrame()
+        assertEquals(8L, frames.last().receipt.configId)
+        assertEquals(3uL, frames.last().id.presentId)
+        owner.event(ForegroundVerifiedEvent(1uL, 9uL, 2uL, 2uL))
+        owner.event(ForegroundChallengeEvent(1uL, 10uL, 3uL, 3uL))
+        owner.event(ForegroundVerifiedEvent(1uL, 10uL, 3uL, 3uL))
+        owner.event(SourceStateEvent(1uL, "running", 2uL, 3uL))
+        assertFalse(owner.ui.inputReady)
+        owner.event(SourceStateEvent(1uL, "running", 4uL, 5uL))
+        assertFalse(owner.ui.inputReady)
+        owner.event(ControlStateEvent(1uL, "active", true))
+        assertTrue(owner.ui.inputReady)
+        owner.floatingButton(1, false)
+        assertEquals(before, pointers.size)
+        owner.shortcut("Enter")
+        assertEquals(listOf(true, false), keys.map { it.down })
+        assertEquals(0, clears)
+    }
+
+    @Test fun earlyReplacementConfigCanBeAcknowledgedBeforeQueuedSwitchPhase() {
+        active()
+        owner.displayPending(true)
+        owner.configure(1uL, 8)
+        switchedFrame()
+        assertFalse(owner.ui.inputReady)
+        owner.event(ControlStateEvent(1uL, "display_switching", true))
+        assertFalse(owner.waitingForConfig)
+        owner.event(ControlStateEvent(1uL, "waiting_visible_frame", true))
+        owner.event(SourceStateEvent(1uL, "running", 4uL, 5uL))
+        owner.event(ForegroundChallengeEvent(1uL, 10uL, 3uL, 3uL))
+        owner.event(ForegroundVerifiedEvent(1uL, 10uL, 3uL, 3uL))
+        owner.event(ControlStateEvent(1uL, "active", true))
+        assertFalse(owner.ui.inputReady)
+        owner.displayPending(false)
+        assertTrue(owner.ui.inputReady)
+        assertEquals(0, clears)
+    }
+
+    @Test fun settledSnapshotCannotReopenAnOldGrantBeforeTheSwitchPhase() {
+        active()
+        owner.displayPending(true)
+        frame(3)
+        owner.displayPending(false)
+        assertFalse(owner.ui.inputReady)
+        owner.shortcut("Enter")
+        assertTrue(keys.isEmpty())
+        owner.configure(1uL, 8)
+        owner.event(ControlStateEvent(1uL, "display_switching", false))
+        assertFalse(owner.waitingForConfig)
+        assertFalse(owner.ui.inputReady)
+        assertEquals(0, clears)
+    }
+
+    @Test fun rememberedEntryCanConfigureBootstrapBeforeTheSwitchPhase() {
+        owner.displayPending(true)
+        owner.configure(1uL, 7)
+        frame(1)
+        owner.displayPending(false)
+        owner.event(ControlStateEvent(1uL, "display_switching", false))
+        assertFalse(owner.waitingForConfig)
+        owner.event(ControlStateEvent(1uL, "waiting_visible_frame", true))
+        owner.event(SourceStateEvent(1uL, "running", 2uL, 3uL))
+        frame(2)
+        assertEquals(2, frames.size)
+        assertFalse(owner.ui.inputReady)
+        owner.event(ForegroundChallengeEvent(1uL, 9uL, 2uL, 2uL))
+        owner.event(ForegroundVerifiedEvent(1uL, 9uL, 2uL, 2uL))
+        owner.event(ControlStateEvent(1uL, "active", true))
+        assertTrue(owner.ui.inputReady)
+        assertEquals(0, clears)
+    }
+
+    @Test fun rejectedRequestWithNoSwitchCanResumeOnTheOriginalLease() {
+        active()
+        owner.displayPending(true)
+        owner.displayPending(false, rejected = true)
+        assertFalse(owner.ui.inputReady)
+        frame(3)
+        assertTrue(owner.ui.inputReady)
+        assertEquals(0, clears)
+    }
+
+    @Test fun failedRememberedEntryDoesNotBlockTheFirstOrdinaryDesktopGrant() {
+        owner.displayPending(true)
+        bootstrap()
+        owner.displayPending(false, rejected = true)
+        assertFalse(owner.ui.inputReady)
+        owner.event(ForegroundChallengeEvent(1uL, 9uL, 2uL, 2uL))
+        owner.event(ForegroundVerifiedEvent(1uL, 9uL, 2uL, 2uL))
+        owner.event(ControlStateEvent(1uL, "active", true))
+        assertTrue(owner.ui.inputReady)
+        assertEquals(0, clears)
+    }
+
+    @Test fun unannouncedConfigurationOrReusedSourceIsTerminal() {
+        active()
+        owner.configure(1uL, 8)
+        assertEquals(1, clears)
+        assertFalse(owner.ui.inputReady)
+    }
+
+    @Test fun oldSourceCannotCrossDisplaySwitchEvenWithNewConfig() {
+        active()
+        owner.event(ControlStateEvent(1uL, "display_switching", true))
+        owner.configure(1uL, 8)
+        switchedFrame(source = 2uL, display = 3uL)
+        assertEquals(1, clears)
+        assertNull(owner.shown)
+    }
+
     @Test fun wrongExpiredOrUnfocusedChallengeNeverUnlocks() {
         bootstrap()
         val event = ForegroundChallengeEvent(1uL, 5uL, 2uL, 2uL)
