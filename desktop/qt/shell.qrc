@@ -20,10 +20,16 @@
     <file>ui/DiagPane.qml</file>
     <file>ui/RemoteViewerWindow.qml</file>
     <file alias="components/AudioOutputSelector.qml">../components/AudioOutputSelector.qml</file>
+    <file alias="components/ControlCenterContent.qml">../components/ControlCenterContent.qml</file>
     <file alias="components/DeviceWorkspace.qml">../components/DeviceWorkspace.qml</file>
+    <file alias="components/DisplayControls.qml">../components/DisplayControls.qml</file>
     <file alias="components/PlainLabel.qml">../components/PlainLabel.qml</file>
     <file alias="components/ViewButton.qml">../components/ViewButton.qml</file>
     <file alias="components/Theme.qml">../components/Theme.qml</file>
+    <file alias="components/TransferFormat.qml">../components/TransferFormat.qml</file>
+    <file alias="components/KleinComboBox.qml">../components/KleinComboBox.qml</file>
+    <file alias="components/KleinToolTip.qml">../components/KleinToolTip.qml</file>
+    <file alias="components/KleinDisclosure.qml">../components/KleinDisclosure.qml</file>
     <file alias="components/qmldir">../components/qmldir</file>
     <file alias="components/KleinSwitch.qml">../components/KleinSwitch.qml</file>
     <file alias="components/KleinSlider.qml">../components/KleinSlider.qml</file>

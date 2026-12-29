@@ -56,6 +56,9 @@ ColumnLayout {
             result.push({label: labelFor(selectedDeviceId), value: selectedDeviceId, missing: true})
         return result
     }
+    readonly property bool needsAttention: !supported || !!errorText
+        || !["idle", "playing", "follow_default", "active"].includes(status)
+        || (status === "idle" && !devices.length)
     readonly property string routeLabel: {
         if (!supported) return ""
         switch (status) {
@@ -79,7 +82,7 @@ ColumnLayout {
             return activeName ? qsTr("%1 · %2").arg(reason).arg(activeName) : reason
         }
         if (errorText) return errorText
-        if (status === "fallback") return qsTr("当前输出 · %1（已回退默认）").arg(fallbackName.elidedText)
+        if (status === "fallback") return qsTr("当前输出 · %1（已回退默认）").arg(playingName || qsTr("系统默认"))
         if (status === "playing" || status === "follow_default" || status === "active") {
             if (playingName) return qsTr("当前输出 · %1").arg(playingName)
             if (activeId) return qsTr("正在获取设备名称…")
@@ -87,103 +90,38 @@ ColumnLayout {
         }
         return devices.length ? "" : qsTr("暂无可用播放设备")
     }
-    TextMetrics {
-        id: fallbackName
-        font.family: Theme.fontFamily; font.pixelSize: Theme.caption
-        text: selector.activeName || qsTr("系统默认")
-        elide: Text.ElideRight
-        elideWidth: Math.max(48, selector.width - Theme.caption * 15)
-    }
     signal chosen(var deviceId)
     signal refreshRequested()
     spacing: 3
-    onVisibleChanged: if (!visible) picker.popup.close()
 
     RowLayout {
         Layout.fillWidth: true
         spacing: 6
-        ComboBox {
+        KleinComboBox {
             id: picker
             objectName: "audioOutputPicker"
             Layout.fillWidth: true; Layout.minimumWidth: 0
             Layout.preferredWidth: 180
-            implicitHeight: selector.compact ? 28 : 32
+            implicitHeight: selector.compact ? Theme.compactControlHeight : Theme.controlHeight
+            optionPrefix: "audioOutputOption"
             enabled: selector.supported && !selector.busy
             Accessible.name: qsTr("播放设备")
-            hoverEnabled: true
             model: selector.choices
-            textRole: "label"
-            readonly property int selectedIndex: selector.choices.findIndex(d => d.value === (selector.allowInherit
-                && selector.selectedMode === "inherit" ? null
-                : selector.selectedMode === "pinned" ? selector.selectedDeviceId : ""))
-            currentIndex: selectedIndex
+            readonly property var requestedValue: selector.allowInherit && selector.selectedMode === "inherit"
+                ? null : selector.selectedMode === "pinned" ? selector.selectedDeviceId : ""
+            // Qt resets the index on a new model, even if the pin kept its position.
+            currentIndex: model.findIndex(d => d.value === requestedValue)
             // A rejected command must not leave the closed picker displaying
             // the delegate that was clicked instead of the saved preference.
-            displayText: selector.choices[selectedIndex]?.label || ""
+            displayText: model.find(d => d.value === requestedValue)?.label || ""
             onActivated: index => {
                 const choice = selector.choices[index]
                 if (choice && !choice.missing) selector.chosen(choice.value)
             }
-            leftPadding: 10; rightPadding: 26
-            contentItem: PlainLabel {
-                text: picker.displayText
-                verticalAlignment: Text.AlignVCenter
-                font.pixelSize: Theme.compact
-                color: picker.enabled ? Theme.ink : Theme.muted
-            }
-            indicator: Icons.UtilityIcon {
-                x: picker.width - width - 8
-                anchors.verticalCenter: parent.verticalCenter
-                width: 16; height: 16
-                glyph: "chevronDown"; ink: Theme.secondary
-            }
-            background: Rectangle {
-                radius: Theme.radius
-                border.color: picker.visualFocus || picker.down ? Theme.accent : Theme.lineStrong
-                color: !picker.enabled ? Theme.inset : picker.down ? Theme.pressedSurface
-                    : picker.hovered ? Theme.hoverSurface : Theme.controlSurface
-            }
-            delegate: ItemDelegate {
-                id: option
-                objectName: "audioOutputOption" + index
-                required property int index
-                required property var modelData
-                width: picker.popup.availableWidth
-                height: 32
-                enabled: !modelData.missing
-                highlighted: picker.highlightedIndex === index
-                contentItem: PlainLabel {
-                    text: option.modelData.label
-                    verticalAlignment: Text.AlignVCenter
-                    font.pixelSize: Theme.compact
-                    color: !option.enabled ? Theme.muted : option.index === picker.currentIndex ? Theme.accentText : Theme.ink
-                }
-                background: Rectangle {
-                    color: option.down ? Theme.pressedSurface : option.highlighted ? Theme.rowSelected
-                        : option.hovered ? Theme.hoverSurface : Theme.surface
-                }
-            }
-            popup: Popup {
-                onAboutToShow: selector.openChoices = selector.liveChoices
-                onClosed: Qt.callLater(() => {
-                    if (!picker.popup.visible) selector.openChoices = null
-                })
-                y: picker.height + 3
-                width: picker.width
-                implicitHeight: Math.min(196, list.contentHeight + 2 * padding)
-                margins: 8; padding: 3
-                modal: true; dim: false
-                closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent
-                contentItem: ListView {
-                    id: list
-                    clip: true
-                    model: picker.popup.visible ? picker.delegateModel : null
-                    currentIndex: picker.highlightedIndex
-                    highlightMoveDuration: 0
-                    ScrollIndicator.vertical: ScrollIndicator {}
-                }
-                background: KleinSurface { radius: Theme.cardRadius }
-            }
+            onOpening: selector.openChoices = selector.liveChoices
+            onClosed: Qt.callLater(() => {
+                if (!picker.popup.visible) selector.openChoices = null
+            })
         }
         ViewButton {
             objectName: "refreshAudioOutputs"
@@ -194,14 +132,15 @@ ColumnLayout {
                 Icons.UtilityIcon { anchors.centerIn: parent; width: 16; height: 16; glyph: "refresh"; ink: Theme.secondary }
             }
             Accessible.name: qsTr("刷新播放设备")
+            KleinToolTip { text: qsTr("刷新播放设备"); visible: parent.hovered }
             enabled: selector.supported && !selector.busy
             onClicked: selector.refreshRequested()
         }
     }
     RowLayout {
         Layout.fillWidth: true; Layout.minimumWidth: 0
-        visible: !!selector.routeLabel || !!selector.caption
-        spacing: 8
+        visible: selector.needsAttention
+        spacing: Theme.spaceSM
         StatusBadge {
             objectName: "audioOutputRouteBadge"
             visible: !!text
@@ -211,11 +150,19 @@ ColumnLayout {
                 : selector.status === "playing" || selector.activeId ? "online" : "neutral"
         }
         PlainLabel {
+            id: detail
             objectName: "audioOutputCaption"
             Layout.fillWidth: true; Layout.minimumWidth: 0
             visible: !!text
             text: selector.caption
-            font.pixelSize: Theme.caption
+            textRole: "caption"
+            elide: Text.ElideMiddle
+            HoverHandler { id: detailHover }
+            KleinToolTip {
+                objectName: "audioOutputDetailToolTip"
+                text: detail.text
+                visible: detailHover.hovered && detail.truncated
+            }
             color: selector.status === "failed" || selector.errorText ? Theme.danger
                 : selector.status === "fallback" ? Theme.warningText : Theme.secondary
         }

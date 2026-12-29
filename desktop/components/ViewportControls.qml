@@ -2,7 +2,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Layouts
 
-// Local controls, available in both control and read-only sessions.
+// Viewport details remain local and available in read-only sessions.
 ColumnLayout {
     id: controls
     required property QtObject viewport
@@ -16,34 +16,6 @@ ColumnLayout {
         return width > 0 && height > 0 ? width + "×" + height : "—"
     }
 
-    RowLayout {
-        Layout.fillWidth: true
-        Layout.preferredHeight: 40
-        spacing: 8
-        ColumnLayout {
-            spacing: 0
-            PlainLabel { text: qsTr("画面缩放") }
-            PlainLabel {
-                textRole: "numeric"
-                objectName: "manualZoomLabel"
-                visible: !!controls.viewport?.manualZoom
-                color: Theme.secondary
-                font.pixelSize: Theme.caption
-                text: visible ? qsTr("手动 %1%").arg(Math.round(controls.viewport.effectiveScale * 100)) : ""
-            }
-        }
-        Item { Layout.fillWidth: true }
-        KleinSegmented {
-            Layout.preferredWidth: 216
-            currentValue: controls.viewport?.manualZoom ? "" : controls.viewport?.scaleMode
-            model: [
-                {objectName: "viewportFitButton", label: qsTr("适应"), value: "fit"},
-                {objectName: "viewportModeButton", label: qsTr("1:1"), value: "actual_1to1"},
-                {objectName: "viewportFillButton", label: qsTr("填充"), value: "fill"}
-            ]
-            onChosen: mode => controls.viewport.scaleMode = mode
-        }
-    }
     PlainLabel {
         textRole: "numeric"
         objectName: "viewportBadge"
@@ -89,7 +61,7 @@ ColumnLayout {
     }
     RowLayout {
         Layout.fillWidth: true
-        Layout.preferredHeight: 38
+        Layout.preferredHeight: Theme.rowHeight
         spacing: 12
         visible: controls.devicePrefs || (!!controls.viewport?.pannable && controls.viewport.scaleMode !== "fit")
         KleinSwitch {
@@ -114,7 +86,7 @@ ColumnLayout {
     KleinSwitch {
         objectName: "viewerDefaultWindowed"
         Layout.fillWidth: true
-        Layout.preferredHeight: 38
+        Layout.preferredHeight: Theme.rowHeight
         visible: controls.devicePrefs
         trailingIndicator: true
         text: qsTr("下次以窗口模式打开")
@@ -124,7 +96,7 @@ ColumnLayout {
     KleinSwitch {
         objectName: "viewerRememberBounds"
         Layout.fillWidth: true
-        Layout.preferredHeight: 38
+        Layout.preferredHeight: Theme.rowHeight
         visible: controls.devicePrefs
         trailingIndicator: true
         text: qsTr("记住窗口位置和大小")
@@ -133,7 +105,7 @@ ColumnLayout {
     }
     RowLayout {
         Layout.fillWidth: true
-        Layout.preferredHeight: 38
+        Layout.preferredHeight: Theme.rowHeight
         visible: controls.devicePrefs
         PlainLabel {
             Layout.fillWidth: true

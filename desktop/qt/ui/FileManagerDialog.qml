@@ -90,13 +90,6 @@ Views.KleinDialog {
         return parentPath + separator + name
     }
 
-    function bytes(value) {
-        if (value < 1024) return value + " B"
-        if (value < 1024 * 1024) return (value / 1024).toFixed(1) + " KB"
-        if (value < 1024 * 1024 * 1024) return (value / (1024 * 1024)).toFixed(1) + " MB"
-        return (value / (1024 * 1024 * 1024)).toFixed(1) + " GB"
-    }
-
     function taskState(state) {
         switch (state) {
         case "queued": return qsTr("排队中")
@@ -541,7 +534,7 @@ Views.KleinDialog {
                         Views.PlainLabel {
                             textRole: "numeric"
                             text: pane.path === "computer" ? qsTr("驱动器")
-                                : fileRow.modelData.isDir ? qsTr("文件夹") : dialog.bytes(fileRow.modelData.size || 0)
+                                : fileRow.modelData.isDir ? qsTr("文件夹") : Views.TransferFormat.size(fileRow.modelData.size || 0)
                             color: fileRow.selected ? Views.Theme.selectedSecondary : Views.Theme.secondary
                             font.pixelSize: Views.Theme.caption
                         }
@@ -931,13 +924,13 @@ Views.KleinDialog {
                         Views.PlainLabel {
                             objectName: "fileManagerBytes." + task.transferId
                             textRole: "numeric"
-                            text: dialog.bytes(task.bytesTransferred) + " / " + dialog.bytes(task.bytesTotal)
+                            text: Views.TransferFormat.size(task.bytesTransferred) + " / " + Views.TransferFormat.size(task.bytesTotal)
                             font.pixelSize: Views.Theme.caption; color: Views.Theme.secondary
                         }
                         Views.PlainLabel {
                             visible: !!text
                             textRole: "numeric"
-                            text: task.canPause && !task.preparing ? dialog.bytes(task.bytesPerSecond) + "/s" : ""
+                            text: task.canPause && !task.preparing ? Views.TransferFormat.speed(task.bytesPerSecond) : ""
                             font.pixelSize: Views.Theme.caption; color: Views.Theme.secondary
                             horizontalAlignment: Text.AlignRight
                         }
