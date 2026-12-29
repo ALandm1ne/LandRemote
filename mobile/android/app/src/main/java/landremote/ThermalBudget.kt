@@ -79,6 +79,14 @@ class ThermalBudget(private val context: Context, private val changed: (Int) -> 
     }
 
     companion object {
+        // 0 on the wire means automatic. A zero local budget is terminal and
+        // must never be translated into that automatic setting.
+        fun mediaCap(selected: Int, budget: Int): Int {
+            require(budget == 30 || budget == 60)
+            require(selected == 0 || selected == 30 || selected == 60)
+            return if (budget < 60) 30 else selected
+        }
+
         fun ceiling(status: Int?, powerSave: Boolean, unmetered: Boolean): Int = when {
             status != null && status >= PowerManager.THERMAL_STATUS_SEVERE -> 0
             !powerSave && unmetered &&

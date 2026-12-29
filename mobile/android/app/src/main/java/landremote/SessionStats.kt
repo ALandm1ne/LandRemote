@@ -1,11 +1,6 @@
 package landremote
 
-/** Optional transport samples from the native controller. Never infer these from video timing. */
-internal data class TransportStats(
-    val rttMs: Int? = null,
-    val mbps: Double? = null,
-    val lossPercent: Double? = null,
-)
+import java.util.Locale
 
 internal data class SessionStats(
     val seconds: Long,
@@ -14,8 +9,21 @@ internal data class SessionStats(
     val height: Int,
     val ageMs: Long?,
     val decodeMs: Long?,
-    val transport: TransportStats? = null,
-)
+    val network: SessionNetworkStats? = null,
+) {
+    val duration get() = String.format(Locale.ROOT, "%02d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60)
+    val rxMbps get() = network?.rxBitrateBps?.div(1_000_000.0)
+    val rttMs get() = network?.rttMs?.takeIf { it >= 0 }
+    val resolution get() = if (width == 0) "—" else "${width}×$height"
+    val codec get() = when (val value = network?.codec) {
+        "h264" -> "H.264"
+        null, "" -> "—"
+        else -> value
+    }
+}
+
+internal fun trafficPerMinute(targetMbps: Int, measuredMbps: Double?): Double? =
+    (targetMbps.takeIf { it > 0 }?.toDouble() ?: measuredMbps)?.times(60.0 / 8.0)
 
 /** UI thread only. Count frames after the cover and visibility checks, never redrawn buffers. */
 internal class PresentationStats(private val startNs: Long) {
@@ -33,12 +41,13 @@ internal class PresentationStats(private val startNs: Long) {
         height = h
     }
 
-    fun snapshot(nowNs: Long, transport: TransportStats? = null) = SessionStats(
-        (nowNs - startNs).coerceAtLeast(0) / 1_000_000_000L,
+    fun snapshot(nowNs: Long, network: SessionNetworkStats? = null) = SessionStats(
+        network?.takeIf { it.active }?.durationMs?.div(1000)
+            ?: ((nowNs - startNs).coerceAtLeast(0) / 1_000_000_000L),
         times.count { it > nowNs - 1_000_000_000L && it <= nowNs },
         width, height,
         last?.let { (nowNs - it.arrivalNs) / 1_000_000L },
         last?.let { (it.decodedNs - it.arrivalNs) / 1_000_000L },
-        transport,
+        network?.takeIf { it.active },
     )
 }
