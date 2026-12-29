@@ -1,6 +1,7 @@
 package landremote
 
 import android.content.Context
+import controller.AudioEvents
 import controller.Client
 import controller.Controller
 import controller.Events
@@ -30,11 +31,20 @@ internal object ControllerBinding {
             override fun onError(code: String, message: String) = events.onError(code, message)
         }
         val client: Client = Controller.newClientWithSecrets(stateDir, secretStore, proxy)
+        val audio = object : AudioEvents {
+            override fun onAudioConfig(configJSON: String) = events.onAudioConfig(configJSON)
+            override fun onAudioPacket(packet: ByteArray) = events.onAudioPacket(packet)
+        }
+        val registered = runCatching { client.setAudioEvents(audio) }.isSuccess
+        if (!registered) events.onAudioUnavailable()
         return object : NativeControllerBridge {
             override fun request(requestJSON: String): String = client.request(requestJSON)
             override fun sendViewerFrame(frame: ByteArray) = client.sendViewerFrame(frame)
             override fun setForeground(active: Boolean) = client.setForeground(active)
-            override fun close() = client.close()
+            override fun close() {
+                if (registered) runCatching { client.setAudioEvents(null) }
+                client.close()
+            }
         }
     }
 }

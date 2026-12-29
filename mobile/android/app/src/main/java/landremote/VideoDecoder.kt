@@ -150,8 +150,8 @@ class VideoDecoder internal constructor(
             bitDepth == 8 && chroma == "4:2:0" &&
             primaries == "bt709" && transfer == "bt709" && matrix == "bt709" &&
             range in setOf("full", "limited") && maxAU in 1..budget.maxAU &&
-            codedW in 16..3840 && codedH in 16..2160 && codedW % 16 == 0 && codedH % 16 == 0 &&
-            visibleW in 1..budget.maxWidth && visibleH in 1..budget.maxHeight &&
+            fitsVideoDimensions(codedW, codedH, 3840, 2160) && codedW % 16 == 0 && codedH % 16 == 0 &&
+            fitsVideoDimensions(visibleW, visibleH, budget.maxWidth, budget.maxHeight) &&
             codedW - visibleW in visibleX..14 && codedH - visibleH in visibleY..14 &&
             budget.maxProfile >= 100 && budget.maxFps in 1..60 &&
             budget.maxRefs in 1..budget.maxDpb && budget.maxDpb <= 16 &&

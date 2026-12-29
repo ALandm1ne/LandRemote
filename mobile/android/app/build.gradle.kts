@@ -36,6 +36,7 @@ android {
     }
     testOptions {
         unitTests.all {
+            it.systemProperty("controllerBound", bound.toString())
             it.systemProperty("viewportGolden", viewportGolden.absolutePath)
             val viewerGolden = viewportGolden.resolveSibling("viewer-pipe-v2-golden.json")
             it.systemProperty("viewerGolden", viewerGolden.absolutePath)

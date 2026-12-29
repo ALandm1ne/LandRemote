@@ -52,6 +52,15 @@ class ControlCoordinator(
     private val geometry = linkedMapOf<ULong, FrameGeometryEvent>()
     private var epoch = 0uL
     private var config = 0L
+    internal var waitingForConfig = false
+        private set
+    private var displayPending = false
+    // Null until a display request or notification. Zero means that the
+    // remembered request preceded even the first decoder configuration.
+    private var configAtRequest: Long? = null
+    private var switchedBootstrap = false
+    private var sourceFloor = 0uL
+    private var displayFloor = 0uL
     private var token = 0uL
     private var serial = 0uL
     private var lastSeq = 0uL
@@ -74,11 +83,59 @@ class ControlCoordinator(
         private set
     val anchor get() = if (ui.inputReady) touch.anchor?.let { shown?.viewport?.overlay(it) } else null
 
+    // A request or a switching snapshot can only suspend input. Even when
+    // the drawer closes, the new frame still needs Go's foreground grant.
+    internal fun displayPending(value: Boolean, rejected: Boolean = false) {
+        if (retired) return
+        if (rejected && !value && (configAtRequest == config || configAtRequest == 0L)) {
+            if (configAtRequest == 0L) switchedBootstrap = false
+            configAtRequest = null
+        }
+        if (value && !displayPending && !waitingForConfig && phase != "display_switching" && configAtRequest == null) {
+            // Display results are reported on a different channel from
+            // control_state. A successful result can arrive before the phase.
+            configAtRequest = config
+        }
+        if (value == displayPending) return
+        displayPending = value
+        if (value) pause(false) else update()
+    }
+
     fun configure(epoch: ULong, configId: Long) {
         if (retired) return
-        if (config != 0L || this.epoch != 0uL && this.epoch != epoch) return stop("视频配置已变化，请重新连接。")
+        if (configAtRequest == config && !waitingForConfig && configId > config) {
+            // The Go video worker can select a new IDR before its queued
+            // phase notification. It waits for our ACK before draining it.
+            switchDisplay()
+        }
+        if (this.epoch != 0uL && this.epoch != epoch || configId <= config ||
+            config != 0L && !waitingForConfig && !switchedBootstrap) {
+            return stop("视频配置已变化，请重新连接。")
+        }
+        // A remembered switch may precede focus. An untagged bootstrap can
+        // still need one more decoder configuration before the tagged IDR.
+        switchedBootstrap = waitingForConfig && lastSeq == 0uL
+        waitingForConfig = false
+        geometry.clear()
+        lastArrival = null
+        gate.revoke()
+        token = 0uL
         this.epoch = epoch
         config = configId
+    }
+
+    private fun switchDisplay() {
+        pause(false)
+        sourceFloor = maxOf(sourceFloor, source?.sourceRevision ?: 0uL, lease?.sourceRevision ?: 0uL)
+        displayFloor = maxOf(displayFloor, source?.displayRevision ?: 0uL, lease?.displayRevision ?: 0uL)
+        gate.revoke()
+        token = 0uL
+        source = null
+        lease = null
+        lastArrival = null
+        geometry.clear()
+        waitingForConfig = true
+        // Keep the session's presentation serial and generation monotonic.
     }
 
     fun event(event: ControlEvent, receivedNs: Long = clock()) {
@@ -94,7 +151,10 @@ class ControlCoordinator(
                     "expired" -> "画面已过期，已停止控制"
                     else -> "控制权限已撤销，请重新连接。"
                 })
-                if (phase == "active" && event.phase != "active") pause(false)
+                if (event.phase == "display_switching") {
+                    if (configAtRequest == null || configAtRequest == config) switchDisplay()
+                    configAtRequest = null
+                } else if (phase == "active" && event.phase != "active") pause(false)
                 phase = event.phase
                 textEnabled = event.textEnabled
                 if (!textEnabled) closeEditor()
@@ -102,10 +162,15 @@ class ControlCoordinator(
             is SourceStateEvent -> {
                 if (event.phase != "running") return stop(if (event.phase == "revoked")
                     "远端进入安全桌面，已停止控制" else "远端画面已过期，已停止控制")
+                if (waitingForConfig || event.sourceRevision <= sourceFloor || event.displayRevision <= displayFloor) return
                 lease = event
                 if (source?.let { !matches(it, event) } == true) return stop("远端显示已变化，已停止控制")
             }
             is FrameGeometryEvent -> {
+                if (waitingForConfig || event.configId < config) return
+                if (!event.provisional && (event.sourceRevision <= sourceFloor || event.displayRevision <= displayFloor)) {
+                    return stop("显示来源已过期，已停止控制")
+                }
                 if (source?.let { it.copy(auSeq = event.auSeq) != event } == true) {
                     return stop("远端显示已变化，已停止控制")
                 }
@@ -142,6 +207,7 @@ class ControlCoordinator(
 
     fun rendered(receipt: PresentReceipt, arrivalNs: Long, layout: ViewportGeometry) {
         if (retired || !foreground()) return
+        if (waitingForConfig || receipt.epoch == epoch && receipt.configId < config) return
         val now = clock()
         if (lastSeq == 0uL && receipt.tagged) return stop("缺少初始画面，已停止控制")
         val g = geometry[receipt.seq] ?: return stop("缺少画面位置信息，已停止控制")
@@ -169,6 +235,7 @@ class ControlCoordinator(
         port.sendPresent3(Present3(receipt, id), arrivalNs)
         // The untagged bootstrap opens Go's focus handshake. It has no usable video rect.
         if (!g.provisional) {
+            switchedBootstrap = false
             source = g
             val view = shown?.viewport?.takeIf { it.revision == layout.revision }
                 ?: layout.video(g.videoRect) ?: return stop("画面区域不可用，已停止控制")
@@ -184,7 +251,7 @@ class ControlCoordinator(
 
     private fun ready(now: Long): Boolean {
         val frame = shown ?: return false
-        return !retired && !paused && !blocked && !pinching && phase == "active" &&
+        return !retired && !paused && !displayPending && configAtRequest == null && !blocked && !pinching && phase == "active" &&
             lease != null && gate.mayAct(token, frame.id.auSeq, now)
     }
 
@@ -484,6 +551,7 @@ class ControlCoordinator(
         val status = when {
             retired -> "已停止控制"
             notice == UNKNOWN_TEXT -> notice
+            waitingForConfig -> "正在切换显示模式…"
             paused && lastArrival?.let { clock() - it >= FrameTable.FRESH_NS } == true -> "画面已过期，已暂停控制"
             editor?.phase == LocalEditor.Phase.BindingTarget -> "正在确认远端输入位置…"
             unresolvedText -> "正在发送文字…"

@@ -112,6 +112,44 @@ data class InputEvent2(
 }
 
 sealed interface ControllerMessage
+
+data class SessionNetworkStats(
+    val active: Boolean = false, val durationMs: Long = 0, val rttMs: Long = -1,
+    val rxBitrateBps: Long = 0, val lossPct: Double = 0.0, val rxFps: Double = 0.0,
+    val effectiveFpsCap: Int = 0, val maxFpsForRes: Int = 0, val h264Level: Int = 0,
+    val capturePath: String = "", val codec: String = "", val transportPath: String = "",
+    val targetBitrateMbps: Int = 0, val requestedFpsCap: Int = 0,
+    val audioEnabled: Boolean = false, val audioActive: Boolean = false, val audioMuted: Boolean = false,
+)
+
+data class MediaPrefs(val targetBitrateMbps: Int, val requestedFpsCap: Int)
+data class AudioPrefs(val enabled: Boolean, val muted: Boolean)
+
+data class MobileSafeArea(val left: Int = 0, val top: Int = 0, val right: Int = 0, val bottom: Int = 0) {
+    init {
+        require(left >= 0 && top >= 0 && right >= 0 && bottom >= 0)
+    }
+}
+
+data class SuperScreenRequest(
+    val enabled: Boolean = true, val width: Int = 0, val height: Int = 0, val dpi: Int = 0,
+    val orientation: String = "follow", val cutoutAvoidance: Boolean = false,
+    val mobileSafeArea: MobileSafeArea? = null, val remember: Boolean? = null,
+)
+
+data class DisplayMode(val width: Int, val height: Int, val refreshRatesHz: List<Int>)
+
+// Display snapshots have no input epoch and never grant control.
+data class DisplayStateSnapshot(
+    val available: Boolean = false, val superScreenActive: Boolean = false, val sudovdaInstalled: Boolean = false,
+    val currentWidth: Int = 0, val currentHeight: Int = 0, val currentHz: Int = 0, val currentDpi: Int = 0,
+    val recommendedDpi: Int = 0, val modes: List<DisplayMode> = emptyList(), val dpiOptions: List<Int> = emptyList(),
+    val orientation: String = "follow", val switching: Boolean = false,
+    val encodedWidth: Int = 0, val encodedHeight: Int = 0, val userPinnedDpi: Int = 0,
+    val cutoutAvoidance: Boolean = false, val mobileSafeArea: MobileSafeArea = MobileSafeArea(),
+    val remembered: Boolean = false, val lastError: String? = null,
+) : ControllerMessage
+
 sealed interface ControlEvent : ControllerMessage { val epoch: ULong }
 data class ControlStateEvent(
     override val epoch: ULong, val phase: String, val textEnabled: Boolean, val reason: String = "",
@@ -209,6 +247,8 @@ class Pairing(val peerId: String, val sas: String) {
 data class ControllerResponse(
     val ok: Boolean, val error: String? = null, val budget: DecodeBudget? = null,
     val directory: PeerDirectory? = null, val pairing: Pairing? = null, val signal: SignalSummary? = null,
+    val stats: SessionNetworkStats? = null, val mediaPrefs: MediaPrefs? = null,
+    val audio: AudioPrefs? = null, val display: DisplayStateSnapshot? = null,
 )
 
 object WireCodec {
@@ -376,6 +416,7 @@ object WireCodec {
 
     fun decodeState(raw: String): ControllerMessage = parse(raw).run {
         if (!has("event")) return@run decodeStatus(raw)
+        if (text("event") == "display_state") return@run displayState(event = true)
         val epoch = id("epoch")
         val reason = if (has("reason")) text("reason") else ""
         val extra = if (has("reason")) 1 else 0
@@ -384,7 +425,7 @@ object WireCodec {
                 size(4 + extra)
                 val phase = text("phase")
                 require(phase in setOf("disabled", "waiting_focus", "waiting_visible_frame",
-                    "waiting_tagged_frame", "waiting_foreground", "active", "revoked"))
+                    "waiting_tagged_frame", "waiting_foreground", "active", "display_switching", "revoked"))
                 ControlStateEvent(epoch, phase, bool("textEnabled"), reason)
             }
             "frame_geometry" -> {
@@ -427,6 +468,55 @@ object WireCodec {
 
     fun status() = json("command" to "status")
     fun disconnect() = json("command" to "disconnect")
+    fun stats() = json("command" to "stats")
+
+    private fun validateMediaPrefs(bitrate: Int?, fps: Int?) {
+        require(bitrate != null || fps != null)
+        require(bitrate == null || bitrate in 0..300)
+        require(fps == null || fps == 0 || fps in 15..60)
+    }
+
+    fun setMediaPrefs(targetBitrateMbps: Int? = null, maxFps: Int? = null): String {
+        validateMediaPrefs(targetBitrateMbps, maxFps)
+        return json("command" to "set_media_prefs", "target_bitrate_mbps" to targetBitrateMbps, "max_fps" to maxFps)
+    }
+
+    fun setAudio(enabled: Boolean? = null, muted: Boolean? = null): String {
+        require(enabled != null || muted != null)
+        return json("command" to "set_audio", "enabled" to enabled, "muted" to muted)
+    }
+
+    fun setDisplayEnabled(enabled: Boolean, peerId: String? = null): String {
+        require(peerId == null || isDeviceId(peerId))
+        return json("command" to "set_display_enabled", "enabled" to enabled, "peer_id" to peerId)
+    }
+
+    fun getDisplayState() = json("command" to "get_display_state")
+    fun restoreDisplay() = json("command" to "restore_display")
+
+    fun setSuperScreen(request: SuperScreenRequest) = request.run {
+        if (enabled) {
+            require(orientation == "follow" || orientation == "portrait" && height >= width ||
+                orientation == "landscape" && width >= height)
+            require(dpi in setOf(0, 100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500))
+            // Go trims once, after checking orientation in native coordinates.
+            val area = mobileSafeArea ?: MobileSafeArea()
+            val safeWidth = width.toLong() - area.left - area.right
+            val safeHeight = height.toLong() - area.top - area.bottom
+            require(safeWidth > 0 && safeHeight > 0)
+            val w = if (cutoutAvoidance) safeWidth else width.toLong()
+            val h = if (cutoutAvoidance) safeHeight else height.toLong()
+            require(w >= 640 && h >= 480 && maxOf(w, h) <= 3840 && minOf(w, h) <= 2160)
+        }
+        val area = mobileSafeArea?.run {
+            Nested(json("left" to left, "top" to top, "right" to right, "bottom" to bottom))
+        }
+        json("command" to "set_super_screen", "enabled" to enabled,
+            "width" to width.takeIf { enabled }, "height" to height.takeIf { enabled },
+            "dpi" to dpi.takeIf { enabled }, "orientation" to orientation.takeIf { enabled },
+            "cutout_avoidance" to cutoutAvoidance.takeIf { enabled },
+            "mobile_safe_area" to area.takeIf { enabled }, "remember" to remember)
+    }
 
     fun setBudget(limits: DecodeLimits): String {
         require(limits.verified)
@@ -593,12 +683,58 @@ object WireCodec {
         )
     }
 
+    private fun Fields.stats(): SessionNetworkStats {
+        size(18)
+        return SessionNetworkStats(
+            bool("active"), number("duration_ms"), number("rtt_ms"), number("rx_bitrate_bps"),
+            decimalNumber("loss_pct"), decimalNumber("rx_fps"), int("effective_fps_cap"),
+            int("max_fps_for_res"), int("h264_level"), text("capture_path"), text("codec"),
+            text("transport_path"), int("target_bitrate_mbps"), int("requested_fps_cap"),
+            bool("audio_enabled"), bool("audio_active"), bool("audio_muted"),
+        ).also {
+            require(it.rttMs >= -1 && it.lossPct in 0.0..100.0)
+            validateMediaPrefs(it.targetBitrateMbps, it.requestedFpsCap)
+        }
+    }
+
+    private fun Fields.displayState(event: Boolean): DisplayStateSnapshot {
+        size((if (event) 20 else 19) + if (has("last_error")) 1 else 0)
+        require(bool("ok"))
+        return DisplayStateSnapshot(
+            bool("available"), bool("super_screen_active"), bool("sudovda_installed"),
+            int("current_width"), int("current_height"), int("current_hz"), int("current_dpi"),
+            int("recommended_dpi"), records("modes").map {
+                it.size(3)
+                DisplayMode(it.int("width"), it.int("height"), it.ints("refresh_rates_hz"))
+            },
+            ints("dpi_options"), text("orientation"), bool("switching"),
+            int("encoded_width"), int("encoded_height"), int("user_pinned_dpi"),
+            bool("cutout_avoidance"), obj("mobile_safe_area").run {
+                size(4)
+                MobileSafeArea(int("left"), int("top"), int("right"), int("bottom"))
+            },
+            bool("remembered"), if (has("last_error")) text("last_error") else null,
+        ).also { require(it.orientation in setOf("follow", "landscape", "portrait")) }
+    }
+
     fun decodeResponse(raw: String) = parse(raw, allowDirectory = true).run {
         when {
             !bool("ok") -> {
                 size(2)
                 ControllerResponse(false, error = text("error"))
             }
+            has("active") -> ControllerResponse(true, stats = this.stats())
+            has("target_bitrate_mbps") -> {
+                size(3)
+                val prefs = MediaPrefs(int("target_bitrate_mbps"), int("requested_fps_cap"))
+                validateMediaPrefs(prefs.targetBitrateMbps, prefs.requestedFpsCap)
+                ControllerResponse(true, mediaPrefs = prefs)
+            }
+            has("enabled") -> {
+                size(3)
+                ControllerResponse(true, audio = AudioPrefs(bool("enabled"), bool("muted")))
+            }
+            has("available") -> ControllerResponse(true, display = displayState(event = false))
             has("budget") -> {
                 size(2)
                 ControllerResponse(true, budget = obj("budget").budget())
@@ -635,9 +771,11 @@ private class Fields(private val entries: Map<String, Any>) {
     fun obj(name: String) = requireNotNull(entries[name] as? Fields)
     fun strings() = entries.mapValues { (_, value) -> requireNotNull(value as? String) }
     fun records(name: String) = requireNotNull(entries[name] as? List<*>).map { requireNotNull(it as? Fields) }
+    fun ints(name: String) = requireNotNull(entries[name] as? List<*>).map { requireNotNull(it as? Int) }
     fun bool(name: String) = requireNotNull(entries[name] as? Boolean)
     fun text(name: String) = requireNotNull(entries[name] as? String)
     fun number(name: String) = requireNotNull(entries[name] as? Long)
+    fun decimalNumber(name: String) = requireNotNull(entries[name] as? Double)
     fun uint64(name: String) = requireNotNull(entries[name] as? ULong)
     fun int(name: String) = number(name).also { require(it in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) }.toInt()
 
@@ -688,7 +826,8 @@ private class RecordReader(private val raw: String) {
         require(eat('{'))
         val entries = mutableMapOf<String, Any>()
         if (pending && eat('}')) return Fields(entries)
-        val limit = if (pending) 8192 else 20
+        // A display_state event may include all 21 keys including last_error.
+        val limit = if (pending) 8192 else 21
         do {
             val name = string()
             require(name !in entries && entries.size < limit && eat(':'))
@@ -702,37 +841,63 @@ private class RecordReader(private val raw: String) {
                     string(allowEscape = !decimal)
                 }
                 '{' -> {
-                    require(!nested && name in setOf("budget", "pending_sas", "signal"))
+                    require(!nested && name in setOf("budget", "pending_sas", "signal", "mobile_safe_area"))
                     record(nested = true, pending = name == "pending_sas")
                 }
-                '[' -> {
-                    require(!nested && name == "peers" && eat('['))
-                    buildList<Fields> {
-                        if (!eat(']')) {
-                            do {
-                                add(record(nested = true))
-                            } while (eat(','))
-                            require(eat(']'))
-                        }
-                    }
-                }
+                '[' -> array(name, nested)
                 't' -> literal("true", true)
                 'f' -> literal("false", false)
-                else -> {
-                    val negative = name in setOf("captureX", "captureY") && raw.getOrNull(index) == '-'
-                    if (negative) index++
-                    val start = index
-                    while (index < raw.length && raw[index] in '0'..'9') index++
-                    require(index > start && (index == start + 1 || raw[start] != '0'))
-                    val digits = raw.substring(if (negative) start - 1 else start, index)
-                    require(digits != "-0")
-                    if (name == "revoked_epoch") requireNotNull(digits.toULongOrNull())
-                    else requireNotNull(digits.toLongOrNull())
-                }
+                else -> number(name)
             }
         } while (eat(','))
         require(eat('}'))
         return Fields(entries)
+    }
+
+    private fun array(name: String, nested: Boolean): List<Any> {
+        val records = !nested && (name == "peers" || name == "modes")
+        require(records || !nested && name == "dpi_options" || nested && name == "refresh_rates_hz")
+        require(eat('['))
+        return buildList {
+            if (!eat(']')) {
+                do {
+                    whitespace()
+                    if (records) add(record(nested = true))
+                    else add(requireNotNull(digits().toIntOrNull()))
+                } while (eat(','))
+                require(eat(']'))
+            }
+        }
+    }
+
+    private fun digits(allowLeadingZero: Boolean = false): String {
+        val start = index
+        while (index < raw.length && raw[index] in '0'..'9') index++
+        require(index > start && (allowLeadingZero || index == start + 1 || raw[start] != '0'))
+        return raw.substring(start, index)
+    }
+
+    private fun number(name: String): Any {
+        val start = index
+        val negative = name in setOf("captureX", "captureY", "rtt_ms") && raw.getOrNull(index) == '-'
+        if (negative) index++
+        val whole = digits()
+        // Only these two fields use Go float64. Keep every other number exact.
+        if (name == "loss_pct" || name == "rx_fps") {
+            if (raw.getOrNull(index) == '.') {
+                index++
+                digits(allowLeadingZero = true)
+            }
+            if (raw.getOrNull(index) == 'e' || raw.getOrNull(index) == 'E') {
+                index++
+                if (raw.getOrNull(index) == '+' || raw.getOrNull(index) == '-') index++
+                digits(allowLeadingZero = true)
+            }
+            return raw.substring(start, index).toDouble().also { require(it.isFinite()) }
+        }
+        require(!negative || whole != "0")
+        if (name == "revoked_epoch") return requireNotNull(whole.toULongOrNull())
+        return requireNotNull(raw.substring(start, index).toLongOrNull())
     }
 
     private fun literal(token: String, result: Boolean): Boolean {

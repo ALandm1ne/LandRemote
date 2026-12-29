@@ -57,7 +57,8 @@ class ViewerSurface(context: Context) : FrameLayout(context), SurfaceHolder.Call
     private val hold = Runnable { control?.longPress(SystemClock.uptimeMillis()) }
     private var stats = PresentationStats(0L)
     fun startSession() { stats = PresentationStats(SystemClock.elapsedRealtimeNanos()) }
-    internal fun snapshot() = stats.snapshot(SystemClock.elapsedRealtimeNanos())
+    internal fun snapshot(network: SessionNetworkStats? = null) =
+        stats.snapshot(SystemClock.elapsedRealtimeNanos(), network)
     var onZoom: (Float) -> Unit = {}
     private var origin: Offset? = null
     internal fun windowPosition(next: Offset) {
@@ -204,6 +205,13 @@ class ViewerSurface(context: Context) : FrameLayout(context), SurfaceHolder.Call
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
         super.onWindowFocusChanged(hasWindowFocus)
         if (!hasWindowFocus && current != null) fail("surface_hidden")
+    }
+
+    // Retire the outgoing decoder, pending renders and its 1.5 s watchdog.
+    // The Go transition timeout applies until the next ConfigAck.
+    internal fun beginDisplaySwitch() {
+        retire()
+        onZoom(1f)
     }
 
     fun configure(config: VideoConfig, budget: DecodeBudget) {

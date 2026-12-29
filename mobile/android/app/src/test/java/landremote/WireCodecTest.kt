@@ -400,6 +400,123 @@ class WireCodecTest {
         rejects { WireCodec.connect("invalid", SessionMode.CONTROL_DESKTOP) }
     }
 
+    @Test fun mediaRequestsPreservePartialUpdatesAndZeroMeansAuto() {
+        assertEquals("""{"command":"stats"}""", WireCodec.stats())
+        assertEquals("""{"command":"set_media_prefs","target_bitrate_mbps":0,"max_fps":0}""",
+            WireCodec.setMediaPrefs(targetBitrateMbps = 0, maxFps = 0))
+        assertEquals("""{"command":"set_media_prefs","max_fps":30}""", WireCodec.setMediaPrefs(maxFps = 30))
+        assertEquals("""{"command":"set_media_prefs","target_bitrate_mbps":300}""", WireCodec.setMediaPrefs(300))
+        assertEquals(MediaPrefs(8, 60),
+            WireCodec.decodeResponse("""{"ok":true,"target_bitrate_mbps":8,"requested_fps_cap":60}""").mediaPrefs)
+        assertEquals("""{"command":"set_audio","enabled":true,"muted":false}""", WireCodec.setAudio(true, false))
+        assertEquals("""{"command":"set_audio","enabled":false}""", WireCodec.setAudio(enabled = false))
+        assertEquals("""{"command":"set_audio","muted":true}""", WireCodec.setAudio(muted = true))
+        assertEquals(AudioPrefs(true, false), WireCodec.decodeResponse("""{"ok":true,"enabled":true,"muted":false}""").audio)
+        rejects { WireCodec.setAudio() }
+        rejects { WireCodec.setMediaPrefs() }
+        for (value in listOf(-1, 14, 61)) rejects { WireCodec.setMediaPrefs(maxFps = value) }
+        for (value in listOf(-1, 301)) rejects { WireCodec.setMediaPrefs(value) }
+        rejects { WireCodec.decodeResponse("""{"ok":true,"enabled":true,"muted":0}""") }
+        rejects { WireCodec.decodeResponse("""{"ok":true,"target_bitrate_mbps":0,"max_fps":30}""") }
+        rejects { WireCodec.decodeResponse("""{"ok":true,"target_bitrate_mbps":0,"requested_fps_cap":14}""") }
+    }
+
+    @Test fun telemetryKeepsExactCountersAndFractionalMeasurements() {
+        val raw = """{"ok":true,"active":true,"duration_ms":9007199254740993,"rtt_ms":-1,
+            "rx_bitrate_bps":8222500,"loss_pct":0.03,"rx_fps":59.9,"effective_fps_cap":60,
+            "max_fps_for_res":120,"h264_level":52,"capture_path":"wgc-vp","codec":"h264",
+            "transport_path":"IPv6","target_bitrate_mbps":8,"requested_fps_cap":60,
+            "audio_enabled":true,"audio_active":true,"audio_muted":false}"""
+        val stats = SessionNetworkStats(true, 9007199254740993L, -1L, 8222500L, 0.03, 59.9,
+            60, 120, 52, "wgc-vp", "h264", "IPv6", 8, 60, true, true, false)
+        assertEquals(stats, WireCodec.decodeResponse(raw).stats)
+        assertEquals(stats.copy(rttMs = 23, lossPct = 0.0, rxFps = 0.0),
+            WireCodec.decodeResponse(raw.replace("-1", "23").replace("0.03", "0").replace("59.9", "0")).stats)
+        rejects { WireCodec.decodeState(raw) }
+        rejects { WireCodec.decodeStatus(raw) }
+        for (bad in listOf("-2", "1.0", "1e0", "01", "null", "\"4\"")) {
+            rejects { WireCodec.decodeResponse(raw.replace("-1", bad)) }
+        }
+        for (bad in listOf("-1", "101", "01.0", "1.", ".1", "0.1e", "1e999", "\"1\"", "NaN")) {
+            rejects { WireCodec.decodeResponse(raw.replace("0.03", bad)) }
+        }
+        rejects { WireCodec.decodeResponse(raw.replace("audio_muted", "extra")) }
+        rejects { WireCodec.decodeResponse(raw.replace("59.9", """59.9,"rx_fps":60""")) }
+    }
+
+    @Test fun displayRequestsDistinguishNegotiationRememberAndRestore() {
+        val peer = "b".repeat(64)
+        assertEquals("""{"command":"set_display_enabled","enabled":true}""", WireCodec.setDisplayEnabled(true))
+        assertEquals("""{"command":"set_display_enabled","enabled":false,"peer_id":"$peer"}""",
+            WireCodec.setDisplayEnabled(false, peer))
+        rejects { WireCodec.setDisplayEnabled(true, peer.uppercase()) }
+        assertEquals("""{"command":"get_display_state"}""", WireCodec.getDisplayState())
+        assertEquals("""{"command":"restore_display"}""", WireCodec.restoreDisplay())
+        assertEquals("""{"command":"set_super_screen","enabled":false}""",
+            WireCodec.setSuperScreen(SuperScreenRequest(enabled = false)))
+        val request = SuperScreenRequest(width = 1260, height = 2800, orientation = "portrait")
+        val base = """{"command":"set_super_screen","enabled":true,"width":1260,"height":2800"""
+        assertEquals("""$base,"dpi":0,"orientation":"portrait","cutout_avoidance":false}""",
+            WireCodec.setSuperScreen(request))
+        for (remember in listOf(false, true)) {
+            val applied = request.copy(dpi = 150, orientation = "follow", cutoutAvoidance = true,
+                mobileSafeArea = MobileSafeArea(1, 64, 2, 8), remember = remember)
+            assertEquals("""$base,"dpi":150,"orientation":"follow","cutout_avoidance":true,""" +
+                """"mobile_safe_area":{"left":1,"top":64,"right":2,"bottom":8},"remember":$remember}""",
+                WireCodec.setSuperScreen(applied))
+        }
+    }
+
+    @Test fun superScreenBoundsApplyToTrimmedNativePixels() {
+        val mode = SuperScreenRequest(width = 2160, height = 3840, orientation = "portrait")
+        WireCodec.setSuperScreen(mode)
+        WireCodec.setSuperScreen(mode.copy(width = 3840, height = 2160, orientation = "landscape"))
+        WireCodec.setSuperScreen(mode.copy(height = 3904, cutoutAvoidance = true, mobileSafeArea = MobileSafeArea(top = 64)))
+        rejects { MobileSafeArea(top = -1) }
+        for (bad in listOf(
+            mode.copy(width = 2161), mode.copy(height = 3841), mode.copy(dpi = 214),
+            mode.copy(orientation = "rotate"), mode.copy(orientation = "landscape"),
+            mode.copy(height = 3841, mobileSafeArea = MobileSafeArea(top = 1)),
+            mode.copy(mobileSafeArea = MobileSafeArea(left = Int.MAX_VALUE, right = 100)),
+            mode.copy(cutoutAvoidance = true, mobileSafeArea = MobileSafeArea(right = 1521)),
+            mode.copy(cutoutAvoidance = true, mobileSafeArea = MobileSafeArea(top = 3361)),
+        )) rejects { WireCodec.setSuperScreen(bad) }
+    }
+
+    @Test fun displayStateSupportsFullSnapshotsAndClosedEventShapes() {
+        val raw = """{"ok":true,"available":true,"super_screen_active":true,"sudovda_installed":true,
+            "current_width":1260,"current_height":2800,"current_hz":60,"current_dpi":125,"recommended_dpi":150,
+            "modes":[{"width":1260,"height":2800,"refresh_rates_hz":[60, 90]}],"dpi_options":[100,125,150],
+            "orientation":"portrait","switching":true,"encoded_width":972,"encoded_height":2160,
+            "user_pinned_dpi":125,"cutout_avoidance":true,"mobile_safe_area":{"left":0,"top":64,"right":0,"bottom":8},
+            "remembered":true}"""
+        val display = DisplayStateSnapshot(true, true, true, 1260, 2800, 60, 125, 150,
+            listOf(DisplayMode(1260, 2800, listOf(60, 90))), listOf(100, 125, 150), "portrait",
+            true, 972, 2160, 125, true, MobileSafeArea(0, 64, 0, 8), true)
+        assertEquals(display, WireCodec.decodeResponse(raw).display)
+        val event = raw.dropLast(1) + ""","event":"display_state"}"""
+        assertEquals(display, WireCodec.decodeState(event))
+        assertEquals(display.copy(lastError = "store_error"),
+            WireCodec.decodeState(event.dropLast(1) + ""","last_error":"store_error"}"""))
+        val empty = """{"ok":true,"available":false,"super_screen_active":false,"sudovda_installed":false,
+            "current_width":0,"current_height":0,"current_hz":0,"current_dpi":0,"recommended_dpi":0,
+            "modes":[],"dpi_options":[],"orientation":"follow","switching":false,"encoded_width":0,
+            "encoded_height":0,"user_pinned_dpi":0,"cutout_avoidance":false,
+            "mobile_safe_area":{"left":0,"top":0,"right":0,"bottom":0},"remembered":false}"""
+        assertEquals(DisplayStateSnapshot(), WireCodec.decodeResponse(empty).display)
+        rejects { WireCodec.decodeResponse(event) }
+        rejects { WireCodec.decodeState(raw) }
+        rejects { WireCodec.decodeStatus(event) }
+        for (bad in listOf(
+            event.replace("display_state", "control_state"), event.replace("portrait", "rotate"),
+            event.replace("60, 90", "60, 90.0"), event.replace("60, 90", "60,"),
+            event.replace("[100,125,150]", "null"), event.replace("[100,125,150]", """["100"]"""),
+            event.replace("refresh_rates_hz", "refreshRatesHz"), event.replace("bottom", "other"),
+            event.replace(""""top":64""", """"top":-1"""), event.replace(""""ok":true""", """"ok":false"""),
+            event.dropLast(1) + ""","epoch":"1"}""", event.replace("remembered", "extra"),
+        )) rejects { WireCodec.decodeState(bad) }
+    }
+
     @Test fun typedEventsRejectCoercionAndUnknownFields() {
         val challenge = """{"event":"foreground_challenge","epoch":"4","challengeId":"9","presentId":"7","auSeq":"6"}"""
         assertEquals(ForegroundChallengeEvent(4uL, 9uL, 7uL, 6uL), WireCodec.decodeState(challenge))
@@ -412,6 +529,9 @@ class WireCodecTest {
         rejects { WireCodec.decodeStatus(challenge) }
         assertEquals(ControlStateEvent(4uL, "active", true),
             WireCodec.decodeState("""{"event":"control_state","epoch":"4","phase":"active","textEnabled":true}"""))
+        assertEquals(ControlStateEvent(4uL, "display_switching", false),
+            WireCodec.decodeState("""{"event":"control_state","epoch":"4","phase":"display_switching","textEnabled":false}"""))
+        rejects { WireCodec.decodeState("""{"event":"control_state","epoch":"4","phase":"unknown","textEnabled":false}""") }
         assertEquals(SourceStateEvent(4uL, "running", 3uL, 2uL),
             WireCodec.decodeState("""{"event":"source_state","epoch":"4","phase":"running","sourceRevision":"3","displayRevision":"2"}"""))
         val geometry = """{"event":"frame_geometry","epoch":"4","configId":1,"auSeq":"7","geometryRevision":"4","provisional":false,

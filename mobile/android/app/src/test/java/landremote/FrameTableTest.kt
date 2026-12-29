@@ -9,6 +9,23 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class FrameTableTest {
+    @Test fun networkMetricsDoNotReplacePresentedFramesOrInventRtt() {
+        val local = PresentationStats(0)
+        val network = SessionNetworkStats(active = true, durationMs = 3_723_100, rxBitrateBps = 8_250_000,
+            rxFps = 59.9, capturePath = "wgc-vp", transportPath = "IPv6", codec = "h264")
+        val stats = local.snapshot(123, network)
+        assertEquals("01:02:03", stats.duration)
+        assertEquals(0, stats.fps)
+        assertEquals("H.264", stats.codec)
+        assertEquals(network, stats.network)
+        assertEquals(8.25, requireNotNull(stats.rxMbps), 0.0)
+        assertNull(stats.rttMs)
+        assertNull(local.snapshot(124, network.copy(active = false)).network)
+        assertEquals(61.875, requireNotNull(trafficPerMinute(0, stats.rxMbps)), 0.0)
+        assertEquals(105.0, requireNotNull(trafficPerMinute(14, stats.rxMbps)), 0.0)
+        assertNull(trafficPerMinute(0, null))
+    }
+
     private val key = FrameGeneration(1, 2, 3)
     private val table = FrameTable().apply { reset(key) }
 
