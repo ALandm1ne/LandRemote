@@ -52,7 +52,7 @@ type directSignalClient struct {
 	id       *rendezvous.Identity
 	store    *localPeerStore
 	listener *rendezvous.DirectListener
-	dialer   *rendezvous.DirectDialer
+	dialers  map[string]*rendezvous.DirectDialer
 	in       chan rendezvous.RelayMessage
 	events   chan rendezvous.ClientEvent
 	changed  chan struct{}
@@ -116,16 +116,26 @@ func newDirectSignalClient(parent context.Context, id *rendezvous.Identity, stor
 				return err == nil && rec.DeviceID == peer && rec.Role == role
 			}}
 	}
-	dialer, err := rendezvous.NewDirectDialer(config(rendezvous.RoleHost))
-	if err != nil {
-		return nil, err
+	// A peer binding can select a different interface policy from the
+	// default. Keep replay/epoch history shared across those dialers.
+	dialers := make(map[string]*rendezvous.DirectDialer)
+	base := config(rendezvous.RoleHost)
+	base.History = rendezvous.NewDirectHistory()
+	for _, p := range append([]rendezvous.SignalProfile{{}}, cfg.Profiles...) {
+		base.DialPolicy = profileDialPolicy{profile: p, direct: true}
+		dialer, err := rendezvous.NewDirectDialer(base)
+		if err != nil {
+			return nil, err
+		}
+		dialers[p.ID] = dialer
 	}
 	ctx, cancel := context.WithCancel(parent)
-	c := &directSignalClient{ctx: ctx, cancel: cancel, id: id, store: store, cfg: cfg, dialer: dialer, sourceID: rendezvous.NextSourceInstanceID(),
+	c := &directSignalClient{ctx: ctx, cancel: cancel, id: id, store: store, cfg: cfg, dialers: dialers, sourceID: rendezvous.NextSourceInstanceID(),
 		in: make(chan rendezvous.RelayMessage, 64), events: make(chan rendezvous.ClientEvent, 32), changed: make(chan struct{}, 1),
 		conns: make(map[directKey]*rendezvous.DirectConn), dialing: make(map[directKey]chan struct{}), lanHints: make(map[string]lanHint),
 		presence: make(map[string]rendezvous.PeerPresence), probing: make(map[string]bool), clocks: make(map[string]statusClock)}
 	if ln != nil {
+		var err error
 		c.listener, err = rendezvous.NewDirectListener(ln, config(rendezvous.RoleController))
 		if err != nil {
 			cancel()
@@ -305,13 +315,15 @@ func (c *directSignalClient) connect(k directKey, epoch uint64) (*rendezvous.Dir
 		c.mu.Unlock()
 	}()
 	var endpoints []rendezvous.DirectEndpointSpec
-	if p := peerProfile(c.cfg, k.peer); directMode(p) {
+	p := peerProfile(c.cfg, k.peer)
+	dialer := c.dialers[p.ID]
+	if directMode(p) {
 		endpoints = p.Endpoints
 	}
 	deadline := time.Now().Add(4 * time.Second)
 	for i, ep := range endpoints {
 		ctx, cancel := context.WithTimeout(c.ctx, time.Until(deadline)/time.Duration(len(endpoints)-i))
-		dc, err := c.dialer.Dial(ctx, ep, k.peer, k.session, epoch)
+		dc, err := dialer.Dial(ctx, ep, k.peer, k.session, epoch)
 		cancel()
 		if err == nil {
 			if c.install(dc) {
@@ -334,7 +346,7 @@ func (c *directSignalClient) connect(k directKey, epoch uint64) (*rendezvous.Dir
 	// A discovered plain TCP endpoint cannot replace a TLS endpoint.
 	if addr := c.hint(k.peer); addr.IsValid() && (len(endpoints) == 0 || endpoints[len(endpoints)-1].Transport != rendezvous.TransportTCPTLS) {
 		ep := rendezvous.DirectEndpointSpec{Transport: rendezvous.TransportTCP, Host: addr.Addr().String(), Port: int(addr.Port())}
-		dc, err := c.dialer.Dial(c.ctx, ep, k.peer, k.session, epoch)
+		dc, err := dialer.Dial(c.ctx, ep, k.peer, k.session, epoch)
 		if err == nil {
 			if !c.install(dc) {
 				return nil, rendezvous.ErrStaleEpoch
@@ -488,7 +500,16 @@ func (o residentOptions) resolveRuntime(id *rendezvous.Identity) (runtimeSignal,
 		}
 		// Defer acquiring the protected lease until start. Preflight callers
 		// may discard this value without ever opening a client.
-		return runtimeSignal{ClientConfig: rendezvous.ClientConfig{Identity: id}, v2: true, dir: o.dir, direct: o.direct, overrideURL: o.signal, overridePin: o.pin, tokenFile: strings.TrimSpace(o.tokenFile)}, nil
+		var selected rendezvous.SignalProfileV2
+		for _, p := range snap.V2.Profiles {
+			if p.ID == snap.V2.DefaultProfileID {
+				selected = p
+				break
+			}
+		}
+		// The coordinator reopens the protected snapshot before using any URL.
+		preflight := rendezvous.ClientConfig{Identity: id, DialPolicy: singleServerPolicy(selected.SignalEgress)}
+		return runtimeSignal{ClientConfig: preflight, v2: true, dir: o.dir, direct: o.direct, overrideURL: o.signal, overridePin: o.pin, tokenFile: strings.TrimSpace(o.tokenFile)}, nil
 	}
 	cfg := reconcileBuiltinProfile(snap.V1)
 	url, pin, token, err := resolveProfileSettings(cfg, o.dir, o.signal, o.pin, o.tokenFile)
@@ -498,14 +519,17 @@ func (o residentOptions) resolveRuntime(id *rendezvous.Identity) (runtimeSignal,
 	if err != nil {
 		return runtimeSignal{}, err
 	}
+	primary := peerProfile(cfg, "")
 	if strings.TrimSpace(o.signal) != "" || len(cfg.Profiles) == 0 {
 		cfg = rendezvous.ProfileConfig{}
 		if url != "" {
 			cfg.DefaultProfileID = "override"
-			cfg.Profiles = []rendezvous.SignalProfile{{ID: "override", Mode: rendezvous.ModeSignalServer, URL: url}}
+			cfg.Profiles = []rendezvous.SignalProfile{{ID: "override", Mode: rendezvous.ModeSignalServer, URL: url,
+				AllowedInterfaces: primary.AllowedInterfaces, AllowedCIDRs: primary.AllowedCIDRs, AllowProxyTUN: primary.AllowProxyTUN}}
 		}
 	}
-	return runtimeSignal{ClientConfig: rendezvous.ClientConfig{URL: url, CertPin: pin, Token: token, Identity: id}, profiles: cfg, dir: o.dir, direct: o.direct}, nil
+	primary.URL, primary.CertPinSHA256 = url, pin
+	return runtimeSignal{ClientConfig: serverConfig(id, primary, token), profiles: cfg, dir: o.dir, direct: o.direct}, nil
 }
 
 func (r runtimeSignal) listen(store *localPeerStore) (net.Listener, error) {
@@ -552,8 +576,6 @@ func (r runtimeSignal) listen(store *localPeerStore) (net.Listener, error) {
 			return nil, errDirectTLS
 		}
 	}
-	// V1 does not carry a GUID approval. Even a legacy listener needs
-	// an explicit physical source. Wildcard listeners stay unapproved.
 	host, port, _ := net.SplitHostPort(address)
 	ip, _ := netip.ParseAddr(host)
 	var ln net.Listener
@@ -564,28 +586,15 @@ func (r runtimeSignal) listen(store *localPeerStore) (net.Listener, error) {
 		}
 		ln, err = net.Listen("tcp", address)
 	} else {
-		// A saved V1 port has no address. Resolve one physical source
-		// before binding, never pass a wildcard to the socket.
-		auto := host == "" && r.direct.listen == ""
-		if !auto && !privateIPv4(ip) {
-			return nil, ErrEgressDenied
+		s, e := networkInventory()
+		if e != nil {
+			return nil, e
 		}
-		rows, err := physicalFast()
-		if err != nil {
-			return nil, ErrEgressUnverified
+		addr, policy, e := approvedListen(s, p, address)
+		if e != nil {
+			return nil, e
 		}
-		ep, err := choose(rows, ip)
-		if err != nil {
-			return nil, ErrEgressDenied
-		}
-		b, err := resolveLegacyEgress(ep)
-		if err != nil {
-			return nil, err
-		}
-		if auto {
-			address = net.JoinHostPort(ep.IP.String(), port)
-		}
-		ln, err = b.Listen(context.Background(), "tcp", address)
+		ln, err = policy.Listen(context.Background(), "tcp", addr)
 	}
 	if err != nil {
 		_, port, _ := net.SplitHostPort(address)
@@ -656,13 +665,13 @@ func (r runtimeSignal) startRoutes(ctx context.Context, store *localPeerStore, l
 		return nil, err
 	}
 	if lan {
-		var port uint16
+		var addrs boundAddresses
 		// A TCP hint must never refer to a TLS-only listener.
 		switch ln.(type) {
-		case *net.TCPListener, *egressListener, lanListener:
-			port = uint16(ln.Addr().(*net.TCPAddr).Port)
+		case *net.TCPListener, *egressListener, *boundListeners, lanListener:
+			addrs = listenerAddresses(ln.Addr())
 		}
-		c.startLAN(port)
+		c.startLAN(addrs)
 	}
 	m := &multiSignalClient{directSignalClient: c, servers: make(map[string]*rendezvous.Client), viaServer: make(map[string]string)}
 	fallback, required := runtimeProfiles(r.profiles)
@@ -673,7 +682,7 @@ func (r runtimeSignal) startRoutes(ctx context.Context, store *localPeerStore, l
 		}
 		cfg := r.ClientConfig
 		if p.ID != primary.ID {
-			cfg = rendezvous.ClientConfig{URL: p.URL, CertPin: p.CertPinSHA256, Identity: r.Identity}
+			cfg = serverConfig(r.Identity, p, "")
 			var err error
 			if p.TokenRef != "" {
 				cfg.Token, err = readSignalToken(r.dir, p)

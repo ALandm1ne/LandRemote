@@ -13,6 +13,7 @@ import (
 	"log"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -426,7 +427,7 @@ type udpLAN struct {
 	workers  sync.WaitGroup
 }
 
-func OpenLANTransport(port int, filter func(netip.Addr) bool) (LANPacketTransport, error) {
+func OpenLANTransport(port int, filter func(netip.Addr) bool, sources ...netip.Addr) (LANPacketTransport, error) {
 	if testing.Testing() || port < 1 || port > 65535 {
 		return nil, errors.New("LAN sockets disabled or invalid port")
 	}
@@ -445,7 +446,7 @@ func OpenLANTransport(port int, filter func(netip.Addr) bool) (LANPacketTranspor
 		for _, addr := range addrs {
 			prefix, err := netip.ParsePrefix(addr.String())
 			ip := prefix.Addr()
-			if err != nil || !ip.Is4() || !(ip.IsPrivate() || meshCGNAT.Contains(ip)) || !lanAllowed(ip, filter) {
+			if err != nil || !ip.Is4() || len(sources) > 0 && !slices.Contains(sources, ip) || !(ip.IsPrivate() || meshCGNAT.Contains(ip)) || !lanAllowed(ip, filter) {
 				continue
 			}
 			tx, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, 0)))

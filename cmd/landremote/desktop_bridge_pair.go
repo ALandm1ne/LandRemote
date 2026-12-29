@@ -301,7 +301,7 @@ func (m *trayModel) runPair(ctx context.Context, p desktopPairRequest, id *rende
 		var eps []string
 		var notice string
 		if addr != nil {
-			eps = pairEndpoints(m.o.dir, addr)
+			eps = pairEndpoints(addr)
 			if len(eps) == 0 {
 				_, port, _ := net.SplitHostPort(addr.String())
 				notice = "未发现可推荐的网络地址。请使用本机可达地址和端口 " + port + "。"
@@ -315,16 +315,25 @@ func (m *trayModel) runPair(ctx context.Context, p desktopPairRequest, id *rende
 		}
 	}
 	if p.Transport == "direct" {
+		profile, e := directPairProfile(m.o.dir)
+		if e != nil {
+			return result, e
+		}
 		if p.Role == rendezvous.RoleHost {
+			host, e := pairHostConfig(profile, id, lanListenAddr(p.ListenPort))
+			if e != nil {
+				return result, errors.New("无法监听配对端口，请检查可用网卡或更换端口后重试。")
+			}
 			beaconCtx, stop := context.WithCancel(ctx)
 			var advertiser sync.WaitGroup
-			result, err = rendezvous.RunDirectPairHost(ctx, rendezvous.DirectPairHostConfig{Identity: id, Label: p.Label, ListenAddr: lanListenAddr(p.ListenPort),
-				OnListening: func(addr net.Addr, code string) {
-					if lanDiscoveryEnabled {
-						advertiser.Go(func() { advertisePair(beaconCtx, m.o.dir, addr, code) })
-					}
-					waiting(code, addr)
-				}})
+			host.Label = p.Label
+			host.OnListening = func(addr net.Addr, code string) {
+				if lanDiscoveryEnabled {
+					advertiser.Go(func() { advertisePair(beaconCtx, profile, addr, code) })
+				}
+				waiting(code, addr)
+			}
+			result, err = rendezvous.RunDirectPairHost(ctx, host)
 			stop()
 			advertiser.Wait()
 			if errors.Is(err, rendezvous.ErrDirectPairAttempts) {
@@ -335,19 +344,20 @@ func (m *trayModel) runPair(ctx context.Context, p desktopPairRequest, id *rende
 			}
 		} else {
 			if strings.TrimSpace(p.DirectAddr) == "" {
-				p.DirectAddr, err = discoverPair(ctx, m.o.dir, p.Code)
+				p.DirectAddr, err = discoverPair(ctx, profile, p.Code)
 				if err != nil {
 					return result, err
 				}
 			}
-			result, err = rendezvous.RunDirectPairController(ctx, rendezvous.DirectPairControllerConfig{Identity: id, Label: p.Label, Addr: p.DirectAddr, Code: p.Code})
+			result, err = rendezvous.RunDirectPairController(ctx, pairControllerConfig(profile, id, p.DirectAddr, p.Code, p.Label))
 			if err != nil {
 				return result, errors.New("直连配对失败，请核对地址、端口和配对码。")
 			}
 		}
 		return result, nil
 	}
-	cfg, err := m.o.config(id)
+	cfg, err := pairServerConfig(m.o.dir, m.o.signal, m.o.pin, m.o.tokenFile)
+	cfg.Identity = id
 	if err != nil || cfg.URL == "" {
 		return result, errors.New("请在设置中检查默认信令服务器和凭据。")
 	}
@@ -368,35 +378,12 @@ func (m *trayModel) runPair(ctx context.Context, p desktopPairRequest, id *rende
 			return result, errors.New("无法生成配对码。")
 		}
 		waiting(code, nil)
-		result, err = rendezvous.RunPairHost(ctx, cfg.ClientConfig, code, p.Label, pairLifetime)
+		result, err = rendezvous.RunPairHost(ctx, cfg, code, p.Label, pairLifetime)
 	} else {
-		result, err = rendezvous.RunPairController(ctx, cfg.ClientConfig, p.Code, p.Label)
+		result, err = rendezvous.RunPairController(ctx, cfg, p.Code, p.Label)
 	}
 	if err != nil {
 		return result, errors.New("服务器配对失败，请检查信令连接和配对码。")
 	}
 	return result, nil
-}
-
-func pairEndpoints(dir string, addr net.Addr) []string {
-	_, port, _ := net.SplitHostPort(addr.String())
-	cfg, err := rendezvous.NewProfileStore(dir).Load()
-	if err != nil {
-		return nil
-	}
-	filter, err := profileFilter(findSignal(cfg, cfg.DefaultProfileID))
-	if err != nil {
-		return nil
-	}
-	rows, _ := adapterCandidates()
-	var eps []string
-	for _, row := range rows {
-		if filter.Evaluate(row.Candidate).Allow {
-			eps = append(eps, net.JoinHostPort(row.IP.String(), port))
-			if len(eps) == 16 {
-				break
-			}
-		}
-	}
-	return eps
 }

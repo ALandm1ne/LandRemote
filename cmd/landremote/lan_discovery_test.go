@@ -39,7 +39,7 @@ func enableTestLAN(t *testing.T) {
 	links := make(chan lanTestLink, 2)
 	links <- lanTestLink{a, b}
 	links <- lanTestLink{b, a}
-	openLANTransport = func(rendezvous.SignalProfile) (rendezvous.LANPacketTransport, error) {
+	openLANTransport = func(rendezvous.SignalProfile, ...netip.Addr) (rendezvous.LANPacketTransport, error) {
 		select {
 		case l := <-links:
 			return l, nil
@@ -69,7 +69,7 @@ func TestLANDiscoveryPairCodeOnly(t *testing.T) {
 	if res.Peer.DeviceID != host.model.id.DeviceID || other.Peer.DeviceID != ctrl.model.id.DeviceID || len(res.SAS) != 6 || other.SAS != res.SAS {
 		t.Fatal("wrong pair or SAS")
 	}
-	if _, err := discoverPair(ctx, ctrl.dir, code); !errors.Is(err, errLANPairDiscovery) {
+	if _, err := discoverPair(ctx, rendezvous.SignalProfile{}, code); !errors.Is(err, errLANPairDiscovery) {
 		t.Fatal("missing discovery guidance")
 	}
 }

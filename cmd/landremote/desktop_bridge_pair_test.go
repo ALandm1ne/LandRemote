@@ -324,6 +324,11 @@ func TestManagedPairOwnerAndConfirmation(t *testing.T) {
 		return data
 	}
 	snapshot := managedstate.Snapshot{DeviceID: id.DeviceID, Identity: identity, Signal: encode(profile)}
+	saved, err := managedPairConfig(snapshot)
+	if err != nil || saved.DialPolicy == nil {
+		t.Fatal("missing managed pairing policy", err)
+	}
+	clear(saved.Identity.Private)
 	profile.TokenRequired = true
 	missing := snapshot
 	missing.Signal = encode(profile)
@@ -335,7 +340,7 @@ func TestManagedPairOwnerAndConfirmation(t *testing.T) {
 		fresh := snapshot
 		fresh.Signal = nil
 		cfg, err := managedPairConfig(fresh)
-		if err != nil || cfg.URL != url || cfg.CertPin != pin || cfg.Token != defaultSignalToken {
+		if err != nil || cfg.DialPolicy == nil || cfg.URL != url || cfg.CertPin != pin || cfg.Token != defaultSignalToken {
 			t.Fatal("missing managed built-in profile", err)
 		}
 		clear(cfg.Identity.Private)

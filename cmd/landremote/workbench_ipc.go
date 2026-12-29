@@ -52,7 +52,7 @@ func managedPairConfig(snapshot managedstate.Snapshot) (rendezvous.ClientConfig,
 			clear(id.Private)
 			return rendezvous.ClientConfig{}, managedstate.ErrRecovery
 		}
-		return rendezvous.ClientConfig{Identity: id, Token: token, URL: p.URL, CertPin: p.CertPinSHA256}, nil
+		return serverConfig(id, p, token), nil
 	}
 	return rendezvous.ClientConfig{}, managedstate.ErrCredential
 }

@@ -218,6 +218,7 @@ func (s *trustedViewSignaling) open(ctx context.Context) (result error) {
 		return manageipc.ErrAccessDenied
 	}
 	var token string
+	var v2 *rendezvous.SignalProfileV2
 	if active != nil {
 		defer func() {
 			if result != nil {
@@ -248,7 +249,9 @@ func (s *trustedViewSignaling) open(ctx context.Context) (result error) {
 			if err != nil {
 				return manageipc.ErrAccessDenied
 			}
-			s.profile = rendezvous.SignalProfile{ID: p.ID, Mode: p.Mode, URL: p.URL, TLSPolicy: p.TLSPolicy, CertPinSHA256: p.CertPinSHA256}
+			v2 = &p
+			s.profile = signalDestinationV1(p)
+			s.profile.TokenRef, s.profile.TokenRequired = "", false
 		}
 	}
 	p := s.profile
@@ -261,10 +264,14 @@ func (s *trustedViewSignaling) open(ctx context.Context) (result error) {
 	switch {
 	case p.Mode == rendezvous.ModeSignalServer && strings.HasPrefix(p.URL, "wss://"):
 		var err error
-		s.wss, err = rendezvous.StartClient(ctx, rendezvous.ClientConfig{URL: p.URL, Token: token, CertPin: p.CertPinSHA256, Identity: s.id})
+		cfg := serverConfig(s.id, p, token)
+		if v2 != nil {
+			cfg = singleServerConfig(s.id, *v2, token)
+		}
+		s.wss, err = rendezvous.StartClient(ctx, cfg)
 		return err
 	case directMode(p):
-		dial, err := rendezvous.NewDirectDialer(rendezvous.DirectConfig{Identity: s.id, IOTimeout: 2 * time.Second, ReadTimeout: 24 * time.Hour,
+		dial, err := rendezvous.NewDirectDialer(rendezvous.DirectConfig{Identity: s.id, DialPolicy: profileDialPolicy{profile: p, direct: true}, IOTimeout: 2 * time.Second, ReadTimeout: 24 * time.Hour,
 			AuthorizePeer: func(peer string) bool { return peer == s.host && s.check() == nil }})
 		if err != nil {
 			return err
