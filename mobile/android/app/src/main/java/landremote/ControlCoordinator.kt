@@ -390,6 +390,11 @@ class ControlCoordinator(
         update()
     }
 
+    fun clearModifiers() {
+        shortcuts.clearModifiers()
+        update()
+    }
+
     fun key(device: Int, source: Int, code: Int, scan: Int, down: Boolean, repeat: Int): Boolean {
         if (editor != null) return false
         val id = current() ?: run {

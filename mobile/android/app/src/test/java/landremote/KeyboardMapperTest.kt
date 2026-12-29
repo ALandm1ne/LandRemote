@@ -60,10 +60,11 @@ class KeyboardMapperTest {
         assertFalse(keyboard.allowed(117, 125))
         assertFalse(keyboard.allowed(118, 126))
         assertFalse(keyboard.allowed(115, 58))
-        for (codes in listOf(listOf(113, 57, 112), listOf(112, 58, 114))) {
+        for (codes in listOf(listOf(113, 57, 112), listOf(112, 58, 114),
+            listOf(113, 59, 111), listOf(111, 60, 114))) {
             for (key in codes.take(2)) {
                 assertTrue(keyboard.allowed(key, 0))
-                keyboard.key(1, source, key, 0, true)
+                keyboard.key(key, source, key, 0, true)
             }
             assertFalse(keyboard.allowed(codes.last(), 0))
             keyboard.neutralize()

@@ -148,7 +148,7 @@ internal fun ControlBar(state: ControlUi, owner: ControlCoordinator) {
     if (expanded) {
         Row(Modifier.fillMaxWidth().background(colors.surface).horizontalScroll(rememberScrollState())
             .padding(6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            for (label in ShortcutBar.labels) {
+            for (label in ShortcutBar.modifierNames + ShortcutBar.items.map { it.command }) {
                 Tool(label, enabled, label in state.armedKeys) { owner.shortcut(label) }
             }
         }

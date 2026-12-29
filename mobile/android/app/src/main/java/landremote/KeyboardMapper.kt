@@ -17,13 +17,11 @@ class KeyboardMapper {
     val hasHolders get() = held.isNotEmpty()
     fun holds(device: Int) = held.keys.any { it.device == device }
 
-    // Block either order of the secure attention chord, including across devices.
+    // Check the whole set so changing key order or devices cannot bypass a restriction.
     fun allowed(keyCode: Int, scanCode: Int): Boolean {
         val code = usage(keyCode, scanCode) ?: return false
-        if (code == 0xe3 || code == 0xe7 || code in 0x7f..0x81 ||
-            code in setOf(0x39, 0x47, 0x53)) return false
-        val keys = held.values + code
-        return !(0x4c in keys && (0xe0 in keys || 0xe4 in keys) && (0xe2 in keys || 0xe6 in keys))
+        if (code == 0xe3 || code == 0xe7 || code in 0x7f..0x81) return false
+        return safeChord(held.values + code)
     }
 
     fun key(
@@ -56,6 +54,17 @@ class KeyboardMapper {
     companion object {
         const val KEYBOARD_PAGE = 0x07
         const val SOURCE_KEYBOARD = 0x101
+
+        /** Check an entire HID chord before sending even its first modifier. */
+        internal fun safeChord(keys: Collection<Int>): Boolean {
+            if (keys.any { it == 0x39 || it == 0x47 || it == 0x53 }) return false
+            val ctrl = 0xe0 in keys || 0xe4 in keys
+            val alt = 0xe2 in keys || 0xe6 in keys
+            val shift = 0xe1 in keys || 0xe5 in keys
+            val win = 0xe3 in keys || 0xe7 in keys
+            return !(ctrl && alt && 0x4c in keys || ctrl && shift && 0x29 in keys ||
+                win && 0x15 in keys)
+        }
 
         // Android KeyEvent constants are stable numeric IDs. Avoid an android.jar
         // dependency in the portable state machine. No private consumer aliases.

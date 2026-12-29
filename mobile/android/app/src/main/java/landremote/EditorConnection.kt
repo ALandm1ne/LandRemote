@@ -72,7 +72,7 @@ class EditorBar(
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             imeOptions = EditorInfo.IME_ACTION_DONE or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING or
                 EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN
-            hint = "本地草稿"
+            hint = "本地草稿 · 发送后才提交"
             setTextColor(Color.WHITE)
             setHintTextColor(Color.rgb(154, 159, 168))
             minimumHeight = target
@@ -109,19 +109,13 @@ class EditorBar(
             }
         }
         addView(TextView(context).apply {
-            text = "本地编辑，点发送才提交。离开将清空草稿。\n远端焦点可能改变，请勿输入敏感信息。"
+            text = "已确认远端输入位置 · 焦点可能改变，请勿输入敏感信息。离开将清空草稿。"
             setTextColor(Color.WHITE)
             textSize = 13f
         })
         addView(LinearLayout(context).apply {
             addView(field, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
             addView(send, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
-            addView(Button(context).apply {
-                text = "关闭"
-                minimumWidth = target
-                minimumHeight = target
-                setOnClickListener { revoke() }
-            })
         })
         counter.setTextColor(Color.rgb(166, 191, 255))
         counter.textSize = 12f
@@ -158,7 +152,13 @@ class EditorBar(
         send.isEnabled = enabledForSend && preview != null
         val units = 64 - value.length
         val bytes = 256 - value.toString().toByteArray(Charsets.UTF_8).size
-        counter.text = "剩余 $units 个 UTF-16 单元 · $bytes 个 UTF-8 字节"
+        val status = when {
+            marked -> "组词中，请先确认候选词"
+            units < 0 || bytes < 0 -> "文字过长，请缩短"
+            value.isNotEmpty() && preview == null -> "请检查文字内容"
+            else -> "本地预览"
+        }
+        counter.text = "$status · 剩余 $units 个 UTF-16 单元 · $bytes 字节"
     }
 
     fun revoke() {
