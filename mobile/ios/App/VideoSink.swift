@@ -23,6 +23,7 @@ final class VideoSink {
     private var pending = 0
     private var compressedBytes = 0
     private var inFlight = 0
+    private var meter = PresentationMeter(now: DispatchTime.now().uptimeNanoseconds)
 
     init(layer: CAMetalLayer, surface: UInt64, limits: DecodeLimits) {
         self.layer = layer
@@ -39,15 +40,28 @@ final class VideoSink {
 
     var active: Bool { lock.withLock { !stopped } }
 
+    func isCurrent(_ receipt: PresentReceipt) -> Bool {
+        lock.withLock { !stopped && format?.epoch == receipt.epoch && format?.configId == receipt.configId }
+    }
+
+    func sample() -> PresentationStats {
+        lock.withLock {
+            meter.sample(now: DispatchTime.now().uptimeNanoseconds,
+                         width: format?.visibleW ?? 0, height: format?.visibleH ?? 0)
+        }
+    }
+
     func configure(_ config: VideoConfig, budget: DecodeBudget) {
         let queued = lock.withLock { () -> Bool in
             guard !stopped, effective?.permits(budget) == true, generation.codecGen < .max,
-                  session?.mode != .desktop || generation.codecGen == 0 else { return false }
+                  generation.codecGen == 0 || (format?.epoch == config.epoch &&
+                    config.configId > (format?.configId ?? 0)) else { return false }
             let codec = generation.codecGen + 1
             generation = .init(codecGen: codec, surfaceGen: generation.surfaceGen, renderGen: generation.renderGen)
             let old = bridge
             bridge = nil
             format = nil
+            staged = nil
             table.invalidate()
             needsIDR = true
             // fence is an atomic flag only. Queue the drain before stop can
@@ -55,7 +69,7 @@ final class VideoSink {
             old?.fence()
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                self.session?.owner?.reconfiguring(self)
+                self.session?.owner?.reconfiguring(self, config: config)
             }
             worker.async { [self] in
                 old?.drain()
@@ -92,10 +106,12 @@ final class VideoSink {
 
     /// Resize without losing decoder references. All tickets for the old
     /// drawable size become unusable before CAMetalLayer.drawableSize changes.
-    func resize() {
+    func resize(switching: Bool) {
         let valid = lock.withLock { () -> Bool in
             guard !stopped, generation.renderGen < .max else { return false }
-            if format != nil && table.age(at: DispatchTime.now().uptimeNanoseconds) == .revoked { return false }
+            if !switching && format != nil && table.age(at: DispatchTime.now().uptimeNanoseconds) == .revoked {
+                return false
+            }
             generation = .init(codecGen: generation.codecGen, surfaceGen: generation.surfaceGen,
                                renderGen: generation.renderGen + 1)
             if let format {
@@ -136,6 +152,7 @@ final class VideoSink {
             guard (!needsIDR || au.isIDR), inFlight < 4, pending < 2,
                   compressedBytes + size <= WireCodec.maxAU else {
                 needsIDR = true
+                meter.drop()
                 return 1
             }
             guard let token = table.reserve(epoch: au.epoch, configId: au.configId, seq: au.seq,
@@ -171,8 +188,11 @@ final class VideoSink {
             let now = DispatchTime.now().uptimeNanoseconds
             let config: VideoConfig? = self.lock.withLock {
                 self.inFlight -= 1
-                guard !self.stopped, token.generation == self.generation,
-                      self.table.consume(token, presented: result == .shown && visible, now: now) else { return nil }
+                guard !self.stopped, token.generation == self.generation else { return nil }
+                guard self.table.consume(token, presented: result == .shown && visible, now: now) else {
+                    self.meter.drop()
+                    return nil
+                }
                 return self.format
             }
             guard let config else {
@@ -181,6 +201,9 @@ final class VideoSink {
             }
             self.session?.owner?.presented(self, config: config) { [weak self] in
                 guard let self, let session = self.session, self.current(token) else { return }
+                self.lock.withLock {
+                    self.meter.present(arrival: token.arrival, now: DispatchTime.now().uptimeNanoseconds)
+                }
                 if session.mode == .desktop {
                     guard let geometry, self.lock.withLock({ self.table.shown == token }) else {
                         session.fail(.video)

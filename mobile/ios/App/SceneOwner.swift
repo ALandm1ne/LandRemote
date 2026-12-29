@@ -25,7 +25,22 @@ import LandRemoteCore
     @Published private(set) var status = "准备就绪"
     @Published private(set) var path = NetworkStatus()
     @Published private(set) var fps: UInt32 = 30
-    @Published var prefer60 = false { didSet { refresh() } }
+    @Published private(set) var requestedFPS = 0
+    @Published private(set) var bitrate = 0
+    @Published private(set) var sound = false
+    @Published private(set) var audioUnavailable = false
+    @Published private(set) var showHUD = false
+    @Published private(set) var stats: SessionNetworkStats?
+    @Published private(set) var presentation: PresentationStats?
+    @Published private(set) var display = SuperScreenSession()
+    @Published private(set) var displayError: String?
+    @Published private(set) var mediaError: String?
+    private var nextSample: TimeInterval = 0
+    private var sampling = false
+    private var sentCap: Int?
+    private var lastScreen: ScreenPixels?
+    private var layoutDeadline: TimeInterval?
+    private var displayRevision = 0
     @Published var peer = ""
     var pathInvalidated: (() -> Void)?
     var suspended: (() -> Void)?
@@ -118,15 +133,44 @@ import LandRemoteCore
     }
 
     private func refresh() {
-        let next = thermal.ceiling(path: path, requested60: prefer60)
+        let next = thermal.ceiling(path: path)
         if fps != next { fps = next }
         guard let session else { return }
         control?.refresh()
-        if session.video.expired() {
+        guard let cap = ThermalPolicy.liveCap(requested: requestedFPS, ceiling: next,
+                                              hardware: session.video.limits.maxFPS) else {
+            disconnect("设备过热，已暂停。")
+            return
+        }
+        if control?.waitingForDisplay != true && !display.busy && session.video.expired() {
             disconnect("画面更新超时，请重新连接。")
-        } else if next < session.video.limits.maxFPS {
-            // M1 rejects set_budget during streaming. Stop before renegotiation.
-            disconnect(next == 0 ? "设备过热，已暂停。" : "功耗限制已变化，请以每秒 30 帧重新连接。")
+            return
+        }
+        if sentCap != cap { sendMedia(session, cap: cap) }
+        guard started, active else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if !sampling && now >= nextSample {
+            sampling = true
+            nextSample = now - nextSample >= 1 ? now + 1 : nextSample + 1
+            audioUnavailable = session.audio.playbackFailed
+            presentation = session.video.sample()
+            session.request(.stats) { [weak self] result in
+                guard let self else { return }
+                self.sampling = false
+                if case .success(.stats(let stats)) = result, stats.active { self.stats = stats }
+                else { self.stats = nil }
+            }
+        }
+        guard mode == .desktop, let pixels = canvas?.screenPixels else { return }
+        if pixels != lastScreen {
+            lastScreen = pixels
+            layoutDeadline = now + 0.3
+        }
+        if let deadline = layoutDeadline, now >= deadline, !display.busy, display.enabled,
+           control?.textBusy != true, control?.waitingForDisplay != true {
+            layoutDeadline = nil
+            let command = display.layout(pixels)
+            sendDisplay(command)
         }
     }
 
@@ -144,16 +188,21 @@ import LandRemoteCore
             return
         }
         self.mode = mode
+        sound = !UserDefaults.standard.bool(forKey: "session.muted." + peer)
+        showHUD = UserDefaults.standard.bool(forKey: "session.hud." + peer)
+        requestedFPS = 0
+        bitrate = 0
         canvas?.window?.endEditing(true)
         Self.lease = id
         surface += 1
         let ticket = surface
-        let ceiling = fps
         busy = true
         started = false
+        mediaError = nil
+        displayError = nil
         status = "正在验证硬件解码能力…"
         DispatchQueue.global(qos: .userInitiated).async { [self] in
-            let limits = DecodeSelection.select(ceiling: ceiling) { candidate in
+            let limits = DecodeSelection.select(ceiling: 60) { candidate in
                 LRVideoDecoderBridge.probe(width: candidate.width, codedHeight: candidate.codedHeight,
                                            fps: candidate.fps)
             }
@@ -164,7 +213,9 @@ import LandRemoteCore
                     return
                 }
                 guard self.active, self.path.snapshot == network, let limits,
-                      limits.maxFPS <= self.fps, let canvas = self.canvas, mode == .readOnly || canvas.fullWindow,
+                      let cap = ThermalPolicy.liveCap(requested: self.requestedFPS, ceiling: self.fps,
+                                                      hardware: limits.maxFPS),
+                      let canvas = self.canvas, mode == .readOnly || canvas.fullWindow,
                       let layer = canvas.start() else {
                     Self.lease = nil
                     self.busy = false
@@ -176,11 +227,12 @@ import LandRemoteCore
                 let next = ControllerSession(video: video, owner: self, mode: mode)
                 self.session = next
                 if mode == .desktop {
-                    self.control = DesktopControl(session: next, canvas: canvas)
-                    canvas.accessibilityLabel = "远程桌面，单指触控板"
+                    self.control = DesktopControl(session: next, canvas: canvas, peer: self.peer)
                 }
                 self.status = "正在连接…"
-                next.connect(peer: self.peer, network: network)
+                self.sentCap = cap
+                next.connect(peer: self.peer, network: network, bitrate: self.bitrate, maxFPS: cap, muted: !self.sound)
+                self.queryDisplay()
             }
         }
     }
@@ -197,18 +249,19 @@ import LandRemoteCore
     }
 
     func multipleContacts() {
-        if control != nil { disconnect("检测到多指触控，已停止控制。") }
+        if let control, !control.localPanelOpen { disconnect("检测到多指触控，已停止控制。") }
     }
 
     func resized(_ view: RemoteCanvas) {
         guard canvas === view else { return }
         if control != nil && !view.fullWindow { disconnect("分屏已停止控制。"); return }
         control?.pause()
-        session?.video.resize()
+        session?.video.resize(switching: display.busy || control?.waitingForDisplay == true)
     }
 
-    func reconfiguring(_ video: VideoSink) {
+    func reconfiguring(_ video: VideoSink, config: VideoConfig) {
         guard session?.video === video else { return }
+        control?.configure(config)
         canvas?.neutralize()
         canvas?.coverSurface()
     }
@@ -258,6 +311,16 @@ import LandRemoteCore
         let uncertain = control?.unresolved == true
         control?.revoke()
         control = nil
+        stats = nil
+        presentation = nil
+        sampling = false
+        nextSample = 0
+        sentCap = nil
+        lastScreen = nil
+        layoutDeadline = nil
+        display = SuperScreenSession()
+        sound = false
+        audioUnavailable = false
         mode = .readOnly
         canvas?.coverSurface()
         canvas?.clearSurface()
@@ -274,6 +337,116 @@ import LandRemoteCore
             }
             if Self.lease == id { Self.lease = nil }
             retiring = false
+        }
+    }
+}
+
+extension SceneOwner {
+    func selectFPS(_ value: Int) {
+        guard [0, 30, 60].contains(value) else { return }
+        requestedFPS = value
+        refresh()
+    }
+
+    func selectBitrate(_ value: Int) {
+        guard (0...300).contains(value), let session else { return }
+        bitrate = value
+        sendMedia(session, bitrate: value)
+    }
+
+    private func sendMedia(_ session: ControllerSession, bitrate: Int? = nil, cap: Int? = nil) {
+        if let cap { sentCap = cap }
+        session.request(.setMediaPrefs(targetBitrateMbps: bitrate, maxFPS: cap)) { [weak self] reply in
+            if case .failure(let error) = reply { self?.mediaError = error.rawValue }
+            else { self?.mediaError = nil }
+        }
+    }
+
+    func setSound(_ enabled: Bool) {
+        guard let session else { return }
+        sound = enabled
+        audioUnavailable = false
+        session.audio.setPlayback(enabled)
+        session.request(.setAudio(muted: !enabled)) { [weak self] reply in
+            guard let self, self.sound == enabled else { return }
+            if case .success(.audio(let negotiated, let muted)) = reply, negotiated && muted == !enabled {
+                UserDefaults.standard.set(muted, forKey: "session.muted." + self.peer)
+                self.mediaError = nil
+            } else {
+                self.sound = false
+                self.session?.audio.setPlayback(false)
+                self.mediaError = "声音暂不可用，视频仍可继续观看。"
+            }
+        }
+    }
+
+    func setHUD(_ enabled: Bool) {
+        showHUD = enabled
+        UserDefaults.standard.set(enabled, forKey: "session.hud." + peer)
+    }
+
+    func queryDisplay() {
+        guard mode == .desktop, let session, !display.busy else { return }
+        let revision = displayRevision
+        session.request(.getDisplayState) { [weak self, weak session] reply in
+            guard let self, let session, self.displayRevision == revision else { return }
+            switch reply {
+            case .success(.displayState(let snapshot)): self.displayChanged(session, snapshot: snapshot)
+            case .failure(let error): self.displayError = error.rawValue
+            default: break
+            }
+        }
+    }
+
+    func displayChanged(_ client: ControllerSession, snapshot: DisplayStateSnapshot) {
+        guard session === client, mode == .desktop else { return }
+        displayRevision += 1
+        let wasBusy = display.busy
+        let wasActive = display.enabled
+        display.receive(snapshot, saved: ScreenChoice.saved(peer: peer))
+        if snapshot.switching {
+            if !wasBusy { control?.displayPending(true) }
+            return
+        }
+        let failed = snapshot.lastError == "display_failed" || snapshot.lastError == "display_unavailable"
+        control?.displayPending(false, rejected: failed)
+        switch snapshot.lastError {
+        case "display_failed": displayError = "切换显示屏失败，请检查被控端的显示设置。"
+        case "display_unavailable": displayError = SessionFailure.displayUnavailable.rawValue
+        case "store_error": displayError = "未能保存设备设置，请检查钥匙串。"
+        default: displayError = nil
+        }
+        if snapshot.lastError == nil {
+            if snapshot.remembered && display.enabled {
+                ScreenChoice.save(display.choice, peer: peer)
+            } else if !snapshot.remembered {
+                ScreenChoice.save(nil, peer: peer)
+            }
+        }
+        if !wasActive && display.enabled { layoutDeadline = ProcessInfo.processInfo.systemUptime + 0.3 }
+    }
+
+    func selectScreen(_ choice: ScreenChoice, confirmation: Bool? = nil) {
+        guard mode == .desktop, let pixels = canvas?.screenPixels else { return }
+        let command = display.select(choice, device: pixels, confirmation: confirmation)
+        sendDisplay(command)
+    }
+
+    func restoreDisplay() {
+        let command = display.restore()
+        sendDisplay(command)
+    }
+
+    private func sendDisplay(_ command: ControllerCommand?) {
+        guard let command, let session, let control else { return }
+        displayRevision += 1
+        displayError = nil
+        control.displayPending(true)
+        session.request(command) { [weak self] reply in
+            guard let self, case .failure(let error) = reply else { return }
+            self.display.reject()
+            self.control?.displayPending(false, rejected: true)
+            self.displayError = error == .invalid ? "分辨率或缩放不受支持，请改用其他预设。" : error.rawValue
         }
     }
 }

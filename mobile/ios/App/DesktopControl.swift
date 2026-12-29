@@ -13,7 +13,12 @@ import LandRemoteCore
     private var source: FrameGeometry?
     private var shown: PresentationID?
     private var bootstrapped = false
-    private var active = false
+    private var transition = DisplayTransition()
+    private var sourceFloor: UInt64 = 0
+    private var displayFloor: UInt64 = 0
+    private let peer: String
+    private(set) var localPanelOpen = false
+    var waitingForDisplay: Bool { transition.awaitingConfig }
     private var textEnabled = false
     private var retired = false
     private var dragStart: UInt64?
@@ -28,6 +33,7 @@ import LandRemoteCore
     var unresolved: Bool { pending != nil || notice == Self.unknown }
 
     @Published private(set) var ready = false
+    @Published private(set) var directTouch: Bool
     @Published private(set) var positioned = false
     @Published private(set) var dragArmed = false
     @Published private(set) var selected = Set<String>()
@@ -40,10 +46,36 @@ import LandRemoteCore
     @Published private(set) var notice = ""
     weak var field: UITextView?
 
-    init(session: ControllerSession, canvas: RemoteCanvas) {
+    init(session: ControllerSession, canvas: RemoteCanvas, peer: String) {
         self.session = session
         self.canvas = canvas
+        self.peer = peer
+        directTouch = TouchMode.load(peer: peer, pad: UIDevice.current.userInterfaceIdiom == .pad) == .direct
         gate.setForeground(true)
+        describeMode()
+    }
+
+    private func describeMode() {
+        canvas?.accessibilityLabel = directTouch ? "远程桌面，直接触控" : "远程桌面，鼠标指针"
+    }
+
+    func toggleMode() {
+        guard !retired, !textBusy, !localPanelOpen else { return }
+        pause()
+        directTouch.toggle()
+        (directTouch ? TouchMode.direct : .pointer).save(peer: peer)
+        describeMode()
+    }
+
+    func setLocalPanelOpen(_ open: Bool) {
+        guard !retired, open != localPanelOpen else { return }
+        localPanelOpen = open
+        pause()
+        if open {
+            closeEditor()
+            canvas?.resignFirstResponder()
+        }
+        refresh()
     }
 
     private var visible: Bool {
@@ -63,12 +95,49 @@ import LandRemoteCore
             pause()
             return nil
         }
-        guard visible, active, let shown, live(shown, time), gate.allowsInput(at: time) else { return nil }
+        guard visible, !localPanelOpen, transition.permitsInput, let shown,
+              live(shown, time), gate.allowsInput(at: time) else { return nil }
         return shown
     }
 
     private func stop(_ message: String = SessionFailure.control.rawValue) {
         if !retired { session.owner?.disconnect(message) }
+    }
+
+    func displayPending(_ pending: Bool, rejected: Bool = false) {
+        guard !retired else { return }
+        if pending {
+            transition.request()
+            pause()
+            closeEditor()
+        } else {
+            transition.result(rejected: rejected)
+            refresh()
+        }
+    }
+
+    /// The session epoch is stable across display changes. Scope the new gate
+    /// to strictly newer source/display revisions and a fresh decoder generation.
+    private func discardDisplay() {
+        sourceFloor = max(sourceFloor, source?.sourceRevision ?? 0, lease?.source ?? 0)
+        displayFloor = max(displayFloor, source?.displayRevision ?? 0, lease?.display ?? 0)
+        binding = nil
+        source = nil
+        lease = nil
+        gate.setForeground(false)
+        gate = InputGate()
+        gate.setForeground(true)
+        session.discardDisplayInput()
+        reset()
+        if pending != nil { notice = Self.unknown }
+        if target != nil { clearDraft() }
+    }
+
+    func configure(_ config: VideoConfig) {
+        guard !retired, epoch == nil || epoch == config.epoch,
+              transition.configure(config.configId, bootstrapped: bootstrapped) else { stop(); return }
+        epoch = config.epoch
+        if config.configId > 1 { discardDisplay() }
     }
 
     func receive(_ event: ControlEvent, at received: UInt64) {
@@ -86,11 +155,16 @@ import LandRemoteCore
                 }
                 return
             }
-            if active && phase != "active" { pause(); closeEditor() }
-            active = phase == "active"
+            if transition.phase(phase) {
+                discardDisplay()
+            } else if ready && phase != "active" {
+                pause()
+                closeEditor()
+            }
             textEnabled = enabled
             if !enabled { closeEditor() }
         case .source(let phase, let s, let d):
+            if phase == "running" && (transition.awaitingConfig || s <= sourceFloor || d <= displayFloor) { return }
             guard phase == "running", lease.map({ $0.source == s && $0.display == d }) ?? true,
                   source.map({ $0.sourceRevision == s && $0.displayRevision == d }) ?? true else {
                 stop("远端画面已失效，控制已停止。")
@@ -117,6 +191,7 @@ import LandRemoteCore
     }
 
     func rendered(_ receipt: PresentReceipt, token: FrameTable.Token, geometry: FrameGeometry) {
+        guard !transition.awaitingConfig, token.configId == transition.config else { return }
         guard !retired, visible, epoch == nil || epoch == token.epoch,
               let id = try? geometry.identity(for: token), receipt.tagged != geometry.provisional,
               FrameTable.fresh(token.arrival, at: now) else { stop(); return }
@@ -125,7 +200,7 @@ import LandRemoteCore
             guard source == nil else { stop(); return }
             bootstrapped = true
         } else {
-            guard bootstrapped else { stop(); return }
+            guard bootstrapped, id.sourceRevision > sourceFloor, id.displayRevision > displayFloor else { stop(); return }
             if let source, !source.sameMapping(as: geometry) { stop(); return }
             if let lease, lease.source != id.sourceRevision || lease.display != id.displayRevision {
                 stop()
@@ -143,6 +218,7 @@ import LandRemoteCore
                                verifiedSerial: token.serial, now: now) else { stop(); return }
             source = geometry
             shown = id
+            transition.taggedPresentation(config: token.configId)
             canvas?.bind(video: geometry.videoRect)
         }
         session.present(receipt, id: id, arrival: token.arrival)

@@ -13,6 +13,7 @@ private func stateDirectory() throws -> String {
 
 #if canImport(Controller)
 extension ControllerEventsProxy: ControllerEventsProtocol {}
+extension ControllerEventsProxy: ControllerAudioEventsProtocol {}
 
 private final class GoPort: ControllerPort {
     private let client: ControllerClient
@@ -30,12 +31,16 @@ private final class GoPort: ControllerPort {
         }
         self.client = client
         self.secrets = secrets
+        client.setAudioEvents(events)
     }
 
     func request(_ requestJSON: String) -> String { client.request(requestJSON) }
     func sendViewerFrame(_ frame: Data) throws { try client.sendViewerFrame(frame) }
     func setForeground(_ active: Bool) throws { try client.setForeground(active) }
-    func close() throws { try client.close() }
+    func close() throws {
+        client.setAudioEvents(nil)
+        try client.close()
+    }
 }
 #else
 /// Compile the UI without the binary. This port never simulates a connection.
@@ -76,6 +81,7 @@ enum SessionFailure: String, Error {
     case notReady = "控制器尚未就绪，请重试。"
     case network = "局域网已更改或不可用，请检查网络后重试。"
     case retirement = "上次连接未能安全结束，请重新启动应用。"
+    case displayUnavailable = "被控端暂不支持切换显示屏，请检查桌面授权和 SudoVDA 驱动。"
 
     init(_ error: Error) {
         if let failure = error as? SessionFailure { self = failure; return }
@@ -109,6 +115,7 @@ enum SessionFailure: String, Error {
         case .controlDenied: self = .control
         case .unsupportedControl: self = .upgrade
         case .uncertifiedRender: self = .hardware
+        case .displayUnavailable: self = .displayUnavailable
         }
     }
 }
@@ -187,20 +194,23 @@ final class ControllerEventsProxy: NSObject {
         guard let session, let stateJSON else { session?.fail(.rejected); return }
         let received = DispatchTime.now().uptimeNanoseconds
         do {
-            if let event = try WireCodec.controlEvent(stateJSON) {
+            switch try WireCodec.stateEvent(stateJSON) {
+            case .displayState(let snapshot):
+                guard session.mode == .desktop else { throw WireError.invalidRecord }
+                session.display(snapshot)
+            case .control(let event):
                 guard session.mode == .desktop else { throw WireError.invalidRecord }
                 if case .geometry(let geometry) = event.body {
                     session.video.stage(geometry)
                 } else {
                     session.receive(event, at: received)
                 }
-                return
+            case .status(let state):
+                guard ["idle", "closing", "closed"].contains(state.state) ||
+                    (state.foreground && state.verified && state.readOnly == (session.mode == .readOnly))
+                else { throw WireError.invalidRecord }
+                session.update(state)
             }
-            let state = try WireCodec.decode(ControllerStatus.self, from: stateJSON)
-            guard ["idle", "closing", "closed"].contains(state.state) ||
-                (state.foreground && state.verified && state.readOnly == (session.mode == .readOnly))
-            else { throw WireError.invalidRecord }
-            session.update(state)
         } catch { session.fail(.rejected) }
     }
 
@@ -219,6 +229,18 @@ final class ControllerEventsProxy: NSObject {
         return session.video.accept(packet)
     }
 
+    @objc func onAudioConfig(_ configJSON: String?) {
+        guard let session, let configJSON else { return }
+        session.audio.configure(configJSON)
+    }
+
+    @objc func onAudioPacket(_ packet: Data?) {
+        guard let session, let packet, packet.count > OpusPacket.headerSize,
+              packet.count <= OpusPacket.headerSize + OpusFormat.maxPayload else { return }
+        // gomobile lends a buffer only until the callback returns.
+        session.audio.receive(packet.withUnsafeBytes { Data($0) })
+    }
+
     @objc func onError(_ code: String?, message: String?) {
         if let code, let failure = ControllerFailure(rawValue: code) {
             session?.fail(SessionFailure(failure))
@@ -235,10 +257,14 @@ final class ControllerSession {
     private let transport = DispatchQueue(label: "landremote.controller", qos: .userInitiated)
     weak var owner: SceneOwner?
     let video: VideoSink
+    let audio = AudioPlayer()
 
     let mode: SessionMode
     private let lock = NSLock()
     private var inputGeneration = UUID()
+    private var displayGeneration = UUID()
+    private var switching = false
+    private var awaitingDisplayGrant = false
     private var pendingWrites = 0
     private var pendingEvents = 0
     private var grant: (epoch: UInt64, text: Bool)?
@@ -254,17 +280,49 @@ final class ControllerSession {
         video.session = self
     }
 
-    func connect(peer: String, network: NetworkConfig) {
+    func connect(peer: String, network: NetworkConfig, bitrate: Int, maxFPS: Int, muted: Bool) {
+        audio.setPlayback(!muted)
         ControllerHandle.queue.async { [self] in
             do {
                 let client = try handle.open(events: events)
                 transport.async { [self] in
                     do {
                         try handle.lifecycle.view(peer, on: client, network: network,
-                                                  limits: video.limits, mode: mode, authorize: video.authorize)
+                                                  limits: video.limits, mode: mode, bitrate: bitrate,
+                                                  maxFPS: maxFPS, muted: muted, authorize: video.authorize)
                     } catch { fail(SessionFailure(error)) }
                 }
             } catch { fail(SessionFailure(error)) }
+        }
+    }
+
+    /// Serialize settings behind the initial offer, off the presentation and
+    /// foreground writer. A slow WebRTC stats sample cannot delay a challenge.
+    func request(_ command: ControllerCommand,
+                 completion: @escaping @MainActor (Result<ControllerReply, SessionFailure>) -> Void) {
+        ControllerHandle.queue.async { [weak self] in
+            guard let self, self.handle.lifecycle.active, let port = self.handle.client else { return }
+            self.transport.async { [weak self] in
+                guard let self, self.handle.lifecycle.active else { return }
+                let reply = Result {
+                    try command.decodeResponse(port.request(command.json()))
+                }.mapError(SessionFailure.init)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.handle.lifecycle.active, self.owner != nil else { return }
+                    completion(reply)
+                }
+            }
+        }
+    }
+
+    func display(_ state: DisplayStateSnapshot) {
+        lock.withLock {
+            if state.switching && !switching { inputGeneration = UUID() }
+            switching = state.switching
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.handle.lifecycle.active else { return }
+            self.owner?.displayChanged(self, snapshot: state)
         }
     }
 
@@ -281,6 +339,13 @@ final class ControllerSession {
         let allowed = lock.withLock { () -> Bool in
             if case .state(let phase, let text, _) = event.body {
                 grant = phase == "active" ? (event.epoch, text) : nil
+                if phase == "display_switching" {
+                    inputGeneration = UUID()
+                    displayGeneration = UUID()
+                    awaitingDisplayGrant = true
+                } else if phase == "active" {
+                    awaitingDisplayGrant = false
+                }
                 if phase == "revoked" { handle.lifecycle.fence() }
             }
             if case .source(let phase, _, _) = event.body, phase != "running" { handle.lifecycle.fence() }
@@ -296,28 +361,44 @@ final class ControllerSession {
         }
     }
 
-    private func enqueue(input: Bool = false, _ operation: @escaping (ControllerPort) throws -> Void) {
+    private enum Work { case presentation, proof, input, release }
+
+    private func enqueue(_ work: Work, _ operation: @escaping (ControllerPort) throws -> Void) {
         guard mode == .desktop, handle.lifecycle.active else { return }
-        let ticket = lock.withLock { () -> UUID? in
+        let tickets = lock.withLock { () -> (UUID, UUID)? in
             guard pendingWrites < 48 else { return nil }
             pendingWrites += 1
-            return inputGeneration
+            return (inputGeneration, displayGeneration)
         }
-        guard let ticket else { fail(.control); return }
+        guard let (ticket, displayTicket) = tickets else { fail(.control); return }
         ControllerHandle.queue.async { [self] in
             defer { lock.withLock { pendingWrites -= 1 } }
-            guard handle.lifecycle.active, let port = handle.client,
-                  !input || lock.withLock({ ticket == inputGeneration }) else { return }
+            guard handle.lifecycle.active, let port = handle.client else { return }
+            let valid = lock.withLock {
+                switch work {
+                case .presentation: return true  // Verified against the current decoder below.
+                case .proof: return displayTicket == displayGeneration && ticket == inputGeneration
+                case .input, .release:
+                    return displayTicket == displayGeneration && !switching && !awaitingDisplayGrant &&
+                        (work == .release || ticket == inputGeneration)
+                }
+            }
+            guard valid else { return }
             do { try operation(port) } catch { fail(.control) }
         }
     }
 
     func present(_ receipt: PresentReceipt, id: PresentationID, arrival: UInt64) {
-        enqueue { [self] port in
+        enqueue(.presentation) { [self] port in
+            guard video.isCurrent(receipt) else { return }
             guard FrameTable.fresh(arrival, at: DispatchTime.now().uptimeNanoseconds) else {
                 throw ControllerFailure.invalidPresent
             }
-            try port.sendViewerFrame(WireCodec.present3(receipt, id: id))
+            do { try port.sendViewerFrame(WireCodec.present3(receipt, id: id)) }
+            catch {
+                if video.isCurrent(receipt) { throw error }
+                return
+            }
             sent = (id, arrival)
         }
     }
@@ -331,7 +412,7 @@ final class ControllerSession {
 
     func input(_ event: DesktopInput, id: PresentationID) {
         let issued = DispatchTime.now().uptimeNanoseconds
-        enqueue(input: true) { [self] port in
+        enqueue(.input) { [self] port in
             guard granted(id, at: issued, text: false) else { throw ControllerFailure.controlDenied }
             try port.sendViewerFrame(WireCodec.frame(event, id: id))
             held.record(event)
@@ -341,7 +422,8 @@ final class ControllerSession {
     func command(_ command: ControllerCommand, id: PresentationID? = nil,
                  challengeReceived: UInt64? = nil) {
         let issued = DispatchTime.now().uptimeNanoseconds
-        enqueue(input: challengeReceived != nil) { [self] port in
+        let work: Work = challengeReceived != nil ? .proof : (id == nil ? .release : .input)
+        enqueue(work) { [self] port in
             if let received = challengeReceived {
                 let now = DispatchTime.now().uptimeNanoseconds
                 guard let sent, sent.id == id, FrameTable.fresh(sent.arrival, at: now),
@@ -355,11 +437,21 @@ final class ControllerSession {
         }
     }
 
+    /// The host neutralizes held edges before display_switching. Do not replay
+    /// releases or a pending text operation against a replacement display.
+    func discardDisplayInput() {
+        lock.withLock { inputGeneration = UUID() }
+        ControllerHandle.queue.async { [self] in
+            held = HeldInput()
+            sent = nil
+        }
+    }
+
     /// Invalidate queued edges before returning. A write already inside Go
     /// completes before this block, so its actual holder is released too.
     func pauseInput() {
         lock.withLock { inputGeneration = UUID() }
-        enqueue { [self] port in
+        enqueue(.release) { [self] port in
             guard let sent else { return }
             for edge in held.releases {
                 try port.sendViewerFrame(WireCodec.frame(edge, id: sent.id))
@@ -385,6 +477,7 @@ final class ControllerSession {
 
     func fence(revokeNetwork: Bool = false) {
         handle.lifecycle.fence(revokeNetwork: revokeNetwork)
+        audio.stop()
     }
 
     func close(completion: @escaping @MainActor (Bool) -> Void) {

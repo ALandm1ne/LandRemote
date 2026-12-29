@@ -143,21 +143,12 @@ private struct Workbench: View {
     @Environment(\.horizontalSizeClass) private var size
     @StateObject private var owner = SceneOwner()
     @StateObject private var devices = Devices()
+    @State private var collapsed = false
+    @State private var settings = false
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                if owner.busy && !["只读观察", "普通桌面"].contains(owner.status) { ProgressView().controlSize(.small) }
-                if let control = owner.control {
-                    ControlStatus(control: control)
-                } else {
-                    Text(owner.status).foregroundStyle(Palette.text)
-                }
-                Spacer()
-                Label(owner.path.label, systemImage: owner.path.permitsLAN ? "network" : "network.slash")
-                    .foregroundStyle(owner.path.permitsLAN ? Palette.accent : Palette.muted)
-            }
-            .font(.subheadline).padding(.horizontal).padding(.vertical, 10)
+            if !owner.busy || !collapsed { header }
             ZStack {
                 if !owner.busy { navigation }
                 // This representable never moves between navigation containers.
@@ -167,7 +158,21 @@ private struct Workbench: View {
                     .accessibilityHidden(!owner.busy)
             }
             .clipped()
-            if owner.busy {
+            .overlay(alignment: .topLeading) {
+                if owner.busy && owner.showHUD {
+                    NetworkHUD(owner: owner).padding(8).allowsHitTesting(false)
+                }
+            }
+            .overlay(alignment: .topTrailing) {
+                if owner.busy && collapsed {
+                    Button { collapsed = false } label: {
+                        Image(systemName: "ellipsis").frame(width: 44, height: 44)
+                            .background(.ultraThinMaterial, in: Circle())
+                    }
+                    .foregroundStyle(.white).accessibilityLabel("展开控制栏").padding(8)
+                }
+            }
+            if owner.busy && !collapsed {
                 ActionBar(owner: owner).padding(.horizontal, 8).padding(.vertical, 4)
             }
         }
@@ -180,6 +185,9 @@ private struct Workbench: View {
             owner.change(phase)
         }
         .onChange(of: phase) { owner.change($0) }
+        .onChange(of: owner.busy) { busy in
+            if !busy { settings = false; collapsed = false }
+        }
         .onChange(of: owner.active) { active in
             if active && !owner.retiring && !owner.busy { devices.resume() }
         }
@@ -190,6 +198,45 @@ private struct Workbench: View {
         .sheet(item: $devices.panel) { panel in
             DeviceSheet(panel: panel, devices: devices, owner: owner)
         }
+        .sheet(isPresented: $settings, onDismiss: { owner.control?.setLocalPanelOpen(false) }) {
+            SessionSettings(owner: owner, showHUD: Binding(get: { owner.showHUD }, set: { owner.setHUD($0) }))
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
+    }
+
+    private var header: some View {
+        HStack(spacing: 6) {
+            if owner.busy && !["只读观察", "普通桌面"].contains(owner.status) { ProgressView().controlSize(.small) }
+            if owner.display.busy {
+                Text("正在切换显示屏…").foregroundStyle(Palette.accent)
+            } else if let control = owner.control {
+                ControlStatus(control: control)
+            } else {
+                Text(owner.status).foregroundStyle(Palette.text).lineLimit(1)
+            }
+            Spacer(minLength: 0)
+            if owner.busy {
+                if let control = owner.control { TouchModeButton(control: control) }
+                Button {
+                    guard owner.control?.textBusy != true else { return }
+                    owner.control?.setLocalPanelOpen(true)
+                    settings = true
+                } label: { Image(systemName: "slider.horizontal.3").frame(width: 44, height: 44) }
+                .accessibilityLabel("显示与画质、声音和网络状态")
+                .disabled(owner.control?.textBusy == true || owner.presentation == nil)
+                Button { if owner.control?.textBusy != true { collapsed = true } } label: {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right").frame(width: 44, height: 44)
+                }
+                .accessibilityLabel("收起控制栏")
+                .disabled(owner.control?.textBusy == true)
+            } else {
+                Label(owner.path.label, systemImage: owner.path.permitsLAN ? "network" : "network.slash")
+                    .foregroundStyle(owner.path.permitsLAN ? Palette.accent : Palette.muted)
+            }
+        }
+        .font(.subheadline).padding(.horizontal, 12).padding(.vertical, owner.busy ? 0 : 10)
+        .tint(Palette.accent)
     }
 
     @ViewBuilder private var navigation: some View {
@@ -199,7 +246,7 @@ private struct Workbench: View {
             } detail: {
                 VStack(spacing: 12) {
                     Image(systemName: "desktopcomputer").font(.system(size: 48)).foregroundStyle(Palette.accent)
-                    Text("在侧栏选择电脑，默认只读观察。")
+                    Text("在侧栏选择电脑，进入桌面或仅观看。")
                     Text("每次连接都需单独请求控制，仅限普通桌面。").font(.footnote)
                 }
                 .foregroundStyle(Palette.muted)
@@ -249,7 +296,6 @@ private struct Workbench: View {
                     }
                 }
                 Divider()
-                Toggle("优先使用每秒 60 帧", isOn: $owner.prefer60)
                 Text(condition).font(.footnote).foregroundStyle(Palette.muted)
             }
             .foregroundStyle(Palette.text).tint(Palette.accent)
@@ -292,22 +338,22 @@ private struct Workbench: View {
                 .padding(12).frame(maxWidth: .infinity, alignment: .leading)
                 .background(Palette.canvas, in: RoundedRectangle(cornerRadius: 12))
             } else {
-                HStack {
-                    Button("只读观察") {
+                HStack(spacing: 8) {
+                    Button("进入桌面") {
+                        owner.peer = peer.deviceID
+                        owner.connect(mode: .desktop)
+                    }
+                    .accessibilityHint("触控与键鼠控制，仅限普通桌面")
+                    .buttonStyle(.borderedProminent).tint(Palette.blue)
+                    Button("仅观看") {
                         owner.peer = peer.deviceID
                         owner.connect()
                     }
-                    .buttonStyle(.borderedProminent).controlSize(.large).tint(Palette.blue)
-                    .disabled(!owner.path.permitsLAN || owner.fps == 0)
-                    Spacer(minLength: 4)
-                    revoke(peer)
+                    .buttonStyle(.bordered)
                 }
-                Button("触控与键鼠控制") {
-                    owner.peer = peer.deviceID
-                    owner.connect(mode: .desktop)
-                }
-                .buttonStyle(.bordered).controlSize(.large)
+                .controlSize(.large)
                 .disabled(!owner.path.permitsLAN || owner.fps == 0)
+                revoke(peer)
             }
         }
     }
@@ -323,8 +369,22 @@ private struct Workbench: View {
     private var condition: String {
         if owner.fps == 0 { return "设备过热，已暂停。" }
         if !owner.path.permitsLAN { return "请连接非计费的无线或有线局域网。离线时仍可管理配对和信令配置。" }
-        if owner.prefer60 && owner.fps < 60 { return "网络和电源状态稳定一分钟后，才会尝试每秒 60 帧。" }
+        if owner.fps < 60 { return "当前上限为每秒 30 帧，网络、温度和电源状态稳定一分钟后可提档。" }
         return "最高每秒 \(owner.fps) 帧 · H.264 · 局域网"
+    }
+}
+
+private struct TouchModeButton: View {
+    @ObservedObject var control: DesktopControl
+
+    var body: some View {
+        Button { control.toggleMode() } label: {
+            Label(control.directTouch ? "直接触控" : "鼠标指针",
+                  systemImage: control.directTouch ? "hand.tap" : "cursorarrow.motionlines")
+                .font(.caption.weight(.medium)).lineLimit(1).fixedSize().frame(minHeight: 44)
+        }
+        .accessibilityHint("切换输入模式，为此设备保存")
+        .disabled(control.textBusy)
     }
 }
 

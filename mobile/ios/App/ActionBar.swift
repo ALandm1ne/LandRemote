@@ -11,7 +11,9 @@ struct ControlStatus: View {
             Text(control.ready ? "控制中" : "验证中").fontWeight(.semibold)
             if !control.notice.isEmpty { Text(control.notice) }
             else if control.dragArmed { Text("单指拖动，抬手松开") }
-            else if control.ready && !control.positioned { Text("轻触定位，再点按左击") }
+            else if control.ready && !control.positioned {
+                Text(control.directTouch ? "轻触左击，按住拖动" : "轻触定位，再点按左击")
+            }
         }
         .lineLimit(1).minimumScaleFactor(0.8)
         .foregroundStyle(control.ready ? Palette.accent : Palette.muted)
@@ -42,13 +44,20 @@ struct ActionBar: View {
 
 private struct DesktopBar: View {
     @ObservedObject var control: DesktopControl
+    @State private var store = ShortcutStore()
+    @State private var showShortcuts = false
 
-    private func key(_ name: String, selected: Bool = false, action: @escaping () -> Void) -> some View {
+    private func key(_ name: String, detail: String? = nil,
+                     selected: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Text(name).font(.subheadline.weight(.medium)).lineLimit(1)
-                .frame(minWidth: 44, minHeight: 44).padding(.horizontal, 4)
-                .background(selected ? Palette.blue : Color.white.opacity(0.08),
-                            in: RoundedRectangle(cornerRadius: 9))
+            VStack(spacing: 1) {
+                Text(name).font(.subheadline.weight(.medium))
+                if let detail { Text(detail).font(.caption2.monospaced()).foregroundStyle(.secondary) }
+            }
+            .lineLimit(1)
+            .frame(minWidth: 44, minHeight: 44).padding(.horizontal, 4)
+            .background(selected ? Palette.blue : Color.white.opacity(0.08),
+                        in: RoundedRectangle(cornerRadius: 9))
         }
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
@@ -75,18 +84,33 @@ private struct DesktopBar: View {
                         key("左键") { control.click(1) }
                         key("右键") { control.click(2) }
                     }.disabled(!control.positioned || control.dragArmed)
-                    key("拖动", selected: control.dragArmed) { control.armDrag() }
-                        .disabled(!control.positioned)
+                    if !control.directTouch {
+                        key("拖动", selected: control.dragArmed) { control.armDrag() }
+                            .disabled(!control.positioned)
+                    }
                     key("文字") { control.openEditor() }.disabled(!control.canOpen)
+                    key("按键编辑") {
+                        control.setLocalPanelOpen(true)
+                        showShortcuts = true
+                    }
                     Divider().frame(height: 24)
                     ForEach(ShortcutBar.labels, id: \.self) { name in
                         key(name, selected: control.selected.contains(name)) { control.shortcut(name) }
+                    }
+                    ForEach(Array(store.cards.enumerated()), id: \.offset) { _, card in
+                        let caps = card.combo == ShortcutBar.localCaps && control.selected.contains(card.combo)
+                        key(card.label, detail: card.combo, selected: caps) {
+                            control.shortcut(card.command)
+                        }
                     }
                 }
                 .disabled(!control.ready || control.textBusy)
                 .opacity(control.ready && !control.textBusy ? 1 : 0.45)
             }
             .fixedSize(horizontal: false, vertical: true)
+            .sheet(isPresented: $showShortcuts, onDismiss: { control.setLocalPanelOpen(false) }) {
+                ShortcutEditor(store: $store)
+            }
         }
     }
 }

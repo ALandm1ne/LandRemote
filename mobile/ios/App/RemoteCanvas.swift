@@ -30,6 +30,19 @@ final class RemoteCanvas: UIView {
     private var scrollRemainder = CGPoint.zero
     private let contactGuard = ContactGuard(target: nil, action: nil)
     var tracking: Bool { !contacts.isEmpty || scrolling }
+    // Window metrics exclude SwiftUI chrome and keyboard layout changes.
+    var screenPixels: ScreenPixels? {
+        guard let window else { return nil }
+        let screen = window.screen
+        let size = screen.nativeBounds.size
+        let portrait = window.bounds.height > window.bounds.width
+        let inset = window.safeAreaInsets
+        func px(_ points: CGFloat) -> Int { max(0, Int((points * screen.nativeScale).rounded())) }
+        let long = Int(max(size.width, size.height)), short = Int(min(size.width, size.height))
+        return ScreenPixels(width: portrait ? short : long, height: portrait ? long : short,
+                            insets: MobileSafeArea(left: px(inset.left), top: px(inset.top),
+                                                   right: px(inset.right), bottom: px(inset.bottom)))
+    }
     var fullWindow: Bool {
         guard let window else { return false }
         let size = window.bounds.size
@@ -232,7 +245,7 @@ final class RemoteCanvas: UIView {
         let wasResponder = isFirstResponder
         let resigned = super.resignFirstResponder()
         if wasResponder && resigned, let control {
-            if control.editing != nil { control.pause() }
+            if control.editing != nil || control.localPanelOpen { control.pause() }
             else { owner?.disconnect("输入焦点已变化，已停止控制。") }
         }
         return resigned
@@ -355,6 +368,10 @@ final class RemoteCanvas: UIView {
             guard absolute(location) else { return }
             button = mask == .secondary ? 2 : 1
             control.startDragTimeout()
+        } else if sample.type == .direct && control.directTouch {
+            guard absolute(location) else { return }
+            button = 1
+            control.startDragTimeout()
         } else if sample.type == .direct {
             let p = local(location)
             pointer.down(x: p.x, y: p.y, at: sample.timestamp)
@@ -368,7 +385,7 @@ final class RemoteCanvas: UIView {
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let sample = touches.first, contacts.contains(ObjectIdentifier(sample)) else { return }
-        if sample.type == .indirectPointer {
+        if sample.type == .indirectPointer || control?.directTouch == true {
             _ = absolute(sample.location(in: self))
             return
         }
@@ -383,7 +400,7 @@ final class RemoteCanvas: UIView {
         guard let sample = touches.first, contacts.contains(ObjectIdentifier(sample)) else { return }
         let location = sample.location(in: self)
         var action: TouchMapper.Action?
-        if sample.type == .indirectPointer {
+        if sample.type == .indirectPointer || control?.directTouch == true {
             guard absolute(location) else { return }
         } else {
             let p = local(location)
