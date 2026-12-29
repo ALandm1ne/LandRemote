@@ -34,21 +34,25 @@ fun interface NativeFactory {
 /** Short-lived requests. Keep credentials out of generated data class diagnostics. */
 sealed class Management {
     object ListPeers : Management()
+    object ProbePeerStatuses : Management()
     object GetSignalConfig : Management()
     class ConfigureSignal(val url: String, val certPin: String, val token: String) : Management()
     class ImportSignalConfig(val bundle: String, val token: String? = null) : Management()
     class UpsertPeer(val peer: PeerRecord) : Management()
     class RevokePeer(val peerId: String) : Management()
+    class ClearDisplayMemory(val peerId: String) : Management()
     class ConfirmPair(val peerId: String) : Management()
     class Pair(val code: String, val hostHint: String) : Management()
 
     internal fun encode() = when (this) {
         ListPeers -> WireCodec.listPeers()
+        ProbePeerStatuses -> WireCodec.probePeerStatuses()
         GetSignalConfig -> WireCodec.getSignalConfig()
         is ConfigureSignal -> WireCodec.configureSignal(url, certPin, token)
         is ImportSignalConfig -> WireCodec.importSignalConfig(bundle, token)
         is UpsertPeer -> WireCodec.upsertPeer(peer)
         is RevokePeer -> WireCodec.revokePeer(peerId)
+        is ClearDisplayMemory -> WireCodec.setDisplayEnabled(false, peerId)
         is ConfirmPair -> WireCodec.confirmPair(peerId)
         is Pair -> WireCodec.pair(code, hostHint)
     }
@@ -93,8 +97,8 @@ class ControllerClient(
     private companion object {
         // Opens, video I/O and retirement stay serial across activity replacement.
         val owner = Executors.newSingleThreadExecutor { task -> Thread(task, "controller-owner") }
-        // Go can block in Pair for 15 seconds. Keep the owner free to cancel it via Close.
-        val pairing = Executors.newSingleThreadExecutor { task -> Thread(task, "controller-pair") }
+        // Keep the owner free to cancel a blocking pair or status probe via Close.
+        val signaling = Executors.newSingleThreadExecutor { task -> Thread(task, "controller-signaling") }
         var retirementFailed = false // owner thread
     }
 
@@ -178,7 +182,8 @@ class ControllerClient(
                 throw error
             }
             bridge = client
-            schedule(if (command is Management.Pair) pairing else owner) {
+            val usesSignaling = command is Management.Pair || command === Management.ProbePeerStatuses
+            schedule(if (usesSignaling) signaling else owner) {
                 val result = WireCodec.decodeResponse(client.request(request))
                 when {
                     !result.ok -> failure(result.error ?: "controller_error")
@@ -186,6 +191,7 @@ class ControllerClient(
                         result.audio != null || result.display != null ||
                         (command === Management.GetSignalConfig) != (result.signal != null) ||
                         (command is Management.Pair) != (result.pairing != null) ||
+                        (command === Management.ProbePeerStatuses) != (result.statuses != null) ||
                         (command === Management.ListPeers) != (result.directory != null) -> failure("invalid_response")
                     else -> dispatch { it.managed(this, result) }
                 }

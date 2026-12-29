@@ -223,6 +223,32 @@ class ControllerClientTest : ControllerClient.Listener {
         assertEquals("peer_revoked", runCommand(rename, factory).error)
     }
 
+    @Test fun statusProbeNeverConnectsAndOnlyAcceptsAStatusReply() {
+        val host = "b".repeat(64)
+        val statuses = NativeFactory { _, _ -> Bridge {
+            """{"ok":true,"statuses":[{"peer_id":"$host","state":"online","desktop_state":"",
+                "control_mode":"","app_version":"","updated_at":0}]}"""
+        } }
+        val response = runCommand(Management.ProbePeerStatuses, statuses)
+        assertEquals(listOf(PeerStatus(host, "online")), response.statuses)
+        assertTrue(closed.await(3, TimeUnit.SECONDS))
+        assertEquals(listOf("probe_peer_statuses", "foreground-false", "disconnect", "close"), calls.toList())
+        assertEquals("invalid_response", runCommand(Management.ListPeers, statuses).error)
+        assertEquals("invalid_response", runCommand(Management.RevokePeer(host), statuses).error)
+        val empty = NativeFactory { _, _ -> Bridge { """{"ok":true}""" } }
+        assertEquals("invalid_response", runCommand(Management.ProbePeerStatuses, empty).error)
+    }
+
+    @Test fun clearDisplayMemoryIsPeerScopedAndNeverStartsVideo() {
+        val host = "b".repeat(64)
+        val success = NativeFactory { _, _ -> Bridge { """{"ok":true}""" } }
+        assertTrue(runCommand(Management.ClearDisplayMemory(host), success).ok)
+        assertTrue(closed.await(3, TimeUnit.SECONDS))
+        assertEquals(WireCodec.setDisplayEnabled(false, host), requests.first())
+        assertFalse("connect" in calls || "set_super_screen" in calls)
+        assertEquals("invalid_request", runCommand(Management.ClearDisplayMemory(""), success).error)
+    }
+
     @Test fun importAndResetEffectiveSignal() {
         val factory = NativeFactory { _, proxy ->
             for (state in listOf("idle", "managing", "closing", "closed")) {
@@ -303,18 +329,26 @@ class ControllerClientTest : ControllerClient.Listener {
     }
 
     @Test fun closingCancelsBlockedPairAndDropsItsLateResult() {
+        assertCloseCancels(Management.Pair("ABCD-EFGH-JKLM-NPQR", ""),
+            """{"ok":true,"peer_id":"${"b".repeat(64)}","sas":"123456"}""")
+    }
+
+    @Test fun closingCancelsBlockedProbeAndDropsItsLateResult() {
+        assertCloseCancels(Management.ProbePeerStatuses, """{"ok":true,"statuses":[]}""")
+    }
+
+    private fun assertCloseCancels(command: Management, lateReply: String) {
         val entered = CountDownLatch(1)
         val returned = CountDownLatch(1)
-        val host = "b".repeat(64)
         val client = managementClient(NativeFactory { _, _ ->
             Bridge {
                 entered.countDown()
                 check(closed.await(3, TimeUnit.SECONDS))
                 returned.countDown()
-                """{"ok":true,"peer_id":"$host","sas":"123456"}"""
+                lateReply
             }
         })
-        client.manage("test", Management.Pair("ABCD-EFGH-JKLM-NPQR", ""))
+        client.manage("test", command)
         try {
             assertTrue(entered.await(3, TimeUnit.SECONDS))
         } finally {
