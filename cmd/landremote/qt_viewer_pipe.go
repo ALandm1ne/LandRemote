@@ -234,7 +234,7 @@ const (
 
 const (
 	qtVideoPrefix = 32
-	qtVideoDepth  = 16
+	qtVideoDepth  = videoHandoffDepth
 	qtWriteLimit  = 2 * time.Second
 )
 

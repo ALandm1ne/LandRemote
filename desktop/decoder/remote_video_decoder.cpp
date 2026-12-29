@@ -11,7 +11,8 @@ HRESULT pushQuickSample(LRCodec *, const uint8_t *, int, int64_t, bool, int);
 
 namespace landremote::decoder {
 using namespace std::chrono_literals;
-static constexpr size_t maxQueuedAUs = 16;
+// Match Go's videoHandoffDepth for bursts after a 150 ms NACK repair at 240 fps.
+static constexpr size_t maxQueuedAUs = 48;
 static constexpr int maxFailures = 3;
 static constexpr auto reopenDelay = 50ms;
 static constexpr auto outputTimeout = 2s;

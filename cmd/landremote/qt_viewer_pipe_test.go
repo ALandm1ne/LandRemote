@@ -597,14 +597,18 @@ func TestQtViewerPipeBackpressure(t *testing.T) {
 		defer p.mu.Unlock()
 		return p.history[1].seq == 1
 	})
-	for i := 0; i < qtVideoDepth; i++ {
-		p.queueAU(delta, int64(i), proof, true, false, 1)
-	}
-	p.mu.Lock()
-	queued, burstDrops, burstWait, burstKey := len(p.video), p.pipeDrops, p.waitIDR, p.needKey
-	p.mu.Unlock()
-	if queued != qtVideoDepth || burstDrops != 0 || burstWait || burstKey {
-		t.Fatalf("full burst: queued %d, drops %d, waiting for IDR %t, requesting key %t", queued, burstDrops, burstWait, burstKey)
+	// A blocked write must absorb a 120 fps repair burst with room to spare.
+	sent := 0
+	for _, want := range []int{24, 48} {
+		for ; sent < want; sent++ {
+			p.queueAU(delta, int64(sent), proof, true, false, 1)
+		}
+		p.mu.Lock()
+		queued, drops, wait, key := len(p.video), p.pipeDrops, p.waitIDR, p.needKey
+		p.mu.Unlock()
+		if queued != want || drops != 0 || wait || key {
+			t.Fatalf("burst of %d: queued %d, drops %d, waiting for IDR %t, requesting key %t", want, queued, drops, wait, key)
+		}
 	}
 	p.queueAU(delta, qtVideoDepth, proof, true, false, 1)   // overflow
 	p.queueAU(delta, qtVideoDepth+1, proof, true, false, 1) // still waiting for IDR
