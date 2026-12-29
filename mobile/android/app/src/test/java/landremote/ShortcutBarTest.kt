@@ -2,8 +2,10 @@ package landremote
 
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.ObjectInputStream
 import java.io.ObjectOutputStream
+import java.nio.file.Files
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -121,6 +123,86 @@ class ShortcutBarTest {
         )) {
             keys.forEach { chord(it) }
             assertTrue(bar.selected.isEmpty())
+        }
+    }
+
+    @Test fun customCardsCanBeAddedUpdatedDeletedAndRestored() {
+        val defaults = ShortcutCatalog.defaults()
+        val added = defaults.put(null, listOf("S", "Ctrl", "Alt", "Shift"), "另存为")
+        assertEquals(13, added.cards.size)
+        assertEquals(ShortcutItem("Ctrl+Alt+Shift+S", "另存为"), added.cards.first())
+        chord(added.cards.first().command, 0xe0, 0xe2, 0xe1, 0x16)
+        assertEquals(ShortcutBar.items, added.cards.drop(1))
+        val updated = added.put(0, listOf("Win", "Tab"), "切换窗口")
+        assertEquals("切换窗口", updated.cards.first().label)
+        chord(updated.cards.first().command, 0xe3, 0x2b)
+        val removed = updated.remove(0)
+        assertEquals(defaults.cards, removed.cards)
+        val empty = removed.cards.fold(removed) { catalog, _ -> catalog.remove(0) }
+        assertTrue(ShortcutCatalog.decode(empty.encode()).cards.isEmpty())
+        assertEquals(12, ShortcutCatalog.defaults().cards.size)
+    }
+
+    @Test fun nameLimitCountsUnicodeCodePointsAndRejectsBlankOrMultilineLabels() {
+        val catalog = ShortcutCatalog.defaults()
+        val name = "切换到窗口"
+        for (label in listOf(name, "🔍搜索文件")) {
+            assertEquals(label, catalog.put(null, listOf("F3"), label).cards.first().label)
+        }
+        for (bad in listOf("   ", "", name + "一", "🔍搜索文件夹", "换\n行", "\ud800")) {
+            assertThrows(IllegalArgumentException::class.java) { catalog.put(null, listOf("F3"), bad) }
+        }
+    }
+
+    @Test fun invalidCardsCannotBypassChordSafetyOrFourKeyLimit() {
+        val catalog = ShortcutCatalog.defaults()
+        for (combo in listOf(
+            "", "Ctrl+Alt+Del", "Del+Alt+Ctrl", "Ctrl+Shift+Alt+Del", "Esc+Ctrl+Shift",
+            "Win+L", "R+Win", "Win+Ctrl+D", "Shift+Caps Lock", "Scroll Lock", "Num Lock",
+            "Ctrl+Shift+Alt+A+B", "Ctrl+Ctrl+S", "←+◀", "Ctrl++A", "Unknown",
+        )) {
+            val names = combo.split('+')
+            assertNotNull(ShortcutBar.chordError(names))
+            assertThrows(IllegalArgumentException::class.java) { catalog.put(null, names, "测试") }
+            assertThrows(IllegalArgumentException::class.java) {
+                ShortcutCatalog.decode("""[{"combo":"$combo","label":"测试"}]""")
+            }
+            assertTrue(combo, bar.press(combo).isEmpty())
+            assertTrue(bar.selected.isEmpty())
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            ShortcutCatalog.decode("""[{"combo":"Ctrl+C","label":"复制","command":"Win+R"}]""")
+        }
+        assertThrows(IllegalArgumentException::class.java) { catalog.put(null, emptyList(), "空") }
+        assertThrows(IllegalArgumentException::class.java) { catalog.put(null, listOf(ShortcutBar.CAPS), "锁定") }
+    }
+
+    @Test fun fileRoundTripPreservesUtf8AndRegeneratesCommands() {
+        val dir = Files.createTempDirectory("shortcut-cards").toFile()
+        val file = File(dir, "shortcuts.json")
+        try {
+            val original = ShortcutCatalog.load(file)
+            assertEquals(ShortcutBar.items, original.cards)
+            val custom = original.remove(1)
+                .put(null, listOf("Win"), "开始菜单")
+                .put(null, listOf("Ctrl", "\\"), "引\"号\\")
+            custom.save(file)
+            val bytes = file.readBytes()
+            assertEquals('['.code, bytes.first().toInt())
+            assertFalse(bytes.contains(13.toByte()))
+            val restored = ShortcutCatalog.load(file)
+            assertEquals(custom.cards, restored.cards)
+            chord(restored.cards[0].command, 0xe0, 0x31)
+            chord(restored.cards[1].command, 0xe3)
+            chord(restored.cards[2].command)
+            assertEquals(setOf(ShortcutBar.CAPS), bar.selected)
+            ShortcutCatalog.defaults().save(file)
+            assertEquals(ShortcutBar.items, ShortcutCatalog.load(file).cards)
+            file.writeBytes(byteArrayOf(0xc3.toByte(), 0x28))
+            assertThrows(java.nio.charset.CharacterCodingException::class.java) { ShortcutCatalog.load(file) }
+        } finally {
+            file.delete()
+            dir.delete()
         }
     }
 }

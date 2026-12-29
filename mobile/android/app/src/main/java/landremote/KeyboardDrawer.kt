@@ -6,6 +6,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Checkbox
@@ -37,7 +38,8 @@ internal fun KeyboardDrawer(
     state: ControlUi,
     owner: ControlCoordinator,
     onClose: () -> Unit,
-    modifier: Modifier = Modifier,
+    modifier: Modifier,
+    shortcuts: ShortcutEditorState,
 ) {
     var tab by remember(owner) { mutableStateOf(KeyboardTab.IME) }
     val enabled = state.inputReady && !state.textBusy
@@ -45,7 +47,7 @@ internal fun KeyboardDrawer(
     Column(modifier.fillMaxWidth().background(colors.surface.copy(alpha = 0.97f)).padding(horizontal = 6.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             for (choice in KeyboardTab.entries) {
-                KeyCap(choice.title, Modifier.weight(1f), active = tab == choice) {
+                KeyCap(choice.title, Modifier.weight(1f), enabled = !shortcuts.editing, active = tab == choice) {
                     if (tab != choice) {
                         owner.closeEditor()
                         owner.clearModifiers()
@@ -70,7 +72,7 @@ internal fun KeyboardDrawer(
                 key(tab) {
                     Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
                         if (tab == KeyboardTab.SHORTCUTS) {
-                            ShortcutGrid(enabled, caps, wide, owner::shortcut)
+                            ShortcutGrid(enabled, caps, wide, shortcuts, owner::shortcut)
                         } else {
                             PcPanel(state.armedKeys, enabled, wide, keyHeight, owner)
                         }
@@ -119,18 +121,56 @@ private fun ImePanel(state: ControlUi, owner: ControlCoordinator) {
 }
 
 @Composable
-private fun ShortcutGrid(enabled: Boolean, caps: Boolean, wide: Boolean, send: (String) -> Unit) {
-    // 2 × 6 cards. Rotate the grid on narrow screens to keep all chord names legible.
-    for (row in ShortcutBar.items.chunked(if (wide) 6 else 2)) {
+private fun ShortcutGrid(
+    enabled: Boolean, caps: Boolean, wide: Boolean, state: ShortcutEditorState, send: (String) -> Unit,
+) {
+    val cards = state.catalog?.cards ?: return
+    val editing = state.editing
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(if (editing) "点按卡片修改" else "常用组合键", Modifier.weight(1f).padding(start = 6.dp),
+            color = palette.onSurfaceVariant, fontSize = 13.sp)
+        if (editing) {
+            KeyCap("还原", Modifier.width(62.dp)) { state.modal = ShortcutModal.Restore }
+        }
+        KeyCap(if (editing) "完成" else "编辑", Modifier.width(62.dp), active = editing) {
+            state.edit(!editing)
+        }
+    }
+    if (state.error.isNotEmpty() && state.modal == null) Text(state.error, color = palette.error)
+    val columns = if (wide && !editing) 6 else if (wide) 4 else 2
+    val first = if (editing) -1 else 0
+    val height = if (wide) 72.dp else 50.dp
+    for (row in (first until cards.size).chunked(columns)) {
         Row(Modifier.fillMaxWidth()) {
-            for (item in row) {
+            for (index in row) {
+                if (index == -1) {
+                    KeyCap("+ 添加", Modifier.weight(1f).height(height), active = true) {
+                        state.modal = ShortcutModal.Edit(null)
+                    }
+                    continue
+                }
+                val item = cards[index]
                 val lock = item.command == ShortcutBar.CAPS
-                KeyCap(
-                    item.combo, Modifier.weight(1f).height(if (wide) 72.dp else 46.dp),
-                    enabled = enabled, active = lock && caps,
-                    subtitle = if (lock) item.label + " · 本地" else item.label,
-                ) { send(item.command) }
+                Box(Modifier.weight(1f)) {
+                    KeyCap(
+                        item.combo, Modifier.fillMaxWidth().height(height).padding(end = if (editing) 18.dp else 0.dp),
+                        enabled = if (editing) !lock else enabled, active = lock && caps,
+                        subtitle = if (lock) item.label + " · 本地" else item.label,
+                    ) {
+                        if (editing) state.modal = ShortcutModal.Edit(index) else send(item.command)
+                    }
+                    if (editing) {
+                        Box(Modifier.align(Alignment.TopEnd).size(30.dp).padding(3.dp)
+                            .clip(CircleShape).background(Color(0xFFC72D43))
+                            .semantics { contentDescription = "删除${item.label}" }
+                            .clickable(role = Role.Button) { state.modal = ShortcutModal.Delete(index) },
+                            contentAlignment = Alignment.Center) {
+                            Text("−", color = Color.White, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
             }
+            repeat(columns - row.size) { Spacer(Modifier.weight(1f)) }
         }
     }
 }
@@ -186,7 +226,7 @@ private fun PcPanel(
 }
 
 @Composable
-private fun KeyCap(
+internal fun KeyCap(
     title: String,
     modifier: Modifier,
     enabled: Boolean = true,
