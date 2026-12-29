@@ -414,6 +414,58 @@ func TestHostAudioDirectoryBinding(t *testing.T) {
 	}
 }
 
+func TestAudioInstallRollback(t *testing.T) {
+	target := audioRelease{currentAppVersion(), strings.Repeat("a", 64)}
+	k1 := hostAudioFloor{Version: 1, InstallationID: "installation", MigrationDone: true,
+		MinimumHostCapability: 1, Transaction: "committed"}
+	dirty := k1
+	dirty.Dirty, dirty.Transaction = true, "migrating"
+	for _, tc := range []struct {
+		name, phase string
+		floor       int
+		record      *hostAudioFloor
+		storeErr    error
+		recovery    audioRelease
+		want        error
+	}{
+		{"pre-K1 in-place upgrade", "prepare", 0, nil, errAudioUnmanaged, audioRelease{}, nil},
+		{"first managed baseline", "prepare", 0, nil, nil, audioRelease{}, nil},
+		{"unreadable store", "prepare", 0, nil, os.ErrPermission, audioRelease{}, errAudioRecovery},
+		{"dirty store", "prepare", 0, &dirty, nil, audioRelease{}, errAudioRecovery},
+		{"floor changed", "prepare", 0, &k1, nil, audioRelease{}, errAudioRecovery},
+		{"dirty K1", "prepare", 1, &dirty, nil, target, errAudioRecovery},
+		{"missing recovery", "prepare", 1, &k1, nil, audioRelease{}, errAudioRecovery},
+		{"verified recovery", "prepare", 1, &k1, nil, target, nil},
+		{"installed needs recovery", "installed", 0, nil, nil, audioRelease{}, errAudioRecovery},
+		{"installed must match", "installed", 0, nil, nil, audioRelease{"0.3.0", target.seal}, errAudioRecovery},
+		{"recover needs recovery", "recover", 0, nil, nil, audioRelease{}, errAudioRecovery},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withStore := func(run func(audioDB) error) error {
+				if tc.storeErr != nil {
+					return tc.storeErr
+				}
+				db := (&memoryAudioFiles{data: make(map[string][]byte)}).db()
+				if tc.record != nil {
+					if err := db.saveFloor(*tc.record); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return run(db)
+			}
+			err := checkAudioInstallRollback(tc.phase, tc.floor, target, withStore, func() audioRelease {
+				if tc.phase == "prepare" && tc.floor == 0 {
+					t.Fatal("looked for a recovery package before the first K1 baseline")
+				}
+				return tc.recovery
+			})
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("got %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
 func TestAudioRollbackFloor(t *testing.T) {
 	const dir = `C:\Program Files\LandRemote`
 	const cmd = `"C:\Program Files\LandRemote\landremote.exe" service-run --state-dir C:\State`

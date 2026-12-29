@@ -18,6 +18,10 @@ import (
 
 var errUpdateMaintenanceActive = errors.New("正在安装更新，暂时无法建立远程会话")
 
+var knownProgramData = func() (string, error) {
+	return windows.KnownFolderPath(windows.FOLDERID_ProgramData, windows.KF_FLAG_DONT_VERIFY)
+}
+
 const (
 	sessionLifetimeByte  = 0 // shared by sessions, exclusive for installer handoff
 	sessionAdmissionByte = 1 // shared during admission, exclusive during maintenance
@@ -40,8 +44,12 @@ func standaloneActivityFile(dir string) (*os.File, func(), error) {
 	if err != nil || !validCachePath(dir) {
 		return nil, nil, windows.ERROR_ACCESS_DENIED
 	}
-	machine, err := windows.KnownFolderPath(windows.FOLDERID_ProgramData, windows.KF_FLAG_DONT_VERIFY)
-	if err != nil || machine == "" || inProgramData(machine, dir) {
+	machine, err := knownProgramData()
+	if err != nil || machine == "" {
+		return nil, nil, windows.ERROR_ACCESS_DENIED
+	}
+	// The classic service and desktop share exactly this state directory.
+	if inProgramData(machine, dir) && !strings.EqualFold(comparisonPath(dir), comparisonPath(filepath.Join(machine, "LandRemote"))) {
 		return nil, nil, windows.ERROR_ACCESS_DENIED
 	}
 	if filepath.Dir(dir) == dir {

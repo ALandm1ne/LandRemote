@@ -20,11 +20,62 @@ import (
 
 	"golang.org/x/sys/windows"
 
+	"landremote/internal/managedstate"
 	"landremote/internal/manageipc"
 	"landremote/internal/rendezvous"
 	"landremote/internal/winmedia"
 	"landremote/internal/winupdate"
 )
+
+func TestProgramDataSessionActivity(t *testing.T) {
+	machine := filepath.Join(t.TempDir(), "ProgramData")
+	classic := filepath.Join(machine, "LandRemote")
+	lookup, probe := knownProgramData, processProbe
+	defer func() { knownProgramData, processProbe = lookup, probe }()
+	knownProgramData = func() (string, error) { return machine, nil }
+	denied := func(dir string, want error) {
+		t.Helper()
+		for _, acquire := range []func(string) (func(), error){
+			acquireSessionAdmission, acquireSessionLease, acquireExclusiveSessionGuard,
+		} {
+			if end, err := acquire(dir); end != nil || !errors.Is(err, want) {
+				if end != nil {
+					end()
+				}
+				t.Fatalf("%s: got %v, want %v", dir, err, want)
+			}
+		}
+		assertGuard(t, dir, sessionUnknown)
+		if !isMaintenanceAdmissionActive(dir) {
+			t.Fatalf("%s reported idle", dir)
+		}
+		if _, err := os.Lstat(filepath.Join(dir, "session-activity.lock")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s: unexpected lock file or stat error: %v", dir, err)
+		}
+	}
+	for _, dir := range []string{machine, filepath.Join(machine, "Other"), filepath.Join(classic, "managed")} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		denied(dir, windows.ERROR_ACCESS_DENIED)
+	}
+	id := manageipc.NewID()
+	for _, p := range []ModeProbe{
+		{Role: clientRole, Anchor: present, Service: present, ServiceRunning: true, ProtectedAnchor: true,
+			SupportedImage: true, InstallationID: id, ServiceInstallationID: id, MinimumReader: managedstate.MinimumReader},
+		{Role: clientRole, Anchor: present, Service: absent},
+		{Role: clientRole, Anchor: absent, Service: absent, ProbeError: os.ErrPermission},
+	} {
+		processProbe = func([]string) (ModeProbe, installationLocator) { return p, installationLocator{} }
+		denied(classic, errManagedUnavailable)
+	}
+	processProbe = probe
+	knownProgramData = func() (string, error) { return "", os.ErrPermission }
+	denied(classic, windows.ERROR_ACCESS_DENIED)
+	knownProgramData = func() (string, error) { return machine, nil }
+	checkAdmissionIsTransient(t, classic)
+	checkMaintenanceDrainsSessions(t, classic)
+}
 
 func TestManagedAdmissionNeverOpensLegacyDomain(t *testing.T) {
 	probe := processProbe
@@ -623,7 +674,11 @@ func TestSessionActivityGuard(t *testing.T) {
 }
 
 func TestUpdateGuardMaintenanceDrainsSessions(t *testing.T) {
-	dir := t.TempDir()
+	checkMaintenanceDrainsSessions(t, t.TempDir())
+}
+
+func checkMaintenanceDrainsSessions(t *testing.T, dir string) {
+	t.Helper()
 	before := localSessions.Load()
 	session, err := acquireSessionLease(dir)
 	if err != nil {
@@ -680,7 +735,11 @@ func TestUpdateGuardMaintenanceDrainsSessions(t *testing.T) {
 }
 
 func TestUpdateGuardAdmissionIsTransient(t *testing.T) {
-	dir := t.TempDir()
+	checkAdmissionIsTransient(t, t.TempDir())
+}
+
+func checkAdmissionIsTransient(t *testing.T, dir string) {
+	t.Helper()
 	release, err := acquireSessionAdmission(dir)
 	if err != nil {
 		t.Fatal(err)
