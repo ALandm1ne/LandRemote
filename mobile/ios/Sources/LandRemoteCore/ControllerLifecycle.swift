@@ -51,6 +51,7 @@ public final class ControllerLifecycle {
 
     public func view(_ peer: String, on client: ControllerPort, network: NetworkConfig,
                      limits: DecodeLimits, mode: SessionMode = .readOnly,
+                     bitrate: Int = 0, maxFPS: Int = 0, muted: Bool = true,
                      authorize: (DecodeBudget) throws -> Void) throws {
         try submit(.setNetwork(network), to: client)
         try client.setForeground(true)
@@ -62,7 +63,14 @@ public final class ControllerLifecycle {
         guard case .status(let status) = try submit(.status, to: client),
               status.state == "idle", status.ok, status.readOnly, status.foreground,
               status.verified, status.profile.isEmpty else { throw ControllerFailure.notReady }
-        if mode == .desktop { try submit(.setRenderCaps, to: client) }
+        try submit(.setMediaPrefs(targetBitrateMbps: bitrate, maxFPS: maxFPS), to: client)
+        // Audio has to be negotiated before the offer. Muting is live afterwards.
+        _ = try? submit(.setAudio(enabled: true, muted: muted), to: client)
+        if mode == .desktop {
+            try submit(.setRenderCaps, to: client)
+            // One negotiation only. Go replays a mode only after remembered consent.
+            try submit(.setDisplayEnabled(enabled: true), to: client)
+        }
         try submit(.connect(peer, mode: mode), to: client)
     }
 

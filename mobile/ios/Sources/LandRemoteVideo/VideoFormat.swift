@@ -22,8 +22,9 @@ extension VideoConfig {
               b.maxProfile <= limits.maxProfile, b.maxLevel <= limits.maxLevel,
               b.maxDPB <= limits.maxDPB, b.maxRefs <= limits.maxRefs,
               b.maxMemoryBytes <= limits.maxMemoryBytes,
-              visibleW > 0, visibleH > 0, visibleW <= b.maxWidth, visibleH <= b.maxHeight,
-              codedW <= 3840, codedH <= 2160, codedW % 16 == 0, codedH % 16 == 0, codedW - visibleW < 16, codedH - visibleH < 16,
+              b.fitsVideo(width: visibleW, height: visibleH),
+              max(codedW, codedH) <= 3840, min(codedW, codedH) <= 2160,
+              codedW % 16 == 0, codedH % 16 == 0, codedW - visibleW < 16, codedH - visibleH < 16,
               (visibleX | visibleY | visibleW | visibleH) & 1 == 0,
               UInt64(codedW) * UInt64(codedH) * 3 + UInt64(maxAU) <= b.maxMemoryBytes else {
             return nil

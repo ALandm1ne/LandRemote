@@ -132,7 +132,7 @@ struct VideoLayout {
                           visible.size.width, visible.size.height}) {
             if (!std::isfinite(x) || x < 0 || std::fmod(x, 2.0) != 0) return false;
         }
-        return coded.width <= 3840 && coded.height <= 2160 &&
+        return std::max(coded.width, coded.height) <= 3840 && std::min(coded.width, coded.height) <= 2160 &&
                visible.size.width >= 2 && visible.size.height >= 2 &&
                CGRectContainsRect(CGRectMake(0, 0, coded.width, coded.height), visible);
     }

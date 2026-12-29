@@ -45,6 +45,12 @@ public enum DecodeSelection {
 }
 
 extension DecodeBudget {
+    /// Same long/short edge exception as internal/media.FitsVideoDimensions.
+    public func fitsVideo(width: UInt32, height: UInt32) -> Bool {
+        guard min(width, height) > 0, max(width, height) <= 3840, min(width, height) <= 2160 else { return false }
+        return (width <= maxWidth && height <= maxHeight) || (maxWidth == 3840 && maxHeight == 2160)
+    }
+
     public func permits(_ b: DecodeBudget) -> Bool {
         b.maxWidth <= maxWidth && b.maxHeight <= maxHeight && b.maxFPS <= maxFPS &&
             b.maxAU <= maxAU && b.maxProfile <= maxProfile && b.maxLevel <= maxLevel &&

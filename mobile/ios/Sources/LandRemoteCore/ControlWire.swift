@@ -81,6 +81,12 @@ public struct ControlEvent: Sendable {
     public let body: Body
 }
 
+public enum ControllerStateEvent: Sendable {
+    case status(ControllerStatus)
+    case control(ControlEvent)
+    case displayState(DisplayStateSnapshot)
+}
+
 public enum DesktopInput: Equatable, Sendable {
     case pointer(PixelPoint, button: UInt16, down: Bool)
     case key(UInt16, down: Bool)
@@ -95,12 +101,22 @@ extension WireCodec {
         let textEnabled: Bool?
     }
 
-    /// A nil result denotes a regular status, which still needs strict status decoding.
     public static func controlEvent(_ raw: String) throws -> ControlEvent? {
+        if case .control(let event) = try stateEvent(raw) { return event }
+        return nil
+    }
+
+    /// Display snapshots share the status callback, but never carry an input lease or epoch.
+    public static func stateEvent(_ raw: String) throws -> ControllerStateEvent {
         guard raw.utf8.count <= maxJSON else { throw WireError.invalidRecord }
         let data = Data(raw.utf8)
         let h = try JSONDecoder().decode(Header.self, from: data)
-        guard let event = h.event else { return nil }
+        guard let event = h.event else {
+            return .status(try decode(ControllerStatus.self, from: data))
+        }
+        if event == "display_state" {
+            return .displayState(try decode(DisplayStateSnapshot.self, from: data, additionalKeys: ["event"]))
+        }
         var scanner = RecordScanner(bytes: Array(data))
         func check(_ keys: Set<String>, reason: Bool = false) throws {
             try scanner.check(keys: keys.union(["event", "epoch"]), optional: reason ? ["reason"] : [])
@@ -117,7 +133,9 @@ extension WireCodec {
             try check(["phase", "textEnabled"], reason: true)
             guard let enabled = h.textEnabled,
                   ["disabled", "waiting_focus", "waiting_visible_frame", "waiting_tagged_frame",
-                   "waiting_foreground", "active", "revoked"].contains(phase) else { throw WireError.invalidRecord }
+                   "waiting_foreground", "display_switching", "active", "revoked"].contains(phase) else {
+                throw WireError.invalidRecord
+            }
             body = .state(phase, enabled, h.reason ?? "")
         case "frame_geometry":
             try check(["configId", "auSeq", "geometryRevision", "provisional", "sourceRevision", "displayRevision",
@@ -146,7 +164,7 @@ extension WireCodec {
                              revision: h.editRevision?.wrappedValue, action: h.actionID?.wrappedValue)
         default: throw WireError.invalidRecord
         }
-        return ControlEvent(epoch: epoch, body: body)
+        return .control(ControlEvent(epoch: epoch, body: body))
     }
 
     /// Go embeds the identity at the top level. Both records contain only ASCII scalars.

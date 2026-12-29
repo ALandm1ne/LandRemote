@@ -91,31 +91,95 @@ public struct KeyboardMapper {
 /// One-shot modifiers never produce a remote down until the whole named chord validates.
 public struct ShortcutBar {
     public static let labels = ["Esc", "Tab", "Backspace", "Enter", "←", "↑", "↓", "→",
-                                "Ctrl", "Alt", "Shift", "Win", "Ctrl+C", "Ctrl+V", "Ctrl+Z", "Alt+Tab"]
-    private static let modifiers = ["Ctrl": 0xe0, "Alt": 0xe2, "Shift": 0xe1, "Win": 0xe3]
-    private static let actions = [
-        "Esc": [0x29], "Tab": [0x2b], "Backspace": [0x2a], "Enter": [0x28],
-        "←": [0x50], "↑": [0x52], "↓": [0x51], "→": [0x4f],
-        "Ctrl+C": [0xe0, 6], "Ctrl+V": [0xe0, 0x19], "Ctrl+Z": [0xe0, 0x1d], "Alt+Tab": [0xe2, 0x2b]
+                                "Ctrl", "Alt", "Shift", "Win"]
+    public static let localCaps = "Caps Lock"
+    public static let defaults: [ShortcutCard] = [
+        .init(combo: localCaps, label: "大小写锁定"),
+        .init(combo: "Ctrl+C", label: "复制"),
+        .init(combo: "Ctrl+V", label: "粘贴"),
+        .init(combo: "Ctrl+X", label: "剪切"),
+        .init(combo: "Ctrl+A", label: "全选"),
+        .init(combo: "Ctrl+Z", label: "撤销"),
+        .init(combo: "Ctrl+S", label: "保存"),
+        .init(combo: "Win", label: "开始"),
+        .init(combo: "Win+D", label: "显示桌面"),
+        .init(combo: "Win+Tab", label: "切换窗口"),
+        .init(combo: "Win+Shift+S", label: "截图"),
+        .init(combo: "Alt+Tab", label: "切换应用")
     ]
+    private static let modifiers = ["Ctrl": 0xe0, "Alt": 0xe2, "Shift": 0xe1, "Win": 0xe3]
+    private static let usages: [String: Int] = {
+        var result = modifiers
+        func row(_ names: [String], _ start: Int) {
+            for (offset, name) in names.enumerated() { result[name] = start + offset }
+        }
+        row("ABCDEFGHIJKLMNOPQRSTUVWXYZ".map(String.init), 0x04)
+        row("1234567890".map(String.init), 0x1e)
+        row(["Enter", "Esc", "Backspace", "Tab", "Space"], 0x28)
+        row("-=[]\\".map(String.init), 0x2d)
+        row(";'`,./".map(String.init), 0x33)
+        row((1...12).map { "F\($0)" }, 0x3a)
+        result["PrtScr"] = 0x46
+        row(["Ins", "Home", "PgUp", "Del", "End", "PgDn", "→", "←", "↓", "↑"], 0x49)
+        return result
+    }()
+    // Only these explicit desktop actions may use the Windows key.
+    private static let windowsActions: [Set<Int>] = [
+        [0xe3], [0xe3, 0x07], [0xe3, 0x2b], [0xe3, 0xe1, 0x16]
+    ]
+
     public private(set) var selected = Set<String>()
     public init() {}
     public mutating func cancel() { selected.removeAll() }
+
+    public static func ordered(_ names: [String]) -> [String] {
+        names.filter { modifiers[$0] != nil } + names.filter { modifiers[$0] == nil }
+    }
+
+    /// Build every edge locally before returning any. Storage, the visual
+    /// editor and dispatch all use this path, including the hardware filters.
+    private static func edges(_ names: [String]) -> [DesktopInput]? {
+        guard (1...4).contains(names.count) else { return nil }
+        let keys = ordered(names).compactMap { usages[$0] }
+        guard keys.count == names.count, Set(keys).count == keys.count else { return nil }
+        if keys.contains(0xe3) {
+            guard windowsActions.contains(Set(keys)) else { return nil }
+        } else if keys.allSatisfy({ $0 >= 0xe0 }) { return nil }
+        var keyboard = KeyboardMapper()
+        var result: [DesktopInput] = []
+        for code in keys {
+            guard let edge = keyboard.keyDown(code) else { return nil }
+            result.append(.key(edge.usage, down: true))
+        }
+        return result + keyboard.neutralize().map { DesktopInput.key($0.usage, down: false) }
+    }
+
+    public static func chordError(_ names: [String]) -> String? {
+        if names.isEmpty { return "请选择按键" }
+        if names.count > 4 { return "最多选择 4 个按键" }
+        if names != ["Win"], names.allSatisfy({ modifiers[$0] != nil }) { return "请再选择一个普通按键" }
+        return edges(names) == nil ? "为保护远端电脑，不能使用此组合键" : nil
+    }
 
     public mutating func press(_ name: String) -> [DesktopInput] {
         if Self.modifiers[name] != nil {
             if !selected.insert(name).inserted { selected.remove(name) }
             return []
         }
-        defer { cancel() }
-        guard let action = Self.actions[name] else { return [] }
-        var keyboard = KeyboardMapper()
-        let keys = selected.compactMap { Self.modifiers[$0] }.sorted().filter { !action.contains($0) } + action
-        var result: [DesktopInput] = []
-        for code in keys {
-            guard let edge = keyboard.keyDown(code) else { return [] }
-            result.append(.key(edge.usage, down: true))
+        let caps = selected.contains(Self.localCaps)
+        var pending = selected.subtracting([Self.localCaps])
+        selected = caps ? [Self.localCaps] : []
+        if name == Self.localCaps {
+            selected = caps ? [] : [Self.localCaps]
+            return []
         }
-        return result + keyboard.neutralize().map { DesktopInput.key($0.usage, down: false) }
+        // A local Caps latch inverts Shift for individual letters only.
+        if caps, let code = Self.usages[name], (0x04...0x1d).contains(code), pending.isSubset(of: ["Shift"]) {
+            pending = pending.isEmpty ? ["Shift"] : []
+        }
+        let action = name == "Start" ? ["Win"] :
+            name.split(separator: "+", omittingEmptySubsequences: false).map(String.init)
+        let extra = Self.labels.filter { pending.contains($0) && !action.contains($0) }
+        return Self.edges(extra + action) ?? []
     }
 }
