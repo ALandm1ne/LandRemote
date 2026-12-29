@@ -18,6 +18,27 @@ struct Response: Decodable {
     var sas: String?
 }
 
+enum SessionMode: String {
+    case watch, control
+    var retryTitle: String { self == .watch ? "重新只读观察" : "重新进入桌面" }
+}
+
+struct ViewerSession: Equatable {
+    let deviceID: String
+    let mode: SessionMode
+    var ended = false
+    var retryMode: SessionMode? { ended ? mode : nil }
+}
+
+@MainActor
+protocol ViewerWindow: AnyObject {
+    var hasEnded: Bool { get }
+    var disconnected: (() -> Void)? { get set }
+    var closed: (() -> Void)? { get set }
+    func show()
+    func close()
+}
+
 @MainActor
 final class Controller: ObservableObject {
     @Published var local = ""
@@ -27,28 +48,48 @@ final class Controller: ObservableObject {
     @Published var pending: Response?
     @Published var message = ""
     @Published var failed = false
-    private var viewer: Viewer?
-    @Published var viewing: String?
-    func connect(_ device: Device, observe: Bool = false) {
-        if let existing = viewer, !existing.hasEnded {
-            existing.show()
-            return
+    private var viewer: (any ViewerWindow)?
+    private let createViewer: @MainActor (Device, SessionMode) -> (any ViewerWindow)?
+    init(
+        createViewer: @escaping @MainActor (Device, SessionMode) -> (any ViewerWindow)? = {
+            Viewer($0, mode: $1)
         }
+    ) {
+        self.createViewer = createViewer
+    }
+    @Published private(set) var session: ViewerSession?
+    var viewing: String? { session?.deviceID }
+    func reveal() { viewer?.show() }
+    func retry(_ device: Device) {
+        guard session?.deviceID == device.id, let mode = session?.retryMode else { return }
         viewer?.close()
-        guard let next = Viewer(device, observe: observe) else {
+        connect(device, mode: mode)
+    }
+    func connect(_ device: Device, mode: SessionMode) {
+        guard viewer == nil, session == nil else { return }
+        guard let next = createViewer(device, mode) else {
             report("此 Mac 无法初始化 Metal。")
             return
         }
         viewer = next
-        viewing = device.id
-        next.closed = { [weak self] in
-            self?.viewing = nil
-            self?.viewer = nil
+        session = ViewerSession(deviceID: device.id, mode: mode, ended: next.hasEnded)
+        next.disconnected = { [weak self, weak next] in
+            guard let self, self.viewer === next else { return }
+            self.session?.ended = true
+        }
+        next.closed = { [weak self, weak next] in
+            guard let self, self.viewer === next else { return }
+            self.viewer = nil
+            self.session = nil
         }
     }
     private var child: Process?
     private var input: FileHandle?
     private var op = ""
+    private var stopping = false
+    private func waitForExit(_ process: Process) async {
+        await Task.detached(priority: .utility) { process.waitUntilExit() }.value
+    }
 
     func start(_ request: [String: String]) {
         guard child == nil, let executable = Bundle.main.url(forAuxiliaryExecutable: "pair-helper") else {
@@ -62,6 +103,7 @@ final class Controller: ObservableObject {
         process.standardInput = stdin
         process.standardOutput = stdout
         process.standardError = FileHandle.nullDevice
+        stopping = false
         child = process
         op = request["op"] ?? ""
         message = ""
@@ -69,29 +111,34 @@ final class Controller: ObservableObject {
         input = stdin.fileHandleForWriting
         do {
             try process.run()
-            try write(request)
         } catch {
-            stop("配对助手启动失败，请重新打开应用。")
+            clear()
+            report("配对助手启动失败，请重新打开应用。")
+            return
+        }
+        do { try write(request) } catch {
+            stop("请求写入失败，请重试。")
             return
         }
         let reader = stdout.fileHandleForReading
         Task {
             do {
                 for try await line in reader.bytes.lines {
-                    guard child === process else { return }
+                    guard child === process, !stopping else { return }
                     let response = try JSONDecoder().decode(Response.self, from: Data(line.utf8))
                     if response.status == "verify", response.peer != nil, response.sas?.count == 6 {
                         pending = response
                         busy = false
                     } else {
                         // The helper releases its state lock before another operation starts.
-                        process.waitUntilExit()
+                        await waitForExit(process)
+                        guard child === process, !stopping else { return }
                         finish(response)
                         return
                     }
                 }
             } catch {}
-            if child === process { stop("配对助手意外退出。请刷新设备列表并核对 Windows 端记录。") }
+            if child === process && !stopping { stop("配对助手意外退出。请刷新设备列表并核对 Windows 端记录。") }
         }
     }
 
@@ -110,15 +157,25 @@ final class Controller: ObservableObject {
     }
 
     func stop(_ reason: String) {
-        if let child, child.isRunning { child.terminate() }
-        clear()
-        report(reason)
+        guard let process = child, !stopping else { return }
+        stopping = true
+        busy = true
+        try? input?.close()
+        input = nil
+        if process.isRunning { process.terminate() }
+        Task {
+            await waitForExit(process)
+            guard child === process else { return }
+            clear()
+            report(reason)
+        }
     }
 
     private func clear() {
         try? input?.close()
         input = nil
         child = nil
+        stopping = false
         pending = nil
         busy = false
     }
@@ -233,9 +290,16 @@ struct Workspace: View {
                         Text("本机已保存 · 局域网").font(.callout).foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button(model.viewing == device.id ? "查看窗口" : "进入桌面") { model.connect(device) }
-                        .buttonStyle(.borderedProminent).controlSize(.large)
-                    Button("只读观察") { model.connect(device, observe: true) }.disabled(model.viewing != nil)
+                    if model.viewing == device.id {
+                        Button("查看窗口") { model.reveal() }
+                        if let mode = model.session?.retryMode {
+                            Button(mode.retryTitle) { model.retry(device) }.buttonStyle(.borderedProminent)
+                        }
+                    } else {
+                        Button("进入桌面") { model.connect(device, mode: .control) }
+                            .buttonStyle(.borderedProminent).controlSize(.large)
+                        Button("只读观察") { model.connect(device, mode: .watch) }
+                    }
                 }.disabled(model.viewing != nil && model.viewing != device.id)
             }
             Divider()
@@ -278,7 +342,11 @@ struct Workspace: View {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
                             Button {
-                                model.connect(device)
+                                if model.viewing == device.id {
+                                    model.reveal()
+                                } else {
+                                    model.connect(device, mode: .control)
+                                }
                             } label: {
                                 HStack(spacing: 9) {
                                     Image(systemName: "desktopcomputer").font(.title2).foregroundStyle(
@@ -407,11 +475,14 @@ final class Delegate: NSObject, NSApplicationDelegate {
     }
 }
 
-@main struct LandRemote: App {
-    @NSApplicationDelegateAdaptor(Delegate.self) var delegate
-    var body: some Scene {
-        Window("LandRemote · Mac 主控端", id: "pair") { Workspace() }
-            .defaultSize(width: 805, height: 600)
-            .commands { CommandGroup(replacing: .newItem) {} }
+#if !MAC_CONTROLLER_TESTS
+    @main struct LandRemote: App {
+        @NSApplicationDelegateAdaptor(Delegate.self) var delegate
+        var body: some Scene {
+            Window("LandRemote · Mac 预览版", id: "pair") { Workspace() }
+                .defaultSize(width: 805, height: 600)
+                .commands { CommandGroup(replacing: .newItem) {} }
+        }
     }
-}
+
+#endif

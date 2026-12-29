@@ -51,18 +51,32 @@ struct VideoFrame: @unchecked Sendable {
     }
 }
 
+struct DecodeRecovery {
+    var waiting = true
+    private(set) var failures = 0
+    var failed: Bool { failures >= 3 }
+    mutating func complete(submitted: Bool, hasImage: Bool) -> Bool {
+        if submitted && hasImage {
+            waiting = false
+            failures = 0
+            return true
+        }
+        waiting = true
+        failures += 1
+        return false
+    }
+}
+
 // Each sample is one complete Annex-B access unit, with the proof retained by Go.
 final class VideoDecoder {
     var config: VideoConfig?
     private var vps = Data()
     private var hevc: Bool { config?.hevc == true }
-    private var errors = 0
+    private var recovery = DecodeRecovery()
     private var session: VTDecompressionSession?
     private var format: CMVideoFormatDescription?
     private var sps = Data(), pps = Data()
-    private var waiting = true
     private var lastSeq: UInt64 = 0
-    private var failed = false
     var output: ((VideoFrame) -> Void)?
     var requestKey: (() -> Void)?
     var error: ((String) -> Void)?
@@ -72,12 +86,10 @@ final class VideoDecoder {
         session = nil
         vps = Data()
         config = nil
-        failed = false
-        errors = 0
+        recovery = DecodeRecovery()
         format = nil
         sps = Data()
         pps = Data()
-        waiting = true
         lastSeq = 0
     }
     deinit { reset() }
@@ -160,7 +172,7 @@ final class VideoDecoder {
     }
 
     func push(_ body: Data, generation: Int) {
-        guard let config, config.matches(body), !failed else { return }
+        guard let config, config.matches(body), !recovery.failed else { return }
         let stamp = body.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 40, as: UInt32.self).littleEndian }
         let arrived = CACurrentMediaTime()
         let received = body.withUnsafeBytes {
@@ -170,7 +182,7 @@ final class VideoDecoder {
             UInt64(littleEndian: $0.loadUnaligned(fromByteOffset: 16, as: UInt64.self))
         }
         let tagged = body[24] & 1 != 0
-        if lastSeq != 0 && seq != lastSeq &+ 1 { waiting = true }
+        if lastSeq != 0 && seq != lastSeq &+ 1 { recovery.waiting = true }
         lastSeq = seq
         var avcc = Data()
         avcc.reserveCapacity(body.count)
@@ -207,12 +219,12 @@ final class VideoDecoder {
             avcc.append(unit)
         }
         if changed {
-            waiting = true
+            recovery.waiting = true
             if let session { VTDecompressionSessionInvalidate(session) }
             session = nil
         }
         guard picture else { return }
-        guard !waiting || idr else {
+        guard !recovery.waiting || idr else {
             requestKey?()
             return
         }
@@ -221,8 +233,7 @@ final class VideoDecoder {
                 requestKey?()
                 return
             }
-            failed = true
-            error?("无法初始化视频解码器，请切换到兼容模式")
+            recover()
             return
         }
         guard let session, let format else { return }
@@ -238,7 +249,10 @@ final class VideoDecoder {
                     with: $0.baseAddress!, blockBuffer: block,
                     offsetIntoDestination: 0, dataLength: $0.count)
             }) == noErr
-        else { return }
+        else {
+            recover()
+            return
+        }
         var sample: CMSampleBuffer?
         var size = avcc.count
         var timing = CMSampleTimingInfo(
@@ -249,36 +263,35 @@ final class VideoDecoder {
                 allocator: kCFAllocatorDefault, dataBuffer: block, formatDescription: format,
                 sampleCount: 1, sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleSizeEntryCount: 1,
                 sampleSizeArray: &size, sampleBufferOut: &sample) == noErr, let sample
-        else { return }
-        waiting = false
-        let callback = output
-        let retry = requestKey
+        else {
+            recover()
+            return
+        }
+        // With asynchronous and temporal processing disabled, VideoToolbox
+        // completes the output callback before returning. A successful enqueue
+        // alone cannot validate a frame or clear an earlier recovery failure.
+        var decoded: CVPixelBuffer?
         let status = VTDecompressionSessionDecodeFrame(
             session, sampleBuffer: sample, flags: [], infoFlagsOut: nil
-        ) {
-            rc, _, image, _, _ in
-            guard rc == noErr, let image else {
-                retry?()
-                return
-            }
-            callback?(
-                VideoFrame(
-                    arrived: arrived, pixel: image, seq: seq, received: received, tagged: tagged,
-                    config: config, stamp: stamp,
-                    generation: generation))
+        ) { rc, _, image, _, _ in
+            if rc == noErr { decoded = image }
         }
-        if status != noErr {
-            errors += 1
-            if errors >= 3 {
-                failed = true
-                error?("视频解码失败，请切换到兼容模式")
-                return
-            }
-            waiting = true
-            requestKey?()
-        } else {
-            errors = 0
+        guard recovery.complete(submitted: status == noErr, hasImage: decoded != nil), let decoded else {
+            recover(count: false)
+            return
         }
+        output?(
+            VideoFrame(
+                arrived: arrived, pixel: decoded, seq: seq, received: received, tagged: tagged, config: config,
+                stamp: stamp, generation: generation))
+    }
+
+    private func recover(count: Bool = true) {
+        if count { _ = recovery.complete(submitted: false, hasImage: false) }
+        if let session { VTDecompressionSessionInvalidate(session) }
+        session = nil
+        format = nil
+        if recovery.failed { error?("视频解码连续失败，请切换到兼容模式后重试。") } else { requestKey?() }
     }
 }
 

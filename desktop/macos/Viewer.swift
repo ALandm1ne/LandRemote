@@ -4,10 +4,10 @@ import Metal
 import QuartzCore
 
 enum LANQuality {
-    static let choices = [(20, "流畅 20 Mbps"), (40, "高清 ≤40 Mbps"), (65, "超清 65 Mbps"), (0, "自动码率")]
+    static let choices = [(20, "办公 20 Mbps"), (40, "高清 ≤40 Mbps"), (65, "超清 65 Mbps"), (0, "自动码率")]
     static var selected: Int {
-        let n = UserDefaults.standard.object(forKey: "viewer.lan.rate") as? Int ?? 40
-        return choices.contains(where: { $0.0 == n }) ? n : 40
+        let n = UserDefaults.standard.object(forKey: "viewer.lan.rate") as? Int ?? 20
+        return choices.contains(where: { $0.0 == n }) ? n : 20
     }
 }
 
@@ -23,19 +23,99 @@ struct LinkStats: Decodable {
     }
 }
 
+// Queue admission is synchronous; neither pipe reader nor UI waits for work.
+final class BoundedQueue {
+    private let slots: DispatchSemaphore
+    private let queue: DispatchQueue
+    init(_ label: String, capacity: Int) {
+        slots = DispatchSemaphore(value: capacity)
+        queue = DispatchQueue(label: label, qos: .userInteractive)
+    }
+    @discardableResult func submit(_ work: @escaping @Sendable () -> Void) -> Bool {
+        guard slots.wait(timeout: .now()) == .success else { return false }
+        queue.async {
+            defer { self.slots.signal() }
+            work()
+        }
+        return true
+    }
+    // Exactly one teardown barrier is admitted outside the data budget.
+    func finish(_ work: @escaping @Sendable () -> Void) { queue.async(execute: work) }
+}
+
+final class VideoPump: @unchecked Sendable {
+    private let queue = BoundedQueue("landremote.decode", capacity: 6)
+    private let decoder = VideoDecoder()
+    private var installed: Int?
+    init(
+        frame: @escaping (VideoFrame) -> Void, request: @escaping () -> Void,
+        failure: @escaping (String) -> Void
+    ) {
+        decoder.output = frame
+        decoder.requestKey = request
+        decoder.error = failure
+    }
+    func push(_ data: Data, config: VideoConfig, generation: Int) -> Bool {
+        queue.submit { [self] in
+            autoreleasepool {
+                if installed != generation {
+                    decoder.reset()
+                    decoder.config = config
+                    installed = generation
+                }
+                decoder.push(data, generation: generation)
+            }
+        }
+    }
+}
+
+struct FirstFrameTimer {
+    private var began: CFTimeInterval?
+    private var requested = false
+    enum Action { case request, timeout, none }
+    mutating func reset() { self = Self() }
+    mutating func tick(waiting: Bool, now: CFTimeInterval) -> Action {
+        guard waiting else {
+            reset()
+            return .none
+        }
+        guard let began else {
+            self.began = now
+            return .none
+        }
+        if now - began >= 10 { return .timeout }
+        if now - began >= 3 && !requested {
+            requested = true
+            return .request
+        }
+        return .none
+    }
+}
+
 // Binary Viewer Pipe v2 over inherited handles. Only the Go process owns
 // peer credentials, signed frame tags, and input authorization.
-final class Stream {
+final class Stream: @unchecked Sendable {
     private let process = Process()
     private let input = Pipe(), output = Pipe(), errors = Pipe()
-    private let writer = DispatchQueue(label: "landremote.commands", qos: .userInteractive)
+    private let writer = BoundedQueue("landremote.commands", capacity: 48)
+    private let lifecycle = NSLock()
+    private var closing = false
+    private var failureReason: String?
+    private let drained = DispatchGroup()
+    private var diagnostic = Data()
+    private var isClosing: Bool {
+        lifecycle.lock()
+        defer { lifecycle.unlock() }
+        return closing
+    }
     private var lastKey = Date.distantPast
+    var onCursor: ((CursorUpdate, Int) -> Void)?
     var onFrame: ((VideoFrame) -> Void)?
     var onState: ((String, Bool, Int) -> Void)?
     var onFailure: ((String) -> Void)?
     var onStats: ((LinkStats) -> Void)?
 
-    func start(_ device: Device, observe: Bool) throws {
+    func start(_ device: Device, mode: SessionMode) throws {
         guard let path = Bundle.main.url(forAuxiliaryExecutable: "viewer-helper") else {
             throw CocoaError(.fileNoSuchFile)
         }
@@ -43,40 +123,75 @@ final class Stream {
         let preference = UserDefaults.standard.string(forKey: "viewer.format") ?? "auto"
         let best = VideoDecoder.best
         let codec = preference == "h264" ? "h264" : (preference == "hevc" && best == "hevc444" ? "hevc" : best)
-        process.arguments = [observe ? "watch" : "control", String(LANQuality.selected), codec]
+        process.arguments = [mode.rawValue, String(LANQuality.selected), codec]
         process.standardOutput = output
         process.standardInput = input
         process.standardError = errors
         try process.run()
-        try input.fileHandleForWriting.write(contentsOf: Data(device.id.utf8))
+        drained.enter()
+        DispatchQueue.global(qos: .utility).async { [self] in
+            defer { drained.leave() }
+            while let bytes = try? errors.fileHandleForReading.read(upToCount: 4096), !bytes.isEmpty {
+                diagnostic.append(bytes)
+                if diagnostic.count > 8192 { diagnostic = Data(diagnostic.suffix(8192)) }
+            }
+        }
+        let identity = Data(device.id.utf8)
+        _ = writer.submit { [self] in
+            do { try input.fileHandleForWriting.write(contentsOf: identity) } catch { stop("无法发送设备标识。") }
+        }
         DispatchQueue.global(qos: .userInitiated).async { self.receive() }
     }
 
+    private func write(_ kind: UInt16, _ object: [String: Any]) throws {
+        let body = try JSONSerialization.data(withJSONObject: object)
+        var size = UInt32(body.count).littleEndian
+        var packet = withUnsafeBytes(of: &size) { Data($0) }
+        var type = UInt32(kind).littleEndian
+        withUnsafeBytes(of: &type) { packet.append(contentsOf: $0) }
+        packet.append(body)
+        try input.fileHandleForWriting.write(contentsOf: packet)
+    }
+
     func send(_ kind: UInt16, _ object: [String: Any] = [:]) {
-        writer.async {
-            guard let body = try? JSONSerialization.data(withJSONObject: object) else { return }
-            var size = UInt32(body.count).littleEndian
-            var packet = withUnsafeBytes(of: &size) { Data($0) }
-            var type = UInt32(kind).littleEndian
-            withUnsafeBytes(of: &type) { packet.append(contentsOf: $0) }
-            packet.append(body)
-            try? self.input.fileHandleForWriting.write(contentsOf: packet)
+        lifecycle.lock()
+        guard !closing else {
+            lifecycle.unlock()
+            return
         }
+        let accepted = writer.submit { [self] in
+            guard !isClosing else { return }
+            do { try write(kind, object) } catch { stop("控制管道写入失败，请重试。") }
+        }
+        lifecycle.unlock()
+        // Never silently drop a key-up, control message or receipt.
+        if !accepted { stop("控制管道积压，已安全断开。请重试。") }
     }
 
     func keyframe() {
-        writer.async {
-            if Date().timeIntervalSince(self.lastKey) > 0.6 {
-                self.lastKey = Date()
-                self.send(11)
-            }
-        }
+        lifecycle.lock()
+        let due = !closing && Date().timeIntervalSince(lastKey) > 0.6
+        if due { lastKey = Date() }
+        lifecycle.unlock()
+        if due { send(11) }
     }
 
-    func stop() {
-        send(5)
-        send(12)
-        writer.async { try? self.input.fileHandleForWriting.close() }
+    func stop(_ reason: String? = nil) {
+        lifecycle.lock()
+        guard !closing else {
+            lifecycle.unlock()
+            return
+        }
+        closing = true
+        failureReason = reason
+        lifecycle.unlock()
+        writer.finish { [self] in
+            defer { try? input.fileHandleForWriting.close() }
+            do {
+                try write(5, [:])
+                try write(12, [:])
+            } catch { if process.isRunning { process.terminate() } }
+        }
         DispatchQueue.global().asyncAfter(deadline: .now() + 2) {
             if self.process.isRunning { self.process.terminate() }
         }
@@ -97,13 +212,10 @@ final class Stream {
         var generation = 0
         var previous = ""
         var authorized = false
-        let decoder = VideoDecoder()
-        decoder.output = { [weak self] in self?.onFrame?($0) }
-        decoder.requestKey = { [weak self] in self?.keyframe() }
-        decoder.error = { [weak self] text in
-            self?.onFailure?(text)
-            self?.stop()
-        }
+        var config: VideoConfig?
+        let decoder = VideoPump(
+            frame: { [weak self] in self?.onFrame?($0) }, request: { [weak self] in self?.keyframe() },
+            failure: { [weak self] in self?.stop($0) })
         var frames = 0
         var began = CACurrentMediaTime()
         while let header = read(8) {
@@ -118,14 +230,14 @@ final class Stream {
                         self.stop()
                         return
                     }
-                    decoder.reset()
+                    config = nil
                     generation += 1
                     let ok =
                         cfg.supported
                         && (!cfg.hevc
                             || (VideoDecoder.best != "h264"
                                 && (cfg.chroma != "4:4:4" || VideoDecoder.best == "hevc444")))
-                    if ok { decoder.config = cfg }
+                    if ok { config = cfg }
                     onState?(previous, authorized, generation)
                     send(
                         32,
@@ -135,14 +247,16 @@ final class Stream {
                         ])
                 } else if type == 31 {
                     frames += 1
-                    decoder.push(body, generation: generation)
+                    if let config, !decoder.push(body, config: config, generation: generation) { keyframe() }
+                } else if type == 17, let update = try? JSONDecoder().decode(CursorUpdate.self, from: body) {
+                    onCursor?(update, generation)
                 } else if type == 18, let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
                     let phase = obj["phase"] as? String
                 {
                     if phase != previous {
                         generation += 1
                         previous = phase
-                        decoder.reset()
+                        config = nil
                     }
                     authorized = (obj["controlAuthorized"] as? Bool) == true
                     onState?(phase, authorized, generation)
@@ -151,13 +265,22 @@ final class Stream {
                     stats.incoming = Int((Double(frames) / max(0.01, now - began)).rounded())
                     began = now
                     frames = 0
-                    stats.actualFormat = decoder.config?.label ?? "协商中"
+                    stats.actualFormat = config?.label ?? "协商中"
                     onStats?(stats)
                 }
             }
         }
+        stop()
         process.waitUntilExit()
-        let text = String(data: errors.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        drained.wait()
+        lifecycle.lock()
+        let reason = failureReason
+        lifecycle.unlock()
+        if let reason {
+            onFailure?(reason)
+            return
+        }
+        let text = String(decoding: diagnostic, as: UTF8.self)
         var message = "连接已结束。请确认 Windows 在线并允许共享桌面。"
         if text.contains("viewer: busy") { message = "Windows 正在共享或等待旧会话释放。请在被控端断开旧会话后重试。" }
         if text.contains("viewer: discovery") {
@@ -178,6 +301,7 @@ final class Stream {
         if text.contains("viewer: desktop_unavailable") {
             message = "当前 Windows 桌面不可共享，请在被控端确认桌面状态。"
         }
+        if text.contains("viewer: reconnect_timeout") { message = "网络恢复超时，请确认两台电脑处于同一局域网后重试。" }
         onFailure?(message)
     }
 }
@@ -186,7 +310,64 @@ final class Readout: NSTextField {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
+struct CursorUpdate: Decodable, Sendable {
+    let visible: Bool
+    let width, height, hotX, hotY: Int
+    let reset, inVideo: Bool?
+    let system: Int?
+    let rgba: Data?
+    @MainActor func cursor() -> NSCursor {
+        if reset == true { return .arrow }
+        if !visible || inVideo == true {
+            return NSCursor(image: NSImage(size: NSSize(width: 2, height: 2)), hotSpot: .zero)
+        }
+        if let bytes = rgba, (1...128).contains(width), (1...128).contains(height),
+            (0..<width).contains(hotX), (0..<height).contains(hotY), bytes.count == width * height * 4,
+            let rep = NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height, bitsPerSample: 8,
+                samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                bitmapFormat: .alphaNonpremultiplied, bytesPerRow: width * 4, bitsPerPixel: 32),
+            let ptr = rep.bitmapData
+        {
+            bytes.copyBytes(to: ptr, count: bytes.count)
+            let image = NSImage(size: NSSize(width: width, height: height))
+            image.addRepresentation(rep)
+            return NSCursor(image: image, hotSpot: NSPoint(x: hotX, y: hotY))
+        }
+        switch system {
+        case 2: return .iBeam
+        case 4: return .crosshair
+        case 8: return .resizeLeftRight
+        case 9: return .resizeUpDown
+        case 10: return .openHand
+        case 11: return .operationNotAllowed
+        case 12: return .pointingHand
+        default: return .arrow
+        }
+    }
+}
+
+// AppKit supplies aggregate flags plus device-dependent left/right masks
+// (IOLLEvent.h). Some synthesized events only provide aggregate flags.
+func modifierUsages(_ flags: NSEvent.ModifierFlags) -> Set<Int> {
+    var down = Set<Int>()
+    guard !flags.contains(.command) else { return down }
+    let sides: [(NSEvent.ModifierFlags, UInt, UInt, Int)] = [
+        (.control, 0x01, 0x2000, 224), (.shift, 0x02, 0x04, 225), (.option, 0x20, 0x40, 226),
+    ]
+    for (flag, left, right, usage) in sides where flags.contains(flag) {
+        if flags.rawValue & left != 0 || flags.rawValue & right == 0 { down.insert(usage) }
+        if flags.rawValue & right != 0 { down.insert(usage + 4) }
+    }
+    return down
+}
+
 final class Canvas: NSView {
+    var cursorInfo: (() -> (NSRect, NSCursor)?)?
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        if let (rect, cursor) = cursorInfo?() { addCursorRect(rect, cursor: cursor) }
+    }
     var event: ((NSEvent) -> Void)?
     var resize: (() -> Void)?
     override var acceptsFirstResponder: Bool { true }
@@ -254,9 +435,10 @@ struct PlaybackClock {
 }
 
 @MainActor
-final class Viewer: NSObject, NSWindowDelegate {
+final class Viewer: NSObject, NSWindowDelegate, ViewerWindow {
     private let window: NSWindow
     private let canvas = Canvas()
+    private var remoteCursor: NSCursor?
     private let hint = NSTextField(wrappingLabelWithString: "正在查找已配对的 Windows 电脑…")
     private let metal = CAMetalLayer()
     private let gpu: MTLCommandQueue
@@ -265,6 +447,8 @@ final class Viewer: NSObject, NSWindowDelegate {
     private let name: String
     private let observe: Bool
     private var timer: Timer?
+    private var firstFrame = FirstFrameTimer()
+    private var presented = false
     private var current: VideoFrame?
     private var last: VideoFrame?
     private var generation = 0
@@ -299,10 +483,11 @@ final class Viewer: NSObject, NSWindowDelegate {
 
     private var scrollX = 0.0, scrollY = 0.0
     var closed: (() -> Void)?
+    var disconnected: (() -> Void)?
     var hasEnded: Bool { ended }
     var deviceID: String
 
-    init?(_ device: Device, observe: Bool) {
+    init?(_ device: Device, mode: SessionMode) {
         guard let gpuDevice = MTLCreateSystemDefaultDevice(), let q = gpuDevice.makeCommandQueue() else {
             return nil
         }
@@ -310,7 +495,7 @@ final class Viewer: NSObject, NSWindowDelegate {
         ci = CIContext(mtlDevice: gpuDevice, options: [.cacheIntermediates: false])
         name = device.name
         deviceID = device.id
-        self.observe = observe
+        self.observe = mode == .watch
         smooth = observe
         let screen = NSScreen.main?.visibleFrame.size ?? CGSize(width: 1280, height: 800)
         let width = min(1280, screen.width * 0.84, screen.height * 1.42)
@@ -346,6 +531,17 @@ final class Viewer: NSObject, NSWindowDelegate {
             hint.widthAnchor.constraint(lessThanOrEqualTo: canvas.widthAnchor, multiplier: 0.8),
         ])
         installControls()
+        canvas.cursorInfo = { [weak self] in
+            guard let self, self.active, let f = self.last, let cursor = self.remoteCursor else { return nil }
+            return (self.picture(f), cursor)
+        }
+        stream.onCursor = { [weak self] update, gen in
+            DispatchQueue.main.async {
+                guard let self, self.generation == gen, !self.ended else { return }
+                self.remoteCursor = update.cursor()
+                self.window.invalidateCursorRects(for: self.canvas)
+            }
+        }
         canvas.event = { [weak self] in self?.handle($0) }
         canvas.resize = { [weak self] in self?.redraw() }
         let mailbox = PendingFrames()
@@ -376,7 +572,7 @@ final class Viewer: NSObject, NSWindowDelegate {
         timer = Timer.scheduledTimer(withTimeInterval: 0.16, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.heartbeat() }
         }
-        do { try stream.start(device, observe: observe) } catch { failure("无法启动视频助手，请检查应用包。") }
+        do { try stream.start(device, mode: mode) } catch { failure("无法启动视频助手，请检查应用包。") }
     }
 
     private func resetPlayback() {
@@ -619,6 +815,7 @@ final class Viewer: NSObject, NSWindowDelegate {
         modifiers.removeAll()
         buttons.removeAll()
         last = nil
+        window.invalidateCursorRects(for: canvas)
         scrollX = 0
         scrollY = 0
         if connected && !ended { stream.send(5) }
@@ -630,6 +827,9 @@ final class Viewer: NSObject, NSWindowDelegate {
             clear()
             generation = gen
             current = nil
+            remoteCursor = nil
+            firstFrame.reset()
+            presented = false
         }
         connected = phase == "connected"
         authorized = auth
@@ -647,14 +847,24 @@ final class Viewer: NSObject, NSWindowDelegate {
         guard !ended else { return }
         clear()
         ended = true
+        stream.stop()
         timer?.invalidate()
         hint.stringValue = text
         hint.isHidden = false
         hint.drawsBackground = true
         hint.backgroundColor = .black
-        window.title = name + " · 已断开（关闭后可重连）"
+        window.title = name + " · 已断开（回到工作台重试）"
+        disconnected?()
     }
     private func heartbeat() {
+        switch firstFrame.tick(waiting: connected && visible && !ended && !presented, now: CACurrentMediaTime())
+        {
+        case .request: stream.keyframe()
+        case .timeout:
+            failure("首帧显示超时。请重试或切换到兼容 H.264。")
+            return
+        case .none: break
+        }
         if let last, focused, connected, !ended {
             stream.send(33, last.receipt(active: true))
         } else if last != nil {
@@ -721,6 +931,7 @@ final class Viewer: NSObject, NSWindowDelegate {
                         self.latencies.append(latency)
                     }
                     let owns = self.focused && wasFocused
+                    self.presented = true
                     self.hint.isHidden = true
                     if owns {
                         if !f.tagged && self.last?.tagged == true {
@@ -728,7 +939,11 @@ final class Viewer: NSObject, NSWindowDelegate {
                             self.buttons.removeAll()
                             self.modifiers.removeAll()
                         }
+                        let changed =
+                            self.last?.tagged != f.tagged || self.last?.width != f.width
+                            || self.last?.height != f.height
                         self.last = f
+                        if changed { self.window.invalidateCursorRects(for: self.canvas) }
                     }
                     self.stream.send(33, f.receipt(active: owns))
                     self.title()
@@ -783,14 +998,11 @@ final class Viewer: NSObject, NSWindowDelegate {
     private func handle(_ e: NSEvent) {
         guard active, let frame = last else { return }
         let flags = e.modifierFlags
+        let down = modifierUsages(flags)
+        for usage in modifiers.subtracting(down).sorted() { key(usage, false) }
+        for usage in down.subtracting(modifiers).sorted() { key(usage, true) }
+        modifiers = down
         if e.type == .flagsChanged || e.type == .keyDown || e.type == .keyUp {
-            for (flag, usage) in [(NSEvent.ModifierFlags.control, 224), (.shift, 225), (.option, 226)] {
-                let down = flags.contains(flag) && !flags.contains(.command)
-                if down != modifiers.contains(usage) {
-                    if down { modifiers.insert(usage) } else { modifiers.remove(usage) }
-                    key(usage, down)
-                }
-            }
             guard let code = Self.usages[e.keyCode] else { return }
             if e.type == .keyUp {
                 if keys.remove(code) != nil { key(code, false) }

@@ -22,7 +22,7 @@ func lanMedia(rate uint32) (peerMediaConfig, error) {
 
 // Each sample is cumulative. Use two-second windows to distinguish a
 // delayed burst from the normal low bitrate of an idle desktop. Only the
-// default LAN preset adapts. Manual and host-auto selections are untouched.
+// high-quality LAN preset adapts. Manual and host-auto selections are untouched.
 type lanPacer struct {
 	start            time.Time
 	bytes, drops     int64
