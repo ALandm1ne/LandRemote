@@ -411,10 +411,14 @@ typedef NS_ENUM(NSInteger, LRFrameEvent) {
     if (![self isOpen]) return NO;
 
     __weak LRRenderGeneration *generation = self;
+#if TARGET_OS_SIMULATOR
+    [generation record:LRFrameFailed frame:frame];
+#else
     [drawable addPresentedHandler:^(id<MTLDrawable> displayed) {
         [generation record:displayed.presentedTime > 0 ? LRFramePresented : LRFrameFailed
                      frame:frame];
     }];
+#endif
     dispatch_group_t gpu = _gpu;
     dispatch_group_enter(gpu);
     [buffer addCompletedHandler:^(id<MTLCommandBuffer> finished) {
