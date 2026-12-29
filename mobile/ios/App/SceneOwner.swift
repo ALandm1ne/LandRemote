@@ -44,6 +44,7 @@ import LandRemoteCore
     @Published var peer = ""
     var pathInvalidated: (() -> Void)?
     var suspended: (() -> Void)?
+    var resumed: (() -> Void)?
 
     override init() {
         super.init()
@@ -106,7 +107,11 @@ import LandRemoteCore
               let window = canvas?.window, window.isKeyWindow,
               window.windowScene?.activationState == .foregroundActive else { return }
         curtain.removeFromSuperview()
-        active = true
+        if !active {
+            active = true
+            // A brief loss of key-window focus can be coalesced by SwiftUI.
+            if !busy && !retiring { resumed?() }
+        }
         if timer == nil {
             let tick = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
                 DispatchQueue.main.async { self?.refresh() }
@@ -188,7 +193,7 @@ import LandRemoteCore
             return
         }
         self.mode = mode
-        sound = !UserDefaults.standard.bool(forKey: "session.muted." + peer)
+        sound = RemoteSound.enabled(peer: peer)
         showHUD = UserDefaults.standard.bool(forKey: "session.hud." + peer)
         requestedFPS = 0
         bitrate = 0
@@ -208,8 +213,7 @@ import LandRemoteCore
             }
             DispatchQueue.main.async {
                 guard self.surface == ticket, self.busy else {
-                    if Self.lease == self.id { Self.lease = nil }
-                    self.retiring = false
+                    self.finishRetirement()
                     return
                 }
                 guard self.active, self.path.snapshot == network, let limits,
@@ -335,9 +339,14 @@ import LandRemoteCore
                 status = SessionFailure.retirement.rawValue
                 return
             }
-            if Self.lease == id { Self.lease = nil }
-            retiring = false
+            finishRetirement()
         }
+    }
+
+    private func finishRetirement() {
+        if Self.lease == id { Self.lease = nil }
+        retiring = false
+        if active && !busy { resumed?() }
     }
 }
 
@@ -370,7 +379,7 @@ extension SceneOwner {
         session.request(.setAudio(muted: !enabled)) { [weak self] reply in
             guard let self, self.sound == enabled else { return }
             if case .success(.audio(let negotiated, let muted)) = reply, negotiated && muted == !enabled {
-                UserDefaults.standard.set(muted, forKey: "session.muted." + self.peer)
+                RemoteSound.save(enabled: enabled, peer: self.peer)
                 self.mediaError = nil
             } else {
                 self.sound = false

@@ -9,6 +9,9 @@ struct SessionSettings: View {
     var body: some View {
         NavigationStack {
             Form {
+                if owner.mode == .desktop, let control = owner.control {
+                    SystemActionControls(control: control)
+                }
                 Section {
                     NavigationLink {
                         NetworkDetails(owner: owner, showHUD: $showHUD)
@@ -39,6 +42,37 @@ struct SessionSettings: View {
             }
         }
         .tint(Palette.accent)
+    }
+}
+
+private struct SystemActionControls: View {
+    @ObservedObject var control: DesktopControl
+    @State private var confirmingLock = false
+
+    var body: some View {
+        Section("系统快捷操作") {
+            ForEach(SystemAction.allCases, id: \.self) { action in
+                Button(role: action == .lock ? .destructive : nil) {
+                    control.systemAction(action)
+                } label: {
+                    HStack {
+                        Text(action.label)
+                        Spacer()
+                        Text(action.rawValue).font(.subheadline.monospaced()).foregroundStyle(.secondary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .disabled(!control.systemActionsReady)
+            }
+        }
+        .onChange(of: control.lockRequest) { confirmingLock = $0 != nil }
+        .onDisappear { control.cancelLock() }
+        .alert("锁定电脑", isPresented: $confirmingLock, presenting: control.lockRequest) { request in
+            Button("取消", role: .cancel) { control.cancelLock() }
+            Button("确认锁定", role: .destructive) { control.confirmLock(request) }
+        } message: { _ in
+            Text("确定锁定被控电脑？锁定后移动端控制将暂停。")
+        }
     }
 }
 

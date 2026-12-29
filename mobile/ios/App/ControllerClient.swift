@@ -157,6 +157,18 @@ final class ManagementRequest {
     private let handle = ControllerHandle()
     private var completion: (@MainActor (Result<ControllerReply, SessionFailure>) -> Void)?
 
+    /// Probes have their own cancellable request, but share the single Go
+    /// identity. Cancellation queues retirement before the next open.
+    func probePeerStatuses(on network: NetworkConfig,
+                           completion: @escaping @MainActor (Result<[String: PeerStatusSnapshot], SessionFailure>) -> Void) {
+        start(.probePeerStatuses, network: network) { result in
+            completion(result.flatMap { reply in
+                guard case .statuses(let rows) = reply else { return .failure(.rejected) }
+                return .success(Dictionary(uniqueKeysWithValues: rows.map { ($0.peerID, $0) }))
+            })
+        }
+    }
+
     func start(_ command: ControllerCommand, network: NetworkConfig?,
                completion: @escaping @MainActor (Result<ControllerReply, SessionFailure>) -> Void) {
         ControllerHandle.queue.async { [self] in
