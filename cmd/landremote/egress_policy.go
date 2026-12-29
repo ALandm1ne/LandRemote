@@ -52,8 +52,9 @@ type egressProof struct {
 	dns          []netip.Addr
 	// Optional approved source of the other family on the same adapter.
 	// Only DNS transport uses it. TCP still requires this proof's source.
-	dnsVia *EgressBinding
-	mesh   bool
+	dnsVia  *EgressBinding
+	mesh    bool
+	v1Media bool // Darwin keeps discovery and other routes on-link.
 }
 
 func (b EgressBinding) Current() bool {
@@ -110,25 +111,76 @@ func resolveListenerEgress(policy rendezvous.EgressPolicyV2, l rendezvous.Listen
 	return s.selectEgress(policy, l.AdapterGUID, want, netip.Addr{})
 }
 
-// Legacy LAN callers explicitly selected a physical source. Recover its GUID
-// from a fresh sample and constrain it to the actual on-link subnet. Never
-// extend this compatibility path to a virtual adapter, global DNS or WAN.
+func privateLANs() []string {
+	return []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"}
+}
+
 func resolveLegacyEgress(ep endpoint) (EgressBinding, error) {
-	if !ep.IP.Is4() || !ep.IP.IsPrivate() || ep.Index <= 0 {
-		return EgressBinding{}, ErrEgressDenied
-	}
 	s, err := networkInventory()
 	if err != nil {
 		return EgressBinding{}, err
+	}
+	return s.legacyEgress(ep)
+}
+
+// Pin the physical source to its sampled subnet. The peer may be on
+// another routed private LAN, subject to the same interface route check.
+func (s AdapterSnapshot) legacyEgress(ep endpoint) (EgressBinding, error) {
+	if !privateIPv4(ep.IP) || ep.Index <= 0 {
+		return EgressBinding{}, ErrEgressDenied
 	}
 	for _, a := range s.Sources {
 		if a.IP == ep.IP && int(a.IfIndex) == ep.Index && a.Physical && a.PrefixLen > 0 && a.PrefixLen <= 32 {
 			subnet := netip.PrefixFrom(a.IP, a.PrefixLen).Masked().String()
 			return s.selectEgress(rendezvous.EgressPolicyV2{
 				Class: rendezvous.EgressPhysical, InterfaceIDs: []string{a.GUID},
-				LocalCIDRs: []string{subnet}, RemoteCIDRs: []string{subnet},
+				LocalCIDRs: []string{subnet}, RemoteCIDRs: privateLANs(),
 			}, a.GUID, a.IP, netip.Addr{})
 		}
+	}
+	return EgressBinding{}, ErrEgressUnverified
+}
+
+// Keep only the media permissions associated with this V1 selection. The
+// adapter GUID must come from fresh inventory immediately before binding.
+func profileMediaPolicy(p rendezvous.SignalProfile, row adapterCandidate, lanOnly bool) *rendezvous.EgressPolicyV2 {
+	policy := &rendezvous.EgressPolicyV2{
+		Class:      rendezvous.EgressPhysical,
+		LocalCIDRs: []string{netip.PrefixFrom(row.IP, row.IP.BitLen()).String()},
+	}
+	if !row.Physical {
+		policy.Class = rendezvous.EgressCustomVirtual
+		if p.Mode == rendezvous.ModeVirtualMesh {
+			policy.Class = rendezvous.EgressMesh
+		}
+		policy.AllowProxyTUN = p.AllowProxyTUN && len(p.AllowedInterfaces)+len(p.AllowedCIDRs) > 0
+	}
+	switch {
+	case len(p.AllowedCIDRs) > 0:
+		policy.RemoteCIDRs = slices.Clone(p.AllowedCIDRs)
+	case lanOnly:
+		policy.RemoteCIDRs = privateLANs()
+		if row.IP.Is6() {
+			policy.RemoteCIDRs = append(policy.RemoteCIDRs, "fc00::/7")
+		}
+	default:
+		policy.RemoteCIDRs = []string{"0.0.0.0/0", "::/0"}
+	}
+	return policy
+}
+
+func (s AdapterSnapshot) profileMediaEgress(ep endpoint, set *candidateSet) (EgressBinding, error) {
+	for _, a := range s.Sources {
+		if a.IP != ep.IP || int(a.IfIndex) != ep.Index || a.Interface != ep.Interface {
+			continue
+		}
+		c := rendezvous.Candidate{Interface: a.Interface, Description: a.Description, IP: a.IP, Physical: a.Physical}
+		if !set.filter.Evaluate(c).Allow {
+			return EgressBinding{}, ErrEgressDenied
+		}
+		policy := *set.v1Media
+		policy.InterfaceIDs = []string{a.GUID}
+		return s.selectEgress(policy, a.GUID, a.IP, netip.Addr{})
 	}
 	return EgressBinding{}, ErrEgressUnverified
 }

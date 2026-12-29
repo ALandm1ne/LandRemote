@@ -39,6 +39,56 @@ func fixtureBinding(t *testing.T, s AdapterSnapshot, p rendezvous.EgressPolicyV2
 	return b
 }
 
+func mediaFixture(name, local string, physical bool) (AdapterSnapshot, adapterCandidate) {
+	s, _ := egressFixture()
+	a := &s.Sources[0]
+	prefix := netip.MustParsePrefix(local)
+	a.Interface, a.IP, a.PrefixLen, a.Physical = name, prefix.Addr(), prefix.Bits(), physical
+	classifySource(a)
+	s.AllLocalIPs[a.IP] = true
+	return s, adapterCandidate{rendezvous.Candidate{Interface: name, IP: a.IP, Physical: a.Physical}, int(a.IfIndex), a.PrefixLen}
+}
+
+func fixtureMediaSet(t *testing.T, ep endpoint, s AdapterSnapshot) *candidateSet {
+	t.Helper()
+	set, err := ep.mediaSetWithInventory(func() (AdapterSnapshot, error) { return s, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !set.current() || set.egress.Source != ep.IP || set.egress.IfIndex != uint32(ep.Index) ||
+		set.egress.GUID != s.Sources[0].GUID || set.egress.LUID != s.Sources[0].LUID {
+		t.Fatal("media binding lost its selected source")
+	}
+	return set
+}
+
+func TestLegacyEgressRoutedLAN(t *testing.T) {
+	for _, tc := range []struct{ local, peer string }{
+		{"10.170.119.248/16", "10.195.128.67"},
+		{"10.195.128.67/16", "10.170.119.248"},
+	} {
+		s, row := mediaFixture("Ethernet 2", tc.local, true)
+		ep := endpoint{Interface: row.Interface, IP: row.IP, Index: row.index, PrefixLen: row.prefix}
+		verifyMediaPeer(t, &ep, tc.peer)
+		set := fixtureMediaSet(t, ep, s)
+		for _, raw := range []string{tc.peer, "172.16.0.1", "192.168.1.1"} {
+			if !set.peerIP(netip.MustParseAddr(raw)) {
+				t.Errorf("%s rejected routed LAN peer %s", row.IP, raw)
+			}
+		}
+		for _, raw := range []string{row.IP.String(), "203.0.113.42", "127.0.0.1", "169.254.0.1", "224.0.0.1", "198.18.0.1", "100.64.0.1"} {
+			ip := netip.MustParseAddr(raw)
+			if set.peerIP(ip) || !errors.Is(set.egress.VerifyPeer(ip), ErrEgressDenied) {
+				t.Errorf("legacy binding admitted %s", raw)
+			}
+		}
+		s.Sources[0].Physical = false
+		if _, err := s.legacyEgress(ep); !errors.Is(err, ErrEgressUnverified) {
+			t.Fatal("legacy binding followed a virtual adapter")
+		}
+	}
+}
+
 func TestEgressImmutableApproval(t *testing.T) {
 	s, p := egressFixture()
 	b := fixtureBinding(t, s, p)

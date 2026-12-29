@@ -84,7 +84,10 @@ func choose(rows []endpoint, want netip.Addr) (endpoint, error) {
 	return endpoint{}, ErrEgressDenied
 }
 func verifyDestinationRoute(b EgressBinding, ip netip.Addr) error {
-	if !ip.Is4() || !netip.PrefixFrom(b.Source, b.PrefixLen).Contains(ip) {
+	// Discovery stays on-link. A signed V1 media peer can be reached via
+	// a private LAN router only if macOS selects the approved source below.
+	routedMedia := privateIPv4(ip) && b.AllowsPeer(ip) && b.proof.v1Media
+	if !ip.Is4() || !routedMedia && !netip.PrefixFrom(b.Source, b.PrefixLen).Contains(ip) {
 		return ErrEgressDenied
 	}
 	c, e := net.DialUDP("udp4", nil, net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, rv.LANDiscoveryPort)))
