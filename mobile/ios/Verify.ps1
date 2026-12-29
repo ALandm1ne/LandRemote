@@ -188,6 +188,7 @@ function Get-Branches([string]$method) {
 $dispatch = Get-Branches 'Request'
 $handlers = Get-Branches 'manage'
 $management = 'configure_signal','get_signal_config','import_signal_config','confirm_pair','list_peers','upsert_peer','revoke_peer','pair'
+$control = 'set_render_caps','submit_foreground','bind_text_target','cancel_text_target'
 $commands = [ordered]@{
     set_network='network'; get_signal_config=''; import_signal_config='bundle,token'; confirm_pair='peer_id'
     status=''; disconnect=''; set_budget='budget'; set_profile='profile'; connect='peer'
@@ -195,10 +196,13 @@ $commands = [ordered]@{
     configure_signal='url,cert_pin,token'; list_peers=''; upsert_peer='peer'; revoke_peer='peer_id'; pair='code,host_hint'
 }
 Require-Condition ($client.Contains('fields["command"]') -and
-    $dispatch.Count -eq 17) 'Request dispatch'
-Compare-Names @($commands.Keys) @($dispatch.Keys) 'Go dispatch'
+    $dispatch.Count -eq ($commands.Count + $control.Count)) 'Request dispatch'
+Compare-Names (@($commands.Keys) + $control) @($dispatch.Keys) 'Go dispatch'
 foreach ($name in $management) {
     Require-Condition ($dispatch[$name] -ceq 'return c.manage(cmd, fields)') "Go dispatch $name"
+}
+foreach ($name in $control) {
+    Require-Condition ($dispatch[$name] -ceq 'return c.controlRequest(cmd, fields)') "Go dispatch $name"
 }
 Compare-Names $management @($handlers.Keys) 'management commands'
 $encoded = @([regex]::Matches($wire, 'encode\("(\w+)", forKey: \.command\)') | ForEach-Object { $_.Groups[1].Value })
@@ -207,7 +211,10 @@ $requestKeys = Require-Match $wire '(?s)enum ControllerCommand:.*?enum CodingKey
 foreach ($command in $commands.Keys) {
     $branch = if ($command -cin $management) { $handlers[$command] } else { $dispatch[$command] }
     $strings = [regex]::Match($branch, 'stringArgs\(fields, (.*?)\)')
-    if ($strings.Success) {
+    if ($command -eq 'connect') {
+        Require-Condition ($branch.Contains('fields["peer"]') -and $branch.Contains('len(fields) == 1') -and $branch.Contains('return c.connect(peer, false)')) 'Go arity connect'
+        $argsGo = @('peer')
+    } elseif ($strings.Success) {
         $argsGo = @([regex]::Matches($strings.Groups[1].Value, '"(\w+)"') | ForEach-Object { $_.Groups[1].Value })
     } else {
         $argsGo = @([regex]::Matches($branch, 'fields\["(\w+)"\]') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
