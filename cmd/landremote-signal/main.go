@@ -9,6 +9,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	ossignal "os/signal"
@@ -16,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/net/netutil"
 	"landremote/internal/rendezvous"
 )
 
@@ -29,6 +31,10 @@ func main() {
 	tokenFile := flag.String("token-file", "", "path to file containing enrollment token (or use LANDREMOTE_SIGNAL_TOKEN)")
 	maxConns := flag.Int("max-conns", 64, "maximum concurrent WebSocket connections")
 	ratePerMin := flag.Int("rate-per-min", 60, "per-IP connection rate limit per minute")
+	pairRate := flag.Int("pair-rate-per-min", 10, "combined pairing attempts per IP per minute")
+	maxIP := flag.Int("max-conns-per-ip", 16, "maximum concurrent WebSockets per IP including authentication")
+	slotsIP := flag.Int("max-pair-slots-per-ip", 4, "maximum waiting hosts per IP")
+	msgRate := flag.Int("msg-rate-per-min", 600, "authenticated WebSocket messages per minute per connection")
 	flag.Parse()
 
 	if *genCert {
@@ -78,10 +84,14 @@ func main() {
 	}
 
 	srv := rendezvous.NewServer(rendezvous.ServerConfig{
-		EnrollmentToken: token,
-		MaxConns:        *maxConns,
-		RatePerMin:      *ratePerMin,
-		Log:             os.Stdout,
+		EnrollmentToken:   token,
+		MaxConns:          *maxConns,
+		PairRatePerMin:    *pairRate,
+		MaxConnsPerIP:     *maxIP,
+		MaxPairSlotsPerIP: *slotsIP,
+		MsgRatePerMin:     *msgRate,
+		RatePerMin:        *ratePerMin,
+		Log:               os.Stdout,
 	})
 	hs := &http.Server{
 		Handler:           srv.Handler(),
@@ -89,12 +99,14 @@ func main() {
 		IdleTimeout:       60 * time.Second,
 	}
 
-	ln, err := tls.Listen("tcp", *listenAddr, tlsCfg)
+	tcp, err := net.Listen("tcp", *listenAddr)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "FAIL: listen:", err)
 		os.Exit(1)
 	}
 
+	// Bound even sockets still negotiating TLS or sending HTTP headers.
+	ln := tls.NewListener(netutil.LimitListener(tcp, max(64, *maxConns)+32), tlsCfg)
 	fmt.Printf("landremote-signal listening on %s (TLS 1.3)\n", *listenAddr)
 	fmt.Printf("cert-pin: %s\n", pin)
 

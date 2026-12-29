@@ -14,6 +14,7 @@ ExecStart=/usr/local/bin/landremote-signal \
     --key /var/lib/landremote-signal/server.key \
     --token-file /etc/landremote-signal/token \
     --max-conns 64 \
+    --pair-rate-per-min 10 \
     --rate-per-min 60
 Restart=on-failure
 RestartSec=3
