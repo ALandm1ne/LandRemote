@@ -102,7 +102,7 @@ public struct FrameTable {
         guard slots[slot] == token, generation == token.generation else { return false }
         slots[slot] = nil
         guard age(at: now) != .revoked, presented, now >= token.arrival,
-              now - token.arrival < Self.freshness, token.seq > (shown?.seq ?? 0) else { return false }
+              (now - token.arrival < Self.freshness), token.seq > (shown?.seq ?? 0) else { return false }
         shown = token
         return true
     }
