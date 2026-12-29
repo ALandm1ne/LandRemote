@@ -17,6 +17,12 @@ private final class FakeHandle: ControllerPort {
               let command = fields["command"] as? String else { return "" }
         lock.withLock { history.append(fields["network"] is NSNull ? "revoke" : command) }
         switch command {
+        case "set_media_prefs":
+            return #"{"ok":true,"target_bitrate_mbps":0,"requested_fps_cap":0}"#
+        case "set_audio":
+            XCTAssertEqual(fields["enabled"] as? Bool, true)
+            XCTAssertEqual(fields["muted"] as? Bool, true)
+            return #"{"ok":true,"enabled":true,"muted":true}"#
         case "pair":
             pairing.signal()
             if blockPair { _ = cancelled.wait(timeout: .now() + 3) }
@@ -70,7 +76,8 @@ final class ControllerLifecycleTests: XCTestCase {
         client.closingPolls = 2
         op.fence(revokeNetwork: true)
         try op.drain(client, native: DispatchGroup())
-        XCTAssertEqual(client.commands, ["set_network", "on", "set_budget", "set_profile", "status", "connect",
+        XCTAssertEqual(client.commands, ["set_network", "on", "set_budget", "set_profile", "status",
+                                         "set_media_prefs", "set_audio", "connect",
                                          "revoke", "off", "disconnect", "close", "status", "status", "status"])
         XCTAssertFalse(op.active)
         XCTAssertThrowsError(try op.manage(pair, on: client, network: network))
@@ -81,7 +88,9 @@ final class ControllerLifecycleTests: XCTestCase {
         let op = ControllerLifecycle(), client = FakeHandle()
         let limits = try XCTUnwrap(DecodeSelection.select(ceiling: 30) { _ in true })
         try op.view("peer", on: client, network: network, limits: limits, mode: .desktop) { _ in }
-        XCTAssertEqual(client.commands.suffix(3), ["status", "set_render_caps", "connect"])
+        XCTAssertEqual(client.commands.suffix(5), ["set_media_prefs", "set_audio", "set_render_caps",
+                                                   "set_display_enabled", "connect"])
+        XCTAssertFalse(client.commands.contains("set_super_screen"))
         try op.drain(client, native: DispatchGroup())
     }
 

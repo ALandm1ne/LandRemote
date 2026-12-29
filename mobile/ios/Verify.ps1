@@ -1,4 +1,4 @@
-# Static S1/S2/S3A contract checks for the mobile worktree. Run from any directory.
+# Static iOS controller contract checks for the mobile worktree. Run from any directory.
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
@@ -131,6 +131,8 @@ $client = Read-Source 'mobile/controller/client.go'
 $secrets = Read-Source 'mobile/controller/secrets.go'
 $keychain = $ios['App/KeychainAdapter.swift']
 $events = Read-Source 'mobile/controller/events.go'
+$mediaGo = Read-Source 'mobile/controller/media_control.go'
+$displayGo = Read-Source 'mobile/controller/display_control.go'
 $sink = Read-Source 'mobile/controller/sink.go'
 $header = Read-Source 'internal/viewerwire/header.go'
 $au = Read-Source 'internal/viewerwire/au.go'
@@ -138,10 +140,16 @@ $config = Read-Source 'internal/viewerwire/config.go'
 $receipt = Read-Source 'internal/viewerwire/receipt.go'
 $native = $ios['App/ControllerClient.swift']
 
-function Test-Schema([string]$name, [string]$go, [int]$expected) {
+function Test-Schema([string]$name, [string]$go, [int]$expected, [string]$goName = $name) {
     $body = if ($name -eq 'ControllerStatus') { Require-Match $go '(?s)json.Marshal\(struct \{(.*?)\}' }
-            else { Require-Match $go "(?s)type $name struct \{(.*?)\}" }
+            else { Require-Match $go "(?s)type $goName struct \{(.*?)\}" }
     $goKeys = @([regex]::Matches($body, 'json:"(\w+)(,string|,omitempty)?"') | ForEach-Object { $_.Groups[1].Value })
+    if ($name -eq 'DisplayStateSnapshot') {
+        # The event discriminator belongs to OnState only. Queries use the same snapshot without it.
+        Require-Condition ($body.Contains('json:"event,omitempty"') -and $go.Contains('d.snapshot("display_state")') -and
+            $wire.Contains('event == "display_state"') -and $wire.Contains('additionalKeys: ["event"]')) 'Display callback'
+        $goKeys = @($goKeys | Where-Object { $_ -cne 'event' })
+    }
     $swift = Require-Match $wire "(?s)struct $name\b.*?enum CodingKeys: [^{]+\{(.*?)\}"
     $swiftKeys = @($swift -split '[,\n]' | ForEach-Object {
         $field = $_.Trim() -creplace '^case ', ''
@@ -153,20 +161,26 @@ function Test-Schema([string]$name, [string]$go, [int]$expected) {
     # A matching key set alone would miss crossed CodingKeys assignments or
     # a lossy integer type. Expand grouped Swift declarations before comparing.
     $properties = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
-    foreach ($property in [regex]::Matches($swiftBody, 'public (?:let|var) ([\w, ]+): (\w+)')) {
+    foreach ($property in [regex]::Matches($swiftBody, 'public (?:let|var) ([\w, ]+): (\[\w+\]|\w+)')) {
         foreach ($field in $property.Groups[1].Value.Split(',')) {
             $properties.Add($field.Trim(), $property.Groups[2].Value)
         }
     }
     Require-Condition ($properties.Count -eq $expected) "$name stored properties"
-    $goTypes = @{bool='Bool';string='String';uint32='UInt32';uint64='UInt64';int64='Int64';int='Int'}
+    $goTypes = @{bool='Bool';string='String';uint32='UInt32';uint64='UInt64';int64='Int64';int='Int';float64='Double'
+                 '[]uint32'='[Int]';'[]displayMode'='[DisplayMode]';safeInsets='MobileSafeArea'}
+    if ($name -in 'DisplayMode','MobileSafeArea','DisplayStateSnapshot') {
+        Require-Condition ($wire.Contains('UInt32(exactly: value)') -and $wire.Contains('allSatisfy(fitsUInt32)')) 'Display integer range'
+        $goTypes.uint32 = 'Int'
+    }
     foreach ($key in $goKeys) {
-        $type = Require-Match $body ('(\w+)\s+' + [char]96 + 'json:"' + $key + '(?:,string|,omitempty)?"')
+        $type = Require-Match $body ('((?:\[\])?\w+)\s+' + [char]96 + 'json:"' + $key + '(?:,string|,omitempty)?"')
         $coding = if ($swift.Contains('"' + $key + '"')) {
             Require-Match $swift ('(\w+)\s*=\s*"' + $key + '"')
         } else { $key }
+        $swiftType = if ($key -eq 'orientation' -and $type -eq 'string') { 'DisplayOrientation' } else { $goTypes[$type] }
         Require-Condition ($coding -ieq $key.Replace('_','') -and $properties.ContainsKey($coding) -and
-            $properties[$coding] -ceq $goTypes[$type]) "$name.$key coding key or type"
+            $properties[$coding] -ceq $swiftType) "$name.$key coding key or type"
     }
     $decimal = @([regex]::Matches($body, 'json:"(\w+),string"') | ForEach-Object { $_.Groups[1].Value })
     $wrapped = @([regex]::Matches($swiftBody, '@WireDecimal public var (\w+):') | ForEach-Object { $_.Groups[1].Value })
@@ -184,11 +198,15 @@ Test-Schema DecodeLimits (Read-Source 'internal/clientcore/budget.go') 10
 Test-Schema DecodeBudget (Read-Source 'internal/media/limits.go') 9
 Test-Schema PeerRecord (Read-Source 'internal/rendezvous/identity.go') 8
 Test-Schema PresentationID (Read-Source 'internal/viewerwire/presentation_v3.go') 8
+Test-Schema SessionNetworkStats $mediaGo 18 sessionStatsResponse
+Test-Schema DisplayStateSnapshot $displayGo 20 displayState
+Test-Schema DisplayMode $displayGo 3 displayMode
+Test-Schema MobileSafeArea $displayGo 4 safeInsets
 
 # The grouped Request case must actually dispatch to manage. Check each
 # handler's field accesses or string allowlist and its Swift encoding.
-function Get-Branches([string]$method) {
-    $body = Require-Match $client ('(?ms)^func \(c \*Client\) ' + $method + '\(.*?switch cmd \{(.*?)^\t\}')
+function Get-Branches([string]$method, [string]$source = $client) {
+    $body = Require-Match $source ('(?ms)^func \(c \*Client\) ' + $method + '\(.*?switch cmd \{(.*?)^\t\}')
     $branches = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
     foreach ($match in [regex]::Matches($body, '(?ms)^\tcase "(.+?)":\s*(.*?)(?=^\tcase |^\tdefault:|\z)')) {
         foreach ($name in ($match.Groups[1].Value -split '", "')) {
@@ -199,21 +217,27 @@ function Get-Branches([string]$method) {
 }
 $dispatch = Get-Branches 'Request'
 $handlers = Get-Branches 'manage'
+$displayHandlers = Get-Branches 'displayRequest' $displayGo
 $management = 'configure_signal','get_signal_config','import_signal_config','confirm_pair','list_peers','upsert_peer','revoke_peer','pair'
 $control = 'set_render_caps','submit_foreground','bind_text_target','cancel_text_target'
 $commands = [ordered]@{
     set_network='network'; get_signal_config=''; import_signal_config='bundle,token'; confirm_pair='peer_id'
     status=''; disconnect=''; set_budget='budget'; set_profile='profile'; connect='peer,read_only,control_mode'
+    stats=''; set_media_prefs='target_bitrate_mbps,max_fps'; set_audio='enabled,muted'
+    set_display_enabled='enabled,peer_id'; get_display_state=''; restore_display=''
+    set_super_screen='enabled,width,height,dpi,orientation,cutout_avoidance,remember,mobile_safe_area'
     submit_present='present'; submit_touch_tap='x,y'; submit_text_commit='editorGeneration,editRevision,actionID,presentId,text'
     set_render_caps='reliableRenderReceipt,supportsReorderID'
     submit_foreground='challengeId,presentId,auSeq,visibilityEpoch,windowGeneration,focusGeneration'
     bind_text_target='editorGeneration,presentId'; cancel_text_target='editorGeneration'
     configure_signal='url,cert_pin,token'; list_peers=''; upsert_peer='peer'; revoke_peer='peer_id'; pair='code,host_hint'
 }
-$mediaCommands = 'stats','set_media_prefs','set_audio','set_display_enabled','get_display_state','set_super_screen','restore_display'
-Require-Condition ($client.Contains('fields["command"]') -and
-    $dispatch.Count -eq ($commands.Count + $mediaCommands.Count)) 'Request dispatch'
-Compare-Names (@($commands.Keys) + $mediaCommands) @($dispatch.Keys) 'Go dispatch'
+Require-Condition ($client.Contains('fields["command"]') -and $dispatch.Count -eq 28) 'Request dispatch'
+Compare-Names @($commands.Keys) @($dispatch.Keys) 'Go dispatch'
+Compare-Names @('set_display_enabled','get_display_state','set_super_screen','restore_display') @($displayHandlers.Keys) 'Display commands'
+foreach ($name in $displayHandlers.Keys) {
+    Require-Condition ($dispatch[$name] -ceq 'return c.displayRequest(cmd, fields)') "Go dispatch $name"
+}
 foreach ($name in $management) {
     Require-Condition ($dispatch[$name] -ceq 'return c.manage(cmd, fields)') "Go dispatch $name"
 }
@@ -229,7 +253,9 @@ Require-Condition ($dispatch['submit_text_commit'].Contains('return c.controlReq
     $controlGo.Contains('decimal(n) != s') -and $controlGo.Contains('len(fields) != len(names)')) 'Go bound text and canonical IDs'
 $requestKeys = Require-Match $wire '(?s)enum ControllerCommand:.*?enum CodingKeys: [^{]+\{(.*?)\}'
 foreach ($command in $commands.Keys) {
-    $branch = if ($command -cin $management) { $handlers[$command] } else { $dispatch[$command] }
+    $branch = if ($command -cin $management) { $handlers[$command] }
+              elseif ($displayHandlers.ContainsKey($command)) { $displayHandlers[$command] }
+              else { $dispatch[$command] }
     $strings = [regex]::Match($branch, 'stringArgs\(fields, (.*?)\)')
     if ($command -eq 'connect') {
         Require-Condition ($branch.Contains('fields["peer"]') -and $branch.Contains('len(fields) == 1') -and $branch.Contains('return c.connect(peer, false)')) 'Go arity connect'
@@ -237,6 +263,25 @@ foreach ($command in $commands.Keys) {
             $branch.Contains('string(fields["read_only"]) == "false"') -and $branch.Contains('"desktop"') -and
             $wire.Contains('mode: SessionMode = .readOnly') -and $wire.Contains('object.encode("desktop", forKey: .controlMode)')) 'Explicit control opt-in'
         $argsGo = @([regex]::Matches($branch, 'fields\["(\w+)"\]') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+    } elseif ($command -in 'set_media_prefs','set_audio') {
+        $method = if ($command -eq 'set_audio') { 'setAudio' } else { 'setMediaPrefs' }
+        Require-Condition ($branch -ceq "return c.$method(fields)") "Go dispatch $command"
+        $body = Require-Match $mediaGo ("(?ms)^func \(c \*Client\) $method\(.*?\{(.*?)^\}")
+        Require-Condition ($body.Contains('len(fields) == 0 || len(fields) > 2')) "Go arity $command"
+        $argsGo = @([regex]::Matches($body, 'case "(\w+)":') | ForEach-Object { $_.Groups[1].Value })
+        $reply = @([regex]::Matches($body, 'json:"(\w+)"') | ForEach-Object { $_.Groups[1].Value })
+        $expected = if ($command -eq 'set_audio') { 'ok','enabled','muted' } else { 'ok','target_bitrate_mbps','requested_fps_cap' }
+        Compare-Names $expected $reply "$command reply"
+        Require-Condition ($wire.Contains('scanner.check(keys: ["' + ($expected -join '", "') + '"])')) "Swift $command reply"
+    } elseif ($command -eq 'set_display_enabled') {
+        $body = Require-Match $displayGo '(?ms)^func \(c \*Client\) setDisplayEnabled\(.*?\{(.*?)^\}'
+        Require-Condition ($branch.Contains('return c.setDisplayEnabled(fields)') -and
+            $body.Contains('len(f) != 1') -and $body.Contains('len(f) != 2')) 'Go display toggle'
+        $argsGo = @([regex]::Matches($body, 'f\["(\w+)"\]') | ForEach-Object { $_.Groups[1].Value })
+    } elseif ($command -eq 'set_super_screen') {
+        $body = Require-Match $displayGo '(?ms)^func parseSuperScreen\(.*?\{(.*?)^\}'
+        Require-Condition ($branch.Contains('parseSuperScreen(fields)') -and $body.Contains('len(sides) != 4')) 'Go super screen'
+        $argsGo = @([regex]::Matches($body, 'case "(\w+)":') | ForEach-Object { $_.Groups[1].Value })
     } elseif ($command -eq 'set_render_caps') {
         $caps = Require-Match $controlGo '(?s)if cmd == "set_render_caps" \{(.*?)s := c.controlSession'
         Require-Condition ($caps.Contains('len(f) != 2')) 'Render caps arity'
@@ -339,6 +384,13 @@ foreach ($code in 'store_locked','secret_store_unavailable','peer_revoked','peer
 foreach ($event in 'OnState(stateJSON string)','OnVideoConfig(configJSON string, budgetJSON string)','OnVideoAU(packet []byte) int32','OnError(code string, message string)') {
     Require-Condition ($events.Contains($event)) $event
 }
+foreach ($event in 'OnAudioConfig(configJSON string)','OnAudioPacket(packet []byte)','func (c *Client) SetAudioEvents(events AudioEvents)') {
+    Require-Condition ($events.Contains($event)) $event
+}
+Require-Condition ($displayGo.Contains('"error":"display_unavailable"') -and
+    $failures.Contains('case displayUnavailable = "display_unavailable"') -and
+    $native.Contains('case .displayUnavailable:') -and $native.Contains('WireCodec.stateEvent(') -and
+    $wire.Contains('"display_switching"')) 'Display state and errors'
 $store = Require-Match $secrets '(?s)type SecretStore interface \{(.*?)\}'
 $methods = @($store.Trim() -split '\r?\n' | ForEach-Object { $_.Trim() })
 Compare-Names @('Available() bool','Get(key string) ([]byte, error)','Put(key string, value []byte) error','Delete(key string) error') $methods 'Go SecretStore'
@@ -349,13 +401,14 @@ foreach ($selector in 'KeychainAdapter: ControllerSecretStoreProtocol','func ava
 }
 Require-Condition ($native.Contains('let secrets = KeychainAdapter()') -and
     -not $native.Contains('ControllerNewClient(')) 'Protected controller constructor'
-foreach ($selector in 'onState(_ stateJSON: String?)','onVideoConfig(_ configJSON: String?, budgetJSON: String?)','onVideoAU(_ packet: Data?) -> Int32','onError(_ code: String?, message: String?)','ControllerNewClientWithSecrets(directory, secrets, events, &error)','client.request(requestJSON)','client.setForeground(active)','client.sendViewerFrame(frame)','client.close()') {
+foreach ($selector in 'onState(_ stateJSON: String?)','onVideoConfig(_ configJSON: String?, budgetJSON: String?)','onVideoAU(_ packet: Data?) -> Int32','onError(_ code: String?, message: String?)','ControllerNewClientWithSecrets(directory, secrets, events, &error)','client.request(requestJSON)','client.setForeground(active)','client.sendViewerFrame(frame)','client.close()',
+    'ControllerAudioEventsProtocol','onAudioConfig(_ configJSON: String?)','onAudioPacket(_ packet: Data?)','client.setAudioEvents(events)') {
     Require-Condition ($native.Contains($selector)) $selector
 }
 foreach ($signature in 'func NewClientWithSecrets(stateDir string, secrets SecretStore, events Events) (*Client, error)','Request(requestJSON string) string','SetForeground(active bool) error','Close() error','SendViewerFrame(frame []byte) error') {
     Require-Condition (($client+$sink).Contains($signature)) $signature
 }
-Write-Output 'PASS eight Go schemas, 21 request commands, peer and pairing replies, NewClientWithSecrets, SecretStore and gomobile signatures'
+Write-Output 'PASS 12 Go schemas, 28 request commands, media, display, peer and pairing replies, NewClientWithSecrets, SecretStore and gomobile signatures'
 
 Require-Condition ($header.Contains('HeaderSize = 8') -and $wire.Contains('headerSize = 8') -and
     $au.Contains('AU2HeaderSize = 48') -and $wire.Contains('au2HeaderSize = 48')) 'Header sizes'
@@ -510,7 +563,7 @@ foreach ($marker in 'WireCodec.present3','WireCodec.frame(event, id: id)','held.
 Require-Condition ($gate.Contains('verifiedAt = lastIssue') -and $gate.Contains('let verifiedAt, now >= verifiedAt') -and
     [regex]::Matches($native,'WireCodec\.clearInput\(\)').Count -eq 1 -and
     $native -match '(?s)func close\(completion:.*?if mode == .desktop .*?WireCodec.clearInput\(\).*?handle.retire' -and
-    $scene -match '(?s)func resized\(.*?control\?\.pause\(\).*?video.resize\(\)' -and
+    $scene -match '(?s)func resized\(.*?control\?\.pause\(\).*?video.resize\(switching: display.busy \|\| control\?\.waitingForDisplay == true\)' -and
     $scene.Contains('protectedDataWillBecomeUnavailableNotification') -and $scene.Contains('revokeNetwork: true')) 'Resize releases vs terminal clear'
 foreach ($marker in 'pressesBegan','pressesEnded','pressesCancelled','key.keyCode.rawValue','UIHoverGestureRecognizer',
     'UIPanGestureRecognizer','allowedScrollTypesMask','scroll.allowedTouchTypes = []','.indirectPointer',
@@ -526,3 +579,37 @@ Require-Condition ($bar -match '\u53d1\u9001\u6587\u5b57' -and [regex]::Matches(
     $editor.Contains('text.utf8.count <= 256') -and $editor.Contains('text.utf16.count <= 64') -and
     $editor.Contains('UnicodePolicy.init') -and ($desktop+$native+$canvas+$bar) -notmatch 'UIPasteboard|UIKeyCommand\(') 'Explicit local draft and HID scope'
 Write-Output 'PASS desktop lifecycle, single writer, input leases, pointer, keyboard and bound text source checks'
+
+$audio = $ios['App/AudioPlayer.swift']
+$opus = $ios['Sources/LandRemoteCore/OpusAudio.swift']
+$display = $ios['Sources/LandRemoteCore/SuperScreen.swift']
+$settings = $ios['App/SessionSettings.swift']
+$diagnostics = $ios['App/Diagnostics.swift']
+Require-Condition ($ports.Contains('binary.BigEndian.PutUint16(frame[0:2], packet.SequenceNumber)') -and
+    $ports.Contains('binary.BigEndian.PutUint32(frame[2:6], packet.Timestamp)') -and
+    $ports.Contains('copy(frame[6:], packet.Payload)') -and $ports.Contains('len(packet.Payload) > 4096') -and
+    $opus.Contains('headerSize = 6') -and $opus.Contains('maxPayload = 4_096') -and
+    $opus.Contains('UInt16(bigEndian:') -and $opus.Contains('UInt32(bigEndian:') -and
+    $opus.Contains('fromByteOffset: 2') -and $opus.Contains('dropFirst(Self.headerSize)') -and
+    $native.Contains('packet.withUnsafeBytes') -and $native.Contains('client.setAudioEvents(nil)')) 'Opus packet layout and ownership'
+$format = Require-Match $ports 'ae\.OnAudioConfig\(.([^\r\n]+).\)'
+Require-Condition ($ios['Tests/LandRemoteCoreTests/OpusAudioTests.swift'].Contains($format) -and
+    $audio.Contains('kAudioFormatOpus') -and $audio.Contains('AVAudioConverter(') -and
+    $audio.Contains('AVAudioPlayerNode()') -and $audio.Contains('AVAudioEngine()') -and
+    $audio.Contains('OpusJitterQueue()') -and $native.Contains('audio.stop()')) 'Opus format, player and teardown'
+Require-Condition ($life -match '(?s)submit\(\.setAudio\(enabled: true.*?if mode == .desktop.*?submit\(\.setDisplayEnabled\(enabled: true\).*?submit\(\.connect' -and
+    -not $life.Contains('setSuperScreen') -and $desktop.Contains('transition.permitsInput') -and
+    $native.Contains('displayTicket == displayGeneration') -and $display.Contains('avoidCutout = false') -and
+    $display.Contains('guard enabled || confirmation != nil') -and $canvas.Contains('window.safeAreaInsets') -and
+    $canvas.Contains('screen.nativeScale') -and $canvas.Contains('screen.nativeBounds') -and
+    $scene.Contains('session.request(.getDisplayState)') -and $settings.Contains('confirmation: remember') -and
+    $settings.Contains('owner.restoreDisplay()')) 'Super Screen negotiation, consent, physical pixels and switch fence'
+Require-Condition ($screen -match '\u8fdb\u5165\u684c\u9762' -and $screen -match '\u4ec5\u89c2\u770b' -and
+    $desktop.Contains('UIDevice.current.userInterfaceIdiom == .pad') -and $desktop.Contains('TouchMode.load(peer:') -and
+    $canvas.Contains('control.directTouch') -and $bar.Contains('ShortcutEditor(') -and
+    $keyboard.Contains('chordError') -and $scene.Contains('session.request(.stats)') -and
+    $scene.Contains('ThermalPolicy.liveCap') -and $scene.Contains('session.request(.setMediaPrefs(') -and
+    $scene.Contains('session.request(.setAudio(muted:') -and $videoSink.Contains('meter.present(') -and
+    $diagnostics.Contains('NetworkHUD') -and $settings.Contains('1...300') -and
+    ($ios.Keys | Where-Object { $_ -match '\.(swift|mm|h)$' } | ForEach-Object { $ios[$_] }) -join '' -notmatch 'UIPasteboard|NSPasteboard') 'Mobile session surface and media controls'
+Write-Output 'PASS Opus packet, playback, diagnostics, thermal cap, per-peer input, shortcuts and Super Screen source checks'
