@@ -231,6 +231,34 @@ func TestControlQueueOverflowFailsClosed(t *testing.T) {
 		t.Fatal("overflow")
 	}
 }
+func TestControlWheelIsOrderedAndStateless(t *testing.T) {
+	f := activeControl(t)
+	p := viewerwire.MappedPointer{PresentationID: f.receipt.PresentationID}
+	w := viewerwire.InputEvent2{PresentationID: p.PresentationID, Kind: "wheel", X: -120, Y: 240}
+	checkControl(t, f.Pointer(p))
+	checkControl(t, f.Key(w))
+	checkControl(t, f.Key(w))
+	checkControl(t, f.Pointer(p))
+	c := f.control
+	if len(c.queue) != 4 || c.edges != 2 || len(c.planned) != 0 {
+		t.Fatal("wheel coalesced or treated as a held edge")
+	}
+	checkControl(t, c.flush(f.at))
+	want := inputwire.EncodeInput(inputwire.StampedEvent{Epoch: c.current.tag.Epoch, Event: input.Event{Kind: input.Wheel, X: -120, Y: 240}})
+	if len(c.held) != 0 || !bytes.Equal(f.sent[len(f.sent)-2], want) {
+		t.Fatal("wheel encoding or holder")
+	}
+	w.Down = true
+	if f.Key(w) == nil {
+		t.Fatal("wheel down")
+	}
+	w.Down = false
+	w.AUSeq++
+	if f.Key(w) == nil {
+		t.Fatal("stale wheel")
+	}
+}
+
 func TestControlEdgesAndResidence(t *testing.T) {
 	f := activeControl(t)
 	p := viewerwire.MappedPointer{PresentationID: f.receipt.PresentationID}

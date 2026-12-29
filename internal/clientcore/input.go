@@ -26,6 +26,9 @@ func (s *Session) Pointer(p viewerwire.MappedPointer) error {
 	return s.enqueue(p.PresentationID, e)
 }
 func (s *Session) Key(k viewerwire.InputEvent2) error {
+	if k.Kind == "wheel" && k.Code == 0 && !k.Down && (k.X != 0 || k.Y != 0) {
+		return s.enqueue(k.PresentationID, input.Event{Kind: input.Wheel, X: k.X, Y: k.Y})
+	}
 	if k.Kind != "key" || k.X != 0 || k.Y != 0 || !hid.KeyboardUsage(k.Code) || hid.Lock(k.Code) != 0 {
 		return input.ErrEvent
 	}
@@ -59,10 +62,11 @@ func (s *Session) enqueue(id viewerwire.PresentationID, e input.Event) error {
 			return input.ErrOutside
 		}
 	}
-	if !motion {
-		if c.edges >= 128 {
-			return c.revoke("input_overflow")
-		}
+	// Wheel deltas are ordered and bounded, but never acquire a holder.
+	if !motion && c.edges >= 128 {
+		return c.revoke("input_overflow")
+	}
+	if e.Kind == input.Key || e.Kind == input.Button {
 		if c.planned[key] == e.Down {
 			return input.ErrEvent
 		}
@@ -106,7 +110,7 @@ func (c *control) flush(now time.Time) error {
 		if err := c.send(inputwire.EncodeInput(inputwire.StampedEvent{Epoch: c.current.tag.Epoch, Event: e})); err != nil {
 			return err
 		}
-		if e.Kind != input.Absolute {
+		if e.Kind == input.Key || e.Kind == input.Button {
 			k := edge{e.Kind, e.Code}
 			if e.Down {
 				c.held[k] = true
