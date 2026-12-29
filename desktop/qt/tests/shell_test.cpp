@@ -4795,6 +4795,7 @@ private slots:
             QVERIFY(click(ui.window, "managedPairButton"));
             QTRY_VERIFY(ui.visible("pairDirectAddrField"));
             QVERIFY(!ui.window->findChild<QQuickItem *>("pairTransportServer")->isEnabled());
+            QVERIFY(ui.visible("pairConfigureSignalButton"));
             saveFixtureImage(ui.window, "pair-managed.png");
             ui.bridge.shutdown();
             QTRY_COMPARE(ui.stopped.count(), 1);
@@ -5156,7 +5157,7 @@ private slots:
         QTRY_COMPARE(ui.stopped.count(), 1);
     }
     void peerManagement() {
-        // 1. Service-managed mode: pair dialog button jumps to General; Reset Identity recycles the controller.
+        // 1. The service can pair over WSS and reset its identity independently.
         {
             Workbench ui("service-controller");
             auto *w = ui.window;
@@ -5165,10 +5166,17 @@ private slots:
             QTRY_VERIFY(b.controllerAvailable());
             QVERIFY(click(w, "addDeviceButton"));
             QTRY_VERIFY(ui.visible("pairDeviceDialog"));
-            QVERIFY(ui.visible("pairManageServiceButton"));
-            saveFixtureImage(w, "pair-service-guidance.png");
-            QVERIFY(click(w, "pairManageServiceButton"));
-            QTRY_VERIFY(!ui.visible("pairDeviceDialog") && ui.visible("settingsDialog"));
+            QVERIFY(!ui.visible("pairConfigureSignalButton"));
+            QVERIFY(!ui.visible("pairDirectAddrField"));
+            QVERIFY(w->findChild<QQuickItem *>("pairTransportServer")->isEnabled());
+            QVERIFY(click(w, "pairRoleHost"));
+            QVERIFY(click(w, "pairStartButton"));
+            QTRY_VERIFY(ui.visible("pairCopyCodeButton"));
+            QCOMPARE(b.pairState()["transport"].toString(), "signal_server");
+            QTest::keyClick(w, Qt::Key_Escape);
+            QTRY_VERIFY(!ui.visible("pairDeviceDialog") && !b.busy());
+            QVERIFY(click(w, "openSettings"));
+            QTRY_VERIFY(ui.visible("settingsDialog"));
             QVERIFY(w->findChild<QQuickItem *>("generalTab")->property("checked").toBool());
             auto *resetBtn = w->findChild<QQuickItem *>("resetIdentityButton");
             QTRY_VERIFY(resetBtn && resetBtn->isEnabled());
@@ -5282,7 +5290,7 @@ private slots:
         QVERIFY(click(w,"signalProbeButton"));
         if (scenario == "campus") {
             QTRY_VERIFY(ui.visible("signalCampusHint"));
-            QVERIFY(label("signalCampusHint").contains("校园网"));
+            QVERIFY(label("signalCampusHint").contains("公开可用"));
             saveFixtureImage(w, "signal-campus.png");
             ui.shell.exitApp(); QTRY_COMPARE(ui.stopped.count(), 1);
             return;

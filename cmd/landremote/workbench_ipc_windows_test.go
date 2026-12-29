@@ -971,3 +971,245 @@ func TestWorkbenchWorkerOperations(t *testing.T) {
 		})
 	}
 }
+
+func livePairWorker(t *testing.T, url, pin string) (*residentRun, *desktopBridge) {
+	t.Helper()
+	dir := t.TempDir()
+	id, err := rendezvous.LoadOrCreateIdentity(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	client, err := rendezvous.StartClient(ctx, rendezvous.ClientConfig{Identity: id, URL: url, CertPin: pin})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.Close)
+	wait, stop := context.WithTimeout(ctx, 5*time.Second)
+	defer stop()
+	if err = client.WaitConnected(wait); err != nil {
+		t.Fatal(err)
+	}
+	store := openPeerStore(dir)
+	router := newSignalRouter(ctx, client)
+	router.dir = dir
+	d := newHostDaemon(id, store, router.host)
+	tracker := newPeerStatusTracker(id, store, router.status)
+	r := &residentRun{dir: dir, ctx: ctx, cancel: cancel, reloadCh: make(chan struct{}), host: d, router: router, client: client, tracker: tracker}
+	r.workers.Go(func() { router.Run(ctx) })
+	r.workers.Go(func() {
+		if err := tracker.Run(ctx); err != nil {
+			t.Error(err)
+		}
+	})
+	r.workers.Go(func() {
+		if err := d.Run(ctx, PairedVideoHostConfig{Source: "pattern", Policy: policyForStateDir(dir)}); err != nil && ctx.Err() == nil {
+			t.Error(err)
+		}
+	})
+	t.Cleanup(r.close)
+	shutdown, err := listenWorkbench(ctx, dir, r, testPipeUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(shutdown)
+	b := newServiceBridge(ctx, residentOptions{dir: dir}, workbenchDial(dir, testPipeUser))
+	t.Cleanup(b.Close)
+	if s := pairRPC(t, b, "snapshot", nil).PairState; !s.ServiceManaged || !s.CanPairServer {
+		t.Fatalf("live capability %+v", s)
+	}
+	return r, b
+}
+
+func TestWorkbenchServerPairLive(t *testing.T) {
+	url, pin, srv, stop := startLocalRendezvous(t, "")
+	t.Cleanup(stop)
+	host, b := livePairWorker(t, url, pin)
+	ctrl, other := livePairWorker(t, url, pin)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	tryBusy := func() {
+		t.Helper()
+		f := streamWorkbenchPair(ctx, b.worker.dial, desktopPairRequest{Role: "host"}, func(workbenchPairFrame) { t.Error("admitted concurrent host") })
+		if f.Phase != "failed" || !strings.Contains(f.Error, "会话") {
+			t.Fatalf("busy: %+v", f)
+		}
+	}
+	lease, err := acquireSessionLease(host.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tryBusy()
+	lease()
+	if _, err := host.beginMaintenance(); err != nil {
+		t.Fatal(err)
+	}
+	tryBusy()
+	host.abortMaintenance()
+	sharingWait(t, "maintenance release", func() bool {
+		host.host.mu.RLock()
+		defer host.host.mu.RUnlock()
+		return !host.host.recovering && host.host.recoveryID == ""
+	})
+	begin := func() string {
+		t.Helper()
+		if reply := pairRPC(t, b, "start-pair", map[string]any{"transport": "signal_server", "role": "host", "label": "Studio"}); !reply.OK {
+			t.Fatal(reply.Message)
+		}
+		s := pairPhase(t, b, "waiting").PairState
+		if s.Code == "" || s.ExpiresInSec <= 0 {
+			t.Fatal("missing code")
+		}
+		return s.Code
+	}
+	begin()
+	tryBusy()
+	if _, err := host.beginMaintenance(); err == nil {
+		t.Fatal("maintenance admitted")
+	}
+	if _, _, err := host.router.openViewer(ctx, ctrl.host.id.DeviceID); err == nil {
+		t.Fatal("viewer admitted")
+	}
+	var inbound func()
+	if err := host.host.reserveInbound(host.dir, &inbound); err == nil {
+		inbound()
+		t.Fatal("inbound admitted")
+	}
+	for _, op := range []string{"reload-worker", "reset-identity"} {
+		if got := b.worker.operate(ctx, op); got.Code != "busy" {
+			t.Fatal(op, got.Code)
+		}
+	}
+	// A quiet stream outlives the short workbench handshake.
+	select {
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	case <-time.After(workbenchTimeout + 100*time.Millisecond):
+	}
+	if !pairRPC(t, b, "snapshot", nil).PairState.Active {
+		t.Fatal("stream ended at handshake timeout")
+	}
+	pairRPC(t, b, "cancel-pair", nil)
+	pairPhase(t, b, "cancelled")
+	sharingWait(t, "worker released reservation", func() bool {
+		s, code := workerSnapshot(ctx, b.worker.dial, workbenchRequest{Op: "snapshot"})
+		return code == "ok" && !s.SessionBusy && s.CanPairServer
+	})
+	if host.stopped() || !host.client.Connected() || srv.OnlineCount() != 2 {
+		t.Fatal("cancel stopped host")
+	}
+	if peers, err := host.host.store.List(); err != nil || len(peers) != 0 {
+		t.Fatal("cancel committed a peer")
+	}
+	pairRPC(t, b, "reset-pair", nil)
+	code := begin()
+	if reply := pairRPC(t, other, "start-pair", map[string]any{"transport": "signal_server", "role": "controller", "code": code, "label": "Laptop"}); !reply.OK {
+		t.Fatal(reply.Message)
+	}
+	h, c := pairPhase(t, b, "paired").PairState, pairPhase(t, other, "paired").PairState
+	if h.SAS != c.SAS || len(h.SAS) != 6 || h.PeerName != "Laptop" || c.PeerName != "Studio" || h.Code != "" || c.Code != "" {
+		t.Fatal("incorrect service pair result")
+	}
+	for _, r := range []*residentRun{host, ctrl} {
+		peers, err := r.host.store.List()
+		if err != nil || len(peers) != 1 || r.stopped() || !r.client.Connected() {
+			t.Fatal("pair commit or worker lost", err)
+		}
+		if r == ctrl {
+			sharingWait(t, "tracker refresh", func() bool {
+				rows, _ := r.tracker.Snapshot()
+				return len(rows) == 1 && rows[0].ID == host.host.id.DeviceID
+			})
+		} else {
+			sharingWait(t, "controller presence", func() bool { return r.client.PeerOnline(ctrl.host.id.DeviceID) })
+		}
+	}
+	// Three attempts already used by the two hosts and one controller.
+	for range 7 {
+		if _, err := defaultPairClient(ctrl.client).PairController(ctx, code, ""); err == nil || errors.Is(err, rendezvous.ErrPairRateLimited) {
+			t.Fatal("unexpected join", err)
+		}
+	}
+	pairRPC(t, b, "reset-pair", nil)
+	if reply := pairRPC(t, b, "start-pair", map[string]any{"transport": "signal_server", "role": "host"}); !reply.OK {
+		t.Fatal(reply.Message)
+	}
+	if s := pairPhase(t, b, "failed").PairState; s.Error != "配对请求过于频繁，请稍后再试。" || s.Code != "" {
+		t.Fatal("rate-limit projection", s.Error)
+	}
+}
+
+func TestWorkbenchServerPairAuthorization(t *testing.T) {
+	f := newWorkbenchFixture(t)
+	var calls atomic.Int32
+	stop := f.listen(t, func(windows.Handle) bool { return calls.Add(1) == 1 })
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	got := streamWorkbenchPair(ctx, f.dial, desktopPairRequest{Role: "host"}, nil)
+	if got.Error != "配对需要当前登录用户授权。" || calls.Load() != 2 {
+		t.Fatal("console switch", got)
+	}
+	stop()
+	f.listen(t, testPipeUser)
+	for _, bad := range []map[string]any{
+		{"Role": "host", "Code": ""}, {"Role": "host", "Peer": ""}, {"Role": "host", "URL": "wss://example.invalid"},
+		{"Role": "host", "Label": strings.Repeat("字", 65)}, {"Role": "host", "Label": "a\nb"}, {"Role": "controller", "Code": "bad"}, {"Role": "other"},
+	} {
+		bad["Version"], bad["Op"] = 1, "server-pair"
+		conn, err := f.dial(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.SetDeadline(time.Now().Add(workbenchTimeout))
+		if err := writeWorkbench(conn, bad); err != nil {
+			t.Fatal(err)
+		}
+		var reply workbenchPairFrame
+		err = readWorkbench(conn, &reply, 1024)
+		conn.Close()
+		if err == nil {
+			t.Fatalf("accepted unexpected fields: %v", bad)
+		}
+	}
+}
+
+func TestWorkbenchServerPairRejectsManagedDomain(t *testing.T) {
+	f := newWorkbenchFixture(t)
+	old := probeInvocation
+	defer func() { probeInvocation = old }()
+	probeInvocation = func([]string) (ModeProbe, managedDispatch) {
+		return ModeProbe{Role: clientRole, Anchor: present, Service: present, ServiceRunning: true, InstallationID: "managed", ServiceInstallationID: "managed", ProtectedAnchor: true, SupportedImage: true}, nil
+	}
+	stop := f.listen(t, testPipeUser)
+	defer stop()
+	frame := streamWorkbenchPair(t.Context(), f.dial, desktopPairRequest{Role: "host"}, nil)
+	if frame.Error != "配对需要当前登录用户授权。" || f.r.stopped() {
+		t.Fatal("legacy pair crossed managed boundary", frame)
+	}
+}
+
+func TestWorkbenchServerPairRechecksIdentity(t *testing.T) {
+	url, pin, _, stop := startLocalRendezvous(t, "")
+	t.Cleanup(stop)
+	host, b := livePairWorker(t, url, pin)
+	ctrl, _ := livePairWorker(t, url, pin)
+	if reply := pairRPC(t, b, "start-pair", map[string]any{"transport": "signal_server", "role": "host"}); !reply.OK {
+		t.Fatal(reply.Message)
+	}
+	s := pairPhase(t, b, "waiting").PairState
+	if _, err := rendezvous.ReplaceIdentity(host.dir); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if _, err := defaultPairClient(ctrl.client).PairController(ctx, s.Code, ""); err != nil {
+		t.Fatal(err)
+	}
+	if frame := pairPhase(t, b, "failed").PairState; !strings.Contains(frame.Error, "身份已更改") {
+		t.Fatal(frame.Error)
+	}
+	if peers, err := host.host.store.List(); err != nil || len(peers) != 0 {
+		t.Fatal("stale identity committed a pairing")
+	}
+}

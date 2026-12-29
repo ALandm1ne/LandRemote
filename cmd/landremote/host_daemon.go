@@ -77,6 +77,7 @@ type HostDaemon struct {
 	execution          *revocationBarrier
 	managedAdmission   func(reconnect bool) (release func(), err error)
 	persistRestriction func(ExecutionSnapshot) error
+	pairingActive      bool // set together with SignalRouter.pairingActive under router.mu -> host.mu
 	admissionPending   bool // protected by mu
 
 	// Presentation only; this callback never grants input or authorizes capture.
@@ -140,7 +141,7 @@ func (d *HostDaemon) Snapshot() rendezvous.HostStatusPayload {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	p := d.status
-	if d.maintenance.Active {
+	if d.maintenance.Active || d.pairingActive {
 		p.Ready = false
 	}
 	if time.Since(d.observedAt) >= localObservationLease || d.execution != nil && !d.execution.Allows(executeVideo) {
@@ -173,6 +174,9 @@ func (d *HostDaemon) beginMaintenanceLocked(id string, legacyIPC bool) (Maintena
 		err := errors.New("主机已停止，无法确认会话清理状态")
 		return maintenanceUnavailable(err), err
 	default:
+	}
+	if d.pairingActive {
+		return maintenanceUnavailable(errMaintenanceBusy), errMaintenanceBusy
 	}
 	if d.maintenance.Active {
 		if id != "" && id != d.maintenance.ID || legacyIPC && !d.legacyIPC {
@@ -342,7 +346,7 @@ func (d *HostDaemon) reserveInbound(dir string, lease *func()) error {
 	var round uint64
 	if d != nil {
 		d.mu.Lock()
-		if d.maintenance.Active || d.admissionPending {
+		if d.maintenance.Active || d.admissionPending || d.pairingActive {
 			d.mu.Unlock()
 			return errUpdateMaintenanceActive
 		}
@@ -545,7 +549,7 @@ func (d *HostDaemon) report(state, peer, mode string, desktopReady, superActive 
 	if old.Busy != d.status.Busy || old.ActivePeer != d.status.ActivePeer || d.superScreenActive != superActive {
 		d.activityChangedLocked(peer != "" && old.ActivePeer != d.status.ActivePeer)
 	}
-	d.status.Ready = available && !d.status.Busy && !d.maintenance.Active
+	d.status.Ready = available && !d.status.Busy && !d.maintenance.Active && !d.pairingActive
 	d.superScreenActive = superActive
 	d.status.ControlMode = mode
 	changed := old != d.status || time.Since(d.observedAt) >= localObservationLease
@@ -621,7 +625,9 @@ func (d *HostDaemon) publish(peer string) {
 	if address != p.LANIP {
 		p.LANIP = address
 		available := address != "" && d.desktopReady && (p.SessionState == hostOrdinaryDesktop || p.SessionState == hostLoginScreen)
-		p.Ready = available && !p.Busy && !d.MaintenanceStatus().Active
+		d.mu.RLock()
+		p.Ready = available && !p.Busy && !d.maintenance.Active && !d.pairingActive
+		d.mu.RUnlock()
 		p.ControlMode = ""
 		if available {
 			p.ControlMode = d.offeredMode

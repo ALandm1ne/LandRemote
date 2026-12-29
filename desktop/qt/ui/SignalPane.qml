@@ -817,7 +817,7 @@ Item {
             objectName: "signalCampusHint"
             visible: pane.showReport && pane.current.id === "builtin-default"
                 && pane.result.profileId === pane.current.id && !pane.probing && !pane.result.ok && !pane.result.cancelled
-            text: qsTr("默认内测信令仅限校园网。同一局域网内选择「局域网 / 直连」，只需配对码即可配对，之后会自动发现设备，无需配置端点。")
+            text: qsTr("默认内测信令公开可用，配对请求受频率限制。同一局域网内选择「局域网 / 直连」，只需配对码即可配对，之后会自动发现设备，无需配置端点。")
         }
         Row {
             visible: pane.stage >= 0 && !!pane.result.observed_pin

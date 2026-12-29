@@ -445,6 +445,25 @@ func (r *residentRun) stopped() bool {
 	}
 }
 
+// Both gates change together. No file, pipe or network operations while
+// holding either lock. A change also invalidates pending maintenance snapshots.
+func (r *residentRun) setPairReservation(active bool) bool {
+	r.router.mu.Lock()
+	defer r.router.mu.Unlock()
+	d := r.host
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if active && (r.stopped() || r.ctx.Err() != nil || d.execution != nil || d.pairingActive ||
+		r.router.viewer != nil || r.router.maintenance || d.maintenance.Active || d.recoveryID != "" || d.recovering ||
+		d.admissionPending || d.inboundState != "" || d.status.Busy || d.superScreenActive || localSessions.Load() != 0) {
+		return false
+	}
+	d.pairingActive, r.router.pairingActive = active, active
+	d.activityChangedLocked(active)
+	d.notifyPolicy()
+	return true
+}
+
 // Serialize the local and workbench route gates with the host transition.
 // Existing routes stay open for the controller's signed close.
 func (r *residentRun) beginMaintenance() (MaintenanceStatus, error) {
@@ -656,7 +675,7 @@ func (r *residentRun) roundStatus(ctx context.Context, v2 bool) (MaintenanceStat
 			a.OutboundState = "active"
 		}
 	}
-	a.SessionBusy = a.Busy || a.ActiveSessions > 0 || a.OutboundState != ""
+	a.SessionBusy = d.pairingActive || a.Busy || a.ActiveSessions > 0 || a.OutboundState != ""
 	return s, a, nil
 }
 
@@ -676,6 +695,10 @@ func (r *residentRun) observation() *workbenchSnapshot {
 		ControlAllowed: r.host.configuredControlAllowed(),
 		ActiveSessions: n, SessionBusy: n > 0 || p.Busy,
 		local: p, connected: connected,
+	}
+	if client := defaultPairClient(r.client); client != nil {
+		s.ServerConfigured = true
+		s.CanPairServer = client.CanPair()
 	}
 	if r.disableInboundHost {
 		s.Host = "需启用系统服务"

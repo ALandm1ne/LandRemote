@@ -17,7 +17,15 @@ import (
 )
 
 const pairLifetime = 2 * time.Minute
-const servicePairNotice = "后台服务正在使用信令连接。请选择局域网或直连配对，同一局域网内只需输入配对码。"
+const servicePairNotice = "可直接配对。使用服务器配对前，请在设置中配置默认信令服务器。"
+const servicePairConnecting = "后台信令正在连接中，稍后可使用信令服务器配对，或先使用局域网 / 直连配对。"
+
+func serverPairFailure(err error) string {
+	if errors.Is(err, rendezvous.ErrPairRateLimited) {
+		return "配对请求过于频繁，请稍后再试。"
+	}
+	return "服务器配对失败，请检查信令连接和配对码。"
+}
 
 type desktopPairRequest struct {
 	Role       string `json:"role"`
@@ -99,16 +107,16 @@ func (b *desktopBridge) pairSnapshotLocked() *desktopPairState {
 	}
 	s.ServiceManaged = b.worker != nil
 	if s.ServiceManaged {
-		if s.Phase == "idle" {
-			s.Notice = servicePairNotice
+		w := b.worker.latest
+		s.CanPairServer = w != nil && w.CanPairServer
+		if s.Phase == "idle" && !s.CanPairServer {
+			s.Notice = workerPairNotice(w, b.dir)
 		}
 		if !s.CanPairDirect {
 			// A worker with no signaling profile can exit before creating its pipe.
 			// It owns key provisioning. Do not create a replacement identity.
 			if b.offlinePairIdentity() != nil {
 				s.CanPairDirect = true
-			} else {
-				s.Notice = "尚未确认系统服务的设备身份，请等待服务启动后重试。"
 			}
 		}
 		return &s
@@ -126,7 +134,7 @@ func (b *desktopBridge) pairSnapshotLocked() *desktopPairState {
 	u, e := url.Parse(raw)
 	s.CanPairServer = s.CanPairDirect && err == nil && e == nil && u.Scheme == "wss" && u.Host != ""
 	if !s.CanPairServer && s.Phase == "idle" {
-		s.Notice = "可直接配对。使用服务器配对前，请在设置中配置默认信令服务器。"
+		s.Notice = servicePairNotice
 	} else if s.Phase == "idle" {
 		for _, server := range p.ICEServers {
 			if server.CredentialRequired && server.CredentialRef == "" {
@@ -136,6 +144,22 @@ func (b *desktopBridge) pairSnapshotLocked() *desktopPairState {
 		}
 	}
 	return &s
+}
+
+func workerPairNotice(w *workbenchSnapshot, dir string) string {
+	if w != nil {
+		if w.ServerConfigured || w.SessionBusy {
+			return servicePairConnecting
+		}
+		return servicePairNotice
+	}
+	// A missing worker may still be starting. This fallback only chooses
+	// guidance, never authority or credentials.
+	settings, err := loadSignalSettings(dir)
+	if err != nil || settings.v2 != nil || findSignal(settings.cfg, settings.cfg.DefaultProfileID).Mode == rendezvous.ModeSignalServer || os.Getenv("LANDREMOTE_SIGNAL_URL") != "" {
+		return servicePairConnecting
+	}
+	return servicePairNotice
 }
 
 func (b *desktopBridge) offlinePairIdentity() *rendezvous.Identity {
@@ -203,8 +227,44 @@ func (m *trayModel) startPair(p desktopPairRequest, offline *rendezvous.Identity
 	}
 	id := m.id
 	if m.external != nil {
-		if p.Transport != "direct" {
-			return refuse(servicePairNotice)
+		if p.Transport == rendezvous.ModeSignalServer {
+			w, ok := m.external.(*workbenchBackend)
+			if !ok {
+				return refuse(servicePairNotice)
+			}
+			if s := w.latest; s != nil && (s.Busy || s.SessionBusy || s.ActiveSessions > 0) {
+				return refuse(busy)
+			}
+			if id == nil || w.latest == nil || !w.latest.CanPairServer {
+				return refuse(workerPairNotice(w.latest, m.o.dir))
+			}
+			// The worker owns admission and the only store commit for this path.
+			ctx, cancel := context.WithTimeout(m.ctx, pairLifetime+workbenchTimeout)
+			m.expires = time.Now().Add(pairLifetime)
+			m.pairing, m.pairCancel, m.pairState = true, cancel, state
+			dial := w.dial
+			m.action(func() {
+				defer cancel()
+				final := streamWorkbenchPair(ctx, dial, p, func(frame workbenchPairFrame) {
+					m.mu.Lock()
+					defer m.mu.Unlock()
+					if ctx.Err() == nil {
+						m.pairState.Phase, m.pairState.Code = "waiting", frame.Code
+						m.expires = time.Now().Add(time.Duration(frame.ExpiresInSec) * time.Second)
+					}
+				})
+				m.mu.Lock()
+				defer m.mu.Unlock()
+				state.Active = false
+				state.Phase, state.Error = final.Phase, final.Error
+				if final.Phase == "paired" {
+					state.SAS, state.PeerID, state.PeerName = final.SAS, final.PeerID, final.PeerName
+				} else if errors.Is(ctx.Err(), context.Canceled) {
+					state.Phase, state.Error = "cancelled", ""
+				}
+				m.pairing, m.pairCancel, m.pairState = false, nil, state
+			})
+			return ""
 		}
 		if id == nil {
 			id = offline
@@ -294,6 +354,27 @@ func (m *trayModel) samePairIdentity(id *rendezvous.Identity) bool {
 	return current != nil && current.DeviceID == id.DeviceID && (m.id == nil || m.id.DeviceID == id.DeviceID)
 }
 
+func directPairError(err error, fallback string) error {
+	switch {
+	case errors.Is(err, ErrEgressDenied):
+		return errors.New("当前网络策略不允许此直连地址，请检查网卡和允许的网段。")
+	case errors.Is(err, ErrEgressUnverified):
+		return errors.New("无法确认安全网络路由，请检查网卡和路由设置后重试。")
+	}
+	return errors.New(fallback)
+}
+
+func desktopPairController(ctx context.Context, profile rendezvous.SignalProfile, id *rendezvous.Identity, p desktopPairRequest) (rendezvous.DirectPairControllerConfig, error) {
+	cfg := pairControllerConfig(profile, id, p.DirectAddr, p.Code, p.Label)
+	if strings.TrimSpace(p.DirectAddr) != "" {
+		return cfg, nil
+	}
+	cfg.DialPolicy = lanPeerPolicy(profile)
+	addr, err := discoverPair(ctx, profile, p.Code)
+	cfg.Addr = addr
+	return cfg, err
+}
+
 func (m *trayModel) runPair(ctx context.Context, p desktopPairRequest, id *rendezvous.Identity, r *residentRun) (rendezvous.PairResult, error) {
 	var result rendezvous.PairResult
 	var err error
@@ -322,7 +403,7 @@ func (m *trayModel) runPair(ctx context.Context, p desktopPairRequest, id *rende
 		if p.Role == rendezvous.RoleHost {
 			host, e := pairHostConfig(profile, id, lanListenAddr(p.ListenPort))
 			if e != nil {
-				return result, errors.New("无法监听配对端口，请检查可用网卡或更换端口后重试。")
+				return result, directPairError(e, "无法监听配对端口，请检查可用网卡或更换端口后重试。")
 			}
 			beaconCtx, stop := context.WithCancel(ctx)
 			var advertiser sync.WaitGroup
@@ -340,18 +421,16 @@ func (m *trayModel) runPair(ctx context.Context, p desktopPairRequest, id *rende
 				return result, errors.New("尝试次数过多，请重新生成配对码。")
 			}
 			if err != nil {
-				return result, errors.New("无法监听配对端口，请更换端口后重试。")
+				return result, directPairError(err, "无法监听配对端口，请更换端口后重试。")
 			}
 		} else {
-			if strings.TrimSpace(p.DirectAddr) == "" {
-				p.DirectAddr, err = discoverPair(ctx, profile, p.Code)
-				if err != nil {
-					return result, err
-				}
+			controller, e := desktopPairController(ctx, profile, id, p)
+			if e != nil {
+				return result, e
 			}
-			result, err = rendezvous.RunDirectPairController(ctx, pairControllerConfig(profile, id, p.DirectAddr, p.Code, p.Label))
+			result, err = rendezvous.RunDirectPairController(ctx, controller)
 			if err != nil {
-				return result, errors.New("直连配对失败，请核对地址、端口和配对码。")
+				return result, directPairError(err, "直连配对失败，请核对地址、端口和配对码。")
 			}
 		}
 		return result, nil
@@ -377,13 +456,73 @@ func (m *trayModel) runPair(ctx context.Context, p desktopPairRequest, id *rende
 		if e != nil {
 			return result, errors.New("无法生成配对码。")
 		}
-		waiting(code, nil)
-		result, err = rendezvous.RunPairHost(ctx, cfg, code, p.Label, pairLifetime)
+		result, err = rendezvous.RunPairHostWithWait(ctx, cfg, code, p.Label, pairLifetime, func() { waiting(code, nil) })
 	} else {
 		result, err = rendezvous.RunPairController(ctx, cfg, p.Code, p.Label)
 	}
 	if err != nil {
-		return result, errors.New("服务器配对失败，请检查信令连接和配对码。")
+		return result, errors.New(serverPairFailure(err))
 	}
 	return result, nil
+}
+
+func streamWorkbenchPair(ctx context.Context, dial workbenchDialer, p desktopPairRequest, waiting func(workbenchPairFrame)) workbenchPairFrame {
+	failure := workbenchPairFrame{Phase: "failed", Error: "无法连接后台配对服务，请稍后重试。"}
+	handshake, stop := context.WithTimeout(ctx, workbenchTimeout)
+	defer stop()
+	c, err := dial(handshake)
+	if err != nil {
+		return failure
+	}
+	defer c.Close()
+	closeOnCancel := context.AfterFunc(ctx, func() { c.Close() })
+	defer closeOnCancel()
+	deadline, _ := handshake.Deadline()
+	req := workbenchRequest{Version: 1, Op: "server-pair", Role: p.Role, Code: p.Code, Label: p.Label}
+	var ack workbenchPairFrame
+	if c.SetDeadline(deadline) != nil || writeWorkbench(c, req) != nil || readWorkbench(c, &ack, 1024, "Phase", "Code") != nil ||
+		handshake.Err() != nil || ack.Phase != "admission" {
+		return failure
+	}
+	switch ack.Code {
+	case "ok":
+	case "busy":
+		failure.Error = "远程会话或更新正在进行，请结束后再配对。"
+		return failure
+	case "access-denied":
+		failure.Error = "配对需要当前登录用户授权。"
+		return failure
+	case "pair-unavailable":
+		failure.Error = servicePairConnecting
+		return failure
+	default:
+		return failure
+	}
+	if c.SetReadDeadline(time.Now().Add(pairLifetime+workbenchTimeout)) != nil {
+		return failure
+	}
+	expectWait := p.Role == rendezvous.RoleHost
+	for {
+		var frame workbenchPairFrame
+		if readWorkbench(c, &frame, 4096, "Phase") != nil {
+			return failure
+		}
+		switch frame.Phase {
+		case "waiting":
+			if _, err := rendezvous.NormalizePairCode(frame.Code); err != nil || !expectWait || frame.ExpiresInSec < 0 || frame.ExpiresInSec > int(pairLifetime.Seconds()) {
+				return failure
+			}
+			expectWait = false
+			waiting(frame)
+		case "paired":
+			if expectWait || len(frame.SAS) != 6 || frame.PeerID == "" {
+				return failure
+			}
+			return frame
+		case "failed", "cancelled":
+			return frame
+		default:
+			return failure
+		}
+	}
 }

@@ -107,17 +107,9 @@ Views.KleinDialog {
             Hint { visible: !!text; text: dialog.info.notice || "" }
             RowLayout {
                 Layout.fillWidth: true
-                visible: !!dialog.info.serviceManaged || !dialog.info.canPairServer
-                Views.ViewButton {
-                    objectName: "pairManageServiceButton"
-                    visible: !!dialog.info.serviceManaged
-                    text: qsTr("前往设置管理服务")
-                    implicitHeight: 28
-                    onClicked: dialog.openSettingsRequested(0)
-                }
+                visible: !dialog.info.canPairServer && !dialog.bridge.managedMode
                 Views.ViewButton {
                     objectName: "pairConfigureSignalButton"
-                    visible: !dialog.info.serviceManaged && !dialog.info.canPairServer
                     text: qsTr("前往配置信令")
                     implicitHeight: 28
                     onClicked: dialog.openSettingsRequested(2)
@@ -126,7 +118,7 @@ Views.KleinDialog {
             }
             Hint {
                 visible: dialog.host
-                text: dialog.direct ? qsTr("临时监听所有网络接口。使用端口转发时，请填写映射的本机端口。")
+                text: dialog.direct ? qsTr("临时监听允许的网络接口。使用端口转发时，请填写映射的本机端口。")
                                     : qsTr("在另一台设备上选择同一信令服务器，输入本机生成的配对码。")
             }
             GridLayout {

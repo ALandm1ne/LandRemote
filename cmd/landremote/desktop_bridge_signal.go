@@ -250,7 +250,7 @@ func (b *desktopBridge) signalSummary(s signalSettings) (signalSummary, string) 
 	}
 	if s.revision != "" && editable && !restart && p.ID == builtinSignalProfileID && p.TokenRef == "" && notice == "" {
 		if bp, _, ok := builtinDefaultSignalProfile(); ok && sameSignalDestination(bp, p) {
-			notice = "当前使用内置默认信令（仅限校园网环境）。同一局域网内可直接用配对码配对，已配对设备会自动发现。"
+			notice = "当前使用内置默认内测信令（公开可用，限流保护）。同一局域网内也可直接用配对码配对，已配对设备会自动发现。"
 		}
 	}
 	// Do not allow a manually authored path to inflate every poll.

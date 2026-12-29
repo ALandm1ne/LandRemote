@@ -788,3 +788,60 @@ func TestPairCLIDirect(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestDesktopPairErrorMessages(t *testing.T) {
+	for cause, want := range map[error]string{
+		ErrEgressDenied:     "当前网络策略不允许此直连地址，请检查网卡和允许的网段。",
+		ErrEgressUnverified: "无法确认安全网络路由，请检查网卡和路由设置后重试。",
+		io.EOF:              "fallback",
+	} {
+		if got := directPairError(fmt.Errorf("dial: %w", cause), "fallback"); got.Error() != want {
+			t.Fatal(got)
+		}
+	}
+	if got := serverPairFailure(fmt.Errorf("wrapped: %w", rendezvous.ErrPairRateLimited)); got != "配对请求过于频繁，请稍后再试。" {
+		t.Fatal(got)
+	}
+}
+
+func TestDesktopPairWorkerCapability(t *testing.T) {
+	for _, tc := range []struct {
+		configured, ready bool
+		notice            string
+	}{
+		{false, false, servicePairNotice}, {true, false, servicePairConnecting}, {true, true, ""},
+	} {
+		dir := t.TempDir()
+		id, err := rendezvous.LoadOrCreateIdentity(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := newServiceBridge(t.Context(), residentOptions{dir: dir}, testWorkerDial(func(op string) workbenchReply {
+			return workbenchReply{Code: "ok", workbenchSnapshot: workbenchSnapshot{DeviceID: id.DeviceID, Peers: []PeerStatus{}, Host: "online", CanPairServer: tc.ready, ServerConfigured: tc.configured}}
+		}))
+		s := pairRPC(t, b, "snapshot", nil).PairState
+		b.Close()
+		if s.CanPairServer != tc.ready || s.Notice != tc.notice || !s.CanPairDirect {
+			t.Fatalf("capability %+v", s)
+		}
+	}
+}
+
+func TestDefaultPairClientUsesOnlySelectedWSS(t *testing.T) {
+	selected, other := &rendezvous.Client{}, &rendezvous.Client{}
+	v1 := &multiSignalClient{directSignalClient: &directSignalClient{cfg: rendezvous.ProfileConfig{DefaultProfileID: "primary"}}, servers: map[string]*rendezvous.Client{"primary": selected, "other": other}, fallback: "other"}
+	v2 := &RouteCoordinator{config: rendezvous.ProfileConfigV2{DefaultProfileID: "primary"}, pool: signalPool{byProfile: map[string]*poolEntry{"primary": {entry: &signalEntry{server: selected}}, "other": {entry: &signalEntry{server: other}}}}}
+	if defaultPairClient(v1) != selected || defaultPairClient(v2) != selected {
+		t.Fatal("wrong default")
+	}
+	v2.pendingChanges.Store(1)
+	if defaultPairClient(v2) != nil {
+		t.Fatal("network invalidation ignored")
+	}
+	v2.pendingChanges.Store(0)
+	v1.cfg.DefaultProfileID = "direct"
+	v2.config.DefaultProfileID = "direct"
+	if defaultPairClient(v1) != nil || defaultPairClient(v2) != nil {
+		t.Fatal("borrowed fallback")
+	}
+}
