@@ -201,6 +201,9 @@ func (s *Session) connect() error {
 	if err != nil {
 		return err
 	}
+	if !s.req.Display {
+		b.MaxHeight = min(b.MaxHeight, media.ProductBudget().MaxHeight)
+	}
 	if err = s.transition(Negotiating); err != nil {
 		return err
 	}
@@ -211,6 +214,7 @@ func (s *Session) connect() error {
 	hello := ReadOnlyHello()
 	if s.control != nil {
 		hello = controlHello()
+		hello.Display = s.req.Display
 	}
 	hello.Audio = s.req.Audio
 	f := rendezvous.BaselineH264VideoFormat()
@@ -233,7 +237,7 @@ func (s *Session) connect() error {
 		return ErrReadOnly
 	}
 	if v := ready.VideoV2; v != nil {
-		if rendezvous.VerifyVideoSDPAgreement(v, (*rendezvous.VideoSDPV2)(v)) != nil || !withinOffer(v.Format, f) {
+		if rendezvous.VerifyVideoSDPAgreement(v, (*rendezvous.VideoSDPV2)(v)) != nil || !withinOffer(v.Format, f, scope.Display) {
 			return ErrNegotiation
 		}
 		f = v.Format
@@ -249,7 +253,10 @@ func (s *Session) connect() error {
 		return err
 	}
 	audioOn := s.req.Audio && ready.Audio
-	peer, release, err := p.Factory.Open(ctx, ApprovedConnectionContext{PeerID: rec.DeviceID, SessionID: s.id, Epoch: wireEpoch, Policy: policy, LocalEndpoint: policy.LocalEndpoint, SelectedFormat: f, Control: s.control != nil, Audio: audioOn})
+	peer, release, err := p.Factory.Open(ctx, ApprovedConnectionContext{
+		PeerID: rec.DeviceID, SessionID: s.id, Epoch: wireEpoch, Policy: policy, LocalEndpoint: policy.LocalEndpoint,
+		SelectedFormat: f, Control: s.control != nil, Audio: audioOn, Display: scope.Display,
+	})
 	if release != nil {
 		defer release()
 		if s.control != nil {
@@ -335,14 +342,23 @@ func (s *Session) connect() error {
 		if err = s.control.bind(ip, scope.Text); err != nil {
 			return err
 		}
+		if scope.Display && answer.Caps[rendezvous.CapDisplay] {
+			if err = s.control.bindDisplay(peer); err != nil {
+				return err
+			}
+		}
 	}
 	cancel()
 	return s.stream(peer, b, pub)
 }
 
-func withinOffer(chosen, offer rendezvous.VideoFormat) bool {
+func withinOffer(chosen, offer rendezvous.VideoFormat, display bool) bool {
+	dimensionsFit := chosen.MaxWidth <= offer.MaxWidth && chosen.MaxHeight <= offer.MaxHeight
+	if display {
+		dimensionsFit = media.FitsVideoDimensions(chosen.MaxWidth, chosen.MaxHeight, offer.MaxWidth, offer.MaxHeight)
+	}
 	if chosen.MaxWidth == 0 || chosen.MaxHeight == 0 || chosen.MaxFPS == 0 || chosen.MaxAU == 0 ||
-		chosen.MaxWidth > offer.MaxWidth || chosen.MaxHeight > offer.MaxHeight || chosen.MaxFPS > offer.MaxFPS || chosen.MaxAU > offer.MaxAU ||
+		!dimensionsFit || chosen.MaxFPS > offer.MaxFPS || chosen.MaxAU > offer.MaxAU ||
 		chosen.Level < 10 || chosen.Level > offer.Level {
 		return false
 	}

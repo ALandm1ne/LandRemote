@@ -5,6 +5,8 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"strings"
+
+	"landremote/internal/media"
 )
 
 const (
@@ -16,11 +18,12 @@ const (
 	CapTextInput             = "text_input_v1"
 	CapTextTarget            = "text_target_v1"
 	CapAudio                 = "audio"
+	CapDisplay               = "display"
 )
 
 var ErrMobileScope = errors.New("invalid mobile control agreement")
 
-type MobileScope struct{ OrdinaryOnly, Text, Audio bool }
+type MobileScope struct{ OrdinaryOnly, Text, Audio, Display bool }
 
 func (h VideoHello) HasMobileFields() bool {
 	return h.DesktopScope != "" || h.MobileForegroundV1 || h.FrameGeometryV1 || h.SourceLeaseV1 || h.TextInputV1 || h.TextTargetV1
@@ -51,6 +54,9 @@ func (s MobileScope) Caps() map[string]bool {
 	}
 	if s.Audio {
 		c[CapAudio] = true
+	}
+	if s.Display {
+		c[CapDisplay] = true
 	}
 	return c
 }
@@ -84,7 +90,8 @@ func DecodeVideoLeg(raw []byte, dst any) error {
 				return ErrMobileScope
 			}
 			for name, flag := range caps {
-				if flag.Kind() != 't' && flag.Kind() != 'f' || strings.EqualFold(name, "desktop_scope") {
+				if flag.Kind() != 't' && flag.Kind() != 'f' || strings.EqualFold(name, "desktop_scope") ||
+					strings.EqualFold(name, CapDisplay) && name != CapDisplay {
 					return ErrMobileScope
 				}
 				for _, want := range mobileKeys {
@@ -93,7 +100,11 @@ func DecodeVideoLeg(raw []byte, dst any) error {
 					}
 				}
 			}
-		case "video", "video_v2", "control_mode", "read_only", "sdp", "display", "clipboard", "file_transfer", "audio", "clipboard_lazy_files":
+		case CapDisplay:
+			if sdp || key != k || v.Kind() == 'n' {
+				return ErrMobileScope
+			}
+		case "video", "video_v2", "control_mode", "read_only", "sdp", "clipboard", "file_transfer", "audio", "clipboard_lazy_files":
 			if key != k || v.Kind() == 'n' {
 				return ErrMobileScope
 			}
@@ -117,6 +128,8 @@ func MobileReadyScope(h VideoHello, r VideoReady) (MobileScope, error) {
 		return MobileScope{}, nil
 	}
 	if !h.Video || h.ReadOnly || h.DesktopScope != DesktopScopeOrdinaryOnly || r.DesktopScope != h.DesktopScope ||
+		r.Display && !h.Display || h.Clipboard || h.ClipboardLazyFiles || h.FileTransfer || h.ClipboardVersion != 0 || h.FileTransferVersion != 0 ||
+		r.Clipboard || r.ClipboardLazyFiles || r.FileTransfer || r.ClipboardVersion != 0 || r.FileTransferVersion != 0 ||
 		!h.MobileForegroundV1 || !r.MobileForegroundV1 || !h.FrameGeometryV1 || !r.FrameGeometryV1 ||
 		!h.SourceLeaseV1 || !r.SourceLeaseV1 || r.ControlMode != "desktop" || h.VideoV2 == nil || r.VideoV2 == nil ||
 		!r.VideoV2.Format.FrameProof || VerifyVideoSDPAgreement(r.VideoV2, (*VideoSDPV2)(r.VideoV2)) != nil {
@@ -125,7 +138,11 @@ func MobileReadyScope(h VideoHello, r VideoReady) (MobileScope, error) {
 	f := r.VideoV2.Format
 	for _, candidate := range h.VideoV2.Formats {
 		within := func(n, limit uint32) bool { return limit == 0 || n > 0 && n <= limit }
-		if !within(f.MaxWidth, candidate.MaxWidth) || !within(f.MaxHeight, candidate.MaxHeight) || !within(f.MaxFPS, candidate.MaxFPS) || !within(f.MaxAU, candidate.MaxAU) {
+		dimensionsFit := within(f.MaxWidth, candidate.MaxWidth) && within(f.MaxHeight, candidate.MaxHeight)
+		if r.Display && !dimensionsFit {
+			dimensionsFit = media.FitsVideoDimensions(f.MaxWidth, f.MaxHeight, candidate.MaxWidth, candidate.MaxHeight)
+		}
+		if !dimensionsFit || !within(f.MaxFPS, candidate.MaxFPS) || !within(f.MaxAU, candidate.MaxAU) {
 			continue
 		}
 		candidate.MaxWidth, candidate.MaxHeight, candidate.MaxFPS, candidate.MaxAU = f.MaxWidth, f.MaxHeight, f.MaxFPS, f.MaxAU
@@ -134,6 +151,7 @@ func MobileReadyScope(h VideoHello, r VideoReady) (MobileScope, error) {
 				OrdinaryOnly: true,
 				Text:         h.TextInputV1 && h.TextTargetV1 && r.TextInputV1 && r.TextTargetV1,
 				Audio:        h.Audio && r.Audio,
+				Display:      h.Display && r.Display,
 			}, nil
 		}
 	}
@@ -153,11 +171,14 @@ func IntersectMobileScope(h VideoHello, r VideoReady, offer, answer SDPPayload) 
 			continue
 		}
 		if p.ControlMode != r.ControlMode || VerifyVideoSDPAgreement(r.VideoV2, p.VideoV2) != nil ||
+			p.Caps[CapDisplay] && !s.Display || p.Caps["clipboard"] || p.Caps["clipboard_v2"] || p.Caps["clipboard_lazy_files"] ||
+			p.Caps["file_transfer"] || p.Caps["file_transfer_v2"] ||
 			!p.Caps[CapOrdinaryDesktop] || !p.Caps[CapMobileForeground] || !p.Caps[CapFrameGeometry] || !p.Caps[CapSourceLease] {
 			return MobileScope{}, ErrMobileScope
 		}
 		s.Text = s.Text && p.Caps[CapTextInput] && p.Caps[CapTextTarget]
 		s.Audio = s.Audio && p.Caps[CapAudio]
+		s.Display = s.Display && p.Caps[CapDisplay]
 	}
 	return s, nil
 }

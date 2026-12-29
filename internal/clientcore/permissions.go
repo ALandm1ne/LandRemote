@@ -16,6 +16,9 @@ func (r *Request) normalizeMode() error {
 	switch r.ControlMode {
 	case "":
 		// Zero-value legacy requests always mean S1.
+		if r.Display {
+			return ErrReadOnly
+		}
 		r.ReadOnly = true
 	case "desktop":
 		if r.ReadOnly {

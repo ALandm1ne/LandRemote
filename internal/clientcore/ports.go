@@ -43,8 +43,11 @@ type NetworkPolicySnapshot struct {
 }
 
 type ApprovedConnectionContext struct {
-	Control           bool
-	Audio             bool
+	Control bool
+	Audio   bool
+	// Display authorizes offering a channel. It is usable only after the
+	// signed Answer and reciprocal input path have both been verified.
+	Display           bool
 	PeerID, SessionID string
 	Epoch             uint64
 	Policy            NetworkPolicySnapshot

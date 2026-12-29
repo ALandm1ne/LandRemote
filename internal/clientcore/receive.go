@@ -134,6 +134,9 @@ func (s *Session) receive(ctx context.Context, units <-chan media.AccessUnit, b 
 			if err != nil {
 				return err
 			}
+			if key && (s.control == nil || s.control.display == nil) && (sps.Width > b.MaxWidth || sps.Height > b.MaxHeight) {
+				return ErrBudget
+			}
 			seq, err = nextCounter(seq)
 			if err != nil {
 				return err
@@ -160,18 +163,23 @@ func (s *Session) configure(c VideoConfig, b DecodeBudget, events <-chan ViewerE
 	}
 	timer := time.NewTimer(2 * time.Second)
 	defer timer.Stop()
-	select {
-	case <-s.ctx.Done():
-		return s.ctx.Err()
-	case <-timer.C:
-		return context.DeadlineExceeded
-	case event := <-events:
-		ack := event.Ack
-		if ack == nil || event.Present3 != nil || event.Present != nil || !ack.OK || ack.ConfigID != c.ConfigID || ack.Epoch != c.Epoch {
-			return ErrNegotiation
+	for {
+		select {
+		case <-s.ctx.Done():
+			return s.ctx.Err()
+		case <-timer.C:
+			return context.DeadlineExceeded
+		case event := <-events:
+			ack := event.Ack
+			if ack == nil || event.Present3 != nil || event.Present != nil || !ack.OK || ack.ConfigID != c.ConfigID || ack.Epoch != c.Epoch {
+				if s.retiredDisplayEvent(event) {
+					continue
+				}
+				return ErrNegotiation
+			}
+			return s.transition(AwaitPresent)
 		}
 	}
-	return s.transition(AwaitPresent)
 }
 
 func (s *Session) stream(peer Peer, b DecodeBudget, pub ed25519.PublicKey) error {
@@ -184,8 +192,12 @@ func (s *Session) stream(peer Peer, b DecodeBudget, pub ed25519.PublicKey) error
 	go func() { defer close(stopped); stopped <- s.receive(ctx, peer.Units(), b, q) }()
 	defer func() { cancel(); <-stopped }()
 	var notifications <-chan ControlEvent
+	var displayChanged <-chan struct{}
 	if c := s.control; c != nil {
 		notifications = c.events
+		if c.display != nil {
+			displayChanged = c.display.changed
+		}
 		done := make(chan struct{})
 		go func() { defer close(done); c.run(ctx) }()
 		defer func() { c.fence(); cancel(); <-done }()
@@ -205,6 +217,16 @@ func (s *Session) stream(peer Peer, b DecodeBudget, pub ed25519.PublicKey) error
 			return err
 		case <-deadline.C:
 			return context.DeadlineExceeded
+		case <-displayChanged:
+			s.control.mu.Lock()
+			switching := s.control.display.switching
+			s.control.mu.Unlock()
+			if switching {
+				// Capture release plus the bounded host topology operation.
+				deadline.Reset(20 * time.Second)
+			} else {
+				deadline.Reset(5 * time.Second)
+			}
 		case e := <-notifications:
 			s.emit(e)
 		case msg, ok := <-incoming:
@@ -225,10 +247,15 @@ func (s *Session) stream(peer Peer, b DecodeBudget, pub ed25519.PublicKey) error
 				return ErrClosed
 			}
 			if s.control != nil {
+				if event.Ack != nil && s.retiredDisplayEvent(event) {
+					continue
+				}
 				if event.Present3 == nil || event.Ack != nil || event.Present != nil {
 					return ErrNegotiation
 				}
-				if err := s.control.present(*event.Present3); err != nil {
+				if err := s.control.present(*event.Present3); errors.Is(err, errDisplayFrame) {
+					continue
+				} else if err != nil {
 					return err
 				}
 				if err := s.transition(Streaming); err != nil {
@@ -257,8 +284,20 @@ func (s *Session) stream(peer Peer, b DecodeBudget, pub ed25519.PublicKey) error
 				continue
 			}
 			au := u.au
-			if au.Keyframe && u.sps != previous {
-				if config.ConfigID == math.MaxUint32 || s.control != nil && config.ConfigID != 0 {
+			changed := au.Keyframe && u.sps != previous
+			if s.control != nil {
+				var err error
+				changed, err = s.control.planFrame(au, config.ConfigID, changed)
+				if errors.Is(err, errDisplayFrame) {
+					q.drop()
+					continue
+				}
+				if err != nil {
+					return err
+				}
+			}
+			if changed {
+				if config.ConfigID == math.MaxUint32 {
 					return ErrRetired
 				}
 				au.ID.ConfigID = config.ConfigID + 1
@@ -279,6 +318,10 @@ func (s *Session) stream(peer Peer, b DecodeBudget, pub ed25519.PublicKey) error
 			}
 			if s.control != nil {
 				g, err := s.control.geometry(au, config)
+				if errors.Is(err, errDisplayFrame) {
+					q.drop()
+					continue
+				}
 				if err != nil {
 					return err
 				}

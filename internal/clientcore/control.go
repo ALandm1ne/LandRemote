@@ -38,6 +38,7 @@ type control struct {
 	mu                                  sync.Mutex
 	session                             *Session
 	peer                                InputPeer
+	display                             *displayTransition
 	events                              chan ControlEvent
 	wake                                chan struct{}
 	phase, reason                       string
@@ -95,6 +96,16 @@ func (c *control) geometry(au media.AccessUnit, cfg VideoConfig) (media.SourceGe
 	if c.closed {
 		return media.SourceGeometry{}, ErrRetired
 	}
+	if d := c.display; d != nil {
+		if d.switching || cfg.ConfigID <= d.configFloor || d.awaitingIDR && (!au.Keyframe || c.focused && !au.Tagged) {
+			return media.SourceGeometry{}, errDisplayFrame
+		}
+		if g := au.SourceGeometry; g != nil && d.source != 0 &&
+			(g.SourceRevision != d.source || g.DisplayRevision != d.display || au.Tag.Epoch <= d.inputFloor) {
+			return media.SourceGeometry{}, errDisplayFrame
+		}
+		d.awaitingIDR = false
+	}
 	c.video = true
 	if au.SourceGeometry == nil {
 		// B1 attaches geometry only to tagged AUs. The local revision here
@@ -131,6 +142,9 @@ func (c *control) present(r viewerwire.Present3) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.now()
+	if d := c.display; d != nil && (d.switching || d.awaitingIDR || r.ConfigID <= d.configFloor) {
+		return errDisplayFrame
+	}
 	if c.closed || c.expired(now) {
 		return c.revoke("expired")
 	}
@@ -235,6 +249,20 @@ func (c *control) step(now time.Time, m inputwire.MobileGuard, l media.SourceLea
 	}
 	if !ok || !c.peer.InputBound() {
 		return c.revoke("input_path")
+	}
+	if d := c.display; d != nil {
+		if l.MediaEpoch == wireEpoch && l.State == media.LeaseRevoked {
+			return c.revoke("source_revoked")
+		}
+		if d.switching || d.awaitingIDR {
+			return nil
+		}
+		if l.ProbeSeq != 0 && l.ProbeSeq <= d.probeFloor {
+			l = media.SourceLease{}
+		}
+		if m.InputEpoch != 0 && m.InputEpoch <= d.inputFloor {
+			m = inputwire.MobileGuard{}
+		}
 	}
 	if c.expired(now) {
 		if c.lease.expired(now) {

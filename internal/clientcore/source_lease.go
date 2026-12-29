@@ -26,7 +26,7 @@ func (l *sourceLease) probe(now time.Time) (media.SourceLease, error) {
 	}
 	for i, q := range l.pending {
 		if q.seq == 0 || now.Sub(q.at) >= leaseLifetime {
-			if l.seq == 0 {
+			if l.started.IsZero() {
 				l.started = now
 			}
 			l.seq++
@@ -45,7 +45,7 @@ func (l *sourceLease) expired(now time.Time) bool {
 	if !l.expires.IsZero() {
 		return !now.Before(l.expires)
 	}
-	return l.seq != 0 && now.Sub(l.started) >= leaseLifetime
+	return !l.started.IsZero() && now.Sub(l.started) >= leaseLifetime
 }
 
 func (l *sourceLease) accept(r media.SourceLease, now time.Time) bool {
