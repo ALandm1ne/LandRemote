@@ -11,7 +11,7 @@ import unittest
 TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parent
 POWERSHELL = shutil.which('powershell.exe') or shutil.which('pwsh')
-VERSION = '0.3.1'
+VERSION = '0.3.2'
 
 
 def installer_source(b2):
@@ -594,6 +594,20 @@ class InstallerContract(unittest.TestCase):
         for text in ('UpgradeInPlace=在原基础上升级（推荐）', 'CleanReinstall=完全卸载后全新安装',
                      '永久清除本机已有配对关系与配置', '安装后需要重新配对', 'CleanConfirm=', 'CleanFailed='):
             self.assertIn(text, chinese)
+
+    def test_clean_reinstall_cancellation_and_logging(self):
+        chinese = (TOOLS / 'installer/Languages/ChineseSimplified.isl').read_bytes()
+        self.assertTrue(chinese.startswith(b'\xef\xbb\xbf'))
+        self.assertIn('CleanCancelled=已取消全新安装，原有 LandRemote 安装与配置未被修改。', chinese.decode('utf-8-sig'))
+        for b2 in (False, True):
+            source = installer_source(b2)
+            self.assertIn('english.CleanCancelled=Clean installation was cancelled. '
+                          'Your existing LandRemote installation was not modified.', source)
+            self.assert_order(source, 'function RunCleanHelper', "Log(Format('Clean installation helper exited with code %d'",
+                              'function PrepareCleanReinstall', "CustomMessage('CleanConfirm')", '<> IDYES then begin',
+                              'Log(', "Result := CustomMessage('CleanCancelled');", 'exit;', 'RestoreOnAbort := False;',
+                              'AcquireSessionGuard', 'ReleaseSessionGuard', 'if ServiceState <> 0 then exit;',
+                              'CleanPrepared := True;', 'finally', "Log('Clean installation stopped at ' + Stage)")
 
     def test_clean_reinstall_before_staging(self):
         for b2 in (False, True):
