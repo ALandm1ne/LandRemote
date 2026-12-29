@@ -32,6 +32,7 @@ type peerFactory struct{ live *livePorts }
 
 type videoPeer struct {
 	control     bool
+	display     bool
 	audio       bool
 	pc          *webrtc.PeerConnection
 	dtls        *webrtc.DTLSTransport
@@ -53,12 +54,13 @@ func (factory peerFactory) Open(ctx context.Context, c clientcore.ApprovedConnec
 		return nil, nil, err
 	}
 	f, policy, local := c.SelectedFormat, c.Policy, c.LocalEndpoint
-	if rendezvous.ValidateVideoFormat(f) != nil || f.Codec != rendezvous.VideoCodecH264 || f.Chroma != rendezvous.Chroma420 ||
+	if c.Display && !c.Control || rendezvous.ValidateVideoFormat(f) != nil || f.Codec != rendezvous.VideoCodecH264 || f.Chroma != rendezvous.Chroma420 ||
 		f.Level < 10 || f.MaxAU == 0 || policy.Interface == "" || local != policy.LocalEndpoint ||
 		policy.CandidateFilter == nil || !policy.CandidateFilter(netip.AddrPortFrom(local, 1)) {
 		return nil, nil, clientcore.ErrNegotiation
 	}
 	var settings webrtc.SettingEngine
+	var display *displayControl
 	if factory.live != nil {
 		link := factory.live.current.Load()
 		if link == nil || link.authority.ctx.Err() != nil {
@@ -66,6 +68,9 @@ func (factory peerFactory) Open(ctx context.Context, c clientcore.ApprovedConnec
 		}
 		if nw := link.authority.native; nw != nil {
 			settings.SetNet(nw)
+		}
+		if c.Display {
+			display = link.display
 		}
 	}
 	network := webrtc.NetworkTypeUDP4
@@ -124,7 +129,7 @@ func (factory peerFactory) Open(ctx context.Context, c clientcore.ApprovedConnec
 		audioRx = at.Receiver()
 	}
 	p := &videoPeer{
-		control: c.Control, audio: c.Audio, pc: pc, dtls: tr.Receiver().Transport(), policy: policy, level: f.Level,
+		control: c.Control, display: c.Display, audio: c.Audio, pc: pc, dtls: tr.Receiver().Transport(), policy: policy, level: f.Level,
 		connected: make(chan struct{}), stopped: make(chan struct{}), units: make(chan media.AccessUnit),
 		telemetry: newPeerTelemetry(),
 	}
@@ -173,6 +178,7 @@ func (factory peerFactory) Open(ctx context.Context, c clientcore.ApprovedConnec
 		}
 		result = ip
 		onLease = ip.handleLease
+		ip.displayControl = display
 	}
 	var prefs *mediaPrefs
 	if factory.live != nil {
@@ -308,7 +314,9 @@ func (p *videoPeer) checkSDP(desc webrtc.SessionDescription, direction string) (
 			return nil, "", bad
 		}
 	}
-	if videoIdx != 0 || (p.control && appIdx < 0) {
+	// Input and opt-in display are DCEP labels on the same authenticated
+	// SCTP association. A second application section is never allowed.
+	if videoIdx != 0 || p.control && appIdx < 0 || p.display && !p.control {
 		return nil, "", bad
 	}
 	video := sdp.MediaDescriptions[videoIdx]
@@ -858,12 +866,13 @@ func (p *livePorts) getAudioEvents() AudioEvents {
 
 type liveConnection struct {
 	authority *networkAuthority
+	display   *displayControl
 	policy    clientcore.NetworkPolicySnapshot
 	server    *rendezvous.Client
 	direct    *directSignal
 }
 
-func (p *livePorts) open(ctx context.Context, a *networkAuthority, s *mobileStore, req *clientcore.Request) error {
+func (p *livePorts) open(ctx context.Context, a *networkAuthority, s *mobileStore, req *clientcore.Request, display *displayControl) error {
 	if err := s.checkUnlocked(); err != nil {
 		return err
 	}
@@ -883,7 +892,10 @@ func (p *livePorts) open(ctx context.Context, a *networkAuthority, s *mobileStor
 	if err != nil {
 		return rendezvous.ErrNoSignalProfile
 	}
-	link := &liveConnection{policy: policy, authority: a}
+	if display != nil && (display.record.DeviceID != rec.DeviceID || display.record.RevokedEpoch != rec.RevokedEpoch || display.record.PairedAt != rec.PairedAt) {
+		return rendezvous.ErrPeerRevoked
+	}
+	link := &liveConnection{policy: policy, authority: a, display: display}
 	switch {
 	case route.server.URL != "":
 		// Keep the authenticated socket alive through the terminal signed BYE.

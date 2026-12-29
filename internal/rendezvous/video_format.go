@@ -7,6 +7,8 @@ import (
 	"errors"
 	"slices"
 	"strings"
+
+	"landremote/internal/media"
 )
 
 const (
@@ -85,10 +87,11 @@ type VideoEndpointCaps struct {
 }
 
 func BaselineH264VideoFormat() VideoFormat {
+	budget := media.ProductBudget()
 	return VideoFormat{
 		Codec: VideoCodecH264, Profile: "high", Level: 52, Chroma: Chroma420, BitDepth: 8,
 		ColorSpace: ColorSpaceSDR, Framing: FramingAnnexB,
-		MaxWidth: 3840, MaxHeight: 2160, MaxFPS: 240, MaxAU: maxVideoAU, FrameProof: true,
+		MaxWidth: budget.MaxWidth, MaxHeight: budget.MaxHeight, MaxFPS: 240, MaxAU: maxVideoAU, FrameProof: true,
 	}
 }
 
@@ -124,6 +127,13 @@ var videoModes = [...]videoMode{
 func ValidateVideoFormat(f VideoFormat) error {
 	if f.Level < 0 || f.Level > 62 || f.MaxAU > maxVideoAU {
 		return errors.New("video: invalid level or access unit limit")
+	}
+	// Zero means an omitted ceiling. Check each specified edge even when
+	// the other is absent, and the pair together when both are present.
+	top := media.ProductBudget()
+	if f.MaxWidth == 1 || f.MaxHeight == 1 ||
+		!media.FitsVideoDimensions(max(2, f.MaxWidth), max(2, f.MaxHeight), top.MaxWidth, top.MaxHeight) {
+		return errors.New("video: invalid dimension limit")
 	}
 	if f.ColorSpace != ColorSpaceSDR && !(f.ColorSpace == ColorSpaceHDR10 && f.BitDepth == 10) {
 		return errors.New("video: unsupported color space or depth")
@@ -170,7 +180,11 @@ func BuildControllerVideoOffer(caps VideoEndpointCaps, preferredCodec string, pr
 		codec = VideoCodecAuto
 	}
 	hello := VideoHelloV2{PreferredCodec: codec, Prefer444: prefer444}
-	baseline := BaselineH264VideoFormat().limitedBy(caps)
+	baseline := BaselineH264VideoFormat()
+	if caps.MaxWidth > 0 && caps.MaxWidth <= baseline.MaxHeight && caps.MaxHeight > baseline.MaxHeight {
+		baseline.MaxWidth, baseline.MaxHeight = baseline.MaxHeight, baseline.MaxWidth
+	}
+	baseline = baseline.limitedBy(caps)
 	for _, mode := range videoModes {
 		if codec != VideoCodecAuto && codec != mode.codec {
 			continue

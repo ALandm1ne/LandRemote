@@ -35,6 +35,7 @@ type Client struct {
 	audioEvents         AudioEvents
 	audioEnabled        bool
 	audioMuted          bool
+	nextDisplay         *bool // one explicit override, consumed by the next control connect
 	network             *networkAuthority
 	networkRevision     uint64 // advances on every approval and explicit revocation
 	ctx                 context.Context
@@ -188,6 +189,8 @@ func (c *Client) Request(requestJSON string) string {
 		return c.setMediaPrefs(fields)
 	case "set_audio":
 		return c.setAudio(fields)
+	case "set_display_enabled", "set_super_screen", "restore_display", "get_display_state":
+		return c.displayRequest(cmd, fields)
 	case "set_network":
 		if len(fields) != 1 {
 			return invalid
@@ -533,13 +536,17 @@ func (c *Client) connect(peer string, control bool) string {
 	c.mu.Unlock()
 	defer c.work.Done()
 
+	var record rendezvous.PeerRecord
+	var pref displayPreference
 	if c.store != nil {
 		if !deviceID(peer) {
 			return invalid
 		}
 		// Report revocation synchronously even while a retired session
 		// is still draining. The worker repeats this check at each flight.
-		if _, _, err := c.store.CheckAllowed(peer); err != nil {
+		var err error
+		record, pref, err = c.store.allowedPeer(peer)
+		if err != nil {
 			return failure(err)
 		}
 	}
@@ -576,6 +583,13 @@ func (c *Client) connect(peer string, control bool) string {
 		req.ControlMode = "desktop"
 		req.PresentAttestationCaps = c.render
 		req.OnControl = sink.controlEvent
+		req.Display = pref.Enabled
+		if c.nextDisplay != nil {
+			req.Display, c.nextDisplay = *c.nextDisplay, nil
+		}
+		if req.Display {
+			sink.display = &displayControl{sink: sink, record: record, pref: pref}
+		}
 	}
 	c.mu.Unlock()
 
@@ -590,7 +604,7 @@ func (c *Client) connect(peer string, control bool) string {
 	var session *clientcore.Session
 	var err error
 	if c.store != nil {
-		err = c.ports.open(c.ctx, network, c.store, &req)
+		err = c.ports.open(c.ctx, network, c.store, &req, sink.display)
 	}
 	c.mu.Lock()
 	if err == nil {

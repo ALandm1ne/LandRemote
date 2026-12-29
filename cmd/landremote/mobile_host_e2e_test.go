@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"maps"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -21,9 +22,10 @@ import (
 
 type mobileSignal struct {
 	*testSignal
-	to                *testSignal
-	sender, recipient *rendezvous.Identity
-	seen              sync.Map
+	to                         *testSignal
+	sender, recipient          *rendezvous.Identity
+	seen                       sync.Map
+	display, noDriver, dropBye bool
 }
 
 func (s *mobileSignal) SendRelay(_ string, e rendezvous.Envelope) error {
@@ -33,18 +35,30 @@ func (s *mobileSignal) SendRelay(_ string, e rendezvous.Envelope) error {
 	if err := verify(); err != nil {
 		return err
 	}
-	full := rendezvous.MobileScope{OrdinaryOnly: true, Text: true}
+	h := mobileHello()
+	h.Display = s.display
+	full := rendezvous.MobileScope{OrdinaryOnly: true, Text: true, Display: s.display}
 	var replacement any
 	switch e.Kind {
+	case rendezvous.KindBye:
+		if s.dropBye {
+			return nil
+		}
 	case rendezvous.KindHello:
-		replacement = mobileHello()
+		replacement = h
 	case rendezvous.KindReady:
 		var r rendezvous.VideoReady
 		if rendezvous.DecodeVideoLeg(e.Payload, &r) != nil {
 			return rendezvous.ErrMobileScope
 		}
-		if scope, err := rendezvous.MobileReadyScope(mobileHello(), r); err != nil || scope != full {
+		if scope, err := rendezvous.MobileReadyScope(h, r); err != nil || scope != full {
 			return rendezvous.ErrMobileScope
+		}
+		if s.display {
+			// The test drives mobile DCEP itself after both path proofs.
+			// Suppress the desktop viewer's pre-offer display channel.
+			r.Display = false
+			replacement = r
 		}
 	case rendezvous.KindOffer, rendezvous.KindAnswer:
 		var p rendezvous.SDPPayload
@@ -55,10 +69,9 @@ func (s *mobileSignal) SendRelay(_ string, e rendezvous.Envelope) error {
 			p.Caps = full.Caps()
 			replacement = p
 		} else {
-			for k := range full.Caps() {
-				if !p.Caps[k] {
-					return rendezvous.ErrMobileScope
-				}
+			full.Display = s.display && !s.noDriver
+			if !maps.Equal(p.Caps, full.Caps()) {
+				return rendezvous.ErrMobileScope
 			}
 		}
 	}

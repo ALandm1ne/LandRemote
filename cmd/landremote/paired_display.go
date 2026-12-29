@@ -17,11 +17,12 @@ import (
 	"github.com/pion/webrtc/v4"
 	"landremote/internal/input"
 	"landremote/internal/rendezvous"
+	"landremote/internal/rendezvous/displaywire"
 	"landremote/internal/windisplay"
 )
 
-const displayChannelLabel = "landremote-display-v1"
-const maxDisplayMessage = 64 * 1024
+const displayChannelLabel = displaywire.ChannelLabel
+const maxDisplayMessage = displaywire.MaxMessage
 
 // The manager and clean-close opt-out must address the same pinned state
 // directory, including when the CLI uses the default or a directory junction.
@@ -52,72 +53,13 @@ func (store *localPeerStore) superScreenJournalPath() string {
 	return filepath.Join(filepath.Dir(store.path), windisplay.SuperScreenJournalFilename)
 }
 
-type displayWireMode struct {
-	Width     uint32 `json:"width"`
-	Height    uint32 `json:"height"`
-	RefreshHz uint32 `json:"refreshHz"`
-}
-type displayWireDPI struct {
-	Supported          bool     `json:"supported"`
-	CurrentPercent     uint32   `json:"currentPercent"`
-	RecommendedPercent uint32   `json:"recommendedPercent"`
-	AvailablePercents  []uint32 `json:"availablePercents,omitempty"`
-	Error              string   `json:"error,omitempty"`
-}
-type displayWireState struct {
-	SuperScreenSupported      bool                          `json:"superScreenSupported,omitempty"`
-	SuperScreenActive         bool                          `json:"superScreenActive,omitempty"`
-	SuperScreenPendingRestore bool                          `json:"superScreenPendingRestore,omitempty"`
-	SuperScreenError          string                        `json:"superScreenError,omitempty"`
-	CurrentMode               displayWireMode               `json:"currentMode"`
-	Resolutions               []windisplay.ResolutionOption `json:"resolutions,omitempty"`
-	DPI                       displayWireDPI                `json:"dpi"`
-	HasBaseline               bool                          `json:"hasBaseline,omitempty"`
-	PendingUnlock             bool                          `json:"pendingUnlock,omitempty"`
-}
-type displayWireSuperScreen struct {
-	PreferredRefreshHz uint32 `json:"preferredRefreshHz,omitempty"`
-	Enabled            bool   `json:"enabled,omitempty"`
-	Width              uint32 `json:"width,omitempty"`
-	Height             uint32 `json:"height,omitempty"`
-	RefreshHz          uint32 `json:"refreshHz,omitempty"`
-	DPIPercent         uint32 `json:"dpiPercent,omitempty"`
-	DPIRecommended     bool   `json:"dpiRecommended,omitempty"`
-	DPIAllowNearest    bool   `json:"dpiAllowNearest,omitempty"`
-}
-type displayWireApply struct {
-	Width                              uint32 `json:"width,omitempty"`
-	Height                             uint32 `json:"height,omitempty"`
-	RefreshHz                          uint32 `json:"refreshHz,omitempty"`
-	DPIPercent                         uint32 `json:"dpiPercent,omitempty"`
-	DPIRecommended                     bool   `json:"dpiRecommended,omitempty"`
-	DPIAllowNearest                    bool   `json:"dpiAllowNearest,omitempty"`
-	AllowUnsupportedResolutionFallback bool   `json:"allowUnsupportedResolutionFallback,omitempty"`
-	// Only needed when Winlogon hides the resolution used to select a scale.
-	DPIByResolution     map[string]uint32 `json:"dpiByResolution,omitempty"`
-	RestoreOnDisconnect *bool             `json:"restoreOnDisconnect,omitempty"`
-}
-type displayWireResult struct {
-	SuperScreenChanged bool              `json:"superScreenChanged,omitempty"`
-	SuperScreenActive  bool              `json:"superScreenActive,omitempty"`
-	OK                 bool              `json:"ok"`
-	Deferred           bool              `json:"deferred,omitempty"`
-	DegradedReason     string            `json:"degradedReason,omitempty"`
-	Error              string            `json:"error,omitempty"`
-	ResolutionChanged  bool              `json:"resolutionChanged,omitempty"`
-	RefreshChanged     bool              `json:"refreshChanged,omitempty"`
-	DPIChanged         bool              `json:"dpiChanged,omitempty"`
-	State              *displayWireState `json:"state,omitempty"`
-}
-type displayWireMessage struct {
-	StartupPending bool                    `json:"startupPending,omitempty"`
-	SuperScreen    *displayWireSuperScreen `json:"superScreen,omitempty"`
-	Type           string                  `json:"type"`
-	RequestID      string                  `json:"requestId,omitempty"`
-	State          *displayWireState       `json:"state,omitempty"`
-	Apply          *displayWireApply       `json:"apply,omitempty"`
-	Result         *displayWireResult      `json:"result,omitempty"`
-}
+type displayWireMode = displaywire.Mode
+type displayWireDPI = displaywire.DPI
+type displayWireState = displaywire.State
+type displayWireSuperScreen = displaywire.SuperScreen
+type displayWireApply = displaywire.Apply
+type displayWireResult = displaywire.Result
+type displayWireMessage = displaywire.Message
 
 func sendDisplay(d *webrtc.DataChannel, m displayWireMessage) error {
 	b, err := json.Marshal(m)
@@ -289,6 +231,9 @@ func (s *hostDisplaySession) beforeTopologyChange(holdOnTimeout bool) (func(abor
 	h.mu.Lock()
 	savedHasRect, savedPaused := h.hasRect, h.access.capturePaused
 	h.topologySwitching = make(chan struct{})
+	if h.scope.Display {
+		h.beginMobileSwitchLocked()
+	}
 	if s.onBeforeTopologyChange != nil {
 		s.onBeforeTopologyChange()
 	} else {
@@ -307,16 +252,25 @@ func (s *hostDisplaySession) beforeTopologyChange(holdOnTimeout bool) (func(abor
 	}
 	resume := func(aborted bool) {
 		h.mu.Lock()
+		if h.scope.Display && notify && s.dc == dc {
+			// Publish the next capture revisions before reopening the gate.
+			// A failed request also needs a fresh presentation and input grant.
+			msg := displayWireMessage{Type: "display_resuming",
+				SourceRevision: h.geometry.SourceRevision + 1, DisplayRevision: h.geometry.DisplayRevision + 1}
+			h.mu.Unlock()
+			s.send(msg)
+			h.mu.Lock()
+		}
 		h.observeLocked()
 		close(h.topologySwitching)
 		h.topologySwitching = nil
-		if aborted && !h.revoked && !h.access.peerLost && revision == h.access.state.Revision {
+		if aborted && !h.scope.Display && !h.revoked && !h.access.peerLost && revision == h.access.state.Revision {
 			h.hasRect, h.access.capturePaused = savedHasRect, savedPaused
 			h.invalidateLocked()
 			h.installGrantLocked()
 		}
 		h.mu.Unlock()
-		if notify && s.dc == dc {
+		if !h.scope.Display && notify && s.dc == dc {
 			s.send(displayWireMessage{Type: "display_resuming"})
 		}
 	}
@@ -335,7 +289,20 @@ func (s *hostDisplaySession) beforeTopologyChange(holdOnTimeout bool) (func(abor
 			return nil, errCaptureRelease
 		}
 	}
+	// A quarantined native slot cannot be re-used for a new layout. It
+	// must not strand the machine on a virtual output after disconnect.
+	if h.scope.Display && !h.mobileSwitchDrained() && s.controllerAttached() {
+		resume(false)
+		return nil, errCaptureRelease
+	}
 	return resume, nil
+}
+
+func confirmedSuperScreenExit(r windisplay.SuperScreenRestoreResult) error {
+	if !r.Restored || (!r.Headless && r.PhysicalActiveCount < 1) {
+		return errors.New("Super Screen exit did not confirm the saved physical topology")
+	}
+	return nil
 }
 
 func (s *hostDisplaySession) exitSuperScreenLocked(reason string) (err error) {
@@ -387,9 +354,9 @@ func (s *hostDisplaySession) exitSuperScreenLocked(reason string) (err error) {
 		if result.Restored && exitErr != nil {
 			stage = "journal clear"
 		}
-		if err == nil && (restore || result.HadPending) && (!result.Restored || (!result.Headless && result.PhysicalActiveCount < 1)) {
+		if err == nil && (restore || result.HadPending) {
 			stage = "readback"
-			err = errors.New("Super Screen exit did not confirm the saved physical topology")
+			err = confirmedSuperScreenExit(result)
 		}
 		if err == nil && restore {
 			s.log("display: restored Super Screen topology")
@@ -559,9 +526,10 @@ func (s *hostDisplaySession) state(desktop string) *displayWireState {
 		return state
 	}
 	m, dpi := snap.CurrentMode, snap.DPI
-	state.CurrentMode = displayWireMode{m.Width, m.Height, m.RefreshHz}
+	state.CurrentMode = displayWireMode{Width: m.Width, Height: m.Height, RefreshHz: m.RefreshHz}
 	state.Resolutions = snap.Resolutions
-	state.DPI = displayWireDPI{dpi.Supported, dpi.CurrentPercent, dpi.RecommendedPercent, dpi.AvailablePercents, dpi.Error}
+	state.DPI = displayWireDPI{Supported: dpi.Supported, CurrentPercent: dpi.CurrentPercent,
+		RecommendedPercent: dpi.RecommendedPercent, AvailablePercents: dpi.AvailablePercents, Error: dpi.Error}
 	return state
 }
 func (s *hostDisplaySession) send(m displayWireMessage) {
@@ -570,10 +538,14 @@ func (s *hostDisplaySession) send(m displayWireMessage) {
 	}
 }
 func (s *hostDisplaySession) active(h *pairedHostInput) bool {
-	return s.dc != nil && h.active == s.epoch && s.bound.Load() && s.dc.ReadyState() == webrtc.DataChannelStateOpen
+	return s.dc != nil && h.matchesEpochLocked(s.epoch) && s.bound.Load() && s.dc.ReadyState() == webrtc.DataChannelStateOpen
 }
 func (s *hostDisplaySession) authorized(h *pairedHostInput) bool {
 	a := &h.access
+	if h.scope.OrdinaryOnly {
+		return h.scope.Display && h.mobileAuthorizedLocked() && h.mobile != nil && h.mobile.route() &&
+			(h.mobileDisplay.paused || !h.mobile.execution.Closed())
+	}
 	return !h.revoked && !a.peerLost && a.instance != "" && a.state.Grant.Binding.Session == a.instance && a.state.Grant.OrdinaryInput
 }
 func (s *hostDisplaySession) opened(h *pairedHostInput, ih *input.Host, bound *atomic.Bool, dc *webrtc.DataChannel) {
@@ -589,7 +561,7 @@ func (s *hostDisplaySession) opened(h *pairedHostInput, ih *input.Host, bound *a
 	}
 	s.waiting = desktop != hostOrdinaryDesktop
 	state := s.state(desktop)
-	first := s.startupOpened != nil
+	first := !h.scope.OrdinaryOnly && s.startupOpened != nil
 	if first {
 		select {
 		case <-s.startupOpened:
@@ -634,12 +606,87 @@ func (s *hostDisplaySession) handle(h *pairedHostInput, dc *webrtc.DataChannel, 
 		s.send(s.lastResult)
 		return
 	}
+	if h.scope.OrdinaryOnly && !validMobileDisplayRequest(msg, s.superScreen != nil && s.superScreen.Active()) {
+		s.send(displayWireMessage{Type: "display_result", RequestID: msg.RequestID, Result: &displayWireResult{Error: "invalid mobile display request"}})
+		return
+	}
 	s.execute(msg, desktop)
 	s.signalStartup(msg.Type != "display_apply")
 }
+
+// The mobile capability covers only Super Screen. It cannot change physical
+// modes, defer work across a lock, or opt out of disconnect restoration.
+func validMobileDisplayRequest(m displayWireMessage, virtual bool) bool {
+	if m.State != nil || m.Result != nil || m.StartupPending || m.SourceRevision != 0 || m.DisplayRevision != 0 {
+		return false
+	}
+	switch m.Type {
+	case "display_restore":
+		return m.Apply == nil && m.SuperScreen == nil
+	case "display_super_screen_set":
+		a := m.SuperScreen
+		if a == nil || m.Apply != nil {
+			return false
+		}
+		if !a.Enabled {
+			return *a == (displayWireSuperScreen{})
+		}
+		return !virtual && a.RefreshHz == 0 && a.PreferredRefreshHz == 0 && !a.DPIAllowNearest &&
+			a.DPIRecommended == (a.DPIPercent == 0) && displaywire.ValidMobileDisplayMode(a.Width, a.Height, a.DPIPercent)
+	case "display_apply":
+		a := m.Apply
+		return virtual && a != nil && m.SuperScreen == nil && a.RefreshHz == 0 && !a.DPIAllowNearest &&
+			!a.AllowUnsupportedResolutionFallback && a.DPIByResolution == nil && a.RestoreOnDisconnect == nil &&
+			a.DPIRecommended == (a.DPIPercent == 0) && displaywire.ValidMobileDisplayMode(a.Width, a.Height, a.DPIPercent)
+	}
+	return false
+}
+
+// A virtual target can report a successful mode change with a degraded
+// scale. Keep the actual readback in the reply but do not confirm or save
+// a mobile preference that Windows could not apply.
+func verifyMobileDisplay(m displayWireMessage, state *displayWireState) error {
+	var width, height, dpi uint32
+	switch {
+	case m.Apply != nil:
+		width, height, dpi = m.Apply.Width, m.Apply.Height, m.Apply.DPIPercent
+	case m.SuperScreen != nil && m.SuperScreen.Enabled:
+		width, height, dpi = m.SuperScreen.Width, m.SuperScreen.Height, m.SuperScreen.DPIPercent
+	default:
+		if state.SuperScreenActive || state.SuperScreenPendingRestore {
+			return errors.New("Super Screen restoration incomplete")
+		}
+		return nil
+	}
+	if !state.SuperScreenActive || state.CurrentMode.Width != width || state.CurrentMode.Height != height {
+		return errors.New("Super Screen mode readback mismatch")
+	}
+	if dpi == 0 {
+		dpi = state.DPI.RecommendedPercent
+	}
+	if !state.DPI.Supported || dpi == 0 || state.DPI.CurrentPercent != dpi {
+		return windisplay.ErrUnsupportedDPI
+	}
+	return nil
+}
+
 func (s *hostDisplaySession) apply(a displayWireApply) (windisplay.ApplyResult, error) {
 	// Reconcile any previous owner's journal before capturing a new baseline.
 	virtual := s.superScreen != nil && s.superScreen.Active()
+	mobile := s.host != nil && s.host.scope.OrdinaryOnly
+	if mobile {
+		if !virtual {
+			return windisplay.ApplyResult{}, windisplay.ErrVirtualDisplayNotActive
+		}
+		resume, err := s.beforeTopologyChange(false)
+		if err != nil {
+			return windisplay.ApplyResult{}, err
+		}
+		defer resume(false)
+		if err = s.checkDisplayController(); err != nil {
+			return windisplay.ApplyResult{}, err
+		}
+	}
 	if !virtual && s.superScreen != nil {
 		if pending, err := s.superScreen.HasPendingRestore(); err != nil || pending {
 			return windisplay.ApplyResult{}, errors.New("Super Screen restoration incomplete")
@@ -661,7 +708,7 @@ func (s *hostDisplaySession) apply(a displayWireApply) (windisplay.ApplyResult, 
 		if err != nil {
 			return windisplay.ApplyResult{}, err
 		}
-		w, h := a.effectiveDimensions(snap.CurrentMode.Width, snap.CurrentMode.Height, snap.Resolutions)
+		w, h := effectiveDisplayDimensions(a, snap.CurrentMode.Width, snap.CurrentMode.Height, snap.Resolutions)
 		if percent, ok := a.DPIByResolution[resolutionKey(w, h)]; ok {
 			a.DPIPercent = percent
 		}
@@ -675,12 +722,46 @@ func (s *hostDisplaySession) apply(a displayWireApply) (windisplay.ApplyResult, 
 		ctx, cancel := context.WithTimeout(context.Background(), superScreenTimeout)
 		defer cancel()
 		result, err := s.superScreen.ApplyVirtual(ctx, req)
+		if mobile && errors.Is(err, windisplay.ErrUnsupportedMode) {
+			result, err = s.replaceVirtualMode(ctx, req, result.Snapshot)
+		}
 		s.logSuperMode("ApplyVirtual", req.Width, req.Height, req.RefreshHz, result.Snapshot.CurrentMode, err)
 		return result, err
 	}
 	result, err := s.manager.Apply(req)
 	s.ownsBaseline = s.ownsBaseline || result.BaselineCaptured
 	return result, err
+}
+
+// A rotated or inset mobile mode may be absent from this virtual target's
+// advertised modes. While capture is still gated, restore and verify the old
+// baseline before asking SudoVDA for a target with the exact requested size.
+func (s *hostDisplaySession) replaceVirtualMode(ctx context.Context, req windisplay.ApplyRequest, before windisplay.Snapshot) (windisplay.ApplyResult, error) {
+	var result windisplay.ApplyResult
+	exit, err := s.superScreen.Exit(ctx)
+	if err != nil {
+		return result, err
+	}
+	if err = confirmedSuperScreenExit(exit); err != nil {
+		return result, err
+	}
+	if err = s.checkDisplayController(); err != nil {
+		return result, err
+	}
+	status, err := s.superScreen.Enter(ctx, windisplay.SuperScreenEnterRequest{
+		Width: req.Width, Height: req.Height, DPIPercent: req.DPIPercent, DPIRecommended: req.DPIRecommended,
+	})
+	if err != nil {
+		return result, err
+	}
+	snap := status.Snapshot
+	return windisplay.ApplyResult{
+		Snapshot: snap, AppliedMode: snap.CurrentMode, AppliedDPI: snap.DPI,
+		ResolutionChanged: before.CurrentMode.Width != snap.CurrentMode.Width || before.CurrentMode.Height != snap.CurrentMode.Height,
+		RefreshChanged:    before.CurrentMode.RefreshHz != snap.CurrentMode.RefreshHz,
+		DPIChanged:        before.DPI.Supported && snap.DPI.Supported && before.DPI.CurrentPercent != snap.DPI.CurrentPercent,
+		DegradedReason:    status.DegradedReason,
+	}, nil
 }
 
 func (s *hostDisplaySession) logSuperMode(operation string, w, h, hz uint32, observed windisplay.Mode, err error) {
@@ -739,7 +820,7 @@ func (s *hostDisplaySession) execute(msg displayWireMessage, desktop string) {
 		err = s.exitSuperScreenLocked("display_restore")
 		if desktop != hostOrdinaryDesktop {
 			deferRequest()
-		} else {
+		} else if s.host == nil || !s.host.scope.OrdinaryOnly {
 			err = errors.Join(err, s.restorePhysical(desktop))
 			// A pending restore now belongs to the host's periodic recovery.
 			s.ownsBaseline = false
@@ -758,10 +839,6 @@ func (s *hostDisplaySession) execute(msg displayWireMessage, desktop string) {
 			r.DegradedReason = result.DegradedReason
 		}
 	}
-	r.OK = err == nil
-	if err != nil {
-		r.Error = err.Error()
-	}
 	if s.host != nil {
 		var active, authorized bool
 		desktop, active, authorized = s.observe(s.host)
@@ -775,6 +852,13 @@ func (s *hostDisplaySession) execute(msg displayWireMessage, desktop string) {
 	r.State = s.state(desktop)
 	r.SuperScreenActive = r.State.SuperScreenActive
 	r.SuperScreenChanged = virtual != r.SuperScreenActive
+	if err == nil && s.host != nil && s.host.scope.Display {
+		err = verifyMobileDisplay(msg, r.State)
+	}
+	r.OK = err == nil
+	if err != nil {
+		r.Error = err.Error()
+	}
 	s.lastResult = displayWireMessage{Type: "display_result", RequestID: msg.RequestID, Result: &r}
 	s.send(s.lastResult)
 	if !r.Deferred {
@@ -1001,7 +1085,7 @@ func (c *controllerDisplayClient) sendLive(msg displayWireMessage, config peerDi
 	return nil
 }
 
-func (a displayWireApply) effectiveDimensions(currentW, currentH uint32, options []windisplay.ResolutionOption) (uint32, uint32) {
+func effectiveDisplayDimensions(a displayWireApply, currentW, currentH uint32, options []windisplay.ResolutionOption) (uint32, uint32) {
 	if a.Width == 0 {
 		return currentW, currentH
 	}
@@ -1049,7 +1133,7 @@ func (c peerDisplayConfig) resolve(state displayWireState, local func() (windisp
 		if state.PendingUnlock && c.ResolutionMode != "custom" {
 			a.DPIByResolution = c.DPIByResolution
 		} else {
-			w, h := a.effectiveDimensions(state.CurrentMode.Width, state.CurrentMode.Height, state.Resolutions)
+			w, h := effectiveDisplayDimensions(a, state.CurrentMode.Width, state.CurrentMode.Height, state.Resolutions)
 			if p, ok := c.DPIByResolution[resolutionKey(w, h)]; ok {
 				a.DPIPercent = p
 			}

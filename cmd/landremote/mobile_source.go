@@ -84,10 +84,9 @@ func (h *pairedHostInput) selectedGeometry(kind hostaccess.Desktop, video input.
 	return h.selectCapture(kind, video, owner, g)
 }
 
-func (m *mobileGeneration) run(ctx context.Context, h *pairedHostInput, probes <-chan rtcp.Packet, ssrc uint32, write func([]rtcp.Packet) error, fail func(error)) {
+func (h *pairedHostInput) runMobile(ctx context.Context, transport *input.Host, probes <-chan rtcp.Packet, ssrc uint32, write func([]rtcp.Packet) error, fail func(error)) {
 	tick := time.NewTicker(250 * time.Millisecond)
 	defer tick.Stop()
-	defer m.revoke()
 	sendLease := func(l media.SourceLease) error {
 		data, err := media.EncodeSourceLease(l)
 		if err != nil {
@@ -96,42 +95,63 @@ func (m *mobileGeneration) run(ctx context.Context, h *pairedHostInput, probes <
 		return write([]rtcp.Packet{&rtcp.ApplicationDefined{SSRC: ssrc, Name: "LRLS", Data: data}})
 	}
 	for {
+		var seq uint32
+		var mediaEpoch uint64
 		select {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
-			if !m.route() || h.refreshAccess() != hostOrdinaryDesktop || m.execution.Closed() || m.source.reply(m.now(), 1).State == media.LeaseRevoked {
-				m.revoke()
-				if m.route() {
-					_ = sendLease(m.source.reply(m.now(), 0))
-				}
-				fail(input.ErrPaused)
-				return
-			}
-			if c, ok := m.foreground.issue(); ok && m.sendGuard(c) != nil {
-				fail(input.ErrPaused)
-				return
-			}
 		case packet := <-probes:
 			p, ok := packet.(*rtcp.ApplicationDefined)
 			if !ok {
 				continue
 			}
 			q, err := media.DecodeSourceLease(p.Data)
-			if err != nil || q.MediaEpoch != m.source.epoch || q.State != media.LeaseQuery {
+			if err != nil || q.State != media.LeaseQuery {
 				continue
 			}
-			if !m.route() {
-				fail(input.ErrPaused)
-				return
+			seq, mediaEpoch = q.ProbeSeq, q.MediaEpoch
+		}
+		h.mu.Lock()
+		m := h.mobile
+		if !h.matchesEpochLocked(transport) || m == nil {
+			h.mu.Unlock()
+			return
+		}
+		if seq != 0 && mediaEpoch != m.source.epoch {
+			h.mu.Unlock()
+			continue
+		}
+		if seq == 0 {
+			h.observeLocked()
+		}
+		// Retiring the old gate deliberately revokes its source. Never
+		// publish that obsolete lease as a terminal transport revocation.
+		if h.mobileDisplay.paused && h.mobileAuthorizedLocked() && m.route() {
+			h.mu.Unlock()
+			continue
+		}
+		if !m.route() || h.access.lastDesktop != hostOrdinaryDesktop || h.access.capturePaused || m.execution.Closed() {
+			m.revoke()
+		}
+		lease := m.source.reply(m.now(), seq)
+		h.mu.Unlock()
+		if lease.State == media.LeaseRevoked {
+			m.revoke()
+			if m.route() {
+				_ = sendLease(lease)
 			}
-			if m.execution.Closed() {
-				m.source.revoke()
-			}
-			if err = sendLease(m.source.reply(m.now(), q.ProbeSeq)); err != nil {
+			fail(input.ErrPaused)
+			return
+		}
+		if seq != 0 {
+			if err := sendLease(lease); err != nil {
 				fail(err)
 				return
 			}
+		} else if c, ok := m.foreground.issue(); ok && m.sendGuard(c) != nil {
+			fail(input.ErrPaused)
+			return
 		}
 	}
 }

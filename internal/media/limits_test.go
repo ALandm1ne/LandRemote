@@ -53,6 +53,56 @@ func TestH264ParamSets(t *testing.T) {
 	}
 }
 
+func TestH264PortraitProductBudget(t *testing.T) {
+	// High profile, progressive 4:2:0. The 1260-wide picture is cropped
+	// from 79 macroblocks, all of which must fit the level and memory limits.
+	pps := decodeHex(t, pps1080)
+	for _, tc := range []struct {
+		sps  string
+		w, h uint32
+	}{
+		{"67640033acb402780aff7a", 1260, 2800},                                 // 5.1
+		{"67640034acb402780aff7a", 1260, 2800},                                 // 5.2
+		{"67640033acb402780aff7cd4040405000003000100000300788fee", 1260, 2800}, // 5.1, 60 fps, DPB 2
+		{"67640034acb4010e03c320", 2160, 3840},
+	} {
+		raw := decodeHex(t, tc.sps)
+		au := AppendNAL(AppendNAL(AppendNAL(nil, raw), pps), decodeHex(t, "65b84a80"))
+		b := ProductBudget()
+		s, key, err := ValidateH264AU(au, b)
+		if err != nil || !key || s.Width != tc.w || s.Height != tc.h || s.CodedWidth != (tc.w+15)/16*16 {
+			t.Fatalf("%s: %+v key=%v err=%v", tc.sps, s, key, err)
+		}
+		b.MaxWidth, b.MaxHeight = tc.w, tc.h
+		if err := ValidateH264ParamSets(raw, pps, b); err != nil {
+			t.Fatal("explicit portrait", err)
+		}
+		for _, narrow := range []func(*DecodeBudget){
+			func(b *DecodeBudget) { b.MaxWidth-- }, func(b *DecodeBudget) { b.MaxHeight-- },
+			func(b *DecodeBudget) { b.MaxWidth, b.MaxHeight = 3200, 2000 },
+			func(b *DecodeBudget) {
+				b.MaxMemoryBytes = uint64(s.CodedWidth)*uint64(s.CodedHeight)*3/2*uint64(s.DPB+1) + MaxAU - 1
+			},
+		} {
+			restricted := b
+			narrow(&restricted)
+			if err := ValidateH264ParamSets(raw, pps, restricted); err == nil {
+				t.Fatalf("exceeded %+v", restricted)
+			}
+		}
+	}
+	for reason, raw := range map[string]string{
+		"long edge 3856":        "67640034acb4010e03c720",
+		"short edge 2176":       "67640034acb40110022320",
+		"level 4.2 frame limit": "6764002aacb402780aff7a",
+		"level 5.1 MB rate":     "67640033acb402780aff7cd4040405000003000100000300908fee",
+	} {
+		if _, err := ParseH264SPS(decodeHex(t, raw)); err == nil {
+			t.Error(reason)
+		}
+	}
+}
+
 func TestH264VUIRange(t *testing.T) {
 	for raw, full := range map[string]bool{
 		sps1080: false, spsVUI: false,
@@ -138,7 +188,7 @@ func FuzzH264ParamSets(f *testing.F) {
 	f.Fuzz(func(t *testing.T, sps, pps []byte) {
 		if ValidateH264ParamSets(sps, pps, ProductBudget()) == nil {
 			s, err := ParseH264SPS(sps)
-			if err != nil || s.Width == 0 || s.Height == 0 || s.Width > s.CodedWidth || s.Height > s.CodedHeight || s.CodedWidth > 3840 || s.CodedHeight > 2160 || s.MaxRefs > s.DPB || s.DPB > 16 {
+			if err != nil || s.Width == 0 || s.Height == 0 || s.Width > s.CodedWidth || s.Height > s.CodedHeight || max(s.CodedWidth, s.CodedHeight) > 3840 || min(s.CodedWidth, s.CodedHeight) > 2160 || s.MaxRefs > s.DPB || s.DPB > 16 {
 				t.Fatalf("unexpected SPS: %+v %v", s, err)
 			}
 		}

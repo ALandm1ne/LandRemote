@@ -105,6 +105,7 @@ func newVideoPeerForCodec(
 type pairedHostInput struct {
 	scope          rendezvous.MobileScope
 	mobile         *mobileGeneration
+	mobileDisplay  mobileDisplayBinding
 	textLimit      input.TextLimit
 	geometry       media.SourceGeometry
 	observedSource time.Time
@@ -1111,8 +1112,11 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 			}()
 			var invalidStatus atomic.Bool
 			ctl.OnMediaStatus = func(s winmedia.ActiveMediaStatus) {
-				if (s.Codec != "" && s.Codec != format.Codec) || (s.Chroma != "" && s.Chroma != format.Chroma) ||
-					(format.MaxWidth != 0 && s.Width > int(format.MaxWidth)) || (format.MaxHeight != 0 && s.Height > int(format.MaxHeight)) ||
+				oversized := format.MaxWidth != 0 && s.Width > int(format.MaxWidth) || format.MaxHeight != 0 && s.Height > int(format.MaxHeight)
+				if oversized && hostIn != nil && hostIn.scope.Display && s.Width > 0 && s.Height > 0 && s.Width <= 3840 && s.Height <= 3840 {
+					oversized = !media.FitsVideoDimensions(uint32(s.Width), uint32(s.Height), format.MaxWidth, format.MaxHeight)
+				}
+				if (s.Codec != "" && s.Codec != format.Codec) || (s.Chroma != "" && s.Chroma != format.Chroma) || oversized ||
 					(format.MaxFPS != 0 && s.EffectiveFPS > int(format.MaxFPS)) {
 					invalidStatus.Store(true)
 					return
@@ -1287,7 +1291,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 			}
 		}
 		desktopReady := desktop == hostOrdinaryDesktop ||
-			((sessionInput==nil||!sessionInput.scope.OrdinaryOnly)&&desktop == hostLoginScreen && loginPolicyAllowed() && cfg.ControlMode != "" && cfg.Source == "desktop")
+			((sessionInput == nil || !sessionInput.scope.OrdinaryOnly) && desktop == hostLoginScreen && loginPolicyAllowed() && cfg.ControlMode != "" && cfg.Source == "desktop")
 		if d == nil {
 			return desktopReady
 		}
@@ -1692,7 +1696,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 				if hp.ReadOnly {
 					mode = ""
 				}
-				displayOn := !hp.HasMobileFields() && hp.Display && mode == "desktop" && cfg.Source == "desktop" && cfg.Display != nil
+				displayOn := hp.Display && mode == "desktop" && cfg.Source == "desktop" && cfg.Display != nil
 				features := peerFeatures{}
 				if !hp.HasMobileFields() && mode != "" && cfg.Sharing != nil {
 					features = peerFeatures{hp.Clipboard, hp.FileTransfer}
@@ -1877,6 +1881,11 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					continue
 				}
 				mobileScope, scopeErr := mobileAnswer(hello.hello, hello.ready, payload)
+				if mobileScope.Display && (cfg.Display == nil || superScreen == nil || !superScreen.Available()) {
+					// Display is optional. Never fall back to changing a physical
+					// output when the virtual driver is absent.
+					mobileScope.Display = false
+				}
 				if scopeErr != nil || sessionInput != nil && sessionInput.scope != mobileScope || mobileScope.OrdinaryOnly && (cfg.desktopState() != hostOrdinaryDesktop || cfg.Resident != nil && cfg.Resident.execution != nil) {
 					reject("invalid_mobile_scope")
 					refuse(env, rendezvous.ByeModeMismatch)
@@ -1946,7 +1955,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					sessionInput.sendSAS, sessionInput.now = cfg.SendSAS, cfg.Now
 					sessionInput.scope = mobileScope
 					sessionInput.configureAccess(cfg, rec)
-					if hello.ready.Display && mode == "desktop" {
+					if hello.ready.Display && mode == "desktop" && (!mobileScope.OrdinaryOnly || mobileScope.Display) {
 						h := sessionInput
 						h.display = &hostDisplaySession{
 							startup: make(chan struct{}), startupOpened: make(chan struct{}),
@@ -2049,7 +2058,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 				})
 
 				var display *displayChannel
-				if hostIn != nil && hostIn.display != nil && hello.ready.Display && payload.Caps["display"] {
+				if hostIn != nil && hostIn.display != nil && hello.ready.Display && payload.Caps[rendezvous.CapDisplay] && (!mobileScope.OrdinaryOnly || mobileScope.Display) {
 					display = newDisplayChannel()
 				}
 				var share *sharingEpoch
@@ -2085,7 +2094,8 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					var claimed atomic.Bool
 					pc.OnDataChannel(func(d *webrtc.DataChannel) {
 						if d.Label() != inputwire.Label {
-							if display != nil && display.bind(epCtx, d) {
+							if display != nil && d.Transport() == pc.SCTP() &&
+								(!mobileScope.OrdinaryOnly || d.Protocol() == "" && !d.Negotiated()) && display.bind(epCtx, d) {
 								return
 							}
 							if share == nil || d.Transport() != pc.SCTP() || !share.bind(d) {
@@ -2211,6 +2221,9 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 						aTrack.confirmBindingSDP(pc.RemoteDescription(), full)
 					}
 					ansCaps := mobileScope.Caps()
+					if mobileScope.OrdinaryOnly && display == nil {
+						delete(ansCaps, rendezvous.CapDisplay)
+					}
 					if mobileScope.OrdinaryOnly && aTrack == nil {
 						delete(ansCaps, rendezvous.CapAudio)
 					}
@@ -2411,7 +2424,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 						d := rtcpDemux{ssrc: videoSSRC, epoch: s.epoch, direction: rtcpToHost, forceKey: &forceKey}
 						if generation != nil {
 							d.probe = make(chan rtcp.Packet, 8)
-							epochWorkers.Go(func() { generation.run(epCtx, hostIn, d.probe, videoSSRC, pc.WriteRTCP, failEp) })
+							epochWorkers.Go(func() { hostIn.runMobile(epCtx, s.inputHost, d.probe, videoSSRC, pc.WriteRTCP, failEp) })
 						}
 						d.read(epCtx, sender, epochWorkers, func(pkt rtcp.Packet) {
 							if applyBitratePacket(pkt, &seq, &target) {

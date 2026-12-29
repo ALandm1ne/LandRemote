@@ -173,6 +173,7 @@ func (h *pairedHostInput) observeLocked() string {
 		UnattendedLogin: !h.scope.OrdinaryOnly && available && row.loginAllowed() && !h.revoked,
 	}
 	if a.lastDesktop != desktop || a.state.Grant != grant || policyChanged {
+		h.mobileDisplay.paused = false
 		if policyChanged || a.lastDesktop != desktop || a.state.Grant.Binding.Session != session ||
 			!grant.Paired || (kind == hostaccess.LoginScreen && !grant.UnattendedLogin) {
 			h.hasRect = false
@@ -285,10 +286,15 @@ func (h *pairedHostInput) activateWithMobile(ih *input.Host, m *mobileGeneration
 		h.rememberLocked(h.active)
 	}
 	h.mobile = nil
+	h.mobileDisplay = mobileDisplayBinding{}
 	h.active = ih
 	h.access.viewer = rand.Text()
 	h.observeLocked()
 	h.mobile = m
+	if h.scope.Display && m != nil {
+		h.mobileDisplay.transport = ih
+		h.mobileDisplay.slot = m.slot
+	}
 	h.installGrantLocked()
 }
 
@@ -298,14 +304,19 @@ func (h *pairedHostInput) endEpoch(ih *input.Host) {
 	if ih == nil {
 		return
 	}
-	h.releaseInputLocked(ih, true)
-	if h.active == ih {
-		h.rememberLocked(ih)
+	if h.matchesEpochLocked(ih) {
+		h.releaseInputLocked(h.active, true)
+		h.rememberLocked(h.active)
 		h.active = nil
 		h.mobile = nil
+		// Disconnect closes the gate immediately, but held-edge cleanup
+		// may still be running when display restoration starts.
+		h.mobileDisplay = mobileDisplayBinding{slot: h.mobileDisplay.slot}
 		h.access.viewer = ""
 		h.access.state.Grant.Binding.Viewer = ""
 		h.invalidateLocked()
+	} else {
+		h.releaseInputLocked(ih, true)
 	}
 }
 
@@ -389,6 +400,10 @@ func (h *pairedHostInput) selectCapture(captured hostaccess.Desktop, r input.Rec
 	h.rect, h.owner, h.hasRect = r, owner, true
 	h.access.capturePaused = false
 	h.invalidateLocked()
+	if h.mobileDisplay.paused && !h.resumeMobileLocked() {
+		h.hasRect = false
+		return winmedia.ErrOrdinaryDesktopUnavailable
+	}
 	h.installGrantLocked()
 	return nil
 }
@@ -455,8 +470,9 @@ func (h *pairedHostInput) inputActivity() time.Time {
 
 func (h *pairedHostInput) dispatch(ih *input.Host, bound bool, m webrtc.DataChannelMessage) error {
 	h.mu.Lock()
-	if !bound || ih == nil || ih != h.active {
-		if ih != nil && ih == h.active && h.mobile != nil {
+	if !bound || ih == nil || !h.matchesEpochLocked(ih) {
+		if ih != nil && h.matchesEpochLocked(ih) && h.mobile != nil {
+			h.mobileDisplay.paused = false
 			h.mobile.revoke()
 		}
 		h.mu.Unlock()
@@ -466,6 +482,26 @@ func (h *pairedHostInput) dispatch(ih *input.Host, bound bool, m webrtc.DataChan
 	if h.scope.OrdinaryOnly {
 		gen := h.mobile
 		view := len(m.Data) > 0 && m.Data[0] == inputwire.MsgView
+		if h.scope.Display && gen != nil && h.mobileAuthorizedLocked() {
+			ih = h.active
+			if h.mobileDisplay.retired(m) {
+				h.mu.Unlock()
+				return nil
+			}
+			if view {
+				if m.IsString || len(m.Data) != 3 || m.Data[1] != 1 || m.Data[2] != byte(input.Desktop) {
+					h.mobileDisplay.paused, h.mobileDisplay.focused = false, false
+					gen.revoke()
+					h.mu.Unlock()
+					return inputwire.ErrWire
+				}
+				h.mobileDisplay.focused = true
+				if h.mobileDisplay.paused {
+					h.mu.Unlock()
+					return nil
+				}
+			}
+		}
 		allowed := h.access.execution == nil && h.access.state.Desktop == hostaccess.UserDesktop && !h.revoked && !h.access.peerLost && (view || h.access.allows(h.access.evidence))
 		h.mu.Unlock()
 		if gen == nil {
@@ -477,6 +513,18 @@ func (h *pairedHostInput) dispatch(ih *input.Host, bound bool, m webrtc.DataChan
 		}
 		err := gen.dispatch(ih, m)
 		if err != nil {
+			// Dispatch may have raced a host-initiated fence outside mu.
+			if h.scope.Display {
+				h.mu.Lock()
+				retired := (h.mobileDisplay.paused || gen != h.mobile) && (view || h.mobileDisplay.retired(m))
+				if !retired {
+					h.mobileDisplay.paused = false
+				}
+				h.mu.Unlock()
+				if retired {
+					return nil
+				}
+			}
 			gen.revoke()
 		} else if m.Data[0] == inputwire.MsgInput {
 			h.lastInputNano.Store(time.Now().UnixNano())

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"landremote/internal/prefs"
+	"landremote/internal/rendezvous/displaywire"
 )
 
 type peerDisplayConfig struct {
@@ -34,14 +35,7 @@ func (c peerDisplayConfig) isNoOp() bool {
 }
 func (c peerDisplayConfig) hasStartupIntent() bool { return !c.isNoOp() || c.SuperScreenOnConnect }
 func validDimensions(w, h uint32) bool             { return w >= 640 && h >= 480 && w <= 16384 && h <= 16384 }
-func validScale(p uint32) bool {
-	switch p {
-	case 100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500:
-		return true
-	}
-	return false
-}
-func resolutionKey(w, h uint32) string { return fmt.Sprintf("%dx%d", w, h) }
+func resolutionKey(w, h uint32) string             { return fmt.Sprintf("%dx%d", w, h) }
 func (c peerDisplayConfig) validate() error {
 	switch c.ResolutionMode {
 	case "keep", "follow_controller":
@@ -55,7 +49,7 @@ func (c peerDisplayConfig) validate() error {
 	if c.RefreshHz != 0 && (c.RefreshHz < 24 || c.RefreshHz > 1000) {
 		return fmt.Errorf("invalid refresh rate %d Hz", c.RefreshHz)
 	}
-	if c.CustomDPIPercent != 0 && !validScale(c.CustomDPIPercent) {
+	if c.CustomDPIPercent != 0 && !displaywire.ValidScale(c.CustomDPIPercent) {
 		return fmt.Errorf("invalid custom DPI scale %d", c.CustomDPIPercent)
 	}
 	switch c.DPIMode {
@@ -69,7 +63,7 @@ func (c peerDisplayConfig) validate() error {
 	}
 	for key, percent := range c.DPIByResolution {
 		mode, w, h, err := parseDisplayResFlag(key)
-		if err != nil || mode != "custom" || key != resolutionKey(w, h) || !validScale(percent) {
+		if err != nil || mode != "custom" || key != resolutionKey(w, h) || !displaywire.ValidScale(percent) {
 			return fmt.Errorf("invalid DPI entry %q=%d", key, percent)
 		}
 	}
@@ -112,7 +106,7 @@ func parseDisplayScaleFlag(raw string) (string, uint32, error) {
 		return "follow_controller", 0, nil
 	}
 	n, err := strconv.ParseUint(strings.TrimSuffix(value, "%"), 10, 32)
-	if err != nil || !validScale(uint32(n)) {
+	if err != nil || !displaywire.ValidScale(uint32(n)) {
 		return "", 0, fmt.Errorf("invalid Windows scale %q", raw)
 	}
 	return "custom", uint32(n), nil

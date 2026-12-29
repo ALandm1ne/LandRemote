@@ -25,7 +25,9 @@ func (s *hostDisplaySession) signalStartup(requested bool) {
 // Wait outside both locks and before publishing captureDone. Older controllers
 // send no message when keeping the host settings, so bound the initial wait.
 func (s *hostDisplaySession) prepareCapture(ctx context.Context) error {
-	if s.startup == nil || s.superScreen == nil {
+	// Mobile negotiates the channel before explicit consent to change the
+	// output. Even a headless host must wait for display_super_screen_set.
+	if s.startup == nil || s.superScreen == nil || s.host != nil && s.host.scope.OrdinaryOnly {
 		return nil
 	}
 	select {
@@ -79,13 +81,20 @@ func (s *hostDisplaySession) enterSuperScreen(parent context.Context, req windis
 	defer func() {
 		resume(!virtual && !status.Active && !status.TopologyAttempted && !status.HasPendingRestore && !s.superScreen.Active())
 	}()
-	if s.host != nil {
-		current, active, authorized := s.observe(s.host)
-		if !active || !authorized || current != hostOrdinaryDesktop {
-			return status, errors.New("display control unavailable")
-		}
+	if err = s.checkDisplayController(); err != nil {
+		return status, err
 	}
 	ctx, cancel := context.WithTimeout(parent, superScreenTimeout)
 	defer cancel()
 	return s.superScreen.Enter(ctx, req)
+}
+
+func (s *hostDisplaySession) checkDisplayController() error {
+	if s.host != nil {
+		current, active, authorized := s.observe(s.host)
+		if !active || !authorized || current != hostOrdinaryDesktop {
+			return errors.New("display control unavailable")
+		}
+	}
+	return nil
 }

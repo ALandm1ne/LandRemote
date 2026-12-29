@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+
+	"landremote/internal/rendezvous/displaywire"
 )
 
 var (
@@ -21,10 +23,7 @@ type Mode struct {
 	BitsPerPel, Rotation     uint32
 }
 
-type ResolutionOption struct {
-	Width, Height  uint32
-	RefreshRatesHz []uint32
-}
+type ResolutionOption = displaywire.ResolutionOption
 
 type DPIScaleState struct {
 	Supported                          bool

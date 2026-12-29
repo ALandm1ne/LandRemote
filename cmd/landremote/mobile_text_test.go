@@ -27,11 +27,15 @@ type mobileHarness struct {
 }
 
 func newMobileHarness(t *testing.T, device input.Device) *mobileHarness {
+	return newMobileHarnessWithDisplay(t, device, false)
+}
+
+func newMobileHarnessWithDisplay(t *testing.T, device input.Device, display bool) *mobileHarness {
 	x := &mobileHarness{desktop: hostOrdinaryDesktop, now: time.Now(), device: new(inputtest.Memory), fixture: new(videoFixture)}
 	if device == nil {
 		device = x.device
 	}
-	x.h = &pairedHostInput{scope: rendezvous.MobileScope{OrdinaryOnly: true, Text: true}, dev: device, now: func() time.Time { return x.now }, access: pairedAccess{
+	x.h = &pairedHostInput{scope: rendezvous.MobileScope{OrdinaryOnly: true, Text: true, Display: display}, dev: device, now: func() time.Time { return x.now }, access: pairedAccess{
 		peer: "peer", instance: "session", session: func() string { return "session" }, paired: func() bool { return true }, desktop: func() string { return x.desktop }, policy: func() (policyRow, bool) { return policyRow{}, true },
 	}}
 	x.ih = input.NewHostAt(device, nil, 1<<32)

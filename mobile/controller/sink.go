@@ -16,6 +16,7 @@ var errFrame = errors.New("controller: invalid or stale viewer frame")
 type videoSink struct {
 	owner    *Client
 	control  bool
+	display  *displayControl
 	render   media.PresentAttestationCaps
 	hardware clientcore.DecodeLimits
 	events   chan clientcore.ViewerEvent
@@ -84,6 +85,11 @@ func (s *videoSink) Configure(ctx context.Context, cfg clientcore.VideoConfig, b
 	}
 	defer c.release()
 	e.OnVideoConfig(string(raw), string(budget))
+	// A host readback and the corresponding encoded size can arrive in
+	// either order. Refresh the combined snapshot once both are available.
+	if s.display != nil {
+		s.display.notify()
+	}
 	return ctx.Err()
 }
 

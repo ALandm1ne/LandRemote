@@ -139,6 +139,25 @@ func TestVideoFormatBaselineLimits(t *testing.T) {
 	}
 }
 
+func TestVideoFormatPortraitProductBudget(t *testing.T) {
+	for _, size := range [][2]uint32{{1260, 2800}, {2800, 1260}, {2160, 3840}, {3840, 2160}} {
+		caps := VideoEndpointCaps{MaxWidth: size[0], MaxHeight: size[1]}
+		hello := BuildControllerVideoOffer(caps, VideoCodecH264, false, true)
+		host := VideoEndpointCaps{Codecs: map[string]VideoCodecCaps{VideoCodecH264: {NV12: true, FrameProof: true}}}
+		f, v2 := NegotiateVideoFormat(&hello, host, true)
+		if !v2 || f.MaxWidth != size[0] || f.MaxHeight != size[1] || ValidateVideoFormat(f) != nil {
+			t.Errorf("%v: %+v", size, f)
+		}
+	}
+	for _, size := range [][2]uint32{{3841, 720}, {720, 3841}, {2161, 2161}, {2800, 3000}, {0, ^uint32(0)}, {^uint32(0), ^uint32(0)}} {
+		f := BaselineH264VideoFormat()
+		f.MaxWidth, f.MaxHeight = size[0], size[1]
+		if ValidateVideoFormat(f) == nil {
+			t.Errorf("accepted oversized %v", size)
+		}
+	}
+}
+
 func TestVerifyVideoSDPAgreement(t *testing.T) {
 	f := BaselineH264VideoFormat()
 	alias := f

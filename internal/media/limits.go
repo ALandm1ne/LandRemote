@@ -29,6 +29,17 @@ func ProductBudget() DecodeBudget {
 	}
 }
 
+// FitsVideoDimensions treats the full product budget as long/short edges,
+// keeping the wire representation and all narrower per-axis limits intact.
+// The two edge checks also bound the pixel count without multiplication.
+func FitsVideoDimensions(width, height, maxWidth, maxHeight uint32) bool {
+	top := ProductBudget()
+	if min(width, height) == 0 || max(width, height) > top.MaxWidth || min(width, height) > top.MaxHeight {
+		return false
+	}
+	return width <= maxWidth && height <= maxHeight || maxWidth == top.MaxWidth && maxHeight == top.MaxHeight
+}
+
 type H264SPS struct {
 	// ValidateH264AU retains only the two bounded parameter sets. Exact
 	// comparisons notice decoder changes even at the same visible size.
@@ -251,10 +262,11 @@ func ParseH264SPS(sps []byte) (H264SPS, error) {
 	s.MaxRefs = r.ue(16)
 	r.flag()
 	top := ProductBudget()
-	w, h := r.ue(top.MaxWidth/16-1)+1, r.ue(top.MaxHeight/16-1)+1
+	w, h := r.ue(top.MaxWidth/16-1)+1, r.ue(top.MaxWidth/16-1)+1
 	// Bound each factor before multiplying. Also apply the level's frame
 	// shape limit, including macroblocks that will be cropped away.
-	if r.bad || w > lim.perFrame/h || w*w > 8*lim.perFrame || h*h > 8*lim.perFrame || !r.flag() {
+	if r.bad || !FitsVideoDimensions(w*16, h*16, top.MaxWidth, top.MaxHeight) ||
+		w > lim.perFrame/h || w*w > 8*lim.perFrame || h*h > 8*lim.perFrame || !r.flag() {
 		return H264SPS{}, errSPS
 	}
 	s.CodedWidth, s.CodedHeight = w*16, h*16
@@ -283,7 +295,7 @@ func ParseH264SPS(sps []byte) (H264SPS, error) {
 func (s H264SPS) check(b DecodeBudget) error {
 	// All dimensions already passed the product and level checks. Budget
 	// values come from outside the parser, so never multiply by them.
-	if s.Width > b.MaxWidth || s.Height > b.MaxHeight || s.Level > b.MaxLevel || s.Profile > b.MaxProfile ||
+	if !FitsVideoDimensions(s.Width, s.Height, b.MaxWidth, b.MaxHeight) || s.Level > b.MaxLevel || s.Profile > b.MaxProfile ||
 		s.DPB > b.MaxDPB || s.MaxRefs > b.MaxRefs || b.MaxRefs == 0 || b.MaxAU == 0 || b.MaxFPS == 0 ||
 		uint64(s.TimeScale) > 2*uint64(s.NumUnitsInTick)*uint64(min(b.MaxFPS, ProductBudget().MaxFPS)) {
 		return errBudget

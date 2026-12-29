@@ -579,7 +579,7 @@ func TestPairedDisplayLoopback(t *testing.T) {
 				if initial.SuperScreenActive || !state.SuperScreenActive || screen.enters.Load() != 1 {
 					t.Fatal(initial, state)
 				}
-				if prefs.SuperScreenOnConnect && state.CurrentMode != (displayWireMode{2560, 1600, 120}) {
+				if prefs.SuperScreenOnConnect && state.CurrentMode != (displayWireMode{Width: 2560, Height: 1600, RefreshHz: 120}) {
 					t.Fatal(state)
 				}
 				closeViewer()
