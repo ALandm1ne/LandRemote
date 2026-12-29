@@ -5,7 +5,7 @@ import java.util.concurrent.atomic.AtomicLong
 data class ShownFrame(val id: PresentationId, val viewport: ViewportGeometry, val arrivalNs: Long)
 
 data class ControlUi(
-    val status: String = "正在请求触控控制…",
+    val status: String = "正在请求桌面控制…",
     val inputReady: Boolean = false,
     val textEnabled: Boolean = false,
     val textBusy: Boolean = false,
@@ -26,6 +26,8 @@ class ControlCoordinator(
     density: Double = 1.0,
     private val publish: (ControlUi) -> Unit = {},
     private val stopped: (String) -> Unit = {},
+    initialMode: InputMode = InputMode.POINTER,
+    private val zoom: (TouchMapper.Pinch) -> Unit = {},
 ) {
     private companion object {
         val generations = AtomicLong()
@@ -37,7 +39,14 @@ class ControlCoordinator(
 
     private val generation = generations.incrementAndGet().toULong()
     private val gate = InputGate(true)
-    private val touch = TouchMapper(density)
+    private val touch = TouchMapper(density).apply { mode = initialMode }
+    private var pinchView: ViewportGeometry? = null
+    private var previousAnchor: PixelPoint? = null
+    private var heldButton = 0
+    private var wheelX = 0.0
+    private var wheelY = 0.0
+    private var blocked = false
+    val pinching get() = pinchView != null
     private val keyboard = KeyboardMapper()
     private val shortcuts = ShortcutBar()
     private val geometry = linkedMapOf<ULong, FrameGeometryEvent>()
@@ -63,7 +72,7 @@ class ControlCoordinator(
         private set
     var ui = ControlUi()
         private set
-    val anchor get() = touch.anchor?.let { shown?.viewport?.overlay(it) }
+    val anchor get() = if (ui.inputReady) touch.anchor?.let { shown?.viewport?.overlay(it) } else null
 
     fun configure(epoch: ULong, configId: Long) {
         if (retired) return
@@ -164,6 +173,10 @@ class ControlCoordinator(
             val view = shown?.viewport?.takeIf { it.revision == layout.revision }
                 ?: layout.video(g.videoRect) ?: return stop("画面区域不可用，已停止控制")
             shown = ShownFrame(id, view, arrivalNs)
+            if (!pinching && touch.mode == InputMode.POINTER) {
+                touch.ensureAnchor(view, previousAnchor)
+                previousAnchor = null
+            }
             paused = false
         }
         update()
@@ -171,7 +184,8 @@ class ControlCoordinator(
 
     private fun ready(now: Long): Boolean {
         val frame = shown ?: return false
-        return !retired && !paused && phase == "active" && lease != null && gate.mayAct(token, frame.id.auSeq, now)
+        return !retired && !paused && !blocked && !pinching && phase == "active" &&
+            lease != null && gate.mayAct(token, frame.id.auSeq, now)
     }
 
     private fun current(): PresentationId? {
@@ -188,29 +202,48 @@ class ControlCoordinator(
             if (!paused) pause(false) else closeEditor()
         }
         if (dragStart?.let { now - it !in 0L until DRAG_NS } == true) cancel()
-        if (ui.inputReady && !ready(now) && !paused) pause(false)
+        val hasInput = ui.inputReady || heldButton != 0 || dragging || keyboard.hasHolders
+        if (hasInput && !paused && !ready(now)) pause(false)
         update()
     }
 
-    fun resize() {
-        if (!retired) pause(true)
+    fun resize(keepPinch: Boolean = false) {
+        if (!retired) pause(true, keepPinch && pinching)
     }
 
-    private fun resetPointers() {
+    fun setLocalInput(enabled: Boolean, mode: InputMode) {
+        if (retired) return
+        blocked = !enabled
+        if (touch.mode != mode) previousAnchor = null
+        touch.mode = mode
+        pause(true)
+        if (blocked) closeEditor()
+    }
+
+    private fun resetPointers(keepPinch: Boolean = false) {
+        heldButton = 0
+        wheelX = 0.0
+        wheelY = 0.0
         dragStart = null
         dragging = false
         shortcuts.cancel()
         keyboard.neutralize()
-        touch.cancel()
+        if (!keepPinch) {
+            pinchView = null
+            touch.cancel()
+        }
     }
 
-    private fun pause(layoutOnly: Boolean) {
+    private fun pause(layoutOnly: Boolean, keepPinch: Boolean = false) {
         if (retired) return
+        val alreadyPaused = paused
+        if (!layoutOnly) previousAnchor = null
+        else if (touch.mode == InputMode.POINTER) previousAnchor = touch.anchor ?: previousAnchor
         paused = true
         shown = null
         pending = null
-        resetPointers()
-        port.pauseInput()
+        resetPointers(keepPinch)
+        if (!alreadyPaused) port.pauseInput()
         if (!layoutOnly) closeEditor()
         update()
     }
@@ -249,50 +282,120 @@ class ControlCoordinator(
         port.sendMappedPointer(MappedPointer(id, point.x, point.y, button, down))
     }
 
-    fun touch(action: TouchMapper.Action, x: Double, y: Double, atMs: Long, pointerId: Int, device: Int, count: Int) {
-        if (action == TouchMapper.Action.POINTER_DOWN || action == TouchMapper.Action.POINTER_UP || count != 1) {
-            return stop("检测到多指触控，已停止控制")
-        }
-        if (action == TouchMapper.Action.CANCEL) return cancel()
-        if (editor != null) return
+    fun sendWheel(dx: Int, dy: Int) = scroll(dx.toDouble(), dy.toDouble())
+
+    internal fun scroll(dx: Double, dy: Double) {
+        if (editor != null || !dx.isFinite() || !dy.isFinite() || heldButton != 0) return
         val id = current() ?: return
-        val view = shown?.viewport ?: return
-        val intent = touch.onTouch(action, view, x, y, atMs, pointerId, device, count)
-        val point = touch.anchor ?: return cancel()
-        if (action == TouchMapper.Action.DOWN && dragStart != null) {
-            dragging = true
-            pointer(id, point, 1, true)
+        val x = wheelX + dx
+        val y = wheelY + dy
+        wheelX = x % 1.0
+        wheelY = y % 1.0
+        val ticksX = x.toInt().coerceIn(-480, 480)
+        val ticksY = y.toInt().coerceIn(-480, 480)
+        if (ticksX != 0 || ticksY != 0) port.sendWheel(id, ticksX, ticksY)
+    }
+
+    fun touch(action: TouchMapper.Action, x: Double, y: Double, atMs: Long, pointerId: Int, device: Int, count: Int) {
+        if (count != 1) return cancel() // No second location in a legacy single-point sample.
+        touch(action, listOf(TouchMapper.Finger(pointerId, x, y)), atMs, device)
+    }
+
+    fun touch(action: TouchMapper.Action, fingers: List<TouchMapper.Finger>, atMs: Long, device: Int) {
+        if (action == TouchMapper.Action.CANCEL) return cancel()
+        if (retired || blocked || editor != null) return
+        // Pinch is local. While the surface is being relaid out, only the original
+        // gesture can continue, and it cannot issue any remote edges.
+        val local = pinchView
+        val view = local ?: shown?.viewport ?: return
+        val id = if (local == null) current() ?: return cancel() else null
+        val events = touch.onSample(action, view, fingers, atMs, device, heldButton != 0 || dragStart != null)
+        if (id != null && action == TouchMapper.Action.DOWN && dragStart != null && touch.inContact) {
+            startDrag(id, touch.anchor ?: return cancel())
         }
-        when (intent?.kind) {
-            TouchMapper.Kind.MOVE, TouchMapper.Kind.ANCHOR -> pointer(id, point)
-            TouchMapper.Kind.TAP -> if (!dragging) click(1)
-            null -> Unit
+        for (event in events) {
+            val point = event.point
+            if (event.kind == TouchMapper.Kind.CANCEL) return cancel()
+            if (event.kind == TouchMapper.Kind.PINCH) {
+                pinchView = view
+                zoom(checkNotNull(event.pinch))
+                continue
+            }
+            if (id == null || pinching) continue
+            when (event.kind) {
+                TouchMapper.Kind.MOVE, TouchMapper.Kind.ANCHOR -> pointer(id, point)
+                TouchMapper.Kind.TAP -> clickAt(id, point, 1)
+                TouchMapper.Kind.RIGHT_CLICK -> clickAt(id, point, 2)
+                TouchMapper.Kind.LEFT_DOWN -> startDrag(id, point)
+                TouchMapper.Kind.LEFT_UP -> endDrag(id, point)
+                TouchMapper.Kind.WHEEL -> scroll(event.dx, event.dy)
+                else -> Unit
+            }
         }
-        if (action == TouchMapper.Action.UP && dragging) {
-            pointer(id, point, 1, false)
-            dragging = false
-            dragStart = null
+        if (pinching && !touch.pinching) {
+            pinchView = null
+            touch.cancel()
+            return resize()
+        }
+        if (id != null && dragging && (action == TouchMapper.Action.POINTER_DOWN || action == TouchMapper.Action.UP)) {
+            endDrag(id, touch.anchor ?: return cancel())
         }
         update()
     }
 
-    fun click(button: Int) {
-        if (button !in 1..2 || editor != null || dragStart != null || touch.inContact) return
+    fun longPress(atMs: Long) {
+        if (heldButton != 0 || dragStart != null || editor != null) return
         val id = current() ?: return
-        val point = touch.anchor ?: return
+        val intent = touch.longPress(atMs) ?: return
+        if (intent.kind == TouchMapper.Kind.RIGHT_CLICK) clickAt(id, intent.point, 2)
+        if (intent.kind == TouchMapper.Kind.LEFT_DOWN) startDrag(id, intent.point)
+    }
+
+    private fun startDrag(id: PresentationId, point: PixelPoint) {
+        if (heldButton != 0 || dragging) return
+        dragging = true
+        pointer(id, point, 1, true)
+    }
+
+    private fun endDrag(id: PresentationId, point: PixelPoint) {
+        if (dragging) pointer(id, point, 1, false)
+        dragging = false
+        dragStart = null
+    }
+
+    private fun clickAt(id: PresentationId, point: PixelPoint, button: Int) {
+        if (heldButton != 0 || dragging) return
         pointer(id, point, button, true)
         pointer(id, point, button, false)
     }
 
+    fun click(button: Int) {
+        if (button !in 1..2 || editor != null || dragStart != null || touch.inContact) return
+        clickAt(current() ?: return, touch.anchor ?: return, button)
+    }
+
+    fun floatingButton(button: Int, down: Boolean) {
+        if (button !in 1..2 || touch.mode != InputMode.POINTER || editor != null || dragging) return
+        if (down && heldButton != 0 || !down && heldButton != button) return
+        val id = current() ?: return cancel()
+        val point = touch.anchor ?: return cancel()
+        if (down) touch.buttonPressed()
+        heldButton = if (down) button else 0
+        pointer(id, point, button, down)
+    }
+
     fun armDrag() {
-        if (current() == null || touch.anchor == null || editor != null || touch.inContact) return
+        if (current() == null || touch.anchor == null || editor != null || touch.inContact || heldButton != 0) return
         dragStart = if (dragStart == null) clock() else null
         update()
     }
 
     fun key(device: Int, source: Int, code: Int, scan: Int, down: Boolean, repeat: Int): Boolean {
         if (editor != null) return false
-        val id = current() ?: return false
+        val id = current() ?: run {
+            if (!down && keyboard.holds(device)) cancel()
+            return false
+        }
         if (down && !keyboard.allowed(code, scan)) return false
         val edge = keyboard.key(device, source, code, scan, down, repeat) ?: return false
         shortcuts.cancel()
@@ -310,14 +413,15 @@ class ControlCoordinator(
     }
 
     fun shortcut(name: String) {
-        if (editor != null || keyboard.hasHolders || dragStart != null) return
+        if (editor != null || keyboard.hasHolders || dragStart != null || dragging || heldButton != 0) return
         val id = current() ?: return
         shortcuts.press(name).forEach { port.sendInputEvent2(InputEvent2(id, it.usage, it.down)) }
         update()
     }
 
     fun openEditor() {
-        if (editor != null || !textEnabled || keyboard.hasHolders || dragStart != null || touch.inContact) return
+        if (editor != null || !textEnabled || keyboard.hasHolders || dragStart != null ||
+            touch.inContact || heldButton != 0) return
         val id = current() ?: return
         shortcuts.cancel()
         notice = ""
@@ -381,7 +485,7 @@ class ControlCoordinator(
             dragStart != null -> "拖动已就绪 · 单指移动，抬手松开"
             active && notice.isNotEmpty() -> notice
             active -> "已授权控制 · 仅限普通桌面"
-            phase == "disabled" -> "正在请求触控控制…"
+            phase == "disabled" -> "正在请求桌面控制…"
             phase == "waiting_foreground" || phase == "active" && !paused -> "正在验证前台状态…"
             else -> "已获普通桌面权限，正在验证画面…"
         }

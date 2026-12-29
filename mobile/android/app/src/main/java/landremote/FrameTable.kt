@@ -17,6 +17,10 @@ data class FrameIdentity(
     val captureNs: Long,
     val arrivalNs: Long,
 ) {
+    // Written once before publication, using the same monotonic sample as release().
+    var decodedNs: Long = 0
+        internal set
+
     fun receipt(config: VideoConfig): PresentReceipt {
         require(epoch == config.epoch && configId == config.configId)
         return PresentReceipt(
@@ -94,6 +98,7 @@ class FrameTable(val strictCapacity: Boolean = false) {
         val slot = lookup(current, ptsUs, nowNs) ?: return false
         if (slot.released || ptsUs <= lastRelease) return false
         slot.released = true
+        slot.frame.decodedNs = nowNs
         lastRelease = ptsUs
         return true
     }

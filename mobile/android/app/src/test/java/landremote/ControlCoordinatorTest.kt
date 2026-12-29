@@ -1,12 +1,15 @@
 package landremote
 
+import landremote.TouchMapper.Action.*
+import landremote.TouchMapper.Finger
 import org.junit.Assert.*
 import org.junit.Test
 
 class ControlCoordinatorTest : ControlPort {
     private var now = 0L
     private var focused = true
-    private val owner = ControlCoordinator(this, { now }, { focused })
+    private val pinches = mutableListOf<TouchMapper.Pinch>()
+    private val owner = ControlCoordinator(this, { now }, { focused }, zoom = { pinches.add(it) })
     private val layout = checkNotNull(ViewportGeometry.fit(PixelRect(0, 0, 100, 100), 200, 200, 1uL))
     private val frames = mutableListOf<Present3>()
     private val pointers = mutableListOf<MappedPointer>()
@@ -101,11 +104,12 @@ class ControlCoordinatorTest : ControlPort {
         owner.touch(action, 100.0, 100.0, now / 1_000_000, 1, 1, count)
     }
 
-    @Test fun anchorDragSecondFingerAndBlurFence() {
+    @Test fun initialTapClicksAndIncompleteSecondContactPausesWithoutClearing() {
         active()
         finger(TouchMapper.Action.DOWN)
         finger(TouchMapper.Action.UP)
-        assertEquals(0, pointers.single().button)
+        assertEquals(listOf(1, 1), pointers.map { it.button })
+        assertEquals(listOf(true, false), pointers.map { it.down })
         owner.click(2)
         assertEquals(listOf(true, false), pointers.takeLast(2).map { it.down })
         owner.armDrag()
@@ -114,9 +118,155 @@ class ControlCoordinatorTest : ControlPort {
         finger(TouchMapper.Action.POINTER_DOWN, 2)
         assertFalse(owner.ui.dragArmed)
         assertNull(owner.anchor)
-        assertEquals(1, clears)
+        assertEquals(1, pauses)
+        assertEquals(0, clears)
         frame(3)
-        assertNull(owner.shown)
+        assertTrue(owner.ui.inputReady)
+    }
+
+    private val a = Finger(7, 50.0, 100.0)
+    private val b = Finger(3, 150.0, 100.0)
+    private fun sample(action: TouchMapper.Action, ms: Long, vararg fingers: Finger) =
+        owner.touch(action, fingers.toList(), ms, 1)
+
+    @Test fun wheelCarriesFractionsClampsAxesAndRequiresCurrentGrant() {
+        owner.sendWheel(1, 1)
+        active()
+        owner.scroll(Double.NaN, 15.0)
+        owner.scroll(.75, -.25)
+        assertTrue(keys.isEmpty())
+        owner.scroll(.5, -.75)
+        owner.sendWheel(Int.MIN_VALUE, Int.MAX_VALUE)
+        assertEquals(listOf(1 to -1, -480 to 480), keys.map { it.wheelX to it.wheelY })
+        assertTrue(keys.all { it.kind == "wheel" && it.id == owner.shown?.id })
+        owner.resize()
+        owner.sendWheel(1, 1)
+        frame(3)
+        owner.scroll(.75, 0.0)
+        focused = false
+        owner.sendWheel(1, 1)
+        focused = true
+        owner.openEditor()
+        owner.sendWheel(1, 1)
+        owner.closeEditor()
+        now = FrameTable.FRESH_NS
+        owner.sendWheel(1, 1)
+        assertEquals(2, keys.size)
+    }
+
+    @Test fun realTwoFingerPanAndTapDoNotRevokeOrSynthesizeLeftClicks() {
+        active()
+        sample(DOWN, 10, a)
+        sample(POINTER_DOWN, 15, a, b)
+        val x = a.copy(x = 60.0, y = 80.0)
+        val y = b.copy(x = 160.0, y = 80.0)
+        sample(MOVE, 30, y, x)
+        sample(POINTER_UP, 35, x, y)
+        sample(UP, 42, y)
+        assertEquals(-30 to -60, keys.single().let { it.wheelX to it.wheelY })
+        assertTrue(pointers.isEmpty())
+        sample(DOWN, 55, a)
+        sample(POINTER_DOWN, 60, a, b)
+        sample(POINTER_UP, 90, b, a)
+        sample(UP, 100, b)
+        assertEquals(listOf(2, 2), pointers.map { it.button })
+        assertTrue(owner.ui.inputReady)
+        assertEquals(0, clears)
+    }
+
+    @Test fun pinchMayContinueLocallyThroughResizeButCannotForwardInput() {
+        active()
+        sample(DOWN, 0, a)
+        sample(POINTER_DOWN, 1, a, b)
+        val x = a.copy(x = 30.0)
+        val y = b.copy(x = 170.0)
+        sample(MOVE, 15, x, y)
+        assertTrue(owner.pinching)
+        owner.resize(keepPinch = true)
+        sample(MOVE, 35, x.copy(y = 110.0), y.copy(y = 110.0))
+        assertEquals(2, pinches.size)
+        frame(3)
+        owner.sendWheel(120, 0)
+        owner.shortcut("Enter")
+        sample(POINTER_UP, 40, x, y)
+        sample(UP, 42, y)
+        assertFalse(owner.ui.inputReady)
+        frame(4, checkNotNull(layout.transform(1.4, 100.0, 100.0, 100.0, 100.0, 2uL)))
+        assertTrue(owner.ui.inputReady)
+        assertTrue(keys.isEmpty() && pointers.isEmpty())
+        assertEquals(0, clears)
+    }
+
+    @Test fun floatingLeftTracksTheOtherFingerAndCancelsWithoutReplay() {
+        active()
+        owner.floatingButton(1, true)
+        owner.floatingButton(2, true)
+        sample(DOWN, 0, a)
+        val x = a.copy(x = 70.0)
+        sample(MOVE, 16, x)
+        sample(UP, 25, x)
+        owner.floatingButton(1, false)
+        assertEquals(listOf(1, 0, 1), pointers.map { it.button })
+        assertTrue(pointers.first().down)
+        assertFalse(pointers.last().down)
+        assertEquals(pointers[1].x, pointers.last().x)
+        assertTrue(pointers.last().x > pointers.first().x)
+        sample(DOWN, 40, a)
+        owner.floatingButton(1, true)
+        owner.floatingButton(1, false)
+        sample(UP, 60, a)
+        assertEquals(5, pointers.size)
+        owner.floatingButton(1, true)
+        sample(CANCEL, 75)
+        assertEquals(1, pauses)
+        frame(3)
+        owner.floatingButton(1, false)
+        assertEquals(6, pointers.size)
+        assertEquals(0, clears)
+    }
+
+    @Test fun localWatchAndModeChangeNeedFreshPresentationAndKeepAuthorization() {
+        active()
+        owner.shortcut("Ctrl")
+        owner.floatingButton(1, true)
+        owner.setLocalInput(false, InputMode.POINTER)
+        assertEquals(1, pauses)
+        assertTrue(owner.ui.armedKeys.isEmpty())
+        frame(3)
+        owner.shortcut("Win+D")
+        owner.sendWheel(0, 120)
+        owner.floatingButton(1, false)
+        assertFalse(owner.ui.inputReady)
+        owner.setLocalInput(true, InputMode.DIRECT)
+        sample(DOWN, 0, a)
+        assertEquals(1, pointers.size)
+        assertTrue(keys.isEmpty())
+        frame(4)
+        sample(DOWN, 5, a)
+        sample(UP, 25, a)
+        assertEquals(listOf(0, 1, 1), pointers.takeLast(3).map { it.button })
+        assertEquals(25, pointers.last().x)
+        assertEquals(0, clears)
+    }
+
+    @Test fun resizeRestoresOnlyThePointerPixelNeverAButtonOrOldContact() {
+        active()
+        sample(DOWN, 0, a)
+        sample(MOVE, 15, a.copy(x = 70.0))
+        val last = pointers.last()
+        owner.floatingButton(1, true)
+        owner.resize()
+        frame(3, checkNotNull(ViewportGeometry.fit(layout.visible, 240, 140, 2uL)))
+        sample(UP, 45, a)
+        owner.floatingButton(1, false)
+        assertEquals(2, pointers.size)
+        owner.click(2)
+        val click = pointers.last()
+        assertEquals(last.x, click.x)
+        assertEquals(last.y, click.y)
+        assertEquals(3uL, click.id.auSeq)
+        assertEquals(1, pauses)
+        assertEquals(0, clears)
     }
 
     @Test fun blurDuringDragIsTerminal() {
