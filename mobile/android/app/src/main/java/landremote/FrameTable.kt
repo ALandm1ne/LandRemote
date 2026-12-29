@@ -33,7 +33,7 @@ data class FrameIdentity(
  * available to native code is the local monotonic AU callback arrival. Go
  * additionally checks its own earlier ingress time. Both wire times are echoes.
  */
-class FrameTable {
+class FrameTable(val strictCapacity: Boolean = false) {
     private data class Slot(
         val generation: FrameGeneration,
         val ptsUs: Long,
@@ -67,6 +67,10 @@ class FrameTable {
             au.epoch == 0uL || au.configId <= 0 || nextPtsUs == Long.MAX_VALUE
         ) return null
         val token = ++nextPtsUs
+        if (strictCapacity && slots[index(token)] != null) {
+            invalidate()
+            return null
+        }
         val frame = FrameIdentity(
             au.epoch, au.configId, au.seq, au.rawRtp90k, au.tagged,
             au.receivedNs, au.captureNs, arrivalNs,

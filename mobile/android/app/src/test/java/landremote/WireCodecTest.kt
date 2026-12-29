@@ -177,7 +177,8 @@ class WireCodecTest {
         val status = ControllerStatus(true, "idle", true, true, "wifi", true)
         val raw = WireCodec.encodeStatus(status)
         assertEquals(status, WireCodec.decodeStatus(raw))
-        rejects { WireCodec.decodeStatus(raw.replace("\"read_only\":true", "\"read_only\":false")) }
+        assertEquals(status.copy(readOnly = false),
+            WireCodec.decodeState(WireCodec.encodeStatus(status.copy(readOnly = false))))
         assertEquals("""{"command":"status"}""", WireCodec.status())
         assertEquals("""{"command":"disconnect"}""", WireCodec.disconnect())
         assertEquals("""{"command":"connect","peer":"paired-host"}""", WireCodec.connect("paired-host"))
@@ -320,5 +321,79 @@ class WireCodecTest {
         for (url in listOf("ws://host", "wss://user:pass@host", "wss://host?token=a", "wss://host#x")) {
             rejects { WireCodec.configureSignal(url) }
         }
+    }
+
+    private val id = PresentationId(ULong.MAX_VALUE, 2uL, 3uL, 4uL, 5uL, 6uL, 7uL, 8uL)
+
+    private fun body(frame: ByteArray, kind: Int, size: Int): JSONObject {
+        val header = ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(frame.size - 8, header.getInt(0))
+        assertEquals(kind, header.getInt(4))
+        val raw = frame.decodeToString(8)
+        assertTrue('\\' !in raw)
+        val value = JSONObject(raw)
+        assertEquals(size, value.length())
+        for (field in listOf("presentId", "sourceRevision", "displayRevision", "geometryRevision",
+            "windowGeneration", "visibilityEpoch", "focusGeneration", "auSeq")) {
+            assertTrue(value.get(field) is String)
+        }
+        assertEquals(ULong.MAX_VALUE.toString(), value.getString("presentId"))
+        return value
+    }
+
+    @Test fun controlFramesAreClosedAndUseStringIds() {
+        val r = PresentReceipt(true, true, true, 100, 50, 8uL, -7, 12, 4uL, 2)
+        val p = body(WireCodec.present3Frame(Present3(r, id)), 37, 18)
+        assertEquals(p.getString("seq"), p.getString("auSeq"))
+        assertEquals("-7", p.getString("captureNs"))
+        val m = body(WireCodec.mappedPointerFrame(MappedPointer(id, 16383, 0, 2, true)), 56, 12)
+        assertEquals(16383, m.getInt("x"))
+        val k = body(WireCodec.inputEvent2Frame(InputEvent2(id, 0xe1, false)), 60, 13)
+        assertEquals("key", k.getString("kind"))
+        assertEquals(0, k.getInt("x") or k.getInt("y"))
+        assertArrayEquals(byteArrayOf(2, 0, 0, 0, 5, 0, 0, 0, 123, 125), WireCodec.clearInputFrame())
+        rejects { Present3(r.copy(seq = 9uL), id) }
+        rejects { id.copy(focusGeneration = 0uL) }
+        rejects { MappedPointer(id, -1, 0, 0, false) }
+        rejects { MappedPointer(id, 1, 16384, 1, true) }
+        rejects { MappedPointer(id, 1, 0, 0, true) }
+        rejects { InputEvent2(id, 256, true) }
+    }
+
+    @Test fun explicitDesktopAndBoundTextOnly() {
+        val peer = "a".repeat(64)
+        assertEquals(WireCodec.connect(peer), WireCodec.connect(peer, SessionMode.READ_ONLY))
+        val request = JSONObject(WireCodec.connect(peer, SessionMode.CONTROL_DESKTOP))
+        assertTrue(!request.getBoolean("read_only"))
+        assertEquals("desktop", request.getString("control_mode"))
+        assertEquals(7, JSONObject(WireCodec.submitForeground(1uL, id)).length())
+        assertEquals("你好", JSONObject(WireCodec.submitBoundTextCommit(1uL, 2uL, 3uL, 4uL, "你好")).getString("text"))
+        rejects { WireCodec.bindTextTarget(0uL, 1uL) }
+        rejects { WireCodec.submitBoundTextCommit(1uL, 2uL, 0uL, 4uL, "你好") }
+        rejects { WireCodec.submitBoundTextCommit(1uL, 2uL, 3uL, 4uL, "你".repeat(65)) }
+        rejects { WireCodec.connect("invalid", SessionMode.CONTROL_DESKTOP) }
+    }
+
+    @Test fun typedEventsRejectCoercionAndUnknownFields() {
+        val challenge = """{"event":"foreground_challenge","epoch":"4","challengeId":"9","presentId":"7","auSeq":"6"}"""
+        assertEquals(ForegroundChallengeEvent(4uL, 9uL, 7uL, 6uL), WireCodec.decodeState(challenge))
+        assertEquals(ForegroundVerifiedEvent(4uL, 9uL, 7uL, 6uL),
+            WireCodec.decodeState(challenge.replace("challenge\"", "verified\"")))
+        rejects { WireCodec.decodeState(challenge.replace("\"9\"", "\"09\"")) }
+        rejects { WireCodec.decodeState(challenge.replace("\"9\"", "9")) }
+        rejects { WireCodec.decodeState(challenge.replace("\"9\"", "\"0\"")) }
+        rejects { WireCodec.decodeState(challenge.replace("}", ""","extra":false}""")) }
+        rejects { WireCodec.decodeStatus(challenge) }
+        assertEquals(ControlStateEvent(4uL, "active", true),
+            WireCodec.decodeState("""{"event":"control_state","epoch":"4","phase":"active","textEnabled":true}"""))
+        assertEquals(SourceStateEvent(4uL, "running", 3uL, 2uL),
+            WireCodec.decodeState("""{"event":"source_state","epoch":"4","phase":"running","sourceRevision":"3","displayRevision":"2"}"""))
+        val geometry = """{"event":"frame_geometry","epoch":"4","configId":1,"auSeq":"7","geometryRevision":"4","provisional":false,
+            "sourceRevision":"3","displayRevision":"2","captureX":-200,"captureY":0,"captureW":200,"captureH":100,
+            "encodedW":200,"encodedH":100,"videoX":0,"videoY":0,"videoW":200,"videoH":100}"""
+        assertEquals(-200, (WireCodec.decodeState(geometry) as FrameGeometryEvent).captureX)
+        rejects { WireCodec.decodeState(geometry.replace("\"videoX\":0", "\"videoX\":1")) }
+        assertEquals(TextStateEvent(4uL, "ok", 1uL, 2uL, 3uL),
+            WireCodec.decodeState("""{"event":"text_state","epoch":"4","phase":"ok","editorGeneration":"1","editRevision":"2","actionID":"3"}"""))
     }
 }

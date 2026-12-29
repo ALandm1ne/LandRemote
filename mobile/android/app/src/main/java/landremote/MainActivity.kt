@@ -7,6 +7,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.WindowManager
+import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -52,13 +53,6 @@ private sealed class Form {
     class Rename(val peer: PeerRecord) : Form()
 }
 
-private val palette = darkColorScheme(
-    primary = Color(0xFF3465E8), onPrimary = Color.White,
-    secondary = Color(0xFF8AB0FF), background = Color(0xFF121315),
-    surface = Color(0xFF1A1B1E), onBackground = Color(0xFFF5F5F7), onSurface = Color(0xFFF5F5F7),
-    onSurfaceVariant = Color(0xFF9A9FA8), outline = Color(0xFF6F7580),
-    error = Color(0xFFFF7B84), errorContainer = Color(0xFF3B2025),
-)
 private val controlShape = RoundedCornerShape(7.dp)
 
 class MainActivity : ComponentActivity(), ControllerClient.Listener {
@@ -68,8 +62,8 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
     private lateinit var networks: NetworkObserver
     private lateinit var thermal: ThermalBudget
     private val gate = InputGate()
-    private val keyboard = KeyboardMapper()
-    private lateinit var touch: TouchMapper
+    private var control by mutableStateOf<ControlCoordinator?>(null)
+    private var selectedMode by mutableStateOf(SessionMode.READ_ONLY)
     private var viewToken = 0uL
     private var path: NetworkObserver.Path? = null
     private var requestedFps = 0
@@ -91,7 +85,6 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         val darkBar = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         enableEdgeToEdge(statusBarStyle = darkBar, navigationBarStyle = darkBar)
-        touch = TouchMapper(resources.displayMetrics.density.toDouble())
         viewer = ViewerSurface(this).apply {
             onReady = { model = model.copy(surfaceReady = it) }
             onAck = { ack -> session?.acknowledge(ack) }
@@ -146,10 +139,11 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
         }
     }
 
-    private fun client(factory: NativeFactory): ControllerClient {
+    private fun client(factory: NativeFactory, mode: SessionMode = SessionMode.READ_ONLY): ControllerClient {
         val main = Handler(Looper.getMainLooper())
         return ControllerClient(
-            this, Executor { main.post(it) }, SystemClock::elapsedRealtimeNanos, factory, VideoDecoder.Companion::probe
+            this, Executor { main.post(it) }, SystemClock::elapsedRealtimeNanos, factory,
+            if (mode == SessionMode.CONTROL_DESKTOP) VideoDecoder.Companion::probeControl else VideoDecoder.Companion::probe
         )
     }
 
@@ -233,7 +227,7 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
         startNext()
     }
 
-    private fun connect(peer: String) {
+    private fun connect(peer: String, mode: SessionMode) {
         val network = path ?: return
         val factory = ControllerBinding.factory ?: return
         thermal.refresh()
@@ -242,27 +236,55 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
             directory?.pendingSas?.containsKey(peer) != false ||
             directory?.peers?.any { it.deviceId == peer && !it.revoked } != true) return
         val manager = checkNotNull(applicationContext.getSystemService(ConnectivityManager::class.java))
-        val client = client(network.pinned(manager, factory))
+        val client = client(network.pinned(manager, factory), mode)
         viewer.mask()
         session = client
         requestedFps = thermal.fps
-        model = model.copy(active = true, peer = "", notice = "正在连接…")
+        selectedMode = SessionMode.READ_ONLY
+        model = model.copy(active = true, peer = "", mode = mode, control = ControlUi(),
+            notice = if (mode == SessionMode.READ_ONLY) "正在连接…" else "")
+        if (mode == SessionMode.CONTROL_DESKTOP) {
+            control = ControlCoordinator(client, SystemClock::elapsedRealtimeNanos,
+                foreground = { session === client && foreground.refresh() && viewer.visibleForInput() },
+                density = resources.displayMetrics.density.toDouble(),
+                publish = {
+                    if (session === client) {
+                        model = model.copy(control = it)
+                        viewer.invalidate()
+                    }
+                },
+                stopped = { if (session === client) disconnect(it) },
+            )
+            viewer.control = control
+        }
         // Go resolves the default signal profile and any policy bound to this peer.
-        client.start(noBackupFilesDir.absolutePath, peer, "", requestedFps)
+        client.start(noBackupFilesDir.absolutePath, peer, "", requestedFps, mode)
     }
 
     private fun disconnect(reason: String) {
         val previous = session
+        val uncertain = control?.unresolvedText == true
         session = null
+        control?.revoke()
+        control = null
+        viewer.control = null
+        selectedMode = SessionMode.READ_ONLY
         gate.revoke()
         viewer.mask()
         previous?.close()
-        keyboard.neutralize()
-        touch.cancel()
         model = model.copy(
-            active = false, peer = "",
-            notice = if (previous == null) model.notice else reason
+            active = false, peer = "", mode = SessionMode.READ_ONLY, control = ControlUi(),
+            notice = if (previous == null) model.notice else if (uncertain) UNKNOWN_TEXT else reason
         )
+    }
+
+    override fun onControlEvent(source: ControllerClient, event: ControlEvent, receivedNs: Long) {
+        if (session === source && source.mode == SessionMode.CONTROL_DESKTOP) control?.event(event, receivedNs)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (control != null && viewer.physicalKey(event)) return true
+        return super.dispatchKeyEvent(event)
     }
 
     override fun status(source: ControllerClient, status: ControllerStatus) {
@@ -277,8 +299,14 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
 
     override fun configure(source: ControllerClient, config: VideoConfig, budget: DecodeBudget) {
         if (session !== source || !foreground.refresh()) return
-        viewToken = gate.beginView(config.epoch, config.configId)
-        model = model.copy(notice = "正在等待画面…")
+        if (source.mode == SessionMode.READ_ONLY) {
+            viewToken = gate.beginView(config.epoch, config.configId)
+            model = model.copy(notice = "正在等待画面…")
+        } else {
+            val owner = control ?: return disconnect("未能验证控制权限。")
+            owner.configure(config.epoch, config.configId)
+            if (session !== source) return
+        }
         viewer.configure(config, budget)
     }
 
@@ -287,6 +315,7 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
 
     private fun presented(receipt: PresentReceipt, arrivalNs: Long) {
         val client = session ?: return
+        if (client.mode != SessionMode.READ_ONLY) return
         if (!foreground.refresh() || viewer.covered ||
             !gate.presented(viewToken, receipt, arrivalNs, SystemClock.elapsedRealtimeNanos())
         ) {
@@ -310,7 +339,12 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
             "network_unavailable" -> "当前网络不可用，请检查局域网 Wi-Fi 后重试。"
             "busy" -> "控制器正忙，请稍后重试。"
             "closed" -> "控制器已关闭，请刷新后重试。"
-            "read_only" -> "当前仅支持只读预览。"
+            "read_only" -> "当前为只读观察，无法发送输入。"
+            "control_denied" -> "远端拒绝了控制请求，请检查桌面状态和控制权限。"
+            "unsupported_control", "capability_downgrade", "mode_mismatch" -> UNSUPPORTED_CONTROL
+            "uncertified_render" -> "触控控制需要支持 H.264 High 5.2 的硬件解码和可靠画面回执。"
+            "input_overflow" -> "输入队列已满，已停止控制。"
+            "presentation_expired" -> "画面已过期，已停止控制。"
             "platform_unavailable" -> "此版本不支持连接被控端。"
             "invalid_request" -> "输入有误，请检查填写的内容。"
             "native_unavailable" -> "原生控制器不可用，请使用 arm64 设备。"
@@ -377,10 +411,11 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
     private fun Workbench() {
         val editor = form
         BackHandler(enabled = model.active || editor != null) {
-            if (model.active) disconnect("已断开连接") else form = null
+            if (model.control.editor != null) control?.closeEditor()
+            else if (model.active) disconnect("已断开连接") else form = null
         }
         MaterialTheme(colorScheme = palette) {
-            Column(Modifier.fillMaxSize().background(palette.background).windowInsetsPadding(WindowInsets.safeContent)) {
+            Column(Modifier.fillMaxSize().background(palette.background).windowInsetsPadding(WindowInsets.safeContent).imePadding()) {
                 ActionBar(model) { disconnect("已断开连接") }
                 Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
                     // Keep the covered surface mounted while managing peers so its size is known before Connect.
@@ -395,6 +430,9 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
                             }
                         }
                     }
+                }
+                if (model.active && model.mode == SessionMode.CONTROL_DESKTOP) {
+                    control?.let { ControlBar(model.control, it) }
                 }
             }
         }
@@ -427,6 +465,7 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
                     else -> "${model.network} · 最高 ${model.fps} fps"
                 }
                 Text(hint, color = palette.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+                ModeSelector(selectedMode) { selectedMode = it }
                 directory?.let {
                     Text("本机 ID · ${it.deviceId.take(12)}", color = palette.onSurfaceVariant,
                         fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
@@ -503,8 +542,11 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
                                 scope.launch { list.animateScrollToItem(1) }
                             }, enabled = available, shape = controlShape) { Text("核对安全码", color = palette.secondary) }
                         } else {
-                            Button(onClick = { connect(peer.deviceId) }, shape = controlShape,
-                                enabled = available && model.copy(peer = peer.deviceId).canConnect) { Text("只读连接") }
+                            Button(onClick = { connect(peer.deviceId, selectedMode) }, shape = controlShape,
+                                modifier = Modifier.heightIn(min = 48.dp),
+                                enabled = available && model.copy(peer = peer.deviceId).canConnect) {
+                                Text(if (selectedMode == SessionMode.READ_ONLY) "只读连接" else "请求触控控制")
+                            }
                         }
                         TextButton(onClick = { manage(Management.RevokePeer(peer.deviceId)) }, enabled = available) {
                             Text("撤销", color = palette.error)

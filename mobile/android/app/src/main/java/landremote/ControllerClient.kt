@@ -1,6 +1,7 @@
 package landremote
 
 import java.lang.ref.WeakReference
+import java.util.ArrayDeque
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -50,6 +51,18 @@ sealed class Management {
     }
 }
 
+interface ControlPort {
+    fun sendPresent3(value: Present3, arrivalNs: Long)
+    fun sendMappedPointer(value: MappedPointer)
+    fun sendInputEvent2(value: InputEvent2)
+    fun submitForeground(challenge: ULong, id: PresentationId, issuedNs: Long)
+    fun bindTextTarget(editor: ULong, present: ULong)
+    fun submitTextCommit(frozen: LocalEditor.Frozen, present: ULong)
+    fun cancelTextTarget(editor: ULong)
+    fun pauseInput()
+    fun sendClearInput()
+}
+
 /** One instance per explicit connection or management operation. Never rebind a retired proxy. */
 class ControllerClient(
     listener: Listener,
@@ -57,10 +70,11 @@ class ControllerClient(
     private val clock: () -> Long,
     private val factory: NativeFactory,
     private val probe: (Int) -> DecodeLimits?
-) : NativeEvents, AutoCloseable {
+) : NativeEvents, AutoCloseable, ControlPort {
     interface Listener {
         fun managed(source: ControllerClient, response: ControllerResponse)
         fun status(source: ControllerClient, status: ControllerStatus)
+        fun onControlEvent(source: ControllerClient, event: ControlEvent, receivedNs: Long) = Unit
         fun configure(source: ControllerClient, config: VideoConfig, budget: DecodeBudget)
         // Called on Go's delivery thread. Only enqueue owned data here.
         fun offer(source: ControllerClient, packet: AU2Packet, arrivalNs: Long): Int
@@ -80,6 +94,20 @@ class ControllerClient(
     private val started = AtomicBoolean()
     private val delivery = ReentrantReadWriteLock()
     private val pendingFrames = AtomicInteger()
+    private val pendingEvents = AtomicInteger()
+    private val fenced = AtomicBoolean()
+    private val cleared = AtomicBoolean()
+    private val pending = ArrayDeque<Work>()
+    private class Work(val input: Boolean, val run: (NativeControllerBridge) -> Unit)
+    private var draining = false
+    // The owner tracks only successful native writes, including an in-flight press during a resize.
+    private val heldKeys = linkedSetOf<Int>()
+    private var heldButton: MappedPointer? = null
+    private var sent: PresentationId? = null
+    private var sentArrival = 0L
+    @Volatile private var controlState: ControlStateEvent? = null
+    @Volatile var mode = SessionMode.READ_ONLY
+        private set
     private var bridge: NativeControllerBridge? = null // owner thread
     @Volatile private var current: VideoConfig? = null
     @Volatile private var approved: DecodeBudget? = null
@@ -91,7 +119,10 @@ class ControllerClient(
         }
     }
 
-    private fun failure(code: String) = dispatch { it.failed(this, code) }
+    private fun failure(code: String) {
+        sendClearInput()
+        dispatch { it.failed(this, code) }
+    }
 
     private fun runOnOwner(action: () -> Unit) = schedule(owner, action)
 
@@ -139,13 +170,17 @@ class ControllerClient(
         }
     }
 
-    fun start(stateDir: String, peer: String, profile: String, maxFps: Int) {
+    fun start(stateDir: String, peer: String, profile: String, maxFps: Int, mode: SessionMode = SessionMode.READ_ONLY) {
         check(started.compareAndSet(false, true))
+        this.mode = mode
         runOnOwner {
             if (retirementFailed) return@runOnOwner failure("retirement_failed")
             val limits = probe(maxFps)
             if (limits == null || !limits.verified || limits.maxFps !in 1..maxFps) {
-                return@runOnOwner failure("hardware_unavailable")
+                return@runOnOwner failure(if (mode == SessionMode.CONTROL_DESKTOP) "uncertified_render" else "hardware_unavailable")
+            }
+            if (mode == SessionMode.CONTROL_DESKTOP && (limits.maxProfile < 100 || limits.maxLevel < 52)) {
+                return@runOnOwner failure("uncertified_render")
             }
             if (closing.get()) return@runOnOwner
             val client = factory.open(stateDir, this)
@@ -174,20 +209,43 @@ class ControllerClient(
             if (!state.ok || !state.foreground || !state.verified || !state.readOnly || state.profile != profile) {
                 return@runOnOwner failure("not_ready")
             }
+            if (mode == SessionMode.CONTROL_DESKTOP) {
+                if (!request(WireCodec.setRenderCaps(RenderAttestationCaps(true, true)))) return@runOnOwner
+            }
             connecting = true
-            request(WireCodec.connect(peer))
+            request(WireCodec.connect(peer, mode))
         }
     }
 
     override fun onState(stateJSON: String) {
         if (closing.get()) return
+        val received = clock()
         val state = try {
-            WireCodec.decodeStatus(stateJSON)
+            WireCodec.decodeState(stateJSON)
         } catch (_: IllegalArgumentException) {
             return failure("invalid_state")
         }
+        if (state is ControlEvent) {
+            if (!connecting || mode != SessionMode.CONTROL_DESKTOP) return
+            if (state is ControlStateEvent) controlState = state
+            if (state is ControlStateEvent && state.phase == "revoked" ||
+                state is SourceStateEvent && state.phase != "running") sendClearInput()
+            if (pendingEvents.incrementAndGet() > 64) {
+                pendingEvents.decrementAndGet()
+                if (!fenced.get()) failure("input_overflow")
+                return
+            }
+            dispatch {
+                pendingEvents.decrementAndGet()
+                it.onControlEvent(this, state, received)
+            }
+            return
+        }
+        require(state is ControllerStatus)
         // Local management has no foreground grant. Idle can also precede Connect.
         if (!connecting || state.state == "managing") return
+        if (state.state !in setOf("idle", "closing", "closed") &&
+            state.readOnly != (mode == SessionMode.READ_ONLY)) return failure("mode_mismatch")
         if (!state.foreground && state.state !in setOf("idle", "closing", "closed")) return failure("not_ready")
         dispatch { it.status(this, state) }
     }
@@ -229,7 +287,8 @@ class ControllerClient(
         }
     }
 
-    override fun onError(code: String, message: String) = failure("session_failed")
+    override fun onError(code: String, message: String) =
+        failure(if (code in setOf("control_denied", "unsupported_control")) code else "session_failed")
 
     fun acknowledge(ack: ConfigAck) {
         val config = current ?: return
@@ -243,6 +302,7 @@ class ControllerClient(
     }
 
     fun present(receipt: PresentReceipt, arrivalNs: Long) {
+        if (mode != SessionMode.READ_ONLY) return
         val config = current ?: return
         if (receipt.epoch != config.epoch || receipt.configId != config.configId || closing.get()) return
         if (pendingFrames.incrementAndGet() > 2) {
@@ -260,11 +320,137 @@ class ControllerClient(
         }
     }
 
+    // Preserve presentation/edge order. Releases on a local fence preempt queued work.
+    // A terminal fence invalidates the entire queue before returning to the caller.
+    private fun enqueue(input: Boolean = false, priority: Boolean = false, run: (NativeControllerBridge) -> Unit) {
+        if (mode != SessionMode.CONTROL_DESKTOP || !connecting || current == null) return
+        synchronized(pending) {
+            if (closing.get() || fenced.get()) return
+            if (pending.size >= 48) return failure("input_overflow")
+            val work = Work(input, run)
+            if (priority) pending.addFirst(work) else pending.addLast(work)
+            if (!draining) {
+                draining = true
+                runOnOwner(::drain)
+            }
+        }
+    }
+
+    private fun drain() {
+        while (!closing.get() && !fenced.get()) {
+            val work = synchronized(pending) {
+                pending.pollFirst() ?: run {
+                    draining = false
+                    return
+                }
+            }
+            if (!closing.get() && !fenced.get()) work.run(checkNotNull(bridge))
+        }
+    }
+
+    private fun NativeControllerBridge.command(json: String) {
+        val result = WireCodec.decodeResponse(request(json))
+        if (result != ControllerResponse(true)) failure(result.error ?: "invalid_response")
+    }
+
+    override fun sendPresent3(value: Present3, arrivalNs: Long) {
+        val config = current ?: return
+        if (value.receipt.epoch != config.epoch || value.receipt.configId != config.configId) return
+        enqueue { native ->
+            if (current !== config || !FrameTable.fresh(arrivalNs, clock())) return@enqueue failure("presentation_expired")
+            native.sendViewerFrame(WireCodec.present3Frame(value))
+            sent = value.id
+            sentArrival = arrivalNs
+        }
+    }
+
+    private fun granted(present: ULong, text: Boolean = false): Boolean {
+        val state = controlState ?: return false
+        val id = sent ?: return false
+        return state.phase == "active" && (!text || state.textEnabled) && state.epoch == id.geometryRevision &&
+            present == id.presentId && FrameTable.fresh(sentArrival, clock()) && !fenced.get()
+    }
+
+    private fun edge(id: PresentationId, action: (NativeControllerBridge) -> Unit) {
+        val at = clock()
+        enqueue(input = true) {
+            if (id != sent || !granted(id.presentId) || clock() - at !in 0L until 250_000_000L) {
+                return@enqueue failure("control_denied")
+            }
+            action(it)
+        }
+    }
+
+    override fun sendMappedPointer(value: MappedPointer) = edge(value.id) {
+        it.sendViewerFrame(WireCodec.mappedPointerFrame(value))
+        if (value.button != 0) heldButton = value.takeIf { it.down }
+        else heldButton = heldButton?.copy(x = value.x, y = value.y)
+    }
+
+    override fun sendInputEvent2(value: InputEvent2) = edge(value.id) {
+        it.sendViewerFrame(WireCodec.inputEvent2Frame(value))
+        if (value.down) heldKeys.add(value.code) else heldKeys.remove(value.code)
+    }
+
+    override fun submitForeground(challenge: ULong, id: PresentationId, issuedNs: Long) =
+        enqueue(input = true, priority = true) {
+            if (sent == id && clock() - issuedNs in 0L until 100_000_000L) {
+                it.command(WireCodec.submitForeground(challenge, id))
+            }
+        }
+
+    override fun bindTextTarget(editor: ULong, present: ULong) = enqueue {
+        if (!granted(present, text = true)) return@enqueue failure("control_denied")
+        it.command(WireCodec.bindTextTarget(editor, present))
+    }
+
+    override fun submitTextCommit(frozen: LocalEditor.Frozen, present: ULong) = enqueue {
+        if (!granted(present, text = true)) return@enqueue failure("control_denied")
+        val bytes = frozen.takeOnce() ?: return@enqueue
+        try {
+            val json = WireCodec.submitBoundTextCommit(frozen.editorGeneration.toULong(), frozen.editRevision.toULong(),
+                frozen.actionID.toULong(), present, bytes.decodeToString(throwOnInvalidSequence = true))
+            if (!closing.get() && !fenced.get()) it.command(json)
+        } finally {
+            bytes.fill(0)
+        }
+    }
+
+    override fun cancelTextTarget(editor: ULong) = enqueue { it.command(WireCodec.cancelTextTarget(editor)) }
+
+    override fun pauseInput() {
+        synchronized(pending) { pending.removeAll { it.input } }
+        enqueue(priority = true) { native ->
+            val id = sent ?: return@enqueue
+            heldButton?.let { native.sendViewerFrame(WireCodec.mappedPointerFrame(it.copy(id = id, down = false))) }
+            heldButton = null
+            for (key in heldKeys.toList().asReversed()) {
+                native.sendViewerFrame(WireCodec.inputEvent2Frame(InputEvent2(id, key, false)))
+            }
+            heldKeys.clear()
+        }
+    }
+
+    // Go's Session.ClearInput begins terminal shutdown, including release of its held edges.
+    override fun sendClearInput() {
+        if (mode != SessionMode.CONTROL_DESKTOP || !fenced.compareAndSet(false, true)) return
+        synchronized(pending) { pending.clear() }
+        owner.execute { bridge?.let(::clearNative) }
+    }
+
+    private fun clearNative(client: NativeControllerBridge) {
+        if (mode == SessionMode.CONTROL_DESKTOP && connecting && cleared.compareAndSet(false, true)) {
+            runCatching { client.sendViewerFrame(WireCodec.clearInputFrame()) }
+        }
+    }
+
     override fun close() {
         if (!closing.compareAndSet(false, true)) return
+        sendClearInput()
         target.clear()
         owner.execute {
             val client = bridge ?: return@execute
+            clearNative(client)
             runCatching { client.setForeground(false) }
             runCatching { client.request(WireCodec.disconnect()) }
             // Drain in-flight offers off the caller's stack. Never enter Go holding a UI lock.

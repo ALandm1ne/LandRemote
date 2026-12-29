@@ -71,4 +71,17 @@ class InputGateTest {
         assertFalse(gate.acceptChallenge(token, next, 2))
         assertFalse(gate.mayAct(token, 9uL, 2))
     }
+
+    @Test fun goProofIsCorrelatedAndSingleUse() {
+        val gate = InputGate(true)
+        val token = gate.beginView(3uL, 4, binding.copy(inputEpoch = 3uL))
+        val id = PresentationId(2uL, 2uL, 3uL, 3uL, 5uL, 4uL, 6uL, 7uL)
+        val event = ForegroundVerifiedEvent(3uL, 1uL, 2uL, 7uL)
+        assertTrue(gate.presented(token, receipt, 0, 0))
+        assertFalse(gate.verified(token, event.copy(auSeq = 6uL), id, 0, 1, 2))
+        assertFalse(gate.verified(token, event, id, 0, 1, 100_000_000))
+        assertTrue(gate.verified(token, event, id, 1, 2, 100_000_000))
+        assertFalse(gate.verified(token, event, id, 1, 2, 100_000_000))
+        assertTrue(gate.mayAct(token, 7uL, 100_000_001))
+    }
 }

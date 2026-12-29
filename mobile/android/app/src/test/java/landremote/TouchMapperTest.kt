@@ -82,4 +82,15 @@ class TouchMapperTest {
             assertNull(pad.anchor)
         }
     }
+
+    @Test fun resizeRequiresNewAnchorAndDropsOldContact() {
+        place()
+        pad.onTouch(DOWN, view, 20.0, 20.0, 40)
+        assertTrue(pad.inContact)
+        val resized = checkNotNull(ViewportGeometry.fit(rect, 500, 300, 21uL))
+        assertNull(pad.onTouch(UP, resized, 150.0, 30.0, 50))
+        assertFalse(pad.inContact)
+        assertNull(pad.anchor)
+        assertEquals(Kind.ANCHOR, pad.onTouch(DOWN, resized, 150.0, 30.0, 60)?.kind)
+    }
 }

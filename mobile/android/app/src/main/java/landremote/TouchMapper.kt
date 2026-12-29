@@ -29,6 +29,7 @@ class TouchMapper(private val density: Double = 1.0) {
     private var viewport: ViewportGeometry? = null
     private var anchorX = 0.0
     private var anchorY = 0.0
+    val inContact get() = active != null
     val anchor: PixelPoint?
         get() = viewport?.let { PixelPoint(anchorX.roundToInt(), anchorY.roundToInt()) }
 

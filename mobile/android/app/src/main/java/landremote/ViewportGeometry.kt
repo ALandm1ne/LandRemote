@@ -50,6 +50,26 @@ class ViewportGeometry(
         )
     }
 
+    fun overlay(point: PixelPoint): PixelPoint? {
+        if (!source.contains(point.x.toDouble(), point.y.toDouble())) return null
+        val px = dest.x + offset((point.x - source.x).toDouble(), source.width, dest.width).roundToInt()
+        val py = dest.y + offset((point.y - source.y).toDouble(), source.height, dest.height).roundToInt()
+        return if (accepts(px.toDouble(), py.toDouble(), revision)) PixelPoint(px, py) else null
+    }
+
+    /** Crop the encoded canvas to the actual video. Letterbox pixels are never targets. */
+    fun video(rect: PixelRect): ViewportGeometry? {
+        if (!valid || !rect.valid || rect.right > visible.width || rect.bottom > visible.height) return null
+        fun inward(x: Int, pixels: Int, extent: Int) = ((x.toLong() * pixels + extent - 1) / extent).toInt()
+        val left = inward(rect.x, dest.width, visible.width)
+        val top = inward(rect.y, dest.height, visible.height)
+        val width = (rect.right * dest.width / visible.width).toInt() - left
+        val height = (rect.bottom * dest.height / visible.height).toInt() - top
+        if (width <= 0 || height <= 0) return null
+        return ViewportGeometry(rect, PixelRect(0, 0, visible.width, visible.height),
+            PixelRect(dest.x + left, dest.y + top, width, height), revision, excluded)
+    }
+
     companion object {
         // Call only after the half-open hit test. The final pixel has a fractional tail.
         internal fun offset(p: Double, d: Int, s: Int): Double =

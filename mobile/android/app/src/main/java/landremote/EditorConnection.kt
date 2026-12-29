@@ -15,6 +15,8 @@ import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputConnectionWrapper
 import android.view.inputmethod.TextAttribute
 import android.widget.Button
+import android.widget.TextView
+import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.LinearLayout
 import kotlin.math.roundToInt
@@ -23,8 +25,13 @@ import kotlin.math.roundToInt
  * A local-only control for a separately approved text target. The read-only viewer
  * never mounts it. Construct a fresh bar for each binding, and revoke on any loss.
  */
-class EditorBar(context: Context, onFrozen: (LocalEditor.Frozen) -> Unit) : LinearLayout(context) {
-    private val state = LocalEditor()
+class EditorBar(
+    context: Context, private val state: LocalEditor, private val onClose: () -> Unit,
+    onFrozen: (LocalEditor.Frozen) -> Unit,
+) : LinearLayout(context) {
+    private var enabledForSend = true
+    private var detached = false
+    private val counter = TextView(context)
     private var connection: EditorConnection? = null
     private var preview: LocalEditor.Preview? = null
     private val send = Button(context)
@@ -51,7 +58,11 @@ class EditorBar(context: Context, onFrozen: (LocalEditor.Frozen) -> Unit) : Line
 
     init {
         val target = (48 * resources.displayMetrics.density).roundToInt()
-        orientation = HORIZONTAL
+        check(state.editing)
+        state.onRetired = ::clearField
+        orientation = VERTICAL
+        setBackgroundColor(Color.rgb(16, 24, 45))
+        setPadding(target / 4, target / 8, target / 4, target / 8)
         isSaveEnabled = false
         importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
         field.apply {
@@ -61,7 +72,7 @@ class EditorBar(context: Context, onFrozen: (LocalEditor.Frozen) -> Unit) : Line
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             imeOptions = EditorInfo.IME_ACTION_DONE or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING or
                 EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN
-            hint = "Local draft"
+            hint = "本地草稿"
             setTextColor(Color.WHITE)
             setHintTextColor(Color.rgb(154, 159, 168))
             minimumHeight = target
@@ -80,11 +91,14 @@ class EditorBar(context: Context, onFrozen: (LocalEditor.Frozen) -> Unit) : Line
             })
         }
         send.apply {
-            text = "Send text"
+            text = "发送文字"
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.rgb(0, 47, 167))
             minimumHeight = target
             minimumWidth = target
             isEnabled = false
             setOnClickListener {
+                if (!enabledForSend) return@setOnClickListener
                 val visible = preview ?: return@setOnClickListener
                 sync() // A span change can occur without a TextWatcher notification.
                 val frozen = state.freeze(visible) ?: return@setOnClickListener
@@ -94,8 +108,39 @@ class EditorBar(context: Context, onFrozen: (LocalEditor.Frozen) -> Unit) : Line
                 onFrozen(frozen)
             }
         }
-        addView(field, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
-        addView(send, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        addView(TextView(context).apply {
+            text = "本地编辑，点发送才提交。离开将清空草稿。\n远端焦点可能改变，请勿输入敏感信息。"
+            setTextColor(Color.WHITE)
+            textSize = 13f
+        })
+        addView(LinearLayout(context).apply {
+            addView(field, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+            addView(send, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+            addView(Button(context).apply {
+                text = "关闭"
+                minimumWidth = target
+                minimumHeight = target
+                setOnClickListener { revoke() }
+            })
+        })
+        counter.setTextColor(Color.rgb(166, 191, 255))
+        counter.textSize = 12f
+        addView(counter)
+        sync()
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        field.post {
+            if (state.editing && !detached && field.requestFocus()) {
+                context.getSystemService(InputMethodManager::class.java)?.showSoftInput(field, InputMethodManager.SHOW_IMPLICIT)
+            }
+        }
+    }
+
+    fun allowSend(allowed: Boolean) {
+        enabledForSend = allowed
+        send.isEnabled = allowed && preview != null
     }
 
     private fun sync() {
@@ -110,11 +155,21 @@ class EditorBar(context: Context, onFrozen: (LocalEditor.Frozen) -> Unit) : Line
             return
         }
         preview = state.preview()
-        send.isEnabled = preview != null
+        send.isEnabled = enabledForSend && preview != null
+        val units = 64 - value.length
+        val bytes = 256 - value.toString().toByteArray(Charsets.UTF_8).size
+        counter.text = "剩余 $units 个 UTF-16 单元 · $bytes 个 UTF-8 字节"
     }
 
     fun revoke() {
+        if (detached || state.phase == LocalEditor.Phase.Preparing || state.phase == LocalEditor.Phase.Sent) return
         state.revoke()
+        onClose()
+    }
+
+    private fun clearField() {
+        if (detached) return
+        detached = true
         preview = null
         send.isEnabled = false
         val old = connection
@@ -122,6 +177,7 @@ class EditorBar(context: Context, onFrozen: (LocalEditor.Frozen) -> Unit) : Line
         old?.detach()
         field.text.clear()
         field.isEnabled = false
+        windowToken?.let { context.getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(it, 0) }
     }
 
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
@@ -131,6 +187,8 @@ class EditorBar(context: Context, onFrozen: (LocalEditor.Frozen) -> Unit) : Line
 
     override fun onDetachedFromWindow() {
         revoke()
+        state.onRetired = null
+        clearField()
         super.onDetachedFromWindow()
     }
 }

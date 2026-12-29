@@ -1,7 +1,7 @@
 package landremote
 
 /**
- * UI-thread gate. M1 never negotiates control or supplies a verified challenge.
+ * UI-thread gate. Only an explicitly negotiated session can accept a Go proof.
  * Only a new view can recover from revocation. Wire timestamps are echoes.
  */
 class InputGate(private val controlNegotiated: Boolean = false) {
@@ -35,6 +35,8 @@ class InputGate(private val controlNegotiated: Boolean = false) {
     private var configId = 0L
     private var binding: Binding? = null
     private var accepted: VerifiedChallenge? = null
+    private var verifiedAt: Long? = null
+    private var challenge = 0uL
     private var seq = 0uL
     private var tagged = false
     private var arrival = 0L
@@ -56,6 +58,8 @@ class InputGate(private val controlNegotiated: Boolean = false) {
         configId = 0L
         seq = 0uL
         accepted = null
+        verifiedAt = null
+        challenge = 0uL
         binding = null
         arrival = 0
         lastCheck = 0
@@ -84,11 +88,12 @@ class InputGate(private val controlNegotiated: Boolean = false) {
         seq = receipt.seq
         tagged = receipt.tagged
         arrival = arrivalNs
-        if (!tagged && accepted != null) {
+        if (!tagged && (accepted != null || verifiedAt != null)) {
             // Allow an initial untagged view. Loss of tags after a grant needs
             // a new binding, even if subsequent frames carry the old tag again.
             binding = null
             accepted = null
+            verifiedAt = null
         }
         return true
     }
@@ -112,8 +117,25 @@ class InputGate(private val controlNegotiated: Boolean = false) {
         return true
     }
 
+    // On the mobile API Go retains the private tag serials. Accept only its consumed
+    // challenge, correlated with the exact UI sample, never a synthetic serial.
+    fun verified(token: ULong, event: ForegroundVerifiedEvent, sampled: PresentationId,
+                 issuedNs: Long, checkedNs: Long, nowNs: Long): Boolean {
+        if (!controlNegotiated || !fresh(token, nowNs) || !tagged || event.epoch != epoch ||
+            event.challengeId <= challenge || event.presentId != sampled.presentId ||
+            event.auSeq != sampled.auSeq || event.auSeq > seq || sampled.geometryRevision != epoch ||
+            binding != Binding(epoch, sampled.sourceRevision, sampled.displayRevision, sampled.visibilityEpoch,
+                sampled.windowGeneration, sampled.focusGeneration) ||
+            issuedNs < 0 || checkedNs < issuedNs || nowNs < checkedNs ||
+            nowNs - issuedNs >= 100_000_000L) return false
+        challenge = event.challengeId
+        verifiedAt = issuedNs
+        return true
+    }
+
     fun mayAct(token: ULong, auSeq: ULong, nowNs: Long): Boolean {
         if (!fresh(token, nowNs) || !controlNegotiated || !tagged || seq != auSeq) return false
+        verifiedAt?.let { return nowNs - it < 2_000_000_000L }
         val grant = accepted ?: return false
         return nowNs - grant.issuedNs < 2_000_000_000L
     }

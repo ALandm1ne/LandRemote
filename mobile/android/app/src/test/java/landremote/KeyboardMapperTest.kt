@@ -55,4 +55,18 @@ class KeyboardMapperTest {
         }
         assertTrue(keyboard.neutralize().isEmpty())
     }
+
+    @Test fun desktopPolicyBlocksGuiLocksAndSasInEitherOrder() {
+        assertFalse(keyboard.allowed(117, 125))
+        assertFalse(keyboard.allowed(118, 126))
+        assertFalse(keyboard.allowed(115, 58))
+        for (codes in listOf(listOf(113, 57, 112), listOf(112, 58, 114))) {
+            for (key in codes.take(2)) {
+                assertTrue(keyboard.allowed(key, 0))
+                keyboard.key(1, source, key, 0, true)
+            }
+            assertFalse(keyboard.allowed(codes.last(), 0))
+            keyboard.neutralize()
+        }
+    }
 }

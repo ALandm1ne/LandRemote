@@ -126,7 +126,8 @@ class VideoDecoder internal constructor(
             try {
                 require(surface.isValid && validConfig())
                 val candidate = candidates().first {
-                    it.supports(config.codedW, config.codedH, budget.maxFps) &&
+                    (!table.strictCapacity || it.certifiedSurface) &&
+                        it.supports(config.codedW, config.codedH, budget.maxFps) &&
                         it.level(config.profile) >= config.level
                 }
                 val decoder = MediaCodec.createByCodecName(candidate.info.name)
@@ -380,6 +381,8 @@ class VideoDecoder internal constructor(
 
         private class Candidate(val info: MediaCodecInfo, val caps: CodecCapabilities) : DecodeCandidate {
             override val highLevel = level("high")
+            val certifiedSurface get() = highLevel >= 52 &&
+                CodecCapabilities.COLOR_FormatSurface in caps.colorFormats
 
             override fun supports(w: Int, h: Int, fps: Int) = runCatching {
                 caps.videoCapabilities?.areSizeAndRateSupported(w, h, fps.toDouble()) == true
@@ -421,6 +424,11 @@ class VideoDecoder internal constructor(
         fun probe(maxFps: Int): DecodeLimits? {
             if (maxFps < 30) return null
             val available = runCatching { candidates() }.getOrNull() ?: return null
+            return selectDecodeLimits(available, maxFps)
+        }
+
+        fun probeControl(maxFps: Int): DecodeLimits? {
+            val available = runCatching { candidates().filter { it.certifiedSurface } }.getOrNull() ?: return null
             return selectDecodeLimits(available, maxFps)
         }
 

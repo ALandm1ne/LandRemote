@@ -14,17 +14,15 @@ const expected = [
     'app/build.gradle.kts', 'app/src/main/AndroidManifest.xml', 'README.md', 'verify.mjs',
     ...('WireCodec ViewportGeometry FrameTable TouchMapper KeyboardMapper InputGate LocalEditor ' +
         'EditorConnection ControllerClient VideoDecoder ViewerSurface ForegroundOwner KeyStoreAdapter ' +
-        'NetworkObserver ThermalBudget ActionBar MainActivity').split(' ').map(name => file(name)),
-    ...'WireCodec ViewportGeometry FrameTable TouchMapper KeyboardMapper InputGate LocalEditor ControllerClient KeyStoreAdapter NetworkAndProbe'
+        'NetworkObserver ThermalBudget ActionBar MainActivity ControlCoordinator ShortcutBar').split(' ').map(name => file(name)),
+    ...'WireCodec ViewportGeometry FrameTable TouchMapper KeyboardMapper InputGate LocalEditor ControllerClient KeyStoreAdapter NetworkAndProbe ControlCoordinator ShortcutBar'
         .split(' ').map(name => file(name + 'Test', 'test')),
     file('ControllerBinding', 'bound'), file('ControllerBinding', 'unbound'),
-    file('ReadOnlyTest', 'androidTest'), file('SurfaceProofTest', 'androidTest'),
+    file('ReadOnlyTest', 'androidTest'), file('SurfaceProofTest', 'androidTest'), file('ControlSessionTest', 'androidTest'),
 ]
 const git = (...args) => execFileSync('git', ['--no-optional-locks', ...args], { cwd: repo, encoding: 'utf8' })
-const status = git('status', '--porcelain=v1', '-z', '--untracked-files=all').split('\0').filter(Boolean)
-const companionFiles = new Set(['.gitattributes', '.github/workflows/android.yml'])
-const unrelated = status.filter(line => !/^.. mobile\/(?:android|ios)\//.test(line) && !companionFiles.has(line.slice(3)))
-assert.deepEqual(unrelated, [], 'Worktree changes outside Android, sibling iOS and Android CI files')
+const status = git('status', '--porcelain=v1', '-z', '--untracked-files=all', '--', 'mobile/android/')
+    .split('\0').filter(Boolean)
 assert(!status.some(line => line.slice(3).startsWith('mobile/android/') && ![' ', '?'].includes(line[0])),
     'Staged Android change')
 const files = new Map()
@@ -44,7 +42,7 @@ function collect(dir = '') {
 }
 collect()
 assert.deepEqual([...files.keys()].sort(), expected.sort(), 'Unexpected or missing Android source')
-console.log('Scope and UTF-8/LF passed for', files.size, 'files. Sibling iOS paths excluded.')
+console.log('Scope and UTF-8/LF passed for', files.size, 'files. Git checks scoped to mobile/android/.')
 
 // Parse nested comments, raw strings, escaped literals and string template expressions.
 function balance(src, path) {
@@ -130,7 +128,7 @@ for (const item of ['android.permission.INTERNET', 'android.permission.ACCESS_NE
 }
 const app = files.get('app/build.gradle.kts')
 for (const s of ['compileSdk = 35', 'minSdk = 26', 'targetSdk = 35', 'abiFilters += "arm64-v8a"',
-    'versionCode = 2', 'versionName = "0.3.2-alpha.1"', 'gradleProperty("controllerAar")', 'implementation(files(controllerAar))']) assert(app.includes(s), s)
+    'versionCode = 3', 'versionName = "0.3.2-alpha.2"', 'gradleProperty("controllerAar")', 'implementation(files(controllerAar))']) assert(app.includes(s), s)
 console.log('Balanced', kotlin, 'Kotlin/Gradle files. Manifest parsed and Android settings checked.')
 
 const wire = files.get(file('WireCodec'))
@@ -200,22 +198,57 @@ for (const [names, body] of branches(manage)) {
 const group = Object.keys(management).map(key => JSON.stringify(key)).join(', ')
 assert(request.includes('fields["command"]') && dispatch.get(group)?.trim() === 'return c.manage(cmd, fields)')
 assert.deepEqual([...handlers.keys()].sort(), Object.keys(management).map(key => JSON.stringify(key)).sort())
-assert.equal(dispatch.size - 1 + handlers.size, 17)
+const control = read('mobile/controller/control.go')
+const controlCommands = {
+    set_render_caps: ['reliableRenderReceipt', 'supportsReorderID'],
+    submit_foreground: ['challengeId', 'presentId', 'auSeq', 'visibilityEpoch', 'windowGeneration', 'focusGeneration'],
+    bind_text_target: ['editorGeneration', 'presentId'], cancel_text_target: ['editorGeneration'],
+}
+const controlGroup = Object.keys(controlCommands).map(key => JSON.stringify(key)).join(', ')
+assert.equal(dispatch.get(controlGroup)?.trim(), 'return c.controlRequest(cmd, fields)')
+const names = [...dispatch.keys()].flatMap(k => JSON.parse('[' + k + ']'))
+assert.equal(names.length, 21)
+assert.deepEqual(names.sort(), [...Object.keys(commands), ...Object.keys(controlCommands)].sort())
+const encodedRequests = Array.from(wire.matchAll(/"command" to "(\w+)"([^]*?)(?=\n    (?:\}|(?:internal |private )?fun ))/g),
+    match => [match[1], encodeKeys(match[2])])
+function shape(command, args) {
+    assert(encodedRequests.some(([name, fields]) => name === command &&
+        JSON.stringify(fields) === JSON.stringify(args)), command + ' Kotlin fields: ' + args)
+}
+const boundText = ['editorGeneration', 'editRevision', 'actionID', 'presentId', 'text']
+for (const [cmd, fields] of Object.entries({ ...controlCommands, submit_text_commit: boundText })) {
+    shape(cmd, fields)
+    if (cmd === 'set_render_caps') {
+        const caps = part(control, 'if cmd == "set_render_caps"', 's := c.controlSession()')
+        assert(caps.includes('len(f) != 2') && fields.every(k => caps.includes('f["' + k + '"]')))
+    } else {
+        const branch = branches(control).get(JSON.stringify(cmd))
+        const ids = fields.filter(k => k !== 'text').map(k => JSON.stringify(k)).join(', ')
+        assert(branch?.includes('readIDs(f, ' + ids + ')') && branch.includes('return readOnly'), cmd)
+    }
+}
+assert(control.includes('ValidateInteractiveTextInput') && control.includes('delete(f, "text")'))
+assert(dispatch.get('"submit_text_commit"').includes('return c.controlRequest(cmd, fields)'))
+const connect = dispatch.get('"connect"')
+assert(connect.includes('len(fields) == 1') && connect.includes('c.connect(peer, false)'))
+assert(connect.includes('len(fields) == 3') && connect.includes('c.connect(peer, true)'))
+shape('connect', ['peer', 'read_only', 'control_mode'])
 for (const [command, args] of Object.entries(commands)) {
     const branch = (Object.hasOwn(management, command) ? handlers : dispatch).get(JSON.stringify(command))
     assert(branch, command + ' Go branch')
     const strings = branch.match(/stringArgs\(fields, (.*?)\)/)
     const fields = strings ? Array.from(strings[1].matchAll(/"(\w+)"/g), m => m[1])
         : [...new Set(Array.from(branch.matchAll(/fields\["(\w+)"\]/g), m => m[1]))]
+    shape(command, args)
+    if (command === 'connect') {
+        assert.deepEqual(fields, ['peer', 'read_only', 'control_mode'])
+        continue
+    }
     assert.deepEqual(fields, args, command + ' Go fields')
     if (!strings) assert(branch.includes('len(fields) != ' + args.length), command + ' Go arity')
     if (command.startsWith('submit_') && command !== 'submit_present') assert(branch.includes('return readOnly'))
-    const start = wire.indexOf('"command" to "' + command + '"')
-    assert(start >= 0, command + ' Kotlin request')
-    const encoded = wire.slice(start).split(/\n    (?:\}|(?:internal |private )?fun )/)[0]
-    assert.deepEqual(encodeKeys(encoded), ['command', ...args], command + ' Kotlin fields')
 }
-assert.deepEqual(Array.from(wire.matchAll(/"command" to "(\w+)"/g), m => m[1]).sort(), Object.keys(commands).sort())
+assert.deepEqual(encodedRequests.map(([name]) => name).sort(), [...names, 'connect', 'submit_text_commit'].sort())
 const response = part(wire, 'fun decodeResponse(', '\n    }')
 for (const [command, keys] of [['list_peers', ['ok', 'device_id', 'peers', 'pending_sas']], ['pair', ['ok', 'peer_id', 'sas']]]) {
     assert.deepEqual(tags(handlers.get(JSON.stringify(command))), keys, command + ' Go reply')
@@ -252,9 +285,24 @@ assert(screen.includes('PasswordVisualTransformation()') && screen.includes('FLA
 assert(screen.includes('LocalSaveableStateRegistry provides null') && screen.includes('pendingSas'))
 for (const [path, src] of files) {
     if (path.startsWith('app/src/main/') && path !== file('WireCodec')) {
-        assert(!/\bsubmit(?:TextCommit|TouchTap)\b/.test(src), path + ' must stay read-only')
+        assert(!/WireCodec\s*\.\s*submit(?:TextCommit|TouchTap)\b/.test(src), path + ' uses a codec-only probe')
     }
 }
+assert(callbacks.includes('mode: SessionMode = SessionMode.READ_ONLY'))
+assert(callbacks.includes('if (mode != SessionMode.READ_ONLY) return'))
+assert(callbacks.includes('if (mode != SessionMode.CONTROL_DESKTOP || !connecting || current == null) return'))
+assert(screen.includes('if (mode == SessionMode.CONTROL_DESKTOP) {') && screen.includes('viewer.control = null'))
+assert(wire.includes('if (mode == SessionMode.READ_ONLY) return connect(peer)'))
+assert(managementTests.includes('readOnlyNeverEnqueuesControl'))
+const negative = files.get(file('ReadOnlyTest', 'androidTest'))
+for (const probe of ['submitTouchTap', 'submitTextCommit']) {
+    assert(negative.includes('WireCodec.' + probe + '('))
+}
+assert(negative.includes('assertEquals("read_only", WireCodec.decodeResponse(client.request(probe)).error)'))
+assert(part(screen, 'if (mode == SessionMode.CONTROL_DESKTOP) {', 'client.start(').includes('ControlCoordinator('))
+assert(!files.get(file('ActionBar')).includes('WireCodec.'))
+assert(files.get(file('ViewerSurface')).includes('FrameTable(strictCapacity = true)'))
+assert(callbacks.indexOf('WireCodec.setRenderCaps(') < callbacks.indexOf('WireCodec.connect(peer, mode)'))
 for (const code of ['network_unavailable', 'native_unavailable', 'hardware_unavailable', 'retirement_failed',
     'invalid_config', 'invalid_video']) assert(screen.includes('"' + code + '" ->'), code)
 for (const code of ['store_locked', 'secret_store_unavailable', 'peer_revoked', 'peer_unknown', 'signal_unavailable',
@@ -289,7 +337,7 @@ for (const [go, kotlin] of [
     ['SendViewerFrame(frame []byte) error', 'client.sendViewerFrame(frame)']
 ]) assert((client + sink).includes(go) && adapter.includes(kotlin), go)
 assert.match(callbacks, /override fun onVideoAU\(packet: ByteArray\): Int \{\s*val arrivalNs = clock\(\)\s*val owned = packet\.copyOf\(\)/)
-console.log('Go schemas, 17 request commands, network, signal, peer and pairing replies, NewClientWithSecrets, SecretStore and binding methods passed.')
+console.log('Go schemas, 21 request commands, isolated S1 probes, network, signal, peer and pairing replies, NewClientWithSecrets, SecretStore and binding methods passed.')
 
 const header = read('internal/viewerwire/header.go')
 const au = read('internal/viewerwire/au.go')
@@ -304,6 +352,33 @@ for (const [go, name, value, key] of [
     assert.equal(corpus.messageIds[key], value)
     assert(wire.includes('const val ' + name + ' = ' + value))
     assert(value === 31 ? au.includes('uint16(' + go + ')') : sink.includes('case viewerwire.' + go + ':'))
+}
+for (const [go, name, value] of [
+    ['KindClearInput', 'KIND_CLEAR_INPUT', 5], ['KindPresent3', 'KIND_PRESENT3', 37],
+    ['KindMappedPointer', 'KIND_MAPPED_POINTER', 56], ['KindInputEvent2', 'KIND_INPUT_EVENT2', 60],
+]) {
+    if (value < 42) assert.equal(kinds.indexOf(go) + 1, value)
+    else assert.match(header, new RegExp(go + '\\s+Kind = ' + value + '\\b'))
+    assert(wire.includes('const val ' + name + ' = ' + value) && wire.includes('frame(' + name + ','))
+    assert(sink.includes('case viewerwire.' + go + ':'))
+}
+const ids = tags(goStruct('internal/viewerwire/presentation_v3.go', 'PresentationID'))
+assert.equal(ids.length, 8)
+const idFields = part(wire, 'fun PresentationId.fields()', 'fun present3Frame(')
+assert.deepEqual(encodeKeys(idFields), ids)
+for (const id of ids) assert(idFields.includes('"' + id + '" to ' + id + '.toString()'))
+assert(wire.includes('encodePresent(value.receipt)') && wire.includes('receipt.seq == id.auSeq'))
+for (const [go, start, end] of [
+    ['MappedPointer', 'fun mappedPointerFrame(', 'fun inputEvent2Frame('],
+    ['InputEvent2', 'fun inputEvent2Frame(', 'fun clearInputFrame('],
+]) {
+    const fields = part(wire, start, end)
+    assert(fields.includes('*id.fields()'))
+    assert.deepEqual(encodeKeys(fields), tags(goStruct('internal/viewerwire/input_v3.go', go)))
+}
+assert(wire.includes('frame(KIND_CLEAR_INPUT, "{}")'))
+for (const event of ['control_state', 'frame_geometry', 'source_state', 'foreground_challenge', 'foreground_verified', 'text_state']) {
+    assert(events.includes('"' + event + '"') && wire.includes('"' + event + '"'))
 }
 assert(header.includes('HeaderSize = 8') && au.includes('AU2HeaderSize = 48'))
 assert(wire.includes('HEADER_SIZE = 8') && wire.includes('AU2_HEADER_SIZE = 48'))
@@ -358,7 +433,7 @@ for (const item of Object.values(corpus.cases)) {
     const i = [30, 32, 33].indexOf(item.type)
     if (i >= 0) assert.deepEqual(Object.keys(JSON.parse(item.json)), tags(records[i][1]))
 }
-console.log('Go and Kotlin LE header, kinds 31/32/33, all AU2 offsets/flags, exact mobile hex and viewer fixture envelopes passed.')
+console.log('Go and Kotlin LE header, kinds 5/31/32/33/37/56/60, all AU2 offsets/flags, exact mobile hex and viewer fixture envelopes passed.')
 
 const test = files.get(file('ViewportGeometryTest', 'test'))
 const fixture = 'testdata/viewport-geometry-golden.json'

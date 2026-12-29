@@ -14,6 +14,18 @@ class KeyboardMapper {
     private data class Holder(val device: Int, val source: Int, val physical: Int)
     private val held = linkedMapOf<Holder, Int>()
 
+    val hasHolders get() = held.isNotEmpty()
+    fun holds(device: Int) = held.keys.any { it.device == device }
+
+    // Block either order of the secure attention chord, including across devices.
+    fun allowed(keyCode: Int, scanCode: Int): Boolean {
+        val code = usage(keyCode, scanCode) ?: return false
+        if (code == 0xe3 || code == 0xe7 || code in 0x7f..0x81 ||
+            code in setOf(0x39, 0x47, 0x53)) return false
+        val keys = held.values + code
+        return !(0x4c in keys && (0xe0 in keys || 0xe4 in keys) && (0xe2 in keys || 0xe6 in keys))
+    }
+
     fun key(
         deviceId: Int, source: Int, keyCode: Int, scanCode: Int, down: Boolean,
         repeatCount: Int = 0, fromIme: Boolean = false,

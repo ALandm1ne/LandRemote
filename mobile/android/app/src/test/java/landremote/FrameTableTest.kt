@@ -112,4 +112,18 @@ class FrameTableTest {
         assertThrows(IllegalArgumentException::class.java) { AvcIdr.split(idr.sps + idr.pps) }
         assertThrows(IllegalArgumentException::class.java) { AvcIdr.split(idr.sps + mixed) }
     }
+
+    @Test fun strictCapacityRetiresOnOccupiedSlotIncludingReleasedOutput() {
+        val strict = FrameTable(strictCapacity = true).apply { reset(key) }
+        val first = checkNotNull(strict.submit(key, packet(1uL), 0))
+        assertTrue(strict.release(key, first, 1))
+        for (seq in 2..64) checkNotNull(strict.submit(key, packet(seq.toULong()), 1))
+        assertNull(strict.submit(key, packet(65uL), 1))
+        assertTrue(strict.expired(2))
+        assertNull(strict.consume(key, first, 2))
+        assertNull(strict.submit(key, packet(66uL), 2))
+        val next = key.copy(codecGen = 2)
+        strict.reset(next)
+        assertTrue(checkNotNull(strict.submit(next, packet(1uL), 3)) > first)
+    }
 }

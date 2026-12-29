@@ -4,6 +4,7 @@ import android.os.PowerManager
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.widget.Button
+import android.widget.LinearLayout
 import android.widget.EditText
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -21,19 +22,19 @@ class ReadOnlyTest {
     @get:Rule val compose = createAndroidComposeRule<MainActivity>()
 
     @Test fun launchesCoveredWithoutRestoringIntentOrInput() {
-        compose.onNodeWithText("只读预览").assertIsDisplayed()
+        compose.onNodeWithText("只读观察").assertIsDisplayed()
         if (ControllerBinding.factory == null) compose.onNodeWithText("只读连接").assertIsNotEnabled()
         else compose.onNodeWithText("我的设备").assertIsDisplayed()
-        compose.onNodeWithText("断开连接").assertDoesNotExist()
-        compose.onNodeWithText("Send text").assertDoesNotExist()
+        compose.onNodeWithText("断开").assertDoesNotExist()
+        compose.onNodeWithText("发送文字").assertDoesNotExist()
         compose.runOnIdle {
             val activity = compose.activity
             assertTrue(activity.viewer.covered)
             assertTrue((activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE) != 0)
         }
         compose.activityRule.scenario.recreate()
-        compose.onNodeWithText("只读预览").assertIsDisplayed()
-        compose.onNodeWithText("断开连接").assertDoesNotExist()
+        compose.onNodeWithText("只读观察").assertIsDisplayed()
+        compose.onNodeWithText("断开").assertDoesNotExist()
         compose.runOnIdle { assertTrue(compose.activity.viewer.covered) }
     }
 
@@ -58,6 +59,9 @@ class ReadOnlyTest {
                 assertTrue(state.readOnly)
                 assertEquals(active, state.foreground)
                 assertEquals("idle", state.state)
+                for (probe in listOf(WireCodec.submitTouchTap(1.0, 1.0), WireCodec.submitTextCommit("测试"))) {
+                    assertEquals("read_only", WireCodec.decodeResponse(client.request(probe)).error)
+                }
             }
         } finally {
             client.close()
@@ -68,10 +72,12 @@ class ReadOnlyTest {
         compose.runOnIdle {
             // Exercise the local adapter in isolation. It has no reference to the bridge.
             val frozen = mutableListOf<LocalEditor.Frozen>()
-            val editor = EditorBar(compose.activity) { frozen.add(it) }
-            val field = editor.getChildAt(0) as EditText
+            val state = LocalEditor().apply { check(bound(bind())) }
+            val editor = EditorBar(compose.activity, state, {}) { frozen.add(it) }
+            val row = editor.getChildAt(1) as LinearLayout
+            val field = row.getChildAt(0) as EditText
             field.setSelection(0)
-            val send = editor.getChildAt(1) as Button
+            val send = row.getChildAt(1) as Button
             val input = checkNotNull(field.onCreateInputConnection(EditorInfo()))
             assertTrue(input.setComposingText("pin", 1))
             assertFalse(send.isEnabled)

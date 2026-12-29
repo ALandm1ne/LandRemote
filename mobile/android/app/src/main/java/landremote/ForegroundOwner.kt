@@ -69,7 +69,7 @@ class ForegroundOwner(
 
     fun refresh(): Boolean {
         val allowed = resumed && focused && activity.hasWindowFocus() &&
-            !activity.isInPictureInPictureMode && power.isInteractive &&
+            !activity.isInPictureInPictureMode && !activity.isInMultiWindowMode && power.isInteractive &&
             !keyguard.isDeviceLocked && !keyguard.isKeyguardLocked
         if (eligible != allowed) {
             eligible = allowed

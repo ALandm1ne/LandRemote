@@ -6,6 +6,13 @@ import org.junit.Test
 import java.io.File
 
 class LocalEditorTest {
+    private fun LocalEditor.restart() {
+        revoke()
+        assertTrue(bound(bind()))
+    }
+
+    private fun editing() = LocalEditor().apply { assertTrue(bound(bind())) }
+
     @Test fun sharedUnicodePolicyIncludesInvalidUtf8() {
         val viewport = File(checkNotNull(System.getProperty("viewportGolden")))
         val fixture = File(viewport.parentFile, "unicode-policy-golden.json")
@@ -30,7 +37,7 @@ class LocalEditorTest {
         for (ok in listOf("\uFFFD", "✈️", "你".repeat(64), "ک\u200cک", "क्".repeat(7) + "क")) {
             assertTrue(SafeText.accepts(ok))
         }
-        val editor = LocalEditor()
+        val editor = editing()
         val original = "e\u0301"
         editor.update(original, false)
         val action = checkNotNull(editor.freeze(checkNotNull(editor.preview())))
@@ -39,7 +46,7 @@ class LocalEditorTest {
     }
 
     @Test fun commitUnmarkAndBatchesAreLocalOnly() {
-        val editor = LocalEditor()
+        val editor = editing()
         repeat(16) { assertTrue(editor.beginBatchEdit()) }
         assertTrue(editor.update("pin", true))
         assertTrue(editor.update("拼", false))
@@ -71,7 +78,7 @@ class LocalEditorTest {
     }
 
     @Test fun batchErrorsStalePreviewsAndContextLimitsFailClosed() {
-        val editor = LocalEditor()
+        val editor = editing()
         editor.update("ok", false)
         val preview = checkNotNull(editor.preview())
         assertFalse(editor.update("a".repeat(257), false))
@@ -92,5 +99,24 @@ class LocalEditorTest {
         val frozen = checkNotNull(editor.freeze(checkNotNull(editor.preview())))
         assertFalse(editor.update("late", false))
         assertNull(frozen.takeOnce())
+    }
+
+    @Test fun onlyMatchingBoundUnlocksAndFrozenActionCannotRepeat() {
+        val state = LocalEditor()
+        assertFalse(state.editing)
+        val generation = state.bind()
+        assertFalse(state.bound(generation + 1uL))
+        assertFalse(state.editing)
+        assertTrue(state.bound(generation))
+        assertTrue(state.update("你好", false))
+        val action = checkNotNull(state.freeze(checkNotNull(state.preview())))
+        assertEquals(LocalEditor.Phase.Frozen, state.phase)
+        assertTrue(state.prepare(action))
+        assertFalse(state.prepare(action))
+        state.sent()
+        assertEquals(LocalEditor.Phase.Sent, state.phase)
+        state.revoke()
+        assertNull(action.takeOnce())
+        assertFalse(state.bound(generation))
     }
 }

@@ -20,10 +20,18 @@ class ControllerClientTest : ControllerClient.Listener {
     private val calls = CopyOnWriteArrayList<String>()
     private val acked = CountDownLatch(1)
     private val closed = CountDownLatch(1)
+    private val presented = CountDownLatch(1)
+    private val written = CountDownLatch(2)
+    private val bindRequested = CountDownLatch(1)
+    private var blockPresent: CountDownLatch? = null
     private var offered: AU2Packet? = null
     private var result = 0
     private lateinit var events: NativeEvents
     private var closeThread: Thread? = null
+    private val controls = LinkedBlockingQueue<ControlEvent>()
+    override fun onControlEvent(source: ControllerClient, event: ControlEvent, receivedNs: Long) {
+        controls.add(event)
+    }
     private val replies = LinkedBlockingQueue<ControllerResponse>()
 
     private inner class Bridge(private val handler: ((JSONObject) -> String)? = null) : NativeControllerBridge {
@@ -31,6 +39,7 @@ class ControllerClientTest : ControllerClient.Listener {
             val request = JSONObject(requestJSON)
             val command = request.getString("command")
             calls.add(command)
+            if (command == "bind_text_target") bindRequested.countDown()
             if (handler != null && command != "disconnect") return handler(request)
             when (command) {
                 "status" -> return WireCodec.encodeStatus(ControllerStatus(true, "idle", true, true, "", true))
@@ -45,6 +54,13 @@ class ControllerClientTest : ControllerClient.Listener {
         override fun sendViewerFrame(frame: ByteArray) {
             calls.add("frame-" + ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN).getShort(4))
             acked.countDown()
+            when (frame[4].toInt()) {
+                37 -> {
+                    presented.countDown()
+                    blockPresent?.await(3, TimeUnit.SECONDS)
+                }
+                56, 60 -> written.countDown()
+            }
         }
 
         override fun setForeground(active: Boolean) {
@@ -284,5 +300,96 @@ class ControllerClientTest : ControllerClient.Listener {
         } finally {
             client.close()
         }
+    }
+
+    private fun viewer() = ControllerClient(this, Executor { it.run() }, { 1L },
+        NativeFactory { _, proxy -> events = proxy; Bridge() }, { limits })
+
+    private val id = PresentationId(1uL, 2uL, 3uL, 9uL, 5uL, 6uL, 7uL, 8uL)
+    private val activeEvent = """{"event":"control_state","epoch":"9","phase":"active","textEnabled":true}"""
+
+    @Test fun readOnlyNeverEnqueuesControl() {
+        val client = viewer()
+        client.start("test", "a".repeat(64), "", 30)
+        assertTrue(acked.await(3, TimeUnit.SECONDS))
+        events.onState(activeEvent)
+        client.sendInputEvent2(InputEvent2(id, 5, true))
+        client.sendMappedPointer(MappedPointer(id, 0, 0, 1, true))
+        client.bindTextTarget(1uL, 1uL)
+        client.sendClearInput()
+        client.close()
+        assertTrue(closed.await(3, TimeUnit.SECONDS))
+        assertTrue(controls.isEmpty())
+        assertEquals(listOf("frame-32"), calls.filter { it.startsWith("frame-") })
+        assertFalse("set_render_caps" in calls || "bind_text_target" in calls)
+    }
+
+    @Test fun controlNegotiatesBeforeConnectAndFencesBeforeClose() {
+        val client = viewer()
+        client.start("test", "a".repeat(64), "", 30, SessionMode.CONTROL_DESKTOP)
+        assertTrue(acked.await(3, TimeUnit.SECONDS))
+        assertTrue(calls.indexOf("set_render_caps") in 0 until calls.indexOf("connect"))
+        events.onState(activeEvent)
+        assertEquals(ControlStateEvent(9uL, "active", true), controls.poll(1, TimeUnit.SECONDS))
+        client.present(PresentReceipt(true, true, true, 1280, 720, 8uL, 0, 0, 9uL, 7), 1)
+        client.sendClearInput()
+        client.sendInputEvent2(InputEvent2(id, 4, true))
+        client.close()
+        assertTrue(closed.await(3, TimeUnit.SECONDS))
+        assertEquals(listOf("frame-32", "frame-5"), calls.filter { it.startsWith("frame-") })
+        assertTrue(calls.indexOf("frame-5") < calls.indexOf("foreground-false"))
+    }
+
+    @Test fun uncertifiedHardwareCannotRequestControl() {
+        val client = ControllerClient(this, Executor { it.run() }, { 1L },
+            NativeFactory { _, proxy -> events = proxy; Bridge() }, { limits.copy(maxLevel = 51) })
+        client.start("test", "a".repeat(64), "", 30, SessionMode.CONTROL_DESKTOP)
+        try {
+            assertEquals("uncertified_render", replies.poll(3, TimeUnit.SECONDS)?.error)
+            assertFalse("connect" in calls || "set_render_caps" in calls)
+        } finally {
+            client.close()
+        }
+    }
+
+    private fun desktop(): ControllerClient {
+        val client = viewer()
+        client.start("test", "a".repeat(64), "", 30, SessionMode.CONTROL_DESKTOP)
+        assertTrue(acked.await(3, TimeUnit.SECONDS))
+        events.onState(activeEvent)
+        client.sendPresent3(Present3(PresentReceipt(true, true, true, 1280, 720, 8uL, 0, 0, 9uL, 7), id), 1L)
+        assertTrue(presented.await(3, TimeUnit.SECONDS))
+        return client
+    }
+
+    @Test fun localPauseReleasesNativeHoldersWithoutClosingSession() {
+        val client = desktop()
+        try {
+            client.sendInputEvent2(InputEvent2(id, 0xe0, true))
+            client.sendMappedPointer(MappedPointer(id, 20, 40, 1, true))
+            assertTrue(written.await(3, TimeUnit.SECONDS))
+            client.pauseInput()
+            client.bindTextTarget(1uL, 1uL)
+            assertTrue(bindRequested.await(3, TimeUnit.SECONDS))
+            assertEquals(listOf("frame-32", "frame-37", "frame-60", "frame-56", "frame-56", "frame-60"),
+                calls.filter { it.startsWith("frame-") })
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test fun queueOverflowDropsAllPendingEdgesAndClearsOnce() {
+        val blocked = CountDownLatch(1)
+        blockPresent = blocked
+        val client = desktop()
+        try {
+            repeat(60) { client.sendMappedPointer(MappedPointer(id, it, 0, 0, false)) }
+            assertEquals("input_overflow", replies.poll(1, TimeUnit.SECONDS)?.error)
+        } finally {
+            blocked.countDown()
+            client.close()
+        }
+        assertTrue(closed.await(3, TimeUnit.SECONDS))
+        assertEquals(listOf("frame-32", "frame-37", "frame-5"), calls.filter { it.startsWith("frame-") })
     }
 }

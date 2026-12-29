@@ -12,9 +12,9 @@ class LocalEditor {
         private var bytes: ByteArray?,
     ) {
         /** Called only after the owner has independently checked its current grant. */
-        fun takeOnce(): ByteArray? = bytes.also { bytes = null }
+        @Synchronized fun takeOnce(): ByteArray? = bytes.also { bytes = null }
 
-        internal fun revoke() {
+        @Synchronized internal fun revoke() {
             bytes?.fill(0)
             bytes = null
         }
@@ -31,17 +31,45 @@ class LocalEditor {
     private var draft = ""
     private var stable = false
     private var frozen: Frozen? = null
-    private var open = true
-    val editing get() = open && frozen == null
+    enum class Phase { Closed, BindingTarget, Editing, Frozen, Preparing, Sent, Retired }
+    var phase = Phase.Closed
+        private set
+    val editing get() = phase == Phase.Editing
 
-    fun restart() {
-        revoke()
-        open = true
+    fun bind(): ULong {
+        check(phase == Phase.Closed || phase == Phase.Retired)
+        if (phase == Phase.Retired) editorGeneration = nextID()
+        phase = Phase.BindingTarget
+        return editorGeneration.toULong()
     }
 
+    fun bound(generation: ULong): Boolean {
+        if (phase != Phase.BindingTarget || generation != editorGeneration.toULong()) return false
+        phase = Phase.Editing
+        return true
+    }
+
+    fun prepare(action: Frozen): Boolean {
+        if (phase != Phase.Frozen || frozen !== action) return false
+        phase = Phase.Preparing
+        return true
+    }
+
+    fun matches(event: TextStateEvent): Boolean {
+        if (phase == Phase.Retired || event.editorGeneration != editorGeneration.toULong()) return false
+        if (event.actionID == null) return event.editRevision == null
+        val action = frozen ?: return false
+        return event.actionID == action.actionID.toULong() && event.editRevision == action.editRevision.toULong()
+    }
+
+    fun sent() {
+        if (phase == Phase.Preparing) phase = Phase.Sent
+    }
+
+    internal var onRetired: (() -> Unit)? = null
+
     fun revoke() {
-        editorGeneration = nextID()
-        open = false
+        phase = Phase.Retired
         editRevision = 0
         frozen?.revoke()
         frozen = null
@@ -49,6 +77,9 @@ class LocalEditor {
         composing = false
         stable = false
         draft = ""
+        val clear = onRetired
+        onRetired = null
+        clear?.invoke()
     }
 
     private fun invalid(): Boolean {
@@ -95,6 +126,7 @@ class LocalEditor {
         if (preview != this.preview()) return null
         val bytes = draft.encodeToByteArray(throwOnInvalidSequence = true)
         draft = ""
+        phase = Phase.Frozen
         return Frozen(editorGeneration, editRevision, nextID(), bytes).also { frozen = it }
     }
 

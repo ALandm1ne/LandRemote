@@ -70,12 +70,82 @@ data class DecodeBudget(
     }
 }
 
+enum class SessionMode { READ_ONLY, CONTROL_DESKTOP }
+data class RenderAttestationCaps(val reliableRenderReceipt: Boolean, val supportsReorderID: Boolean)
+
+data class PresentationId(
+    val presentId: ULong, val sourceRevision: ULong, val displayRevision: ULong,
+    val geometryRevision: ULong, val windowGeneration: ULong, val visibilityEpoch: ULong,
+    val focusGeneration: ULong, val auSeq: ULong,
+) {
+    init {
+        require(presentId != 0uL && sourceRevision != 0uL && displayRevision != 0uL &&
+            geometryRevision != 0uL && windowGeneration != 0uL && visibilityEpoch != 0uL &&
+            focusGeneration != 0uL && auSeq != 0uL)
+    }
+}
+
+data class Present3(val receipt: PresentReceipt, val id: PresentationId) {
+    init {
+        require(receipt.seq == id.auSeq && receipt.epoch == id.geometryRevision)
+        require(receipt.width in 1..16384 && receipt.height in 1..16384)
+    }
+}
+
+data class MappedPointer(val id: PresentationId, val x: Int, val y: Int, val button: Int, val down: Boolean) {
+    init {
+        require(x in 0..16383 && y in 0..16383 && button in 0..5 && (button != 0 || !down))
+    }
+}
+
+data class InputEvent2(val id: PresentationId, val code: Int, val down: Boolean) {
+    init { require(code in 1..255) }
+}
+
+sealed interface ControllerMessage
+sealed interface ControlEvent : ControllerMessage { val epoch: ULong }
+data class ControlStateEvent(
+    override val epoch: ULong, val phase: String, val textEnabled: Boolean, val reason: String = "",
+) : ControlEvent
+data class FrameGeometryEvent(
+    override val epoch: ULong, val configId: Long, val auSeq: ULong, val geometryRevision: ULong,
+    val provisional: Boolean, val sourceRevision: ULong, val displayRevision: ULong,
+    val captureX: Int, val captureY: Int, val captureW: Int, val captureH: Int,
+    val encodedW: Int, val encodedH: Int, val videoRect: PixelRect,
+) : ControlEvent {
+    init {
+        require(configId in 1L..0xffff_ffffL && geometryRevision == epoch && epoch != 0uL)
+        require(auSeq != 0uL && sourceRevision != 0uL && displayRevision != 0uL)
+        require(encodedW in 1..16384 && encodedH in 1..16384)
+        if (provisional) {
+            require(captureW == 0 && captureH == 0 && videoRect == PixelRect(0, 0, 0, 0))
+        } else {
+            require(captureW > 0 && captureH > 0 && videoRect.valid &&
+                videoRect.right <= encodedW && videoRect.bottom <= encodedH)
+        }
+    }
+}
+data class SourceStateEvent(
+    override val epoch: ULong, val phase: String, val sourceRevision: ULong,
+    val displayRevision: ULong, val reason: String = "",
+) : ControlEvent
+data class ForegroundChallengeEvent(
+    override val epoch: ULong, val challengeId: ULong, val presentId: ULong, val auSeq: ULong,
+) : ControlEvent
+data class ForegroundVerifiedEvent(
+    override val epoch: ULong, val challengeId: ULong, val presentId: ULong, val auSeq: ULong,
+) : ControlEvent
+data class TextStateEvent(
+    override val epoch: ULong, val phase: String, val editorGeneration: ULong,
+    val editRevision: ULong? = null, val actionID: ULong? = null, val reason: String = "",
+) : ControlEvent
+
 data class ControllerStatus(
     val ok: Boolean, val state: String, val readOnly: Boolean, val foreground: Boolean,
     val profile: String, val verified: Boolean,
-) {
+) : ControllerMessage {
     init {
-        require(ok && readOnly)
+        require(ok)
     }
 }
 
@@ -138,6 +208,10 @@ object WireCodec {
     const val KIND_VIDEO_AU2 = 31
     const val KIND_CONFIG_ACK = 32
     const val KIND_PRESENT2 = 33
+    const val KIND_PRESENT3 = 37
+    const val KIND_MAPPED_POINTER = 56
+    const val KIND_INPUT_EVENT2 = 60
+    const val KIND_CLEAR_INPUT = 5
     const val MAX_AU = 4 * 1024 * 1024
     const val MAX_JSON = 65536
 
@@ -218,6 +292,28 @@ object WireCodec {
     fun configAckFrame(ack: ConfigAck) = frame(KIND_CONFIG_ACK, encodeConfigAck(ack))
     fun presentFrame(receipt: PresentReceipt) = frame(KIND_PRESENT2, encodePresent(receipt))
 
+    private fun PresentationId.fields(): Array<Pair<String, Any>> = arrayOf(
+        "presentId" to presentId.toString(), "sourceRevision" to sourceRevision.toString(),
+        "displayRevision" to displayRevision.toString(), "geometryRevision" to geometryRevision.toString(),
+        "windowGeneration" to windowGeneration.toString(), "visibilityEpoch" to visibilityEpoch.toString(),
+        "focusGeneration" to focusGeneration.toString(), "auSeq" to auSeq.toString(),
+    )
+
+    fun present3Frame(value: Present3): ByteArray {
+        val base = encodePresent(value.receipt).dropLast(1)
+        return frame(KIND_PRESENT3, base + "," + json(*value.id.fields()).drop(1))
+    }
+
+    fun mappedPointerFrame(value: MappedPointer) = value.run {
+        frame(KIND_MAPPED_POINTER, json(*id.fields(), "x" to x, "y" to y, "button" to button, "down" to down))
+    }
+
+    fun inputEvent2Frame(value: InputEvent2) = value.run {
+        frame(KIND_INPUT_EVENT2, json(*id.fields(), "kind" to "key", "code" to code, "down" to down, "x" to 0, "y" to 0))
+    }
+
+    fun clearInputFrame() = frame(KIND_CLEAR_INPUT, "{}")
+
     private fun frame(kind: Int, json: String): ByteArray {
         val body = json.toByteArray(Charsets.UTF_8)
         return ByteBuffer.allocate(HEADER_SIZE + body.size).order(ByteOrder.LITTLE_ENDIAN)
@@ -267,7 +363,57 @@ object WireCodec {
         )
     }
 
-    // The workbench never submits input or changes host permissions.
+    fun decodeState(raw: String): ControllerMessage = parse(raw).run {
+        if (!has("event")) return@run decodeStatus(raw)
+        val epoch = id("epoch")
+        val reason = if (has("reason")) text("reason") else ""
+        val extra = if (has("reason")) 1 else 0
+        when (val event = text("event")) {
+            "control_state" -> {
+                size(4 + extra)
+                val phase = text("phase")
+                require(phase in setOf("disabled", "waiting_focus", "waiting_visible_frame",
+                    "waiting_tagged_frame", "waiting_foreground", "active", "revoked"))
+                ControlStateEvent(epoch, phase, bool("textEnabled"), reason)
+            }
+            "frame_geometry" -> {
+                size(18)
+                FrameGeometryEvent(epoch, number("configId"), id("auSeq"), id("geometryRevision"),
+                    bool("provisional"), id("sourceRevision"), id("displayRevision"),
+                    int("captureX"), int("captureY"), int("captureW"), int("captureH"),
+                    int("encodedW"), int("encodedH"),
+                    PixelRect(int("videoX"), int("videoY"), int("videoW"), int("videoH")))
+            }
+            "source_state" -> {
+                size(5 + extra)
+                val phase = text("phase")
+                require(phase in setOf("running", "expired", "revoked"))
+                val source = unsigned("sourceRevision")
+                val display = unsigned("displayRevision")
+                require(phase != "running" || source != 0uL && display != 0uL)
+                SourceStateEvent(epoch, phase, source, display, reason)
+            }
+            "foreground_challenge", "foreground_verified" -> {
+                size(5)
+                val challenge = id("challengeId")
+                val present = id("presentId")
+                val seq = id("auSeq")
+                if (event == "foreground_challenge") ForegroundChallengeEvent(epoch, challenge, present, seq)
+                else ForegroundVerifiedEvent(epoch, challenge, present, seq)
+            }
+            "text_state" -> {
+                val action = has("actionID")
+                size(4 + extra + if (action) 2 else 0)
+                val phase = text("phase")
+                require(phase in setOf("binding", "bound", "preparing", "ready", "sent", "ok", "committed",
+                    "denied", "expired", "target_changed", "restricted", "unknown", "cancelled"))
+                TextStateEvent(epoch, phase, id("editorGeneration"), if (action) id("editRevision") else null,
+                    if (action) id("actionID") else null, reason)
+            }
+            else -> throw IllegalArgumentException("invalid_state")
+        }
+    }
+
     fun status() = json("command" to "status")
     fun disconnect() = json("command" to "disconnect")
 
@@ -293,6 +439,43 @@ object WireCodec {
         require(peer.isNotEmpty() && utf8Size(peer) <= MAX_JSON)
         return json("command" to "connect", "peer" to peer)
     }
+
+    fun connect(peer: String, mode: SessionMode): String {
+        if (mode == SessionMode.READ_ONLY) return connect(peer)
+        require(isDeviceId(peer))
+        return json("command" to "connect", "peer" to peer, "read_only" to false, "control_mode" to "desktop")
+    }
+
+    fun setRenderCaps(caps: RenderAttestationCaps) = json(
+        "command" to "set_render_caps", "reliableRenderReceipt" to caps.reliableRenderReceipt,
+        "supportsReorderID" to caps.supportsReorderID,
+    )
+
+    private fun decimal(value: ULong) = value.also { require(it != 0uL) }.toString()
+
+    fun submitForeground(challengeId: ULong, id: PresentationId) = json(
+        "command" to "submit_foreground", "challengeId" to decimal(challengeId),
+        "presentId" to decimal(id.presentId), "auSeq" to decimal(id.auSeq),
+        "visibilityEpoch" to decimal(id.visibilityEpoch), "windowGeneration" to decimal(id.windowGeneration),
+        "focusGeneration" to decimal(id.focusGeneration),
+    )
+
+    fun bindTextTarget(editorGeneration: ULong, presentId: ULong) = json(
+        "command" to "bind_text_target", "editorGeneration" to decimal(editorGeneration), "presentId" to decimal(presentId),
+    )
+
+    fun submitBoundTextCommit(
+        editorGeneration: ULong, editRevision: ULong, actionID: ULong, presentId: ULong, text: String,
+    ): String {
+        require(SafeText.accepts(text))
+        return json("command" to "submit_text_commit", "editorGeneration" to decimal(editorGeneration),
+            "editRevision" to decimal(editRevision), "actionID" to decimal(actionID),
+            "presentId" to decimal(presentId), "text" to text)
+    }
+
+    fun cancelTextTarget(editorGeneration: ULong) = json(
+        "command" to "cancel_text_target", "editorGeneration" to decimal(editorGeneration),
+    )
 
     fun submitPresent(receipt: PresentReceipt) = json(
         "command" to "submit_present", "present" to Nested(encodePresent(receipt)),
@@ -445,7 +628,9 @@ private class Fields(private val entries: Map<String, Any>) {
     fun text(name: String) = requireNotNull(entries[name] as? String)
     fun number(name: String) = requireNotNull(entries[name] as? Long)
     fun uint64(name: String) = requireNotNull(entries[name] as? ULong)
-    fun int(name: String) = number(name).also { require(it <= Int.MAX_VALUE) }.toInt()
+    fun int(name: String) = number(name).also { require(it in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) }.toInt()
+
+    fun id(name: String) = unsigned(name).also { require(it != 0uL) }
 
     fun unsigned(name: String): ULong {
         val value = text(name)
@@ -500,7 +685,9 @@ private class RecordReader(private val raw: String) {
             if (pending) require(isDeviceId(name) && raw.getOrNull(index) == '"')
             entries[name] = when (raw.getOrNull(index)) {
                 '"' -> {
-                    val decimal = name == "epoch" || name == "seq" || name == "captureNs" || name == "receivedNs"
+                    val decimal = name == "epoch" || name == "seq" || name == "captureNs" || name == "receivedNs" ||
+                        name in setOf("challengeId", "presentId", "auSeq", "geometryRevision", "sourceRevision",
+                            "displayRevision", "editorGeneration", "editRevision", "actionID")
                     string(allowEscape = !decimal)
                 }
                 '{' -> {
@@ -521,10 +708,13 @@ private class RecordReader(private val raw: String) {
                 't' -> literal("true", true)
                 'f' -> literal("false", false)
                 else -> {
+                    val negative = name in setOf("captureX", "captureY") && raw.getOrNull(index) == '-'
+                    if (negative) index++
                     val start = index
                     while (index < raw.length && raw[index] in '0'..'9') index++
                     require(index > start && (index == start + 1 || raw[start] != '0'))
-                    val digits = raw.substring(start, index)
+                    val digits = raw.substring(if (negative) start - 1 else start, index)
+                    require(digits != "-0")
                     if (name == "revoked_epoch") requireNotNull(digits.toULongOrNull())
                     else requireNotNull(digits.toLongOrNull())
                 }

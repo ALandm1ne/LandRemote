@@ -4,6 +4,11 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Rect
+import android.graphics.Paint
+import android.hardware.input.InputManager
+import android.view.InputDevice
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
@@ -28,7 +33,26 @@ class ViewerSurface(context: Context) : FrameLayout(context), SurfaceHolder.Call
     private val main = Handler(Looper.getMainLooper())
     private val codecThread = HandlerThread("viewer-avc").apply { start() }
     private val worker = Handler(codecThread.looper)
-    private val table = FrameTable()
+    private val inputDevices = object : InputManager.InputDeviceListener {
+        override fun onInputDeviceAdded(deviceId: Int) = Unit
+        override fun onInputDeviceChanged(deviceId: Int) = onInputDeviceRemoved(deviceId)
+        override fun onInputDeviceRemoved(deviceId: Int) {
+            control?.deviceRemoved(deviceId)
+        }
+    }
+    internal var control: ControlCoordinator? = null
+        set(value) {
+            if (field === value) return
+            val manager = context.getSystemService(InputManager::class.java)
+            if (field != null) manager?.unregisterInputDeviceListener(inputDevices)
+            field = value
+            if (value != null) manager?.registerInputDeviceListener(inputDevices, main)
+        }
+    val shown: ShownFrame? get() = control?.shown
+    private val readOnlyFrames = FrameTable()
+    private val controlFrames = FrameTable(strictCapacity = true)
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private var revision = 0uL
     private val video = SurfaceView(context).apply { setSecure(true) }
     private val cover = View(context).apply {
         setBackgroundColor(Color.BLACK)
@@ -46,8 +70,11 @@ class ViewerSurface(context: Context) : FrameLayout(context), SurfaceHolder.Call
     private class Request(
         val config: VideoConfig,
         val budget: DecodeBudget,
-        val geometry: ViewportGeometry,
+        var geometry: ViewportGeometry,
     ) {
+        var resizing = false
+        var earliestNs = 0L
+        var prepared: FrameGeneration? = null
         var ackNs: Long? = null
         var last: FrameIdentity? = null
         var pending: FrameIdentity? = null
@@ -70,8 +97,8 @@ class ViewerSurface(context: Context) : FrameLayout(context), SurfaceHolder.Call
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         if (holder !== video.holder || closed) return
-        surfaceGen = Math.incrementExact(surfaceGen)
-        if (decoder != null) fail("surface_changed")
+        // Surface size may follow an IME animation. Only creation/destruction changes its identity.
+        current?.let { if (decoder != null && !it.resizing) fenceLayout(it) }
         ready = width > 0 && height > 0 && holder.surface.isValid
         onReady(ready)
         current?.let { request -> main.post { prepareIfReady(request) } }
@@ -91,7 +118,29 @@ class ViewerSurface(context: Context) : FrameLayout(context), SurfaceHolder.Call
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        if (current != null && (w != oldw || h != oldh)) fail("viewport_changed")
+        val request = current ?: return
+        fenceLayout(request)
+        val geometry = ViewportGeometry.fit(request.geometry.visible, w, h, ++revision) ?: return
+        request.geometry = geometry
+        main.post {
+            if (current === request && request.geometry === geometry) layoutVideo(request)
+        }
+    }
+
+    private fun fenceLayout(request: Request) {
+        cover.visibility = VISIBLE
+        request.pending = null
+        request.afterDraw = null
+        request.resizing = true
+        request.earliestNs = Long.MAX_VALUE
+        control?.resize()
+        invalidate()
+    }
+
+    internal fun visibleForInput(): Boolean {
+        val request = current ?: return false
+        val key = request.prepared ?: return false
+        return !covered && !request.resizing && visible(request, key)
     }
 
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
@@ -103,14 +152,21 @@ class ViewerSurface(context: Context) : FrameLayout(context), SurfaceHolder.Call
         if (closed) return
         retire()
         val visible = PixelRect(config.visibleX, config.visibleY, config.visibleW, config.visibleH)
-        val geometry = ViewportGeometry.fit(visible, width, height, renderGen.toULong())
+        val geometry = ViewportGeometry.fit(visible, width, height, ++revision)
         if (!ready || geometry == null) {
             onAck(ConfigAck(config.configId, config.epoch, false, "surface_unavailable"))
             return
         }
         val request = Request(config, budget, geometry)
         current = request
-        val d = geometry.dest
+        layoutVideo(request)
+        main.postDelayed({
+            if (current === request && request.ackNs == null) fail("decoder_timeout")
+        }, 1_800)
+    }
+
+    private fun layoutVideo(request: Request) {
+        val d = request.geometry.dest
         if (!laidOut(d)) {
             video.layoutParams = LayoutParams(d.width, d.height, Gravity.TOP or Gravity.LEFT).apply {
                 leftMargin = d.x
@@ -128,9 +184,6 @@ class ViewerSurface(context: Context) : FrameLayout(context), SurfaceHolder.Call
         } else {
             prepareIfReady(request)
         }
-        main.postDelayed({
-            if (current === request && request.ackNs == null) fail("decoder_timeout")
-        }, 1_800)
     }
 
     private fun laidOut(d: PixelRect) = video.left == d.x && video.top == d.y &&
@@ -143,23 +196,38 @@ class ViewerSurface(context: Context) : FrameLayout(context), SurfaceHolder.Call
     }
 
     private fun prepareIfReady(request: Request) {
-        if (current !== request || decoder != null || !fits(request.geometry.dest)) return
+        if (current !== request || width == 0 || height == 0 || !fits(request.geometry.dest)) return
+        if (request.resizing) {
+            request.resizing = false
+            // Reject outputs already in the codec or queued on the UI thread before layout settled.
+            request.earliestNs = SystemClock.elapsedRealtimeNanos()
+        }
+        if (decoder != null) {
+            request.prepared?.let { acknowledge(request, it) }
+            return
+        }
         codecGen = Math.incrementExact(codecGen)
         val generation = FrameGeneration(codecGen, surfaceGen, renderGen)
         val active = VideoDecoder(
-            worker, main, video.holder.surface, table, generation, request.config, request.budget,
+            worker, main, video.holder.surface, if (control == null) readOnlyFrames else controlFrames,
+            generation, request.config, request.budget,
             onPrepared = {
-                if (current === request && visible(request, generation)) {
-                    request.ackNs = SystemClock.elapsedRealtimeNanos()
-                    onAck(ConfigAck(request.config.configId, request.config.epoch, true))
-                    watchdog(request, generation)
-                } else if (current === request) fail("surface_hidden")
+                request.prepared = generation
+                acknowledge(request, generation)
             },
             onRendered = { frame -> rendered(request, generation, frame) },
             onFailure = { if (current === request) fail("hardware_decoder_failed") },
         )
         decoder = active
         active.prepare()
+    }
+
+    private fun acknowledge(request: Request, generation: FrameGeneration) {
+        if (current !== request || request.resizing || request.ackNs != null) return
+        if (!visible(request, generation)) return fail("surface_hidden")
+        request.ackNs = SystemClock.elapsedRealtimeNanos()
+        onAck(ConfigAck(request.config.configId, request.config.epoch, true))
+        watchdog(request, generation)
     }
 
     fun offer(packet: AU2Packet, arrivalNs: Long): Int = decoder?.offer(packet, arrivalNs) ?: 2
@@ -180,23 +248,24 @@ class ViewerSurface(context: Context) : FrameLayout(context), SurfaceHolder.Call
     }
 
     private fun rendered(request: Request, key: FrameGeneration, frame: FrameIdentity) {
-        if (current !== request || request.ackNs == null) return
+        if (current !== request || request.ackNs == null || request.resizing || frame.arrivalNs < request.earliestNs) return
         val now = SystemClock.elapsedRealtimeNanos()
         if (!visible(request, key) || expired(request, now)) return fail("surface_hidden")
         val previous = request.pending ?: request.last
         if (!FrameTable.fresh(frame.arrivalNs, now) || frame.seq <= (previous?.seq ?: 0uL)) return
-        if (request.last != null) return present(request, frame)
+        if (!covered && request.pending == null && request.last != null) return present(request, frame)
 
         // The video buffer may render while still completely hidden. Keep
         // only the latest eligible frame until the window removes the cover.
         request.pending = frame
         if (!covered) return
+        val layout = request.geometry
         if (Build.VERSION.SDK_INT >= 29 && isHardwareAccelerated) {
             viewTreeObserver.registerFrameCommitCallback {
-                main.post { uncovered(request, key) }
+                main.post { if (request.geometry === layout) uncovered(request, key) }
             }
         } else {
-            request.afterDraw = { uncovered(request, key) }
+            request.afterDraw = { if (request.geometry === layout) uncovered(request, key) }
         }
         cover.visibility = INVISIBLE
         invalidate()
@@ -204,6 +273,20 @@ class ViewerSurface(context: Context) : FrameLayout(context), SurfaceHolder.Call
 
     override fun dispatchDraw(canvas: Canvas) {
         super.dispatchDraw(canvas)
+        if (!covered) control?.anchor?.let { point ->
+            val dp = resources.displayMetrics.density
+            val x = point.x.toFloat()
+            val y = point.y.toFloat()
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = 3 * dp
+            paint.color = Color.rgb(0, 47, 167)
+            canvas.drawCircle(x, y, 9 * dp, paint)
+            paint.strokeWidth = dp
+            paint.color = Color.WHITE
+            canvas.drawCircle(x, y, 10 * dp, paint)
+            paint.style = Paint.Style.FILL
+            canvas.drawCircle(x, y, 2 * dp, paint)
+        }
         // Older APIs expose traversal, not compositor completion.
         val request = current ?: return
         val complete = request.afterDraw ?: return
@@ -224,8 +307,48 @@ class ViewerSurface(context: Context) : FrameLayout(context), SurfaceHolder.Call
 
     private fun present(request: Request, frame: FrameIdentity) {
         request.last = frame
-        // A redraw alone cannot produce another read-only Present2.
-        onPresent(frame.receipt(request.config), frame.arrivalNs)
+        val owner = control
+        val receipt = frame.receipt(request.config)
+        if (owner == null) onPresent(receipt, frame.arrivalNs)
+        else owner.rendered(receipt, frame.arrivalNs, request.geometry)
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        val owner = control ?: return false
+        if (!visibleForInput()) return false
+        val action = when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> TouchMapper.Action.DOWN
+            MotionEvent.ACTION_MOVE -> TouchMapper.Action.MOVE
+            MotionEvent.ACTION_UP -> TouchMapper.Action.UP
+            MotionEvent.ACTION_POINTER_DOWN -> TouchMapper.Action.POINTER_DOWN
+            MotionEvent.ACTION_POINTER_UP -> TouchMapper.Action.POINTER_UP
+            else -> TouchMapper.Action.CANCEL
+        }
+        if (event.pointerCount == 1 && (action == TouchMapper.Action.MOVE || action == TouchMapper.Action.UP)) {
+            for (i in 0 until event.historySize) {
+                owner.touch(TouchMapper.Action.MOVE, event.getHistoricalX(i).toDouble(), event.getHistoricalY(i).toDouble(),
+                    event.getHistoricalEventTime(i), event.getPointerId(0), event.deviceId, 1)
+            }
+        }
+        owner.touch(action, event.x.toDouble(), event.y.toDouble(), event.eventTime,
+            event.getPointerId(0), event.deviceId, event.pointerCount)
+        invalidate()
+        return true
+    }
+
+    fun physicalKey(event: KeyEvent): Boolean {
+        val owner = control ?: return false
+        if (event.device?.isVirtual != false || !event.isFromSource(InputDevice.SOURCE_KEYBOARD) ||
+            event.flags and KeyEvent.FLAG_SOFT_KEYBOARD != 0 || event.isSystem ||
+            event.action !in setOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) return false
+        if (owner.ui.editor != null) return false
+        if (event.isCanceled) {
+            owner.cancel()
+            return true
+        }
+        if (!visibleForInput() || event.isMetaPressed && event.action == KeyEvent.ACTION_DOWN) return false
+        return owner.key(event.deviceId, event.source, event.keyCode, event.scanCode,
+            event.action == KeyEvent.ACTION_DOWN, event.repeatCount)
     }
 
     private fun expired(request: Request, now: Long): Boolean {
@@ -237,7 +360,9 @@ class ViewerSurface(context: Context) : FrameLayout(context), SurfaceHolder.Call
 
     private fun watchdog(request: Request, key: FrameGeneration) {
         if (current !== request) return
-        if (!visible(request, key)) return fail("surface_hidden")
+        control?.tick()
+        if (current !== request) return
+        if (!request.resizing && !visible(request, key)) return fail("surface_hidden")
         if (expired(request, SystemClock.elapsedRealtimeNanos())) return fail("presentation_expired")
         main.postDelayed({ watchdog(request, key) }, 50)
     }
@@ -279,6 +404,8 @@ class ViewerSurface(context: Context) : FrameLayout(context), SurfaceHolder.Call
     override fun close() {
         if (closed) return
         closed = true
+        control?.revoke()
+        control = null
         ready = false
         mask()
         video.holder.removeCallback(this)

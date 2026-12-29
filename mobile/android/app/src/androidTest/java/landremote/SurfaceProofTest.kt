@@ -25,6 +25,7 @@ class SurfaceProofTest {
             scenario.onActivity { activity ->
                 val view = activity.viewer
                 assertTrue(view.covered)
+                assertNull(view.shown)
                 view.mask()
                 assertTrue(view.covered)
                 assertEquals(2, view.offer(packet(1), SystemClock.elapsedRealtimeNanos()))

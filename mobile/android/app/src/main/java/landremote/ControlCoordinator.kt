@@ -1,0 +1,398 @@
+package landremote
+
+import java.util.concurrent.atomic.AtomicLong
+
+data class ShownFrame(val id: PresentationId, val viewport: ViewportGeometry, val arrivalNs: Long)
+
+data class ControlUi(
+    val status: String = "正在请求触控控制…",
+    val inputReady: Boolean = false,
+    val textEnabled: Boolean = false,
+    val textBusy: Boolean = false,
+    val positioned: Boolean = false,
+    val dragArmed: Boolean = false,
+    val armedKeys: Set<String> = emptySet(),
+    val editor: LocalEditor? = null,
+)
+
+internal const val UNSUPPORTED_CONTROL = "被控端版本不支持安全控制，请升级 Windows 被控端"
+internal const val UNKNOWN_TEXT = "结果未确认，请检查远端"
+
+/** One UI-thread owner for one explicit desktop connection. Only Go can grant control. */
+class ControlCoordinator(
+    private val port: ControlPort,
+    private val clock: () -> Long,
+    private val foreground: () -> Boolean,
+    density: Double = 1.0,
+    private val publish: (ControlUi) -> Unit = {},
+    private val stopped: (String) -> Unit = {},
+) {
+    private companion object {
+        val generations = AtomicLong()
+        const val DRAG_NS = 5_000_000_000L
+    }
+
+    private data class Check(val event: ForegroundChallengeEvent, val id: PresentationId,
+                             val issued: Long, val checked: Long)
+
+    private val generation = generations.incrementAndGet().toULong()
+    private val gate = InputGate(true)
+    private val touch = TouchMapper(density)
+    private val keyboard = KeyboardMapper()
+    private val shortcuts = ShortcutBar()
+    private val geometry = linkedMapOf<ULong, FrameGeometryEvent>()
+    private var epoch = 0uL
+    private var config = 0L
+    private var token = 0uL
+    private var serial = 0uL
+    private var lastSeq = 0uL
+    private var source: FrameGeometryEvent? = null
+    private var lease: SourceStateEvent? = null
+    private var pending: Check? = null
+    private var highestChallenge = 0uL
+    private var phase = "disabled"
+    private var textEnabled = false
+    private var dragStart: Long? = null
+    private var dragging = false
+    private var retired = false
+    private var paused = false
+    private var lastArrival: Long? = null
+    private var editor: LocalEditor? = null
+    private var notice = ""
+    var shown: ShownFrame? = null
+        private set
+    var ui = ControlUi()
+        private set
+    val anchor get() = touch.anchor?.let { shown?.viewport?.overlay(it) }
+
+    fun configure(epoch: ULong, configId: Long) {
+        if (retired) return
+        if (config != 0L || this.epoch != 0uL && this.epoch != epoch) return stop("视频配置已变化，请重新连接。")
+        this.epoch = epoch
+        config = configId
+    }
+
+    fun event(event: ControlEvent, receivedNs: Long = clock()) {
+        if (retired) return
+        if (epoch == 0uL) epoch = event.epoch
+        if (event.epoch != epoch) return
+        when (event) {
+            is ControlStateEvent -> {
+                if (event.phase == "revoked") return stop(when (event.reason) {
+                    "unsupported_control", "capability_downgrade" -> UNSUPPORTED_CONTROL
+                    "text_unknown" -> UNKNOWN_TEXT
+                    "source_revoked", "secure_desktop" -> "远端进入安全桌面，已停止控制"
+                    "expired" -> "画面已过期，已停止控制"
+                    else -> "控制权限已撤销，请重新连接。"
+                })
+                if (phase == "active" && event.phase != "active") pause(false)
+                phase = event.phase
+                textEnabled = event.textEnabled
+                if (!textEnabled) closeEditor()
+            }
+            is SourceStateEvent -> {
+                if (event.phase != "running") return stop(if (event.phase == "revoked")
+                    "远端进入安全桌面，已停止控制" else "远端画面已过期，已停止控制")
+                lease = event
+                if (source?.let { !matches(it, event) } == true) return stop("远端显示已变化，已停止控制")
+            }
+            is FrameGeometryEvent -> {
+                if (source?.let { it.copy(auSeq = event.auSeq) != event } == true) {
+                    return stop("远端显示已变化，已停止控制")
+                }
+                if (event.configId != config || event.auSeq <= lastSeq ||
+                    geometry.size >= 64 || geometry.put(event.auSeq, event) != null) {
+                    return stop("画面标识异常，已停止控制")
+                }
+                return
+            }
+            is ForegroundChallengeEvent -> {
+                val frame = shown ?: return
+                val id = frame.id
+                if (source == null || event.presentId != id.presentId || event.auSeq != id.auSeq ||
+                    event.challengeId <= highestChallenge || !foreground() || retired) return
+                val checked = clock()
+                if (checked - receivedNs !in 0L until 100_000_000L || !gate.fresh(token, checked)) return
+                highestChallenge = event.challengeId
+                pending = Check(event, id, receivedNs, checked)
+                port.submitForeground(event.challengeId, id, receivedNs)
+            }
+            is ForegroundVerifiedEvent -> {
+                val check = pending ?: return
+                if (event.challengeId != check.event.challengeId) return
+                pending = null
+                gate.verified(token, event, check.id, check.issued, check.checked, clock())
+            }
+            is TextStateEvent -> textState(event)
+        }
+        update()
+    }
+
+    private fun matches(frame: FrameGeometryEvent, state: SourceStateEvent) =
+        frame.sourceRevision == state.sourceRevision && frame.displayRevision == state.displayRevision
+
+    fun rendered(receipt: PresentReceipt, arrivalNs: Long, layout: ViewportGeometry) {
+        if (retired || !foreground()) return
+        val now = clock()
+        if (lastSeq == 0uL && receipt.tagged) return stop("缺少初始画面，已停止控制")
+        val g = geometry[receipt.seq] ?: return stop("缺少画面位置信息，已停止控制")
+        geometry.keys.removeAll { it <= receipt.seq }
+        if (receipt.epoch != epoch || receipt.configId != config || receipt.seq <= lastSeq ||
+            receipt.width != g.encodedW || receipt.height != g.encodedH || receipt.tagged == g.provisional ||
+            layout.visible.width != g.encodedW || layout.visible.height != g.encodedH ||
+            !receipt.active || !receipt.shown || !FrameTable.fresh(arrivalNs, now) ||
+            lastArrival?.let { now - it !in 0L until FrameTable.REVOKE_NS } == true) {
+            return stop("画面验证失败，已停止控制")
+        }
+        if (source != null && source?.copy(auSeq = g.auSeq) != g ||
+            !g.provisional && lease?.let { !matches(g, it) } == true) {
+            return stop("远端显示已变化，已停止控制")
+        }
+        val id = PresentationId(++serial, g.sourceRevision, g.displayRevision, g.geometryRevision,
+            generation, generation, generation, receipt.seq)
+        if (token == 0uL || source == null && !g.provisional) {
+            token = gate.beginView(epoch, config, InputGate.Binding(epoch, g.sourceRevision,
+                g.displayRevision, generation, generation, generation))
+        }
+        if (!gate.presented(token, receipt, arrivalNs, now)) return stop("画面已过期，已停止控制")
+        lastSeq = receipt.seq
+        lastArrival = arrivalNs
+        port.sendPresent3(Present3(receipt, id), arrivalNs)
+        // The untagged bootstrap opens Go's focus handshake. It has no usable video rect.
+        if (!g.provisional) {
+            source = g
+            val view = shown?.viewport?.takeIf { it.revision == layout.revision }
+                ?: layout.video(g.videoRect) ?: return stop("画面区域不可用，已停止控制")
+            shown = ShownFrame(id, view, arrivalNs)
+            paused = false
+        }
+        update()
+    }
+
+    private fun ready(now: Long): Boolean {
+        val frame = shown ?: return false
+        return !retired && !paused && phase == "active" && lease != null && gate.mayAct(token, frame.id.auSeq, now)
+    }
+
+    private fun current(): PresentationId? {
+        if (retired || !foreground() || !ready(clock())) return null
+        return shown?.id
+    }
+
+    fun tick() {
+        if (retired) return
+        val now = clock()
+        val age = lastArrival?.let { now - it } ?: return
+        if (age !in 0L until FrameTable.REVOKE_NS) return stop("画面已过期，已停止控制")
+        if (age >= FrameTable.FRESH_NS) {
+            if (!paused) pause(false) else closeEditor()
+        }
+        if (dragStart?.let { now - it !in 0L until DRAG_NS } == true) cancel()
+        if (ui.inputReady && !ready(now) && !paused) pause(false)
+        update()
+    }
+
+    fun resize() {
+        if (!retired) pause(true)
+    }
+
+    private fun resetPointers() {
+        dragStart = null
+        dragging = false
+        shortcuts.cancel()
+        keyboard.neutralize()
+        touch.cancel()
+    }
+
+    private fun pause(layoutOnly: Boolean) {
+        if (retired) return
+        paused = true
+        shown = null
+        pending = null
+        resetPointers()
+        port.pauseInput()
+        if (!layoutOnly) closeEditor()
+        update()
+    }
+
+    fun cancel() {
+        if (retired) return
+        notice = ""
+        pause(false)
+    }
+
+    fun revoke() {
+        if (retired) return
+        retired = true
+        shown = null
+        pending = null
+        geometry.clear()
+        gate.revoke()
+        resetPointers()
+        editor?.revoke()
+        editor = null
+        port.sendClearInput()
+        update()
+    }
+
+    private fun stop(message: String) {
+        if (retired) return
+        val uncertain = unresolvedText
+        revoke()
+        stopped(if (uncertain) UNKNOWN_TEXT else message)
+    }
+
+    val unresolvedText get() = notice == UNKNOWN_TEXT || editor?.phase == LocalEditor.Phase.Sent ||
+        editor?.phase == LocalEditor.Phase.Preparing
+
+    private fun pointer(id: PresentationId, point: PixelPoint, button: Int = 0, down: Boolean = false) {
+        port.sendMappedPointer(MappedPointer(id, point.x, point.y, button, down))
+    }
+
+    fun touch(action: TouchMapper.Action, x: Double, y: Double, atMs: Long, pointerId: Int, device: Int, count: Int) {
+        if (action == TouchMapper.Action.POINTER_DOWN || action == TouchMapper.Action.POINTER_UP || count != 1) {
+            return stop("检测到多指触控，已停止控制")
+        }
+        if (action == TouchMapper.Action.CANCEL) return cancel()
+        if (editor != null) return
+        val id = current() ?: return
+        val view = shown?.viewport ?: return
+        val intent = touch.onTouch(action, view, x, y, atMs, pointerId, device, count)
+        val point = touch.anchor ?: return cancel()
+        if (action == TouchMapper.Action.DOWN && dragStart != null) {
+            dragging = true
+            pointer(id, point, 1, true)
+        }
+        when (intent?.kind) {
+            TouchMapper.Kind.MOVE, TouchMapper.Kind.ANCHOR -> pointer(id, point)
+            TouchMapper.Kind.TAP -> if (!dragging) click(1)
+            null -> Unit
+        }
+        if (action == TouchMapper.Action.UP && dragging) {
+            pointer(id, point, 1, false)
+            dragging = false
+            dragStart = null
+        }
+        update()
+    }
+
+    fun click(button: Int) {
+        if (button !in 1..2 || editor != null || dragStart != null || touch.inContact) return
+        val id = current() ?: return
+        val point = touch.anchor ?: return
+        pointer(id, point, button, true)
+        pointer(id, point, button, false)
+    }
+
+    fun armDrag() {
+        if (current() == null || touch.anchor == null || editor != null || touch.inContact) return
+        dragStart = if (dragStart == null) clock() else null
+        update()
+    }
+
+    fun key(device: Int, source: Int, code: Int, scan: Int, down: Boolean, repeat: Int): Boolean {
+        if (editor != null) return false
+        val id = current() ?: return false
+        if (down && !keyboard.allowed(code, scan)) return false
+        val edge = keyboard.key(device, source, code, scan, down, repeat) ?: return false
+        shortcuts.cancel()
+        port.sendInputEvent2(InputEvent2(id, edge.usage, edge.down))
+        update()
+        return true
+    }
+
+    fun deviceRemoved(device: Int) {
+        if (!keyboard.holds(device)) return
+        val id = current() ?: return cancel()
+        for (edge in keyboard.neutralize(device)) {
+            port.sendInputEvent2(InputEvent2(id, edge.usage, false))
+        }
+    }
+
+    fun shortcut(name: String) {
+        if (editor != null || keyboard.hasHolders || dragStart != null) return
+        val id = current() ?: return
+        shortcuts.press(name).forEach { port.sendInputEvent2(InputEvent2(id, it.usage, it.down)) }
+        update()
+    }
+
+    fun openEditor() {
+        if (editor != null || !textEnabled || keyboard.hasHolders || dragStart != null || touch.inContact) return
+        val id = current() ?: return
+        shortcuts.cancel()
+        notice = ""
+        val state = LocalEditor()
+        editor = state
+        port.bindTextTarget(state.bind(), id.presentId)
+        update()
+    }
+
+    fun closeEditor() {
+        val state = editor ?: return
+        if (unresolvedText) notice = UNKNOWN_TEXT
+        editor = null
+        state.revoke()
+        port.cancelTextTarget(state.editorGeneration.toULong())
+        update()
+    }
+
+    fun send(action: LocalEditor.Frozen) {
+        val state = editor ?: return
+        val id = current()
+        if (!textEnabled || id == null || !state.prepare(action)) return closeEditor()
+        port.submitTextCommit(action, id.presentId)
+        update()
+    }
+
+    private fun textState(event: TextStateEvent) {
+        val state = editor ?: return
+        if (!state.matches(event)) return
+        when (event.phase) {
+            "binding", "preparing", "ready" -> return
+            "bound" -> if (textEnabled && ready(clock())) state.bound(event.editorGeneration) else closeEditor()
+            "sent" -> state.sent()
+            else -> {
+                editor = null
+                state.revoke()
+                notice = when (event.phase) {
+                    "ok", "committed" -> "文字已发送"
+                    "unknown" -> UNKNOWN_TEXT
+                    "target_changed" -> "远端焦点已变化，请重新选择文字输入"
+                    "expired" -> "文字输入已过期"
+                    "restricted" -> "远端禁止在此处输入文字"
+                    "cancelled" -> ""
+                    else -> "远端拒绝了文字输入"
+                }
+                if (event.phase in setOf("ok", "committed") || event.phase == "denied" && event.actionID != null) {
+                    port.cancelTextTarget(event.editorGeneration)
+                }
+            }
+        }
+    }
+
+    private fun update() {
+        val active = ready(clock())
+        val status = when {
+            retired -> "已停止控制"
+            notice == UNKNOWN_TEXT -> notice
+            paused && lastArrival?.let { clock() - it >= FrameTable.FRESH_NS } == true -> "画面已过期，已暂停控制"
+            editor?.phase == LocalEditor.Phase.BindingTarget -> "正在确认远端输入位置…"
+            unresolvedText -> "正在发送文字…"
+            dragStart != null -> "拖动已就绪 · 单指移动，抬手松开"
+            active && notice.isNotEmpty() -> notice
+            active -> "已授权控制 · 仅限普通桌面"
+            phase == "disabled" -> "正在请求触控控制…"
+            phase == "waiting_foreground" || phase == "active" && !paused -> "正在验证前台状态…"
+            else -> "已获普通桌面权限，正在验证画面…"
+        }
+        val next = ControlUi(
+            status = status, inputReady = active, textEnabled = active && textEnabled && editor == null,
+            textBusy = editor != null, positioned = touch.anchor != null, dragArmed = dragStart != null,
+            armedKeys = shortcuts.selected, editor = editor?.takeIf { it.editing },
+        )
+        if (next != ui) {
+            ui = next
+            publish(next)
+        }
+    }
+}

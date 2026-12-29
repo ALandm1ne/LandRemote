@@ -77,4 +77,15 @@ class ViewportGeometryTest {
         )
         for (geometry in invalid) assertNull(geometry.map(p, p, 1uL))
     }
+
+    @Test fun encodedLetterboxAndImeInsetsAreExcluded() {
+        val layout = checkNotNull(ViewportGeometry.fit(PixelRect(2, 2, 200, 100), 400, 400, 3uL,
+            SafeInsets(top = 50, bottom = 150)))
+        val video = checkNotNull(layout.video(PixelRect(20, 10, 160, 80)))
+        assertNull(video.map(39.99, 70.0, 3uL))
+        assertNull(video.map(40.0, 230.0, 3uL))
+        assertEquals(PixelPoint(20, 10), video.map(40.0, 70.0, 3uL))
+        assertEquals(PixelPoint(359, 229), video.overlay(PixelPoint(179, 89)))
+        assertNull(video.map(40.0, 70.0, 2uL))
+    }
 }
