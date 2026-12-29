@@ -160,6 +160,9 @@ struct RecordScanner {
             if key == "peers" {
                 let keys = Set(PeerRecord.CodingKeys.allCases.map(\.stringValue))
                 try array { try $0.record(keys: keys, optional: ["label", "revoked_epoch", "last_lan_ip"]) }
+            } else if key == "statuses" {
+                let keys = Set(PeerStatusSnapshot.CodingKeys.allCases.map(\.stringValue))
+                try array { try $0.record(keys: keys) }
             } else if key == "modes" {
                 let keys = Set(DisplayMode.CodingKeys.allCases.map(\.stringValue))
                 try array { try $0.record(keys: keys) }
@@ -634,6 +637,31 @@ public struct PeerRecord: Codable, Equatable, Sendable {
     }
 }
 
+/// Only the six fields projected by the controller are suitable for the directory.
+public struct PeerStatusSnapshot: WireRecord, Equatable {
+    public let peerID: String
+    public let state: PeerAvailabilityState
+    public let desktopState, controlMode, appVersion: String
+    public let updatedAt: Int64
+
+    public enum CodingKeys: String, CodingKey, CaseIterable {
+        case peerID = "peer_id", state, desktopState = "desktop_state", controlMode = "control_mode"
+        case appVersion = "app_version", updatedAt = "updated_at"
+    }
+
+    public func validate() throws {
+        guard validDeviceID(peerID), updatedAt >= 0,
+              ["", "ordinary-desktop", "login-screen", "unknown"].contains(desktopState),
+              ["", "desktop", "read-only"].contains(controlMode) else { throw WireError.invalidRecord }
+        // The host may omit its version by sending an empty string. Only display version labels.
+        if !appVersion.isEmpty {
+            let version = #"\Av?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\z"#
+            guard appVersion.utf8.count <= 126, appVersion.range(of: version, options: .regularExpression) != nil
+            else { throw WireError.invalidRecord }
+        }
+    }
+}
+
 public struct NetworkConfig: Codable, Sendable, Equatable {
     public let generation: UInt64
     public let interface: String
@@ -737,6 +765,7 @@ public enum ControllerReply: Equatable, Sendable {
     case audio(enabled: Bool, muted: Bool)
     case displayState(DisplayStateSnapshot)
     case peers(PeerList)
+    case statuses([PeerStatusSnapshot])
     case paired(PairResult)
     case signal(SignalSummary)
     case budget(DecodeBudget)
@@ -802,6 +831,7 @@ public enum ControllerCommand: Encodable, Sendable {
     case submitPresent(PresentReceipt)
     case configureSignal(url: String, certPin: String, token: String)
     case listPeers
+    case probePeerStatuses
     case upsertPeer(PeerRecord)
     case revokePeer(String)
     case pair(code: String, hostHint: String)
@@ -961,6 +991,8 @@ public enum ControllerCommand: Encodable, Sendable {
             try object.encode(token, forKey: .token)
         case .listPeers:
             try object.encode("list_peers", forKey: .command)
+        case .probePeerStatuses:
+            try object.encode("probe_peer_statuses", forKey: .command)
         case .upsertPeer(let peer):
             guard peer.valid else { throw WireError.invalidCommand }
             try object.encode("upsert_peer", forKey: .command)
@@ -981,6 +1013,7 @@ public enum ControllerCommand: Encodable, Sendable {
     }
 
     private struct ResultHeader: Decodable { let ok: Bool; let error: String? }
+    private struct StatusesReply: Decodable { let statuses: [PeerStatusSnapshot] }
     private struct SignalReply: Decodable { let signal: SignalSummary }
     private struct BudgetReply: Decodable { let budget: DecodeBudget }
     private struct MediaReply: Decodable {
@@ -994,7 +1027,10 @@ public enum ControllerCommand: Encodable, Sendable {
     public func decodeResponse(_ text: String) throws -> ControllerReply {
         // Reserve room for extra JSON escaping in a response from the 1 MiB peer store.
         let limit: Int
-        if case .listPeers = self { limit = 2 << 20 } else { limit = WireCodec.maxJSON }
+        switch self {
+        case .listPeers, .probePeerStatuses: limit = 2 << 20
+        default: limit = WireCodec.maxJSON
+        }
         guard text.utf8.count <= limit else { throw WireError.invalidRecord }
         let data = Data(text.utf8)
         let decoder = JSONDecoder()
@@ -1032,6 +1068,15 @@ public enum ControllerCommand: Encodable, Sendable {
             let active = Set(list.peers.filter { !$0.revoked }.map(\.deviceID))
             guard active.isSuperset(of: list.pendingSAS.keys) else { throw WireError.invalidRecord }
             return .peers(list)
+        case .probePeerStatuses:
+            try scanner.check(keys: ["ok", "statuses"])
+            let rows = try decoder.decode(StatusesReply.self, from: data).statuses
+            var ids = Set<String>()
+            for row in rows {
+                try row.validate()
+                guard ids.insert(row.peerID).inserted else { throw WireError.invalidRecord }
+            }
+            return .statuses(rows)
         case .getSignalConfig:
             try scanner.check(keys: ["ok", "signal"])
             let signal = try decoder.decode(SignalReply.self, from: data).signal

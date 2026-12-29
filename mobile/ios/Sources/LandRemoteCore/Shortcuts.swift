@@ -1,5 +1,26 @@
 import Foundation
 
+/// Fixed settings actions. A saved shortcut label can never select a system action.
+public enum SystemAction: String, CaseIterable, Sendable {
+    case showDesktop = "Win+D"
+    case taskView = "Win+Tab"
+    case switchApp = "Alt+Tab"
+    case screenshot = "Win+Shift+S"
+    case lock = "Win+L"
+
+    var keys: [String] { rawValue.split(separator: "+").map(String.init) }
+
+    public var label: String {
+        switch self {
+        case .showDesktop: return "显示桌面"
+        case .taskView: return "任务视图"
+        case .switchApp: return "切换应用"
+        case .screenshot: return "区域截图"
+        case .lock: return "锁定电脑"
+        }
+    }
+}
+
 public extension ShortcutBar {
     /// Both layouts expose the same HID keys. Small screens put the longer
     /// keycaps on separate rows so every letter remains visible.

@@ -15,7 +15,7 @@ private extension ControllerPort {
 }
 
 /// One irreversible fence per authenticated handle. Calls into Go never
-/// hold the lock, so cancellation can interrupt a blocking pair or connect.
+/// hold the lock, so cancellation can interrupt a probe, pair or connect.
 public final class ControllerLifecycle {
     private let lock = NSLock()
     private var stopped = false
@@ -41,10 +41,12 @@ public final class ControllerLifecycle {
 
     public func manage(_ command: ControllerCommand, on client: ControllerPort,
                        network: NetworkConfig?) throws -> ControllerReply {
-        if case .pair = command {
+        switch command {
+        case .pair, .probePeerStatuses:
             guard let network else { throw ControllerFailure.networkUnavailable }
             try submit(.setNetwork(network), to: client)
             try submit(.setProfile(""), to: client)
+        default: break
         }
         return try submit(command, to: client)
     }
