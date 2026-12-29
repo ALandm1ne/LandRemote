@@ -246,6 +246,17 @@ class ControllerClientTest : ControllerClient.Listener {
         }
     }
 
+    @Test fun pairingDiagnosticsSurviveTheBridge() {
+        val pair = Management.Pair("ABCD-EFGH-JKLM-NPQR", "")
+        for (code in listOf("pair_auth_failed", "pair_tls_failed", "pair_timeout",
+            "pair_code_invalid", "pair_network_denied", "pair_failed")) {
+            val factory = NativeFactory { _, _ -> Bridge { """{"ok":false,"error":"$code"}""" } }
+            assertEquals(code, runCommand(pair, factory).error)
+        }
+        val denied = NativeFactory { _, _ -> error("network_unavailable") }
+        assertEquals("pair_network_denied", runCommand(pair, denied).error)
+    }
+
     @Test fun closingCancelsBlockedPairAndDropsItsLateResult() {
         val entered = CountDownLatch(1)
         val returned = CountDownLatch(1)

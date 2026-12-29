@@ -298,6 +298,34 @@ foreach ($path in 'App/ActionBar.swift','App/RemoteCanvas.swift','App/NetworkObs
     Require-Condition ($ios[$path] -match '[\u4e00-\u9fff]') "Chinese UI in $path"
 }
 $failures = Require-Match $wire '(?s)enum ControllerFailure: [^{]+\{(.*?)\}'
+foreach ($code in 'pair_auth_failed','pair_tls_failed','pair_timeout','pair_code_invalid','pair_network_denied') {
+    $member = Require-Match $failures ('case (\w+) = "' + $code + '"')
+    Require-Condition ($client.Contains('"error":"' + $code + '"') -and $wireTests.Contains('"' + $code + '"') -and
+        $native.Contains('case .' + $member + ': self = .' + $member) -and
+        $native -cmatch ('case ' + $member + ' = "[^"]*[\u4e00-\u9fff]')) "Pair diagnostics $code"
+}
+$observer = $ios['App/NetworkObserver.swift']
+$snapshot = $ios['Sources/LandRemoteCore/NetworkSnapshot.swift']
+$networkTests = $ios['Tests/LandRemoteCoreTests/NetworkSnapshotTests.swift']
+foreach ($marker in 'path.usesInterfaceType(.cellular)', '!path.isExpensive, !cellular',
+    'nic.type == .wifi || nic.type == .wiredEthernet', 'Self.addresses(on: nic.name',
+    'String(cString: entry.ifa_name) == name', 'IFF_RUNNING', 'proxy != .blocked',
+    'vpnDetected: tunnel || proxy == .local') {
+    Require-Condition ($observer.Contains($marker)) "Physical LAN $marker"
+}
+Require-Condition ($snapshot.Contains('name.hasPrefix("en")') -and $snapshot.Contains('!cellular && Self.eligible') -and
+    $snapshot.Contains('IPLiteral.v4(host)?.first == 127') -and $screen.Contains('owner.path.vpnDetected') -and
+    -not $observer.Contains('!path.usesInterfaceType(.other)') -and
+    $networkTests.Contains('testVPNWithPhysicalLANAndCellularRevocation') -and
+    $networkTests.Contains('cellular: true, vpnDetected: true), .publish(nil)') -and
+    $networkTests.Contains('testLoopbackAndScopedProxyPolicy')) 'VPN coexistence and revocation'
+$egress = Read-Source 'mobile/controller/egress.go'
+$ports = Read-Source 'mobile/controller/ports.go'
+Require-Condition ($egress.Contains('net.Dialer{LocalAddr: &net.TCPAddr{IP: local.AsSlice()}}') -and
+    $egress.Contains('src.AddrPort().Addr().Unmap() != local') -and
+    $ports.Contains('settings.SetNet(nw)') -and $ports.Contains('name == policy.Interface') -and
+    $ports.Contains('settings.SetIPFilter') -and $ports.Contains('a.Unmap() == local')) 'Go physical source binding'
+Write-Output 'PASS physical LAN, VPN coexistence, cellular revocation and pairing diagnostic source checks'
 foreach ($code in 'store_locked','secret_store_unavailable','peer_revoked','peer_unknown','signal_unavailable',
     'pair_failed','busy','closed','read_only','platform_unavailable','unverified_budget','not_ready','invalid_present',
     'sas_unconfirmed','invalid_request','store_error','network_unavailable','retirement_failed','session_failed') {

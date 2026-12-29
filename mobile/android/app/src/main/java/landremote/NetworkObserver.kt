@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -46,15 +47,44 @@ internal fun eligibleAddresses(links: List<Pair<String, Int>>): LanAddresses {
     return LanAddresses(candidates.map { it.second }, privateLan)
 }
 
-/** Observe a single default network. No background requests or cellular retries. */
+internal fun defaultBlockReason(
+    vpn: Boolean, bypassable: Boolean?, cellular: Boolean, wifi: Boolean, blocked: Boolean?
+): String = when {
+    vpn && bypassable == false -> "vpn_locked"
+    !vpn && cellular -> "cellular"
+    !vpn && !wifi -> "unavailable"
+    blocked != false -> "blocked"
+    else -> ""
+}
+
+internal fun wifiBlockReason(
+    vpn: Boolean, blocked: Boolean?, physical: Boolean, unmetered: Boolean,
+    proxy: Boolean, name: String, privateLan: Boolean
+): String = when {
+    blocked != false -> "blocked"
+    !physical -> if (vpn) "vpn" else "unavailable"
+    vpn && !unmetered -> "metered"
+    proxy -> "proxy"
+    name.isBlank() || name.lowercase().let { it.contains("tun") || it.startsWith("ppp") ||
+        it.startsWith("wg") || it.startsWith("rmnet") } -> "unavailable"
+    !privateLan -> "no_lan_address"
+    else -> ""
+}
+
+/** Passive callbacks share the main looper. Only physical Wi-Fi supplies LAN addresses. */
 class NetworkObserver(context: Context, private val changed: (Path?) -> Unit) : AutoCloseable {
     private val manager = checkNotNull(context.applicationContext.getSystemService(ConnectivityManager::class.java))
-    private var active: Network? = null
-    private var capabilities: NetworkCapabilities? = null
-    private var links: LinkProperties? = null
-    private var blocked: Boolean? = null
+    private class Observation(val network: Network) {
+        var caps: NetworkCapabilities? = null
+        var links: LinkProperties? = null
+        var blocked: Boolean? = if (Build.VERSION.SDK_INT >= 29) null else false
+    }
+
+    private var default: Observation? = null
+    @Volatile private var pendingDefault: Observation? = null
+    private val wifi = linkedMapOf<Network, Observation>()
     private var closed = false
-    private var published: Path? = null
+    @Volatile private var published: Path? = null
 
     enum class Transport { WIFI, CELLULAR, OTHER }
 
@@ -67,22 +97,35 @@ class NetworkObserver(context: Context, private val changed: (Path?) -> Unit) : 
         val addresses: List<String>,
         val generation: ULong,
         val blockReason: String,
-        private val properties: LinkProperties
+        private val properties: LinkProperties?,
+        val vpnBypassed: Boolean = false
     ) {
         fun toNetworkConfig() = NetworkConfig(generation, interfaceName, addresses)
 
-        // This single-client process stays pinned through native drain. Losing this network
-        // must break sockets. A new default route requires a fresh user action.
-        fun pinned(manager: ConnectivityManager, factory: NativeFactory): NativeFactory {
+        // The pin remains until native drain. Only an approved VPN may be the
+        // default while the sockets use a different, physical network.
+        fun pinned(observer: NetworkObserver, factory: NativeFactory): NativeFactory {
             check(allowed && transport == Transport.WIFI)
+            val manager = observer.manager
             return NativeFactory { stateDir, events ->
-                val caps = manager.getNetworkCapabilities(network)
-                check(manager.activeNetwork == network && manager.getLinkProperties(network) == properties &&
-                    caps != null && isWifi(caps) &&
-                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == unmetered &&
-                    manager.boundNetworkForProcess == null && manager.bindProcessToNetwork(network)
-                ) { "network_unavailable" }
+                val bound = try {
+                    val active = manager.activeNetwork
+                    val current = observer.published
+                    val caps = manager.getNetworkCapabilities(network)
+                    val routeOK = active == network || (current?.vpnBypassed == true && active != null &&
+                        manager.getNetworkCapabilities(active)?.let { isVpn(it) && bypassable(it) != false } == true)
+                    observer.pendingDefault == null && current?.generation == generation && routeOK &&
+                        manager.getLinkProperties(network) == properties && caps != null && isWifi(caps) &&
+                        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == unmetered &&
+                        manager.boundNetworkForProcess == null && manager.bindProcessToNetwork(network)
+                } catch (_: SecurityException) {
+                    false
+                }
+                check(bound) { "network_unavailable" }
                 val delegate = try {
+                    check(observer.published?.generation == generation && manager.boundNetworkForProcess == network) {
+                        "network_unavailable"
+                    }
                     factory.open(stateDir, events)
                 } catch (error: Throwable) {
                     manager.bindProcessToNetwork(null)
@@ -119,91 +162,145 @@ class NetworkObserver(context: Context, private val changed: (Path?) -> Unit) : 
     private companion object {
         private val generations = AtomicLong(0)
 
+        fun isVpn(caps: NetworkCapabilities) =
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) ||
+                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+
+        // Some SDKs hide VpnTransportInfo. Unknown still requires an explicit
+        // per-UID Wi-Fi approval and a successful process bind.
+        fun bypassable(caps: NetworkCapabilities): Boolean? {
+            if (Build.VERSION.SDK_INT < 33) return null
+            val info = caps.transportInfo ?: return null
+            if (info.javaClass.simpleName != "VpnTransportInfo") return null
+            return runCatching { info.javaClass.getMethod("isBypassable").invoke(info) as? Boolean }.getOrNull()
+        }
+
         fun isWifi(caps: NetworkCapabilities) =
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && !isVpn(caps) &&
                 !caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
-                !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
                 caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED) &&
                 (Build.VERSION.SDK_INT < 28 || caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED))
     }
 
-    private fun publish() {
-        if (closed) return
-        val network = active
-        val caps = capabilities
-        val props = links
-        val next = if (network == null || caps == null || props == null || blocked == null) null else {
-            val transport = when {
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> Transport.CELLULAR
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> Transport.WIFI
-                else -> Transport.OTHER
-            }
-            val interfaceName = props.interfaceName.orEmpty()
+    private fun resolve(): Path? {
+        val route = default ?: return null
+        val caps = route.caps ?: return null
+        val vpn = isVpn(caps)
+        val bypass = if (vpn) bypassable(caps) else null
+        val cellular = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+        fun denied(reason: String) = Path(route.network, if (cellular) Transport.CELLULAR else Transport.OTHER,
+            false, false, "", emptyList(), 0uL, reason, null)
+        val restriction = defaultBlockReason(vpn, bypass, cellular, isWifi(caps), route.blocked)
+        if (restriction.isNotEmpty()) return denied(restriction)
+
+        // Stay on the current physical link if multiple Wi-Fi networks match.
+        val candidates = if (vpn) wifi.values.sortedByDescending { it.network == published?.network }
+            else listOfNotNull(wifi[route.network])
+        var failure: String? = null
+        for (candidate in candidates) {
+            val physical = candidate.caps ?: continue
+            val props = candidate.links ?: continue
+            val name = props.interfaceName.orEmpty()
             val lan = eligibleAddresses(props.linkAddresses.mapNotNull { link ->
                 link.address.hostAddress?.let { it to link.prefixLength }
             })
-            val reason = when {
-                blocked != false -> "blocked"
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) ||
-                    !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) -> "vpn"
-                transport == Transport.CELLULAR -> "cellular"
-                !isWifi(caps) -> "unavailable"
-                props.httpProxy != null -> "proxy"
-                interfaceName.isBlank() || lan.addresses.isEmpty() || !lan.hasPrivateLan -> "no_lan_address"
-                else -> ""
+            val unmetered = physical.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+            val reason = wifiBlockReason(vpn, candidate.blocked, isWifi(physical), unmetered,
+                props.httpProxy != null, name, lan.hasPrivateLan)
+            if (reason.isEmpty()) {
+                return Path(candidate.network, Transport.WIFI, unmetered, true, name, lan.addresses,
+                    0uL, "", props, vpnBypassed = vpn)
             }
-            Path(network, transport, caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED),
-                reason.isEmpty(), interfaceName, lan.addresses, published?.generation ?: 0uL, reason, props)
+            if (failure == null) failure = reason
         }
-        if (published != next) {
-            published = next?.copy(generation = generations.incrementAndGet().toULong())
-            changed(published)
-        }
+        return denied(failure ?: if (vpn) "vpn" else "unavailable")
     }
 
-    private val callback = object : ConnectivityManager.NetworkCallback() {
+    private fun publish() {
+        if (closed) return
+        val next = resolve()
+        val previous = published
+        // A change to the VPN hint alone must not retire a pinned session.
+        val value = when {
+            next == null -> null
+            previous != null && previous.copy(generation = 0uL, vpnBypassed = next.vpnBypassed) == next ->
+                previous.copy(vpnBypassed = next.vpnBypassed)
+            else -> next.copy(generation = generations.incrementAndGet().toULong())
+        }
+        if (value == previous) return
+        published = value
+        changed(value)
+    }
+
+    private inner class Callback(val primary: Boolean) : ConnectivityManager.NetworkCallback() {
+        private fun observation(network: Network) =
+            if (primary) (pendingDefault ?: default)?.takeIf { it.network == network } else wifi[network]
+
         override fun onAvailable(network: Network) {
-            active = network
-            capabilities = null
-            links = null
-            // Android 10 introduced per-UID blocked status callbacks.
-            blocked = if (Build.VERSION.SDK_INT >= 29) null else false
+            val seen = Observation(network)
+            if (primary) pendingDefault = seen else wifi[network] = seen
+        }
+
+        private fun update(seen: Observation) {
+            if (primary) {
+                // Stage a default handoff so interleaved Wi-Fi notifications
+                // still check the live physical pin while UID status arrives.
+                val caps = seen.caps ?: return
+                if (seen.blocked == null && (isWifi(caps) || isVpn(caps) && bypassable(caps) != false)) return
+                default = seen
+                pendingDefault = null
+            }
             publish()
         }
 
         override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-            if (active != network) return
-            capabilities = networkCapabilities
-            publish()
+            val seen = observation(network) ?: return
+            seen.caps = networkCapabilities
+            update(seen)
         }
 
         override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-            if (active != network) return
-            links = linkProperties
+            if (primary) return
+            val seen = observation(network) ?: return
+            seen.links = linkProperties
             publish()
         }
 
         override fun onBlockedStatusChanged(network: Network, blocked: Boolean) {
-            if (active != network) return
-            this@NetworkObserver.blocked = blocked
-            publish()
+            val seen = observation(network) ?: return
+            seen.blocked = blocked
+            update(seen)
         }
 
         override fun onLost(network: Network) {
-            if (active == network) {
-                active = null
-                publish()
-            }
+            if (observation(network) == null) return
+            if (primary) {
+                default = null
+                pendingDefault = null
+            } else wifi.remove(network)
+            publish()
         }
     }
 
+    private val defaultCallback = Callback(primary = true)
+    private val wifiCallback = Callback(primary = false)
+
     init {
-        manager.registerDefaultNetworkCallback(callback, Handler(Looper.getMainLooper()))
+        val handler = Handler(Looper.getMainLooper())
+        val request = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .build()
+        manager.registerDefaultNetworkCallback(defaultCallback, handler)
+        manager.registerNetworkCallback(request, wifiCallback, handler)
     }
 
     override fun close() {
         closed = true
-        manager.unregisterNetworkCallback(callback)
+        published = null
+        manager.unregisterNetworkCallback(defaultCallback)
+        manager.unregisterNetworkCallback(wifiCallback)
     }
 }

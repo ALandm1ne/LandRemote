@@ -61,6 +61,11 @@ enum SessionFailure: String, Error {
     case revoked = "访问权限已撤销，请重新配对。"
     case unknown = "找不到这台电脑，请刷新设备列表。"
     case noSignal = "请检查信令服务地址和配置。"
+    case pairAuthFailed = "信令鉴权失败，请在信令设置中填写或核对鉴权令牌。"
+    case pairTLSFailed = "TLS 验证失败，请核对服务器证书、指纹和地址。"
+    case pairTimeout = "配对超时或服务器无法连接，请检查网络和服务器地址。"
+    case pairCodeInvalid = "配对码无效、已过期或被主机拒绝，请在电脑上生成新码。"
+    case pairNetworkDenied = "局域网已切换或访问受限，请检查网络和 VPN 限制后重新配对。"
     case pairFailed = "配对失败，请检查配对码和主机地址。"
     case busy = "正在处理其他请求，请稍后重试。"
     case closed = "控制器已关闭，请回到前台后重试。"
@@ -89,6 +94,11 @@ enum SessionFailure: String, Error {
         case .peerRevoked: self = .revoked
         case .peerUnknown: self = .unknown
         case .signalUnavailable: self = .noSignal
+        case .pairAuthFailed: self = .pairAuthFailed
+        case .pairTLSFailed: self = .pairTLSFailed
+        case .pairTimeout: self = .pairTimeout
+        case .pairCodeInvalid: self = .pairCodeInvalid
+        case .pairNetworkDenied: self = .pairNetworkDenied
         case .pairFailed: self = .pairFailed
         case .busy: self = .busy
         case .closed: self = .closed

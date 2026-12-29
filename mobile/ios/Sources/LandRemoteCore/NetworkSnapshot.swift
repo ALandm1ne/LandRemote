@@ -9,16 +9,42 @@ public struct NetworkSnapshot: Sendable {
     }
 
     public private(set) var current: NetworkConfig?
+    public private(set) var vpnDetected = false
     private var generation: UInt64 = 0
     private var route = ""
 
     public init() {}
 
     public static func eligible(_ name: String, up: Bool, loopback: Bool) -> Bool {
-        let excluded = ["lo", "utun", "tun", "ppp", "ipsec", "pdp_ip"]
-        return up && !loopback && !name.isEmpty && name.unicodeScalars.count <= 64 &&
-            name.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil &&
-            !excluded.contains { name.lowercased().hasPrefix($0) }
+        up && !loopback && name.hasPrefix("en") && (3...64).contains(name.utf8.count) &&
+            name.utf8.dropFirst(2).allSatisfy { (48...57).contains($0) }
+    }
+
+    public enum ProxyPolicy: Equatable { case none, local, blocked }
+
+    // Only loopback proxies may coexist on the physical link. A tunnel's
+    // scoped settings never supply a source address or override en* policy.
+    public static func proxyPolicy(_ settings: [String: Any], on name: String) -> ProxyPolicy {
+        let scoped = settings["__SCOPED__"] as? [String: [String: Any]] ?? [:]
+        var local = false
+        for config in [settings, scoped[name] ?? [:]] {
+            func enabled(_ key: String) -> Bool { (config[key] as? NSNumber)?.boolValue == true }
+            if enabled("ProxyAutoConfigEnable") || enabled("ProxyAutoDiscoveryEnable") { return .blocked }
+            for kind in ["HTTP", "HTTPS", "SOCKS"] where enabled(kind + "Enable") {
+                guard let host = config[kind + "Proxy"] as? String,
+                      host.lowercased() == "localhost" || IPLiteral.v4(host)?.first == 127 ||
+                      host == "[::1]" || IPLiteral.v6(host).map(IPLiteral.render) == "::1" else { return .blocked }
+                local = true
+            }
+        }
+        // An idle utun entry without an enabled proxy is not a VPN signal.
+        let tunnelProxy = scoped.contains { name, config in
+            name.hasPrefix("utun") && ["HTTPEnable", "HTTPSEnable", "SOCKSEnable",
+                                        "ProxyAutoConfigEnable", "ProxyAutoDiscoveryEnable"].contains {
+                (config[$0] as? NSNumber)?.boolValue == true
+            }
+        }
+        return local || tunnelProxy ? .local : .none
     }
 
     public static func prefixLength(_ mask: [UInt8]) -> Int? {
@@ -43,9 +69,12 @@ public struct NetworkSnapshot: Sendable {
     }
 
     public mutating func update(interface: String, addresses: [String], route: String,
-                                up: Bool = true, loopback: Bool = false) -> Change {
-        let valid = Self.eligible(interface, up: up, loopback: loopback)
+                                up: Bool = true, loopback: Bool = false, cellular: Bool = false,
+                                vpnDetected: Bool = false) -> Change {
+        let valid = !cellular && Self.eligible(interface, up: up, loopback: loopback)
         let normalized = valid ? Self.normalize(addresses) : []
+        // A change to this UI hint alone must never advance the Go generation.
+        self.vpnDetected = vpnDetected && !normalized.isEmpty
         if let current, current.interface == interface, current.addresses == normalized,
            self.route == route { return .unchanged }
         guard !normalized.isEmpty, generation < .max else {

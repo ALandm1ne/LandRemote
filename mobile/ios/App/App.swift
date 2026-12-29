@@ -118,7 +118,7 @@ private enum DevicePanel: Identifiable, Equatable {
     func pathChanged() {
         guard pairing else { return }
         cancelPanel(revokeNetwork: true)
-        notice = SessionFailure.network.rawValue
+        notice = SessionFailure.pairNetworkDenied.rawValue
     }
 
     func cancelPanel(revokeNetwork: Bool = false) {
@@ -223,6 +223,10 @@ private struct Workbench: View {
                         Image(systemName: "arrow.clockwise").frame(width: 44, height: 44)
                     }
                     .accessibilityLabel("刷新设备列表")
+                }
+                if owner.path.vpnDetected {
+                    Text("已检测到 VPN 或本地代理，优先直连物理局域网")
+                        .font(.caption).foregroundStyle(Palette.muted)
                 }
                 if let failure = devices.failure {
                     Text(failure.rawValue).foregroundStyle(Palette.warning)

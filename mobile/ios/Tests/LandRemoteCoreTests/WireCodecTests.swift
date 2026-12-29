@@ -390,6 +390,17 @@ final class WireCodecTests: XCTestCase {
         }
     }
 
+    func testPairFailureCodes() {
+        let pair = ControllerCommand.pair(code: "ABCD-EFGH-JKLM-NPQR", hostHint: "")
+        for code in ["pair_auth_failed", "pair_tls_failed", "pair_timeout",
+                     "pair_code_invalid", "pair_network_denied", "pair_failed"] {
+            let reply = #"{"ok":false,"error":"\#(code)"}"#
+            XCTAssertThrowsError(try pair.decodeResponse(reply)) {
+                XCTAssertEqual(($0 as? ControllerFailure)?.rawValue, code)
+            }
+        }
+    }
+
     func testControllerFailuresAndReadOnlyProbes() throws {
         let tap = try object(JSONEncoder().encode(ReadOnlyProbe.touchTap(x: 0.5, y: 0.75)))
         XCTAssertEqual(tap["command"] as? String, "submit_touch_tap")

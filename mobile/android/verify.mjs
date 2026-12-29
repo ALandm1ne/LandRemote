@@ -263,6 +263,19 @@ const snapshot = tags(goStruct('mobile/controller/network.go', 'networkSnapshot'
 assert.deepEqual(snapshot, ['generation', 'interface', 'addresses'])
 assert.deepEqual(encodeKeys(part(wire, 'fun setNetwork(', 'return json("command"')), snapshot)
 const network = files.get(file('NetworkObserver'))
+const networkTests = files.get(file('NetworkAndProbeTest', 'test'))
+assert.match(network, /NetworkRequest\.Builder\(\)[^]*?TRANSPORT_WIFI[^]*?NET_CAPABILITY_NOT_VPN[^]*?NET_CAPABILITY_INTERNET/)
+for (const marker of ['registerDefaultNetworkCallback(defaultCallback', 'registerNetworkCallback(request, wifiCallback',
+    'unregisterNetworkCallback(defaultCallback)', 'unregisterNetworkCallback(wifiCallback)', 'wifi.remove(network)',
+    'candidate.blocked', 'props.httpProxy != null', 'isBypassable', 'vpnBypassed = vpn',
+    'manager.getLinkProperties(network) == properties', 'manager.boundNetworkForProcess == network']) {
+    assert(network.includes(marker), marker)
+}
+assert.match(network, /active == network \|\| [^]*?vpnBypassed == true[^]*?isVpn\(it\)[^]*?bindProcessToNetwork\(network\)[^]*?check\(bound\)[^]*?factory.open/)
+assert(networkTests.includes('vpnRequiresApprovedPhysicalWifi') && networkTests.includes('reason(blocked = null)') &&
+    networkTests.includes('"vpn_locked"') && networkTests.includes('"cellular"'))
+assert(network.includes('previous.copy(vpnBypassed = next.vpnBypassed)') &&
+    network.includes('generations.incrementAndGet()'))
 assert(network.includes('WireCodec.setNetwork(toNetworkConfig())'))
 assert.match(network, /override fun close\(\) \{[^]*?delegate\.close\(\)[^]*?WireCodec\.status\(\)[^]*?state\.state == "closed"[^]*?check\(manager\.bindProcessToNetwork\(null\)\)/)
 for (const k of ['ok', 'budget', 'error']) {
@@ -275,6 +288,11 @@ assert.deepEqual(decodeKeys(part(wire, 'fun Fields.peer(', 'fun encodePeer(')), 
 assert.deepEqual(encodeKeys(part(wire, 'fun encodePeer(', '\n    }')), peerKeys, 'PeerRecord encoder')
 const screen = files.get(file('MainActivity'))
 const managementTests = files.get(file('ControllerClientTest', 'test'))
+assert(screen.includes('path?.generation != updated?.generation') && screen.includes('updated.vpnBypassed'))
+for (const code of ['pair_auth_failed', 'pair_tls_failed', 'pair_timeout', 'pair_code_invalid', 'pair_network_denied']) {
+    assert(client.includes('"error":"' + code + '"') && screen.includes('"' + code + '" ->') &&
+        managementTests.includes('"' + code + '"'), code)
+}
 for (const operation of ['ConfigureSignal', 'GetSignalConfig', 'ImportSignalConfig', 'ListPeers',
     'UpsertPeer', 'RevokePeer', 'ConfirmPair', 'Pair']) {
     const method = operation[0].toLowerCase() + operation.slice(1)

@@ -1,7 +1,6 @@
 package landremote
 
 import android.content.res.Configuration
-import android.net.ConnectivityManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -54,6 +53,7 @@ private sealed class Form {
 }
 
 private val controlShape = RoundedCornerShape(7.dp)
+private const val PAIR_NETWORK_DENIED = "局域网已切换或访问受限，请检查 Wi-Fi 和 VPN 限制后重新配对。"
 
 class MainActivity : ComponentActivity(), ControllerClient.Listener {
     internal lateinit var viewer: ViewerSurface
@@ -111,21 +111,29 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
             model = model.copy(fps = fps)
         }
         networks = NetworkObserver(applicationContext) { updated ->
-            if (session != null) disconnect("网络已切换，请连接 Wi-Fi 后重试。")
-            if (currentCommand is Management.Pair) {
-                retireManagement()
-                model = model.copy(notice = "Wi-Fi 已切换，请刷新后重新配对。")
+            if (path?.generation != updated?.generation) {
+                if (session != null) disconnect("网络已切换，请连接 Wi-Fi 后重试。")
+                if (currentCommand is Management.Pair) {
+                    retireManagement()
+                    model = model.copy(notice = PAIR_NETWORK_DENIED)
+                }
+                thermal.networkChanged(updated?.allowed == true && updated.unmetered)
             }
             path = updated
-            thermal.networkChanged(updated?.allowed == true && updated.unmetered)
             val route = when (updated?.blockReason) {
                 null -> "等待 Wi-Fi 连接"
                 "cellular" -> "已阻止蜂窝网络"
-                "vpn" -> "Wi-Fi 不可用（已开启 VPN）"
+                "vpn" -> "已检测到 VPN，请连接可用的局域网 Wi-Fi"
+                "vpn_locked" -> "VPN 禁止直连 Wi-Fi，请检查 VPN 限制"
+                "metered" -> "VPN 开启时请连接非计费 Wi-Fi"
                 "proxy" -> "Wi-Fi 不可用（已配置系统代理）"
                 "no_lan_address" -> "Wi-Fi 不可用（未获取到局域网地址）"
                 "blocked" -> "Wi-Fi 不可用（系统已限制网络访问）"
-                "" -> if (updated.unmetered) "Wi-Fi" else "按流量计费 Wi-Fi"
+                "" -> when {
+                    updated.vpnBypassed -> "已检测到 VPN，优先直连 Wi-Fi 局域网"
+                    updated.unmetered -> "Wi-Fi"
+                    else -> "按流量计费 Wi-Fi"
+                }
                 else -> "Wi-Fi 不可用"
             }
             model = model.copy(network = route, wifi = updated?.allowed == true)
@@ -169,7 +177,7 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
                 startNext()
                 return
             }
-            wifi.pinned(checkNotNull(applicationContext.getSystemService(ConnectivityManager::class.java)), factory)
+            wifi.pinned(networks, factory)
         } else factory
         form = null
         currentCommand = command
@@ -235,8 +243,7 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
         if (management != null || session != null || verification?.peerId == peer ||
             directory?.pendingSas?.containsKey(peer) != false ||
             directory?.peers?.any { it.deviceId == peer && !it.revoked } != true) return
-        val manager = checkNotNull(applicationContext.getSystemService(ConnectivityManager::class.java))
-        val client = client(network.pinned(manager, factory), mode)
+        val client = client(network.pinned(networks, factory), mode)
         viewer.mask()
         session = client
         requestedFps = thermal.fps
@@ -335,8 +342,13 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
             "peer_revoked" -> "该设备的配对已撤销，请重新配对。"
             "peer_unknown" -> "找不到已配对设备，请刷新设备列表。"
             "signal_unavailable" -> "请配置信令服务器，或使用局域网直连地址配对。"
+            "pair_auth_failed" -> "信令鉴权失败，请在信令设置中填写或核对鉴权令牌。"
+            "pair_tls_failed" -> "TLS 验证失败，请核对服务器证书、指纹和地址。"
+            "pair_timeout" -> "配对超时或服务器无法连接，请检查网络和服务器地址。"
+            "pair_code_invalid" -> "配对码无效、已过期或被主机拒绝，请在电脑上生成新码。"
+            "pair_network_denied" -> PAIR_NETWORK_DENIED
             "pair_failed" -> "配对失败，请检查被控端并使用新的配对码。"
-            "network_unavailable" -> "当前网络不可用，请检查局域网 Wi-Fi 后重试。"
+            "network_unavailable" -> "无法直连局域网，请检查 Wi-Fi 和 VPN 限制后重试。"
             "busy" -> "控制器正忙，请稍后重试。"
             "closed" -> "控制器已关闭，请刷新后重试。"
             "read_only" -> "当前为只读观察，无法发送输入。"

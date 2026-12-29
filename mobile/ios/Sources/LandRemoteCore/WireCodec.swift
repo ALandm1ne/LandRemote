@@ -623,6 +623,11 @@ public enum ControllerFailure: String, Error {
     case peerRevoked = "peer_revoked"
     case peerUnknown = "peer_unknown"
     case signalUnavailable = "signal_unavailable"
+    case pairAuthFailed = "pair_auth_failed"
+    case pairTLSFailed = "pair_tls_failed"
+    case pairTimeout = "pair_timeout"
+    case pairCodeInvalid = "pair_code_invalid"
+    case pairNetworkDenied = "pair_network_denied"
     case pairFailed = "pair_failed"
     case busy, closed
     case readOnly = "read_only"

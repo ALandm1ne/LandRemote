@@ -8,7 +8,7 @@
 
 1. 在 GitHub Actions 的 **iOS Alpha CI** 中选择分支并手动运行，或使用已完成的构建。下载 `ios-alpha-arm64-unsigned-ipa`（保留 14 天），解压后得到 `LandRemote-iOS-Alpha-arm64-unsigned.ipa` 和 `SHA256SUMS.txt`。在解压目录执行 `shasum -a 256 -c SHA256SUMS.txt`，Windows 可用 `Get-FileHash *.ipa -Algorithm SHA256` 对照。
 2. IPA 未签名。用 USB 连接并信任电脑，在 Sideloadly 中选择设备和 IPA，用自己的免费 Apple ID 签名安装。也可在已配置的 SideStore 中通过“我的应用”里的加号导入 IPA 并签名。
-3. 按系统提示开启开发者模式，并在“设置 → 通用 → VPN 与设备管理”信任自己的开发者身份。按签名工具显示的到期时间提前续签。更新时保持相同的签名身份和应用标识，以便继续访问钥匙串。查看前关闭代理和 VPN（包括用于续签的隧道）。
+3. 按系统提示开启开发者模式，并在“设置 → 通用 → VPN 与设备管理”信任自己的开发者身份。按签名工具显示的到期时间提前续签。更新时保持相同的签名身份和应用标识，以便继续访问钥匙串。使用 VPN 或本地回环代理时，请确保设备仍可直连物理局域网。
 
 ## 配对与连接
 

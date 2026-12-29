@@ -34,6 +34,48 @@ final class NetworkSnapshotTests: XCTestCase {
         XCTAssertNil(NetworkSnapshot.prefixLength([255, 253, 0, 0]))
     }
 
+    func testVPNWithPhysicalLANAndCellularRevocation() {
+        var state = NetworkSnapshot()
+        let ips = ["10.194.234.115/16"]
+        let wifi = NetworkConfig(generation: 1, interface: "en0", addresses: ips)
+        XCTAssertEqual(state.update(interface: "en0", addresses: ips, route: "A", vpnDetected: true),
+                       .publish(wifi))
+        XCTAssertTrue(state.vpnDetected)
+        XCTAssertEqual(state.update(interface: "en0", addresses: ips, route: "A"), .unchanged)
+        XCTAssertFalse(state.vpnDetected)
+        XCTAssertEqual(state.update(interface: "en0", addresses: ips, route: "A", vpnDetected: true), .unchanged)
+        XCTAssertEqual(state.current, wifi)
+        XCTAssertEqual(state.update(interface: "en0", addresses: ips, route: "A",
+                                    cellular: true, vpnDetected: true), .publish(nil))
+        XCTAssertNil(state.current)
+        XCTAssertFalse(state.vpnDetected)
+        for name in ["utun2", "pdp_ip0", "bridge0", "en", "en0tun", ""] {
+            _ = state.update(interface: name, addresses: ips, route: "A", vpnDetected: true)
+            XCTAssertNil(state.current)
+        }
+        _ = state.update(interface: "en0", addresses: ["198.18.0.1/15"], route: "A", vpnDetected: true)
+        XCTAssertNil(state.current)
+        _ = state.update(interface: "en7", addresses: ips, route: "B", vpnDetected: true)
+        XCTAssertEqual(state.current?.generation, 2)
+        XCTAssertEqual(state.update(interface: "en7", addresses: [], route: "B", vpnDetected: true), .publish(nil))
+    }
+
+    func testLoopbackAndScopedProxyPolicy() {
+        func policy(_ settings: [String: Any]) -> NetworkSnapshot.ProxyPolicy {
+            NetworkSnapshot.proxyPolicy(settings, on: "en0")
+        }
+        XCTAssertEqual(policy([:]), .none)
+        XCTAssertEqual(policy(["HTTPEnable": 1, "HTTPProxy": "127.0.0.1"]), .local)
+        XCTAssertEqual(policy(["SOCKSEnable": 1, "SOCKSProxy": "::1"]), .local)
+        XCTAssertEqual(policy(["HTTPSEnable": 1, "HTTPSProxy": "localhost"]), .local)
+        let remote: [String: Any] = ["HTTPEnable": 1, "HTTPProxy": "10.0.1.2"]
+        XCTAssertEqual(policy(["__SCOPED__": ["utun4": ["HTTPEnable": 0]]]), .none)
+        XCTAssertEqual(policy(["__SCOPED__": ["utun4": remote]]), .local)
+        XCTAssertEqual(policy(["__SCOPED__": ["utun4": remote, "en0": remote]]), .blocked)
+        XCTAssertEqual(policy(["HTTPEnable": 1, "HTTPProxy": "127.0.0.1.example"]), .blocked)
+        XCTAssertEqual(policy(["ProxyAutoConfigEnable": 1]), .blocked)
+    }
+
     func testOnlyChangesPublishAndApprovalAfterLossIsNew() {
         var state = NetworkSnapshot()
         let ips = ["192.168.1.2/24", "fd00::99/64"]

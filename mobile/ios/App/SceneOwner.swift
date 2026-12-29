@@ -40,9 +40,9 @@ import LandRemoteCore
             if self.path.snapshot != next.snapshot {
                 self.pathInvalidated?()
                 if self.busy { self.disconnect(SessionFailure.network.rawValue, revokeNetwork: true) }
+                self.thermal = ThermalBudget()
             }
             self.path = next
-            self.thermal = ThermalBudget()
             self.refresh()
         }
         let center = NotificationCenter.default

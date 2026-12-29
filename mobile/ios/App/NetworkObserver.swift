@@ -7,11 +7,13 @@ import LandRemoteCore
 struct NetworkStatus: Equatable {
     let snapshot: NetworkConfig?
     let label: String
+    let vpnDetected: Bool
     var permitsLAN: Bool { snapshot != nil }
 
-    init(snapshot: NetworkConfig? = nil, label: String = "正在检查网络") {
+    init(snapshot: NetworkConfig? = nil, label: String = "正在检查网络", vpnDetected: Bool = false) {
         self.snapshot = snapshot
         self.label = label
+        self.vpnDetected = vpnDetected
     }
 }
 
@@ -40,33 +42,32 @@ final class NetworkObserver {
             return NetworkStatus(label: label)
         }
         guard path.status == .satisfied else { return denied("网络未连接") }
-        guard !path.isConstrained, !path.isExpensive, !path.usesInterfaceType(.cellular) else {
+        let cellular = path.usesInterfaceType(.cellular)
+        guard !path.isConstrained, !path.isExpensive, !cellular else {
             return denied("蜂窝、计费或低数据模式网络不可用")
         }
-        // availableInterfaces is ordered by preference and may include idle
-        // tunnels. Veto actual other/loopback routes, not their mere presence.
-        guard !path.usesInterfaceType(.other), !path.usesInterfaceType(.loopback),
-              let nic = path.availableInterfaces.first(where: {
-                  ($0.type == .wifi || $0.type == .wiredEthernet) && path.usesInterfaceType($0.type)
-              }), !Self.hasProxy(on: nic.name) else { return denied("请关闭代理或 VPN，使用无线或有线局域网") }
+        guard !path.usesInterfaceType(.loopback),
+              let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] else {
+            return denied("无法验证局域网路径")
+        }
+        let tunnel = path.usesInterfaceType(.other)
         let gateways = path.gateways.map { String(describing: $0) }.sorted().joined(separator: ",")
-        let route = "\(nic.index)/\(nic.type)/\(path.supportsIPv4)/\(path.supportsIPv6)/\(gateways)"
-        let addresses = Self.addresses(on: nic.name, path: path)
-        _ = snapshots.update(interface: nic.name, addresses: addresses, route: route)
-        guard let approved = snapshots.current else { return denied("未找到可用的局域网地址") }
-        return NetworkStatus(snapshot: approved, label: nic.type == .wifi ? "无线局域网" : "有线局域网")
-    }
-
-    private static func hasProxy(on name: String) -> Bool {
-        guard let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] else {
-            return true
+        for nic in path.availableInterfaces {
+            guard nic.type == .wifi || nic.type == .wiredEthernet,
+                  path.usesInterfaceType(nic.type) || tunnel,
+                  NetworkSnapshot.eligible(nic.name, up: true, loopback: false) else { continue }
+            let addresses = Self.addresses(on: nic.name, path: path)
+            guard !NetworkSnapshot.normalize(addresses).isEmpty else { continue }
+            let proxy = NetworkSnapshot.proxyPolicy(settings, on: nic.name)
+            guard proxy != .blocked else { return denied("请检查局域网代理设置") }
+            let route = "\(nic.index)/\(nic.type)/\(path.supportsIPv4)/\(path.supportsIPv6)/\(gateways)"
+            _ = snapshots.update(interface: nic.name, addresses: addresses, route: route,
+                                 cellular: cellular, vpnDetected: tunnel || proxy == .local)
+            guard let approved = snapshots.current else { break }
+            return NetworkStatus(snapshot: approved, label: nic.type == .wifi ? "无线局域网" : "有线局域网",
+                                 vpnDetected: snapshots.vpnDetected)
         }
-        let scoped = settings["__SCOPED__"] as? [String: [String: Any]]
-        return ["HTTPEnable", "HTTPSEnable", "SOCKSEnable", "ProxyAutoConfigEnable",
-                "ProxyAutoDiscoveryEnable"].contains { key in
-            (settings[key] as? NSNumber)?.boolValue == true ||
-                (scoped?[name]?[key] as? NSNumber)?.boolValue == true
-        }
+        return denied("未找到可用的无线或有线局域网地址")
     }
 
     // BSD can omit trailing zero bytes in a sockaddr netmask. Copy only
@@ -94,6 +95,7 @@ final class NetworkObserver {
             let entry = node.pointee
             cursor = entry.ifa_next
             guard String(cString: entry.ifa_name) == name,
+                  entry.ifa_flags & UInt32(IFF_RUNNING) != 0,
                   NetworkSnapshot.eligible(name, up: entry.ifa_flags & UInt32(IFF_UP) != 0,
                                            loopback: entry.ifa_flags & UInt32(IFF_LOOPBACK) != 0),
                   let address = entry.ifa_addr, let mask = entry.ifa_netmask else { continue }

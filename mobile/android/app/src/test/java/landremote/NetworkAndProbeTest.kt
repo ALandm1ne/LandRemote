@@ -5,10 +5,35 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class NetworkAndProbeTest {
+    @Test fun vpnRequiresApprovedPhysicalWifi() {
+        fun reason(vpn: Boolean = true, blocked: Boolean? = false,
+                   physical: Boolean = true, unmetered: Boolean = true, proxy: Boolean = false,
+                   name: String = "wlan0", privateLan: Boolean = true) =
+            wifiBlockReason(vpn, blocked, physical, unmetered, proxy, name, privateLan)
+
+        assertEquals("", defaultBlockReason(true, true, false, false, false))
+        assertEquals("", defaultBlockReason(true, null, false, false, false))
+        assertEquals("vpn_locked", defaultBlockReason(true, false, false, false, false))
+        assertEquals("cellular", defaultBlockReason(false, null, true, false, false))
+        assertEquals("blocked", defaultBlockReason(true, true, false, false, true))
+        assertEquals("", reason())
+        assertEquals("blocked", reason(blocked = true))
+        assertEquals("blocked", reason(blocked = null))
+        assertEquals("vpn", reason(physical = false))
+        assertEquals("metered", reason(unmetered = false))
+        assertEquals("", reason(vpn = false, unmetered = false))
+        assertEquals("proxy", reason(proxy = true))
+        assertEquals("no_lan_address", reason(privateLan = false))
+        for (name in listOf("tun0", "utun2", "rmnet0", "wg0", "")) {
+            assertEquals("unavailable", reason(name = name))
+        }
+    }
+
     @Test fun filterAndOrderNumericAddresses() {
         val dropped = listOf(
             "fe80::1", "febf::1%wlan0", "::", "::1", "ff02::1", "169.254.1.1", "127.0.0.1",
-            "0.0.0.0", "224.0.0.1", "::ffff:10.0.0.1", "::ffff:a00:1", "example.test", "10.1", "10.0.0.999",
+            "0.0.0.0", "198.18.0.1", "198.19.1.2", "224.0.0.1", "::ffff:10.0.0.1", "::ffff:a00:1",
+            "example.test", "10.1", "10.0.0.999",
         ).map { it to 24 } + listOf("10.0.0.1" to 33, "fd00::1" to 129, "10.0.0.1" to -1)
         assertEquals(LanAddresses(emptyList(), false), eligibleAddresses(dropped))
         val result = eligibleAddresses(dropped + listOf(

@@ -154,7 +154,14 @@ class ControllerClient(
             } catch (_: IllegalArgumentException) {
                 return@runOnOwner failure("invalid_request")
             }
-            val client = factory.open(stateDir, this)
+            val client = try {
+                factory.open(stateDir, this)
+            } catch (error: IllegalStateException) {
+                if (command is Management.Pair && error.message == "network_unavailable") {
+                    return@runOnOwner failure("pair_network_denied")
+                }
+                throw error
+            }
             bridge = client
             schedule(if (command is Management.Pair) pairing else owner) {
                 val result = WireCodec.decodeResponse(client.request(request))
