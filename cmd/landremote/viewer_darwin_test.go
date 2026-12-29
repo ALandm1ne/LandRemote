@@ -1,12 +1,18 @@
 package main
 
 import (
+	"encoding/base64"
 	"encoding/json"
-	"landremote/internal/input"
-	"landremote/internal/winmedia"
+	"net/netip"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"landremote/internal/input"
+	"landremote/internal/peerstate"
+	rv "landremote/internal/rendezvous"
+	"landremote/internal/winmedia"
 )
 
 func TestMacInputLease(t *testing.T) {
@@ -176,5 +182,88 @@ func TestMacNegotiation(t *testing.T) {
 				t.Fatal(offer)
 			}
 		}
+	}
+}
+
+// Exercise the same generation rotation and flock across both helpers.
+func TestMacSharedPeerStore(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "private")
+	s := openPeerStore(dir)
+	id, err := rv.NewEphemeralIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := rv.PeerRecord{DeviceID: id.DeviceID, Role: rv.RoleHost, PairedAt: 1, PubKey: base64.StdEncoding.EncodeToString(id.Public)}
+	unlock, err := peerstate.LockControllerDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, e := s.List(); e == nil {
+		t.Fatal("viewer ignored pairing lock")
+	}
+	if err := peerstate.UpsertLocked(rv.NewPeerStore(dir), r); err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	a, _, err := s.CheckAllowed(r.DeviceID)
+	if err != nil || a.RevokedEpoch == 0 {
+		t.Fatal(err)
+	}
+	if err = s.Upsert(r); err != nil {
+		t.Fatal(err)
+	}
+	b, _, err := s.CheckAllowed(r.DeviceID)
+	if err != nil || samePair(a, b) || b.RevokedEpoch != a.RevokedEpoch+1 {
+		t.Fatal("generation not advanced", err)
+	}
+}
+func TestMacLANResample(t *testing.T) {
+	ctx := t.Context()
+	dst := netip.MustParseAddrPort("192.168.10.10:51270")
+	local := netip.MustParseAddr("192.168.10.20")
+	var requests int
+	s := lanSampler{hint: func() netip.AddrPort { return dst }, resolve: func(ip netip.Addr) (endpoint, error) {
+		if !ip.IsValid() {
+			return endpoint{}, errDirectDial
+		}
+		return endpoint{IP: local, Index: 3}, nil
+	}, refresh: func() { requests++ }}
+	if e, err := s.sample(ctx); err != nil || e.IP != local {
+		t.Fatal(err)
+	}
+	dst = netip.AddrPort{} // expired LAN hint
+	if e, err := s.sample(ctx); err == nil || e.IP.IsValid() || requests == 0 {
+		t.Fatal("stale route")
+	}
+	dst = netip.MustParseAddrPort("192.168.11.10:51270")
+	local = netip.MustParseAddr("192.168.11.20")
+	if e, err := s.sample(ctx); err != nil || e.IP != local {
+		t.Fatal("failed to rebind", err)
+	}
+	dst = netip.MustParseAddrPort("192.168.11.30:51270")
+	if _, err := s.sample(ctx); err == nil {
+		t.Fatal("did not invalidate changed peer address")
+	}
+	if e, err := s.sample(ctx); err != nil || e.IP != local {
+		t.Fatal("failed to rediscover", err)
+	}
+}
+func TestMacConnectDeadline(t *testing.T) {
+	var budget connectBudget
+	timeout := make(chan struct{}, 2)
+	notify := func() { timeout <- struct{}{} }
+	budget.arm(time.Hour, notify)
+	if budget.clear() {
+		t.Fatal("healthy session expired")
+	}
+	budget.arm(10*time.Millisecond, notify)
+	budget.arm(time.Hour, notify)
+	select {
+	case <-timeout:
+	case <-time.After(time.Second):
+		t.Fatal("retry reset the deadline")
+	}
+	if !budget.clear() {
+		t.Fatal("timeout not recorded")
 	}
 }

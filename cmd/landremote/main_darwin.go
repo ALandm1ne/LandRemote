@@ -5,15 +5,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	rv "landremote/internal/rendezvous"
 	"net"
 	"net/netip"
 	"os"
 	ossignal "os/signal"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
+
+	rv "landremote/internal/rendezvous"
 )
 
 // Only the app's inherited descriptors carry the viewer protocol. There is
@@ -24,48 +26,131 @@ func (v inheritedViewer) Accept() (net.Conn, error) { return v.Conn, nil }
 func (v inheritedViewer) Addr() net.Addr            { return v.LocalAddr() }
 func (v inheritedViewer) Close() error              { return nil }
 
-func discoverHost(ctx context.Context, id *rv.Identity, store *localPeerStore, peer string) (netip.AddrPort, error) {
-	var empty netip.AddrPort
-	t, err := openProfileLAN(rv.SignalProfile{})
-	if err != nil {
-		return empty, err
-	}
-	defer t.Close()
-	ctx, cancel := context.WithTimeout(ctx, 14*time.Second)
-	defer cancel()
-	service := rv.NewLANDiscoveryService(id, func() ([]rv.PeerRecord, error) {
-		r, _, e := store.CheckAllowed(peer)
-		if e != nil {
-			return nil, e
+// Keep the transport alive and probe even while the status connection is
+// healthy. Direct endpoints are hints, never a substitute for authentication.
+func startViewerDiscovery(c *directSignalClient, rec rv.PeerRecord) <-chan struct{} {
+	found := make(chan struct{}, 1)
+	service := rv.NewLANDiscoveryService(c.id, func() ([]rv.PeerRecord, error) {
+		current, _, err := c.store.CheckAllowed(rec.DeviceID)
+		if err != nil || !samePair(rec, current) {
+			return nil, rv.ErrPeerRevoked
 		}
-		return []rv.PeerRecord{r}, nil
+		return []rv.PeerRecord{current}, nil
 	})
 	service.AllowAddr = lanAddressFilter(rv.SignalProfile{})
-	found := make(chan netip.AddrPort, 1)
-	service.OnDiscovered = func(who string, addr netip.AddrPort) {
-		if who == peer && addr.Port() != 0 {
+	service.OnDiscovered = func(id string, addr netip.AddrPort) {
+		if id != rec.DeviceID || !addr.IsValid() || addr.Port() == 0 {
+			return
+		}
+		old := c.hint(id)
+		c.UpdateLANHint(id, addr)
+		if old != addr && c.hint(id) == addr {
+			pulse(found)
+		}
+	}
+	// Leaving Online unset keeps the upstream 20 s refresh below the 90 s TTL.
+	c.runLAN(service, rv.SignalProfile{}, nil)
+	// A first probe may be lost while either NIC is rejoining multicast.
+	// Retry before the initial 14 s budget and after a lost status channel.
+	c.workers.Go(func() {
+		retry := time.NewTicker(4 * time.Second)
+		defer retry.Stop()
+		for {
 			select {
-			case found <- addr:
-			default:
+			case <-c.ctx.Done():
+				return
+			case <-retry.C:
+				if !c.PeerOnline(rec.DeviceID) || !c.hint(rec.DeviceID).IsValid() {
+					service.ProbeNow()
+				}
 			}
 		}
+	})
+	return found
+}
+
+func sampleLANPeer(ip netip.Addr) (endpoint, error) {
+	if !ip.IsValid() {
+		return endpoint{}, errDirectDial
 	}
-	stopped := make(chan error, 1)
-	go func() { stopped <- service.Run(ctx, t) }()
-	tick := time.NewTicker(3200 * time.Millisecond)
-	defer tick.Stop()
-	for {
-		select {
-		case addr := <-found:
-			return addr, nil
-		case <-ctx.Done():
-			return empty, ctx.Err()
-		case e := <-stopped:
-			return empty, e
-		case <-tick.C:
-			service.ProbeNow()
+	s, err := networkInventory()
+	if err != nil {
+		return endpoint{}, err
+	}
+	candidates, err := (profileDialPolicy{direct: true}).bindings(s, netip.Addr{}, ip)
+	if err != nil {
+		return endpoint{}, err
+	}
+	for _, b := range candidates {
+		if b.VerifyPeer(ip) == nil {
+			return endpoint{Interface: b.Interface, IP: b.Source, Index: int(b.IfIndex), PrefixLen: b.PrefixLen}, nil
 		}
 	}
+	return endpoint{}, ErrEgressUnverified
+}
+
+// Serialized across watcher and negotiation. Withdraw the previous route
+// even when only the host's DHCP address or listening port changed.
+type lanSampler struct {
+	mu      sync.Mutex
+	last    netip.AddrPort
+	hint    func() netip.AddrPort
+	resolve func(netip.Addr) (endpoint, error)
+	refresh func()
+}
+
+func (s *lanSampler) sample(ctx context.Context) (endpoint, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ctx.Err() != nil {
+		return endpoint{}, ctx.Err()
+	}
+	addr := s.hint()
+	changed := s.last.IsValid() && s.last != addr
+	s.last = addr
+	if changed {
+		s.refresh()
+		return endpoint{}, errDirectDial
+	}
+	ep, err := s.resolve(addr.Addr())
+	if err != nil {
+		s.refresh()
+		return endpoint{}, errDirectDial
+	}
+	return ep, nil
+}
+
+type connectBudget struct {
+	mu      sync.Mutex
+	timer   *time.Timer
+	expired bool
+}
+
+func (b *connectBudget) arm(d time.Duration, stop func()) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.timer != nil || b.expired {
+		return
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(d, func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if timer == b.timer {
+			b.expired = true
+			stop()
+		}
+	})
+	b.timer = timer
+}
+func (b *connectBudget) clear() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.timer != nil {
+		b.timer.Stop()
+		b.timer = nil
+	}
+	return b.expired
 }
 
 func viewerSession(ctx context.Context, dir, peer string, readOnly bool, rate uint32, codec string) error {
@@ -78,26 +163,6 @@ func viewerSession(ctx context.Context, dir, peer string, readOnly bool, rate ui
 	if err != nil || rec.Role != rv.RoleHost || rec.DeviceID != peer {
 		return errors.New("unpaired")
 	}
-	dst, err := discoverHost(ctx, id, store, peer)
-	if err != nil || !dst.IsValid() {
-		return errors.New("discovery")
-	}
-	rows, err := physical(ctx)
-	if err != nil {
-		return errors.New("network")
-	}
-	var selected endpoint
-	var b EgressBinding
-	for _, ep := range rows {
-		binding, e := resolveLegacyEgress(ep)
-		if e == nil && binding.VerifyPeer(dst.Addr()) == nil {
-			selected, b = ep, binding
-			break
-		}
-	}
-	if !selected.IP.IsValid() {
-		return errors.New("network")
-	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	client, err := newDirectSignalClient(ctx, id, store, rv.ProfileConfig{}, nil)
@@ -105,19 +170,25 @@ func viewerSession(ctx context.Context, dir, peer string, readOnly bool, rate ui
 		return errors.New("signal")
 	}
 	defer client.Close()
-	client.dialer, err = rv.NewDirectDialer(rv.DirectConfig{
-		Identity: id, DialPolicy: b, HandshakeTimeout: 4 * time.Second, IOTimeout: 3 * time.Second, ReadTimeout: 24 * time.Hour,
-		AuthorizePeer: func(who string) bool {
-			r, _, e := store.CheckAllowed(peer)
-			return e == nil && who == peer && r.Role == rv.RoleHost && r.DeviceID == peer
-		},
-	})
-	if err != nil {
-		return errors.New("signal")
-	}
-	client.UpdateLANHint(peer, dst)
+	changes := startViewerDiscovery(client, rec)
+	refresh := func() { pulse(client.rebind); client.lan.ProbeNow() }
+	sampler := lanSampler{hint: func() netip.AddrPort { return client.hint(peer) }, resolve: sampleLANPeer, refresh: refresh}
+	// Only this outgoing viewer is subscribed. Drain auxiliary event queues
+	// so long-running discovery cannot block delivery of session messages.
 	mux := newSignalRouter(ctx, client)
 	go mux.Run(ctx)
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-mux.status.Incoming():
+			case <-mux.status.Events():
+			case <-mux.host.Incoming():
+			case <-mux.host.Events():
+			}
+		}
+	}()
 	route, release, err := mux.openViewer(ctx, peer)
 	if err != nil {
 		return errors.New("signal")
@@ -161,17 +232,43 @@ func viewerSession(ctx context.Context, dir, peer string, readOnly bool, rate ui
 		}
 	}()
 	go func() { defer stopView(); io.Copy(os.Stdout, app) }()
-	cfg := PairedVideoControllerConfig{BindMedia: quality.bind, Identity: id, Store: store, PeerID: peer, Client: route, LocalIP: selected.IP,
+	var budget connectBudget
+	defer budget.clear()
+	budget.arm(30*time.Second, stopView)
+	initial := time.NewTimer(14 * time.Second)
+	defer initial.Stop()
+	select {
+	case <-viewCtx.Done():
+		return nil
+	case <-changes:
+	case <-initial.C:
+		return errors.New("discovery")
+	}
+	cfg := PairedVideoControllerConfig{BindMedia: quality.bind, Identity: id, Store: store, PeerID: peer, Client: route,
 		DisableAudio: true, Visible: true, CaptureKeyboard: !readOnly, ReadOnly: readOnly, Redact: true,
-		DisplayConfig: defaultPeerDisplayConfig(),
-		SampleEndpoint: func(context.Context) (endpoint, error) {
-			if b.VerifyPeer(dst.Addr()) != nil {
-				return endpoint{}, ErrEgressUnverified
+		DisplayConfig: defaultPeerDisplayConfig(), SampleEndpoint: sampler.sample, OSNotify: changes, PollInterval: 2 * time.Second,
+		OnConnected: func(uint64, videoPath, string) { budget.clear() },
+		OnTearDown: func(reason string) {
+			switch reason {
+			case "ip_changed", "link_lost", "rtp_timeout", "format_rejected":
+				budget.arm(35*time.Second, stopView)
+				refresh()
+				// A dead TCP connection may still be cached. The next signed offer
+				// must use the latest LAN hint and the current v0.3.1 dial policy.
+				client.mu.Lock()
+				var old []*rv.DirectConn
+				for k, dc := range client.conns {
+					if k.peer == peer {
+						old = append(old, dc)
+					}
+				}
+				client.mu.Unlock()
+				for _, dc := range old {
+					dc.Close()
+				}
 			}
-			return selected, nil
 		},
 	}
-
 	pipe.configure(&cfg, dir)
 	telemetry := cfg.OnVideoMetrics
 	cfg.OnVideoMetrics = func(bytes, drops int64, rtt float64) {
@@ -179,6 +276,9 @@ func viewerSession(ctx context.Context, dir, peer string, readOnly bool, rate ui
 		quality.observe(bytes, drops, rtt)
 	}
 	err = RunPairedVideoController(viewCtx, cfg)
+	if budget.clear() {
+		return errors.New("reconnect_timeout")
+	}
 	if err != nil && viewCtx.Err() == nil {
 
 		var end hostVideoEnd
@@ -204,7 +304,7 @@ func main() {
 	if _, err := io.ReadFull(os.Stdin, peer[:]); err != nil || e != nil {
 		os.Exit(2)
 	}
-	rate := uint64(40)
+	rate := uint64(20)
 	if len(os.Args) >= 3 {
 		var err error
 		rate, err = strconv.ParseUint(os.Args[2], 10, 32)

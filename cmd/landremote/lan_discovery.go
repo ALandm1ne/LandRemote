@@ -221,6 +221,10 @@ func (c *directSignalClient) startLAN(addrs boundAddresses) {
 	s.AllowAddr = lanAddressFilter(p)
 	s.OnDiscovered = c.UpdateLANHint
 	s.Online = c.PeerOnline
+	c.runLAN(s, p, addrs)
+}
+
+func (c *directSignalClient) runLAN(s *rendezvous.LANDiscoveryService, p rendezvous.SignalProfile, addrs boundAddresses) {
 	c.lan = s
 	c.rebind = make(chan struct{}, 1)
 	c.workers.Go(func() {
