@@ -103,7 +103,9 @@ jobs:
           go get "golang.org/x/mobile/bind@$MOBILE_VERSION"
           gomobile init
           mkdir -p mobile/android/build
-          flags=(-s -w)
+          # github.com/wlynxg/anet v0.0.5 (via pion/transport) linknames net.zoneCache on Android;
+          # struct ipv6ZoneCache matches Go 1.27.4 identically.
+          flags=(-s -w -checklinkname=0)
           if [[ "$GITHUB_EVENT_NAME" != pull_request && -n "$SIGNAL_URL" ]]; then
             [[ "$SIGNAL_URL" == wss://* ]]
             # Quote the entire assignment for Go's flag parser. Never eval or echo flags.
