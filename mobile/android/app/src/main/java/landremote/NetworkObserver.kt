@@ -9,6 +9,42 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import java.net.InetAddress
+import java.util.concurrent.atomic.AtomicLong
+
+internal data class LanAddresses(val addresses: List<String>, val hasPrivateLan: Boolean)
+
+internal fun eligibleAddresses(links: List<Pair<String, Int>>): LanAddresses {
+    val candidates = links.mapNotNull { (host, prefix) ->
+        val literal = host.substringBefore('%')
+        val v6 = ':' in literal
+        if (prefix !in 0..(if (v6) 128 else 32)) return@mapNotNull null
+        // Accept only numeric literals, never a name that could trigger DNS.
+        if (v6) {
+            if (literal.any { it !in "0123456789abcdefABCDEF:." }) return@mapNotNull null
+        } else {
+            val octets = literal.split('.')
+            if (octets.size != 4 || octets.any {
+                    val value = it.toIntOrNull() ?: -1
+                    value !in 0..255 || value.toString() != it
+                }) return@mapNotNull null
+        }
+        val ip = runCatching { InetAddress.getByName(literal) }.getOrNull() ?: return@mapNotNull null
+        val bytes = ip.address
+        // Mapped IPv6 literals can be returned as Inet4Address by the JVM.
+        if (v6 && bytes.size != 16 || ip.isLinkLocalAddress || ip.isLoopbackAddress ||
+            ip.isAnyLocalAddress || ip.isMulticastAddress) return@mapNotNull null
+        // Like Go's ValidExternalAddress, exclude broadcast and the proxy TUN range.
+        if (!v6 && (bytes.all { it == (-1).toByte() } ||
+                (bytes[0].toInt() and 255) == 198 && (bytes[1].toInt() and 255) in 18..19)) return@mapNotNull null
+        ip to "$literal/$prefix"
+    }.distinctBy { it.first }.sortedBy { it.first.address.size }.take(16)
+    val privateLan = candidates.any { (ip, _) ->
+        val bytes = ip.address
+        if (bytes.size == 4) ip.isSiteLocalAddress else (bytes[0].toInt() and 0xfe) == 0xfc
+    }
+    return LanAddresses(candidates.map { it.second }, privateLan)
+}
 
 /** Observe a single default network. No background requests or cellular retries. */
 class NetworkObserver(context: Context, private val changed: (Path?) -> Unit) : AutoCloseable {
@@ -27,43 +63,52 @@ class NetworkObserver(context: Context, private val changed: (Path?) -> Unit) : 
         val transport: Transport,
         val unmetered: Boolean,
         val allowed: Boolean,
+        val interfaceName: String,
+        val addresses: List<String>,
+        val generation: ULong,
+        val blockReason: String,
         private val properties: LinkProperties
     ) {
+        fun toNetworkConfig() = NetworkConfig(generation, interfaceName, addresses)
+
         // This single-client process stays pinned through native drain. Losing this network
         // must break sockets. A new default route requires a fresh user action.
         fun pinned(manager: ConnectivityManager, factory: NativeFactory): NativeFactory {
             check(allowed && transport == Transport.WIFI)
             return NativeFactory { stateDir, events ->
-                check(manager.activeNetwork == network && manager.getLinkProperties(network) == properties)
-                val caps = checkNotNull(manager.getNetworkCapabilities(network))
-                check(isWifi(caps) && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == unmetered)
-                check(manager.boundNetworkForProcess == null && manager.bindProcessToNetwork(network))
-                try {
-                    val delegate = factory.open(stateDir, events)
-                    object : NativeControllerBridge by delegate {
-                        override fun close() {
-                            // M1 Close can return before its callback drain. The owner has
-                            // requested disconnect. Keep the original network through BYE.
-                            try {
-                                val start = SystemClock.elapsedRealtime()
-                                while (true) {
-                                    val state = WireCodec.decodeStatus(delegate.request(WireCodec.status()))
-                                    // Fail closed before M1's two-second worker join timeout.
-                                    check(SystemClock.elapsedRealtime() - start in 0L until 1_800L)
-                                    if (state.state == "idle" && !state.foreground) break
-                                    SystemClock.sleep(20)
-                                }
-                            } finally {
-                                delegate.close()
-                            }
-                            // On an ambiguous close leave the pin intact. ControllerClient
-                            // fences subsequent attempts until the process is restarted.
-                            check(manager.bindProcessToNetwork(null))
-                        }
-                    }
+                val caps = manager.getNetworkCapabilities(network)
+                check(manager.activeNetwork == network && manager.getLinkProperties(network) == properties &&
+                    caps != null && isWifi(caps) &&
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == unmetered &&
+                    manager.boundNetworkForProcess == null && manager.bindProcessToNetwork(network)
+                ) { "network_unavailable" }
+                val delegate = try {
+                    factory.open(stateDir, events)
                 } catch (error: Throwable) {
                     manager.bindProcessToNetwork(null)
                     throw error
+                }
+                try {
+                    val reply = WireCodec.decodeResponse(delegate.request(WireCodec.setNetwork(toNetworkConfig())))
+                    check(reply.ok && reply == ControllerResponse(true))
+                } catch (error: Throwable) {
+                    runCatching { delegate.close() }
+                    manager.bindProcessToNetwork(null)
+                    throw IllegalStateException("network_unavailable", error)
+                }
+                object : NativeControllerBridge by delegate {
+                    override fun close() {
+                        // Close cancels Pair. Only a fully drained client can release the process pin.
+                        delegate.close()
+                        val start = SystemClock.elapsedRealtime()
+                        while (true) {
+                            val state = WireCodec.decodeStatus(delegate.request(WireCodec.status()))
+                            check(SystemClock.elapsedRealtime() - start in 0L until 2_500L)
+                            if (state.state == "closed") break
+                            SystemClock.sleep(20)
+                        }
+                        check(manager.bindProcessToNetwork(null))
+                    }
                 }
             }
         }
@@ -72,6 +117,8 @@ class NetworkObserver(context: Context, private val changed: (Path?) -> Unit) : 
     }
 
     private companion object {
+        private val generations = AtomicLong(0)
+
         fun isWifi(caps: NetworkCapabilities) =
             caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
                 !caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
@@ -92,13 +139,26 @@ class NetworkObserver(context: Context, private val changed: (Path?) -> Unit) : 
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> Transport.WIFI
                 else -> Transport.OTHER
             }
-            val allowed = blocked == false && isWifi(caps) && props.httpProxy == null &&
-                !props.interfaceName.isNullOrBlank() && props.linkAddresses.isNotEmpty()
-            Path(network, transport, caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED), allowed, props)
+            val interfaceName = props.interfaceName.orEmpty()
+            val lan = eligibleAddresses(props.linkAddresses.mapNotNull { link ->
+                link.address.hostAddress?.let { it to link.prefixLength }
+            })
+            val reason = when {
+                blocked != false -> "blocked"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) ||
+                    !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) -> "vpn"
+                transport == Transport.CELLULAR -> "cellular"
+                !isWifi(caps) -> "unavailable"
+                props.httpProxy != null -> "proxy"
+                interfaceName.isBlank() || lan.addresses.isEmpty() || !lan.hasPrivateLan -> "no_lan_address"
+                else -> ""
+            }
+            Path(network, transport, caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED),
+                reason.isEmpty(), interfaceName, lan.addresses, published?.generation ?: 0uL, reason, props)
         }
         if (published != next) {
-            published = next
-            changed(next)
+            published = next?.copy(generation = generations.incrementAndGet().toULong())
+            changed(published)
         }
     }
 

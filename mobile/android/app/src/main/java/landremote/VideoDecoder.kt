@@ -373,8 +373,15 @@ class VideoDecoder internal constructor(
             } else name in legacyAvc
         }
 
-        private class Candidate(val info: MediaCodecInfo, val caps: CodecCapabilities) {
-            fun supports(w: Int, h: Int, fps: Int) = runCatching {
+        internal interface DecodeCandidate {
+            val highLevel: Int
+            fun supports(w: Int, h: Int, fps: Int): Boolean
+        }
+
+        private class Candidate(val info: MediaCodecInfo, val caps: CodecCapabilities) : DecodeCandidate {
+            override val highLevel = level("high")
+
+            override fun supports(w: Int, h: Int, fps: Int) = runCatching {
                 caps.videoCapabilities?.areSizeAndRateSupported(w, h, fps.toDouble()) == true
             }.getOrDefault(false)
 
@@ -402,7 +409,8 @@ class VideoDecoder internal constructor(
                     caps.isFeatureRequired(CodecCapabilities.FEATURE_TunneledPlayback) ||
                     caps.colorFormats.none {
                         it == CodecCapabilities.COLOR_FormatYUV420SemiPlanar ||
-                            it == CodecCapabilities.COLOR_FormatYUV420Flexible
+                            it == CodecCapabilities.COLOR_FormatYUV420Flexible ||
+                            it == CodecCapabilities.COLOR_FormatSurface
                     }
                 ) return@runCatching null
                 Candidate(info, caps)
@@ -413,17 +421,23 @@ class VideoDecoder internal constructor(
         fun probe(maxFps: Int): DecodeLimits? {
             if (maxFps < 30) return null
             val available = runCatching { candidates() }.getOrNull() ?: return null
-            val sizes = listOf(3840 to 2160, 2560 to 1440, 1920 to 1088, 1280 to 720)
-            for (fps in listOf(60, 30)) {
-                if (fps > maxFps) continue
+            return selectDecodeLimits(available, maxFps)
+        }
+
+        internal fun selectDecodeLimits(candidates: List<DecodeCandidate>, maxFps: Int): DecodeLimits? {
+            val sizes = listOf(3840 to 2160, 2560 to 1600, 2560 to 1440, 1920 to 1088, 1280 to 720)
+            for (minimum in listOf(52, 10)) {
                 for ((w, h) in sizes) {
-                    val candidate = available.firstOrNull {
-                        it.level("high") >= 10 && it.supports(w, h, fps)
-                    } ?: continue
-                    return DecodeLimits(
-                        verified = true, maxWidth = w, maxHeight = h, maxFps = fps,
-                        maxLevel = minOf(52, candidate.level("high")), maxMemoryBytes = MAX_MEMORY,
-                    )
+                    for (fps in listOf(60, 30)) {
+                        if (fps > maxFps) continue
+                        val candidate = candidates.firstOrNull {
+                            it.highLevel >= minimum && it.supports(w, h, fps)
+                        } ?: continue
+                        return DecodeLimits(
+                            verified = true, maxWidth = w, maxHeight = h, maxFps = fps,
+                            maxLevel = minOf(52, candidate.highLevel), maxMemoryBytes = MAX_MEMORY,
+                        )
+                    }
                 }
             }
             return null

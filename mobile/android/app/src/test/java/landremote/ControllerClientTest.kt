@@ -98,6 +98,7 @@ class ControllerClientTest : ControllerClient.Listener {
         val host = "b".repeat(64)
         val key = java.util.Base64.getEncoder().encodeToString(ByteArray(32))
         var paired = false
+        var confirmed = false
         var revoked = false
         var label = "Desktop"
         val success = """{"ok":true}"""
@@ -116,7 +117,13 @@ class ControllerClientTest : ControllerClient.Listener {
                     "list_peers" -> {
                         val row = if (!paired) "" else
                             """{"device_id":"$host","pubkey":"$key","role":"host","paired_at":33,"label":"$label","revoked":$revoked,"revoked_epoch":2}"""
-                        """{"ok":true,"device_id":"$local","peers":[$row]}"""
+                        val pending = if (paired && !confirmed) ""","pending_sas":{"$host":"012345"}""" else ""
+                        """{"ok":true,"device_id":"$local","peers":[$row]$pending}"""
+                    }
+                    "confirm_pair" -> {
+                        check(request.getString("peer_id") == host)
+                        confirmed = true
+                        success
                     }
                     "upsert_peer" -> {
                         val row = request.getJSONObject("peer")
@@ -141,6 +148,9 @@ class ControllerClientTest : ControllerClient.Listener {
         assertTrue(runCommand(Management.ConfigureSignal("wss://signal.example", "", ""), factory).ok)
         val verification = runCommand(Management.Pair("ABCD-EFGH-JKLM-NPQR", host), factory).pairing
         assertEquals("012345", verification?.sas)
+        assertEquals("012345", runCommand(Management.ListPeers, factory).directory?.pendingSas?.get(host))
+        assertTrue(runCommand(Management.ConfirmPair(host), factory).ok)
+        assertTrue(requireNotNull(runCommand(Management.ListPeers, factory).directory).pendingSas.isEmpty())
         val peer = list().single()
         assertEquals(verification?.peerId, peer.deviceId)
         assertFalse(peer.revoked)
@@ -152,17 +162,72 @@ class ControllerClientTest : ControllerClient.Listener {
         assertEquals("peer_revoked", runCommand(rename, factory).error)
     }
 
+    @Test fun importAndResetEffectiveSignal() {
+        val factory = NativeFactory { _, proxy ->
+            for (state in listOf("idle", "managing", "closing", "closed")) {
+                proxy.onState(WireCodec.encodeStatus(ControllerStatus(true, state, true, false, "", false)))
+            }
+            Bridge { request ->
+                when (request.getString("command")) {
+                    "get_signal_config" ->
+                        """{"ok":true,"signal":{"source":"builtin","url":"wss://host","cert_pin":"","has_token":true}}"""
+                    "import_signal_config" -> {
+                        check(request.getString("bundle") == "{}" && !request.has("token"))
+                        """{"ok":true}"""
+                    }
+                    "configure_signal" -> {
+                        check(listOf("url", "cert_pin", "token").all { request.getString(it).isEmpty() })
+                        """{"ok":true}"""
+                    }
+                    else -> error("Unexpected request")
+                }
+            }
+        }
+        assertTrue(runCommand(Management.ImportSignalConfig("{}"), factory).ok)
+        assertTrue(runCommand(Management.ConfigureSignal("", "", ""), factory).ok)
+        assertEquals(SignalSummary("builtin", "wss://host", "", true),
+            runCommand(Management.GetSignalConfig, factory).signal)
+    }
+
+    @Test fun unconfirmedPeerCannotStartStreaming() {
+        val factory = NativeFactory { _, _ ->
+            Bridge { request ->
+                when (request.getString("command")) {
+                    "set_budget" -> """{"ok":true,"budget":${WireCodec.encodeBudget(limits.budget())}}"""
+                    "status" -> WireCodec.encodeStatus(ControllerStatus(true, "idle", true, true, "", true))
+                    "connect" -> """{"ok":false,"error":"sas_unconfirmed"}"""
+                    else -> """{"ok":true}"""
+                }
+            }
+        }
+        val client = ControllerClient(this, Executor { it.run() }, { 1L }, factory, { limits })
+        try {
+            client.start("test", "b".repeat(64), "", 30)
+            assertEquals("sas_unconfirmed", replies.poll(3, TimeUnit.SECONDS)?.error)
+        } finally {
+            client.close()
+        }
+    }
+
     @Test fun constructorErrorsAndWrongSuccessShapesFailClosed() {
-        for (message in listOf("store_locked", "secret_store_unavailable", "private diagnostic")) {
+        for (message in listOf("store_locked", "secret_store_unavailable", "network_unavailable", "private diagnostic")) {
             val result = runCommand(Management.ListPeers, NativeFactory { _, _ -> throw Exception(message) })
             assertEquals(if (message == "private diagnostic") "controller_error" else message, result.error)
         }
         val empty = NativeFactory { _, _ -> Bridge { """{"ok":true}""" } }
+        assertEquals("invalid_response", runCommand(Management.GetSignalConfig, empty).error)
         assertEquals("invalid_response", runCommand(Management.ListPeers, empty).error)
         assertEquals("invalid_response", runCommand(Management.Pair("ABCD-EFGH-JKLM-NPQR", ""), empty).error)
         val host = "b".repeat(64)
         val wrong = NativeFactory { _, _ -> Bridge { """{"ok":true,"peer_id":"$host","sas":"123456"}""" } }
         assertEquals("invalid_response", runCommand(Management.RevokePeer(host), wrong).error)
+        assertEquals("invalid_response", runCommand(Management.GetSignalConfig, wrong).error)
+        val signal = NativeFactory { _, _ -> Bridge {
+            """{"ok":true,"signal":{"source":"none","url":"","cert_pin":"","has_token":false}}"""
+        } }
+        for (command in listOf(Management.ListPeers, Management.ConfirmPair(host), Management.ImportSignalConfig("{}"))) {
+            assertEquals("invalid_response", runCommand(command, signal).error)
+        }
     }
 
     @Test fun closingCancelsBlockedPairAndDropsItsLateResult() {

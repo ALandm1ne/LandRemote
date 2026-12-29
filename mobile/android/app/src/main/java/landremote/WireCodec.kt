@@ -95,22 +95,41 @@ data class PeerRecord(
     }
 }
 
-data class PeerDirectory(val deviceId: String, val peers: List<PeerRecord>) {
+data class NetworkConfig(val generation: ULong, val interfaceName: String, val addresses: List<String>) {
+    init {
+        require(generation != 0uL && interfaceName.isNotEmpty() && interfaceName.trim() == interfaceName)
+        require(interfaceName.codePointCount(0, interfaceName.length) <= 64 && interfaceName.none { it.isISOControl() })
+        require(addresses.size in 1..16 && addresses.all { it.isNotBlank() && it.none { c -> c.isISOControl() } })
+    }
+}
+
+data class SignalSummary(val source: String, val url: String, val certPin: String, val hasToken: Boolean) {
+    init {
+        require(source in setOf("none", "builtin", "custom"))
+    }
+}
+
+private fun isSas(value: String) = value.length == 6 && value.all { it in '0'..'9' }
+
+data class PeerDirectory(
+    val deviceId: String, val peers: List<PeerRecord>, val pendingSas: Map<String, String> = emptyMap(),
+) {
     init {
         val ids = mutableSetOf(deviceId)
         require(isDeviceId(deviceId) && peers.all { ids.add(it.deviceId) })
+        require(pendingSas.all { (id, sas) -> id != deviceId && id in ids && isSas(sas) })
     }
 }
 
 class Pairing(val peerId: String, val sas: String) {
     init {
-        require(isDeviceId(peerId) && sas.length == 6 && sas.all { it in '0'..'9' })
+        require(isDeviceId(peerId) && isSas(sas))
     }
 }
 
 data class ControllerResponse(
     val ok: Boolean, val error: String? = null, val budget: DecodeBudget? = null,
-    val directory: PeerDirectory? = null, val pairing: Pairing? = null,
+    val directory: PeerDirectory? = null, val pairing: Pairing? = null, val signal: SignalSummary? = null,
 )
 
 object WireCodec {
@@ -262,6 +281,14 @@ object WireCodec {
         return json("command" to "set_profile", "profile" to profile)
     }
 
+    fun setNetwork(network: NetworkConfig?): String {
+        val payload = network?.run {
+            val array = addresses.joinToString(",", "[", "]", transform = ::quote)
+            Nested(json("generation" to generation, "interface" to interfaceName, "addresses" to Nested(array)))
+        }
+        return json("command" to "set_network", "network" to (payload ?: JsonNull))
+    }
+
     fun connect(peer: String): String {
         require(peer.isNotEmpty() && utf8Size(peer) <= MAX_JSON)
         return json("command" to "connect", "peer" to peer)
@@ -279,12 +306,58 @@ object WireCodec {
 
     internal fun submitTextCommit(text: String) = json("command" to "submit_text_commit", "text" to text)
 
-    fun configureSignal(url: String, certPin: String = "", token: String = ""): String {
-        require(url.startsWith("wss://") && utf8Size(url) <= 2048 && utf8Size(certPin) <= 102)
-        val authority = url.removePrefix("wss://").substringBefore('/')
-        require(authority.isNotBlank() && '@' !in authority && '?' !in url && '#' !in url)
+    private fun validateToken(token: String) {
         require(utf8Size(token) <= 4096 && token.trim() == token && token.none { it.isISOControl() })
+    }
+
+    private fun validTcpAddress(address: String): Boolean {
+        val port = address.substringAfterLast(':', "")
+        if (port.isEmpty() || port.first() == '0' || !port.all { it in '0'..'9' } ||
+            (port.toIntOrNull() ?: 0) !in 1..65535) return false
+        val host = address.substringBeforeLast(':')
+        if (host.startsWith('[') && host.endsWith(']')) {
+            val ip = host.substring(1, host.lastIndex)
+            return ':' in ip && ip.all { it in "0123456789abcdefABCDEF:." } &&
+                runCatching { java.net.URI.create("tcp://$address").host != null }.getOrDefault(false)
+        }
+        val name = host.removeSuffix(".")
+        if (name.length !in 1..253) return false
+        val labels = name.split('.')
+        if (labels.all { it.matches(Regex("[0-9]+|0[xX][0-9a-fA-F]*")) }) {
+            return name == host && labels.size == 4 && labels.all {
+                (it.toIntOrNull() ?: -1) in 0..255 && (it.length == 1 || it.first() != '0')
+            }
+        }
+        return labels.all {
+            it.length in 1..63 && it.first() != '-' && it.last() != '-' && it.matches(Regex("[a-zA-Z0-9-]+"))
+        }
+    }
+
+    fun configureSignal(url: String, certPin: String = "", token: String = ""): String {
+        require(utf8Size(url) <= 2048 && url.none { it.isWhitespace() || it.isISOControl() })
+        require(utf8Size(certPin) <= 102 && certPin.trim() == certPin && certPin.none { it.isISOControl() })
+        validateToken(token)
+        when {
+            url.isEmpty() -> require(certPin.isEmpty() && token.isEmpty())
+            url.startsWith("wss://") -> {
+                val authority = url.removePrefix("wss://").substringBefore('/')
+                require(authority.isNotBlank() && '@' !in authority && '?' !in url && '#' !in url)
+            }
+            url.startsWith("tcp://") || url.startsWith("tcp-tls://") -> {
+                require(token.isEmpty() && (url.startsWith("tcp-tls://") || certPin.isEmpty()))
+                require(validTcpAddress(url.substringAfter("://")))
+            }
+            else -> throw IllegalArgumentException("invalid_request")
+        }
         return json("command" to "configure_signal", "url" to url, "cert_pin" to certPin, "token" to token)
+    }
+
+    fun getSignalConfig() = json("command" to "get_signal_config")
+
+    fun importSignalConfig(bundle: String, token: String? = null): String {
+        require(bundle.isNotEmpty() && utf8Size(bundle) <= MAX_JSON)
+        token?.let(::validateToken)
+        return json("command" to "import_signal_config", "bundle" to bundle, "token" to token)
     }
 
     fun listPeers() = json("command" to "list_peers")
@@ -294,6 +367,11 @@ object WireCodec {
     fun revokePeer(peerId: String): String {
         require(isDeviceId(peerId))
         return json("command" to "revoke_peer", "peer_id" to peerId)
+    }
+
+    fun confirmPair(peerId: String): String {
+        require(isDeviceId(peerId))
+        return json("command" to "confirm_pair", "peer_id" to peerId)
     }
 
     fun pair(code: String, hostHint: String = ""): String {
@@ -332,8 +410,16 @@ object WireCodec {
                 ControllerResponse(true, budget = obj("budget").budget())
             }
             has("peers") -> {
-                size(3)
-                ControllerResponse(true, directory = PeerDirectory(text("device_id"), records("peers").map { it.peer() }))
+                size(if (has("pending_sas")) 4 else 3)
+                val pending = if (has("pending_sas")) obj("pending_sas").strings() else emptyMap()
+                ControllerResponse(true, directory = PeerDirectory(text("device_id"), records("peers").map { it.peer() }, pending))
+            }
+            has("signal") -> {
+                size(2)
+                ControllerResponse(true, signal = obj("signal").run {
+                    size(4)
+                    SignalSummary(text("source"), text("url"), text("cert_pin"), bool("has_token"))
+                })
             }
             has("peer_id") -> {
                 size(3)
@@ -353,6 +439,7 @@ private class Fields(private val entries: Map<String, Any>) {
     fun size(expected: Int) = require(entries.size == expected)
     fun has(name: String) = name in entries
     fun obj(name: String) = requireNotNull(entries[name] as? Fields)
+    fun strings() = entries.mapValues { (_, value) -> requireNotNull(value as? String) }
     fun records(name: String) = requireNotNull(entries[name] as? List<*>).map { requireNotNull(it as? Fields) }
     fun bool(name: String) = requireNotNull(entries[name] as? Boolean)
     fun text(name: String) = requireNotNull(entries[name] as? String)
@@ -379,7 +466,7 @@ private fun parse(raw: String, allowDirectory: Boolean = false): Fields {
     return RecordReader(raw).read().also { require(length <= WireCodec.MAX_JSON || it.has("peers")) }
 }
 
-/** Closed records with one level of nesting for budget or the peer array. */
+/** Only the pending SAS map has dynamic keys and may be empty. */
 private class RecordReader(private val raw: String) {
     private var index = 0
 
@@ -401,21 +488,24 @@ private class RecordReader(private val raw: String) {
         return true
     }
 
-    private fun record(nested: Boolean): Fields {
+    private fun record(nested: Boolean, pending: Boolean = false): Fields {
         require(eat('{'))
         val entries = mutableMapOf<String, Any>()
+        if (pending && eat('}')) return Fields(entries)
+        val limit = if (pending) 8192 else 20
         do {
             val name = string()
-            require(name !in entries && entries.size < 20 && eat(':'))
+            require(name !in entries && entries.size < limit && eat(':'))
             whitespace()
+            if (pending) require(isDeviceId(name) && raw.getOrNull(index) == '"')
             entries[name] = when (raw.getOrNull(index)) {
                 '"' -> {
                     val decimal = name == "epoch" || name == "seq" || name == "captureNs" || name == "receivedNs"
                     string(allowEscape = !decimal)
                 }
                 '{' -> {
-                    require(!nested && name == "budget")
-                    record(nested = true)
+                    require(!nested && name in setOf("budget", "pending_sas", "signal"))
+                    record(nested = true, pending = name == "pending_sas")
                 }
                 '[' -> {
                     require(!nested && name == "peers" && eat('['))
@@ -492,10 +582,12 @@ private fun utf8Size(value: String, limit: Int = WireCodec.MAX_JSON): Int {
 }
 
 private class Nested(val json: String)
+private object JsonNull
 
 private fun json(vararg fields: Pair<String, Any?>): String {
     val result = fields.filter { it.second != null }.joinToString(",", "{", "}") { (name, value) ->
         val token = when (value) {
+            JsonNull -> "null"
             is String -> quote(value)
             is Nested -> value.json
             is Boolean, is Int, is Long, is ULong, is Double -> value.toString()

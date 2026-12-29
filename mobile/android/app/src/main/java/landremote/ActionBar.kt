@@ -24,7 +24,7 @@ internal data class ViewerModel(
     val active: Boolean = false,
     val foreground: Boolean = false,
     val surfaceReady: Boolean = false,
-    val network: String = "Waiting for Wi-Fi",
+    val network: String = "等待 Wi-Fi 连接",
     val wifi: Boolean = false,
     val fps: Int = 30,
     val notice: String = ""
@@ -66,31 +66,22 @@ internal fun ControllerScreen(
 }
 
 @Composable
-private fun ActionBar(model: ViewerModel, disconnect: () -> Unit) {
-    BoxWithConstraints(Modifier.fillMaxWidth().background(colors.surface)) {
-        val showTitle = maxWidth >= 420.dp || !model.active
-        val showNetwork = maxWidth >= 600.dp
-        Row(
-            Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(horizontal = 12.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            if (showTitle) {
-                Text("LandRemote", color = colors.onSurface, fontWeight = FontWeight.SemiBold,
-                    style = MaterialTheme.typography.titleMedium)
-            }
-            Text(
-                "Read-Only", color = Color(0xFF8AB0FF), style = MaterialTheme.typography.labelMedium,
-                modifier = Modifier.background(Color(0xFF1C2744), RoundedCornerShape(50))
-                    .padding(horizontal = 10.dp, vertical = 5.dp)
-            )
-            Spacer(Modifier.weight(1f))
-            if (showNetwork) Text(model.network, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-            if (model.active) {
-                TextButton(onClick = disconnect, modifier = Modifier.heightIn(min = 48.dp)) {
-                    Text("Disconnect", color = colors.error, maxLines = 1)
-                }
-            }
+internal fun ActionBar(model: ViewerModel, disconnect: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().background(colors.surface).heightIn(min = 56.dp).padding(horizontal = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text("LandRemote", color = colors.onSurface, fontWeight = FontWeight.SemiBold,
+            style = MaterialTheme.typography.titleMedium, maxLines = 1)
+        Text(
+            "只读预览", color = Color(0xFF8AB0FF), style = MaterialTheme.typography.labelMedium,
+            modifier = Modifier.background(Color(0xFF1C2744), RoundedCornerShape(50))
+                .padding(horizontal = 10.dp, vertical = 5.dp)
+        )
+        Spacer(Modifier.weight(1f))
+        if (model.active) {
+            TextButton(onClick = disconnect) { Text("断开连接", color = colors.error, maxLines = 1) }
         }
     }
 }
@@ -108,12 +99,12 @@ private fun ConnectPanel(model: ViewerModel, onPeer: (String) -> Unit, connect: 
                 .verticalScroll(rememberScrollState()).padding(vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text("View a paired desktop", style = MaterialTheme.typography.headlineSmall, color = colors.onBackground)
+            Text("查看已配对的电脑", style = MaterialTheme.typography.headlineSmall, color = colors.onBackground)
             val hint = when {
-                ControllerBinding.factory == null -> "Offline build · Controller AAR unavailable"
-                model.fps == 0 -> "Let this device cool before reconnecting."
-                !model.wifi -> model.network + " · Connect to Wi-Fi to continue."
-                else -> model.network + " · Hardware H.264 · Up to " + model.fps + " fps"
+                ControllerBinding.factory == null -> "离线版本 · 未加载原生控制器"
+                model.fps == 0 -> "机身温度较高，请稍候冷却后再连接"
+                !model.wifi -> model.network + " · 请先连接 Wi-Fi"
+                else -> model.network + " · H.264 硬件解码 · 最高 " + model.fps + " fps"
             }
             Text(hint, style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
             val field: @Composable (Modifier) -> Unit = { modifier ->
@@ -122,7 +113,7 @@ private fun ConnectPanel(model: ViewerModel, onPeer: (String) -> Unit, connect: 
                     onValueChange = { value ->
                         if (value.length <= 256 && value.none { it.isISOControl() }) onPeer(value)
                     },
-                    label = { Text("Paired device ID") },
+                    label = { Text("已配对设备 ID") },
                     enabled = ControllerBinding.factory != null,
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
@@ -135,7 +126,7 @@ private fun ConnectPanel(model: ViewerModel, onPeer: (String) -> Unit, connect: 
                     enabled = model.canConnect, shape = RoundedCornerShape(10.dp),
                     modifier = modifier.heightIn(min = 52.dp)
                 ) {
-                    Text("Connect")
+                    Text("只读连接")
                 }
             }
             if (wide) {

@@ -16,6 +16,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -26,20 +27,24 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import java.util.ArrayDeque
 import java.util.concurrent.Executor
+import kotlinx.coroutines.launch
 
 private sealed class Form {
     object Pair : Form()
@@ -75,8 +80,10 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
     private var verification by mutableStateOf<Pairing?>(null)
     private var form by mutableStateOf<Form?>(null)
     private var locked by mutableStateOf(false)
-    private var pairing = false
-    private var successNotice = ""
+    private val queue = ArrayDeque<Management>()
+    private var currentCommand by mutableStateOf<Management?>(null)
+    private var signalSummary by mutableStateOf<SignalSummary?>(null)
+    private var selectedPeer by mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -89,39 +96,44 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
             onReady = { model = model.copy(surfaceReady = it) }
             onAck = { ack -> session?.acknowledge(ack) }
             onPresent = ::presented
-            onFailure = { disconnect("Video stopped. Reconnect to start a new session.") }
+            onFailure = { disconnect("视频已停止，请重新连接。") }
         }
         foreground = ForegroundOwner(this) { eligible ->
             model = model.copy(foreground = eligible)
             if (eligible) {
-                manage(Management.ListPeers)
+                refreshDirectory()
             } else {
                 form = null
+                selectedPeer = null
+                signalSummary = null
                 verification = null
                 directory = null
                 retireManagement()
-                disconnect("Session ended for privacy.")
+                disconnect("为保护隐私，已断开连接。")
             }
         }
         lifecycle.addObserver(foreground)
         thermal = ThermalBudget(applicationContext) { fps ->
-            if (session != null && fps < requestedFps) disconnect("Power or temperature limit changed.")
+            if (session != null && fps < requestedFps) disconnect("电量或温度限制已变化，请重新连接。")
             model = model.copy(fps = fps)
         }
         networks = NetworkObserver(applicationContext) { updated ->
-            if (session != null) disconnect("Network changed. Reconnect on Wi-Fi.")
-            if (pairing) {
+            if (session != null) disconnect("网络已切换，请连接 Wi-Fi 后重试。")
+            if (currentCommand is Management.Pair) {
                 retireManagement()
-                model = model.copy(notice = "Wi-Fi changed. Refresh before pairing again.")
+                model = model.copy(notice = "Wi-Fi 已切换，请刷新后重新配对。")
             }
             path = updated
             thermal.networkChanged(updated?.allowed == true && updated.unmetered)
-            val route = when {
-                updated == null -> "Waiting for Wi-Fi"
-                updated.transport == NetworkObserver.Transport.CELLULAR -> "Cellular blocked"
-                !updated.allowed -> "Wi-Fi unavailable"
-                updated.unmetered -> "Wi-Fi"
-                else -> "Metered Wi-Fi"
+            val route = when (updated?.blockReason) {
+                null -> "等待 Wi-Fi 连接"
+                "cellular" -> "已阻止蜂窝网络"
+                "vpn" -> "Wi-Fi 不可用（已开启 VPN）"
+                "proxy" -> "Wi-Fi 不可用（已配置系统代理）"
+                "no_lan_address" -> "Wi-Fi 不可用（未获取到局域网地址）"
+                "blocked" -> "Wi-Fi 不可用（系统已限制网络访问）"
+                "" -> if (updated.unmetered) "Wi-Fi" else "按流量计费 Wi-Fi"
+                else -> "Wi-Fi 不可用"
             }
             model = model.copy(network = route, wifi = updated?.allowed == true)
         }
@@ -141,44 +153,84 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
         )
     }
 
+    private fun refreshDirectory() {
+        manage(Management.ListPeers)
+        manage(Management.GetSignalConfig)
+    }
+
     private fun manage(command: Management) {
+        if (ControllerBinding.factory == null || !foreground.refresh() || session != null) return
+        queue.addLast(command)
+        startNext()
+    }
+
+    private fun startNext() {
         val factory = ControllerBinding.factory ?: return
-        if (!foreground.refresh() || management != null || session != null) return
+        if (management != null || !foreground.refresh() || session != null) return
+        val command = queue.pollFirst() ?: return
         val transport = if (command is Management.Pair) {
-            val wifi = path?.takeIf { it.allowed } ?: return
+            val wifi = path?.takeIf { it.allowed }
+            if (wifi == null) {
+                model = model.copy(notice = "请连接可用的局域网 Wi-Fi 后重试。")
+                startNext()
+                return
+            }
             wifi.pinned(checkNotNull(applicationContext.getSystemService(ConnectivityManager::class.java)), factory)
         } else factory
         form = null
-        pairing = command is Management.Pair
-        successNotice = when (command) {
-            is Management.ConfigureSignal -> "Signal server saved."
-            is Management.UpsertPeer -> "Device renamed."
-            is Management.RevokePeer -> "Device revoked."
-            else -> ""
+        currentCommand = command
+        if (command !== Management.ListPeers && command !== Management.GetSignalConfig) {
+            model = model.copy(notice = "")
         }
-        if (command !== Management.ListPeers) model = model.copy(notice = "")
         val operation = client(transport)
         management = operation
         operation.manage(noBackupFilesDir.absolutePath, command)
     }
 
-    private fun retireManagement() {
+    private fun finishManagement() {
         management?.close()
         management = null
-        pairing = false
+        currentCommand = null
+    }
+
+    private fun retireManagement() {
+        queue.clear()
+        finishManagement()
     }
 
     override fun managed(source: ControllerClient, response: ControllerResponse) {
         if (source !== management || !foreground.refresh()) return
-        retireManagement()
-        if (locked) model = model.copy(notice = "")
-        locked = false
-        directory = response.directory
-        if (response.directory == null) {
-            verification = response.pairing
-            model = model.copy(notice = successNotice)
-            manage(Management.ListPeers)
+        val command = checkNotNull(currentCommand)
+        finishManagement()
+        when (command) {
+            Management.ListPeers -> {
+                if (locked) model = model.copy(notice = "")
+                locked = false
+                directory = checkNotNull(response.directory)
+                verification = null
+            }
+            Management.GetSignalConfig -> signalSummary = checkNotNull(response.signal)
+            else -> {
+                // Never offer a stale record while reloading after a trust change.
+                directory = null
+                verification = response.pairing
+                selectedPeer = verification?.peerId
+                val message = when (command) {
+                    is Management.ConfigureSignal -> if (command.url.isEmpty()) "已清除自定义信令设置。" else "信令设置已保存。"
+                    is Management.ImportSignalConfig -> "已导入桌面端配置。"
+                    is Management.UpsertPeer -> "设备已重命名。"
+                    is Management.RevokePeer -> "已撤销配对。"
+                    is Management.ConfirmPair -> "已确认安全码一致。"
+                    else -> ""
+                }
+                model = model.copy(notice = message)
+                if (command is Management.ConfigureSignal || command is Management.ImportSignalConfig) {
+                    signalSummary = null
+                    refreshDirectory()
+                } else manage(Management.ListPeers)
+            }
         }
+        startNext()
     }
 
     private fun connect(peer: String) {
@@ -186,14 +238,15 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
         val factory = ControllerBinding.factory ?: return
         thermal.refresh()
         if (!foreground.refresh() || !model.copy(peer = peer).canConnect || !viewer.ready || !network.allowed) return
-        if (management != null || session != null || verification != null ||
+        if (management != null || session != null || verification?.peerId == peer ||
+            directory?.pendingSas?.containsKey(peer) != false ||
             directory?.peers?.any { it.deviceId == peer && !it.revoked } != true) return
         val manager = checkNotNull(applicationContext.getSystemService(ConnectivityManager::class.java))
         val client = client(network.pinned(manager, factory))
         viewer.mask()
         session = client
         requestedFps = thermal.fps
-        model = model.copy(active = true, peer = "", notice = "Connecting…")
+        model = model.copy(active = true, peer = "", notice = "正在连接…")
         // Go resolves the default signal profile and any policy bound to this peer.
         client.start(noBackupFilesDir.absolutePath, peer, "", requestedFps)
     }
@@ -215,17 +268,17 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
     override fun status(source: ControllerClient, status: ControllerStatus) {
         if (session !== source) return
         when (status.state) {
-            "idle", "closed", "closing" -> disconnect("Session ended")
-            "authorizing", "negotiating", "connecting", "await_idr", "configuring",
+            "idle", "closed", "closing" -> disconnect("连接已结束")
+            "managing", "authorizing", "negotiating", "connecting", "await_idr", "configuring",
             "await_present", "streaming" -> Unit
-            else -> disconnect("Unknown controller state")
+            else -> disconnect("控制器状态异常，已断开连接。")
         }
     }
 
     override fun configure(source: ControllerClient, config: VideoConfig, budget: DecodeBudget) {
         if (session !== source || !foreground.refresh()) return
         viewToken = gate.beginView(config.epoch, config.configId)
-        model = model.copy(notice = "Waiting for video…")
+        model = model.copy(notice = "正在等待画面…")
         viewer.configure(config, budget)
     }
 
@@ -237,7 +290,7 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
         if (!foreground.refresh() || viewer.covered ||
             !gate.presented(viewToken, receipt, arrivalNs, SystemClock.elapsedRealtimeNanos())
         ) {
-            disconnect("Presentation expired")
+            disconnect("画面已过期，请重新连接。")
             return
         }
         client.present(receipt, arrivalNs)
@@ -247,33 +300,43 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
     override fun failed(source: ControllerClient, code: String) {
         if (source !== session && source !== management) return
         val message = when (code) {
-            "store_locked" -> "Unlock this device, then refresh to use your existing identity."
-            "secret_store_unavailable" -> "Secure storage is unavailable. Check the device lock settings."
-            "peer_revoked" -> "This device was revoked. Pair again to restore access."
-            "peer_unknown" -> "Device no longer paired. Check the device list."
-            "signal_unavailable" -> "Configure a signal server or use a direct pairing address."
-            "pair_failed" -> "Pairing failed. Check the host and use a fresh code."
-            "busy" -> "Controller busy. Try again when the operation finishes."
-            "closed" -> "Controller closed. Refresh and try again."
-            "read_only" -> "Only read-only viewing is available."
-            "platform_unavailable" -> "This build has no paired transport."
-            "invalid_request" -> "Check the fields and try again."
-            "native_unavailable" -> "The native controller requires an arm64 device."
-            "hardware_unavailable" -> "No verified hardware H.264 decoder."
-            "retirement_failed" -> "The previous connection could not close safely. Restart the app process."
-            "invalid_config", "invalid_video" -> "Unsupported video stream."
-            else -> "Could not complete the request. Refresh and try again."
+            "store_locked" -> "请先解锁手机，再刷新设备列表。"
+            "secret_store_unavailable" -> "安全存储不可用，请检查设备锁屏设置。"
+            "sas_unconfirmed" -> "请先与 Windows 被控端核对并确认 6 位安全码。"
+            "peer_revoked" -> "该设备的配对已撤销，请重新配对。"
+            "peer_unknown" -> "找不到已配对设备，请刷新设备列表。"
+            "signal_unavailable" -> "请配置信令服务器，或使用局域网直连地址配对。"
+            "pair_failed" -> "配对失败，请检查被控端并使用新的配对码。"
+            "network_unavailable" -> "当前网络不可用，请检查局域网 Wi-Fi 后重试。"
+            "busy" -> "控制器正忙，请稍后重试。"
+            "closed" -> "控制器已关闭，请刷新后重试。"
+            "read_only" -> "当前仅支持只读预览。"
+            "platform_unavailable" -> "此版本不支持连接被控端。"
+            "invalid_request" -> "输入有误，请检查填写的内容。"
+            "native_unavailable" -> "原生控制器不可用，请使用 arm64 设备。"
+            "hardware_unavailable" -> "未找到符合要求的 H.264 硬件解码器。"
+            "retirement_failed" -> "上次连接未能安全关闭，请完全退出应用后重新打开。"
+            "invalid_config" -> "不支持被控端的视频配置。"
+            "invalid_video" -> "视频数据异常，请重新连接。"
+            else -> "操作失败，请刷新后重试。"
         }
         if (source === session) disconnect(message) else {
-            retireManagement()
+            finishManagement()
             model = model.copy(notice = message)
         }
         if (code == "store_locked" || code == "secret_store_unavailable") {
             locked = true
             directory = null
             verification = null
+            signalSummary = null
+            retireManagement()
         }
-        if (code == "peer_revoked" || code == "peer_unknown") directory = null
+        if (code == "peer_revoked" || code == "peer_unknown" || code == "sas_unconfirmed") {
+            directory = null
+            verification = null
+            manage(Management.ListPeers)
+        }
+        startNext()
     }
 
     override fun onPause() {
@@ -314,22 +377,11 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
     private fun Workbench() {
         val editor = form
         BackHandler(enabled = model.active || editor != null) {
-            if (model.active) disconnect("Disconnected") else form = null
+            if (model.active) disconnect("已断开连接") else form = null
         }
         MaterialTheme(colorScheme = palette) {
             Column(Modifier.fillMaxSize().background(palette.background).windowInsetsPadding(WindowInsets.safeContent)) {
-                Row(
-                    Modifier.fillMaxWidth().background(palette.surface).heightIn(min = 56.dp).padding(horizontal = 16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    if (!model.active) Text("LandRemote", color = palette.onSurface, fontWeight = FontWeight.SemiBold)
-                    Text("Read-Only", color = palette.secondary, style = MaterialTheme.typography.labelMedium)
-                    Spacer(Modifier.weight(1f))
-                    if (model.active) {
-                        TextButton(onClick = { disconnect("Disconnected") }) { Text("Disconnect", color = palette.error) }
-                    }
-                }
+                ActionBar(model) { disconnect("已断开连接") }
                 Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
                     // Keep the covered surface mounted while managing peers so its size is known before Connect.
                     AndroidView(factory = { viewer }, modifier = Modifier.fillMaxSize())
@@ -339,7 +391,7 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
                         Surface(Modifier.fillMaxSize(), color = palette.background) {
                             Box(Modifier.fillMaxSize().imePadding(), contentAlignment = Alignment.TopCenter) {
                                 if (editor == null) Devices()
-                                else SettingsForm(editor, model.wifi, ::manage) { form = null }
+                                else SettingsForm(editor, model.wifi, signalSummary, ::manage) { form = null }
                             }
                         }
                     }
@@ -352,90 +404,110 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
     private fun Devices() {
         val available = management == null && model.foreground
         val peers = directory?.peers.orEmpty()
-        val result = verification
+        val pending = directory?.pendingSas.orEmpty()
+        val selected = selectedPeer?.takeIf { it in pending } ?: pending.keys.firstOrNull()
+        val result = verification ?: selected?.let { Pairing(it, pending.getValue(it)) }
+        val list = rememberLazyListState()
+        val scope = rememberCoroutineScope()
         LazyColumn(
-            Modifier.widthIn(max = 600.dp).fillMaxWidth(), contentPadding = PaddingValues(16.dp),
+            Modifier.widthIn(max = 600.dp).fillMaxWidth(), state = list, contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text("Paired devices", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+                    Text("我的设备", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
                     TextButton(onClick = {
                         if (!locked) model = model.copy(notice = "")
-                        manage(Management.ListPeers)
-                    }, enabled = available) { Text("Refresh", color = palette.secondary) }
+                        refreshDirectory()
+                    }, enabled = available) { Text("刷新", color = palette.secondary) }
                 }
                 val hint = when {
                     !model.wifi -> model.network
-                    model.fps == 0 -> "Let the device cool before connecting."
-                    else -> "${model.network} · Up to ${model.fps} fps"
+                    model.fps == 0 -> "机身温度较高，请稍候冷却后再连接"
+                    else -> "${model.network} · 最高 ${model.fps} fps"
                 }
                 Text(hint, color = palette.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
                 directory?.let {
-                    Text("This device · ${it.deviceId.take(12)}", color = palette.onSurfaceVariant,
+                    Text("本机 ID · ${it.deviceId.take(12)}", color = palette.onSurfaceVariant,
                         fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
                 }
+                signalSummary?.let { summary ->
+                    val description = when (summary.source) {
+                        "builtin" -> "内置默认服务器 · " + summary.url.substringAfter("://").substringBefore('/')
+                        "custom" -> "自定义 · " + summary.url + if (summary.hasToken) " · 已配置令牌" else ""
+                        else -> "未配置（可使用局域网直连配对）"
+                    }
+                    Text("信令：$description", color = palette.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                }
+                if (model.notice.isNotEmpty()) {
+                    if (locked) {
+                        Text(model.notice, Modifier.fillMaxWidth().background(palette.errorContainer, controlShape)
+                            .padding(12.dp), color = palette.error)
+                    } else Text(model.notice, style = MaterialTheme.typography.bodyMedium)
+                }
+                if (management != null) {
+                    Text(if (currentCommand is Management.Pair) "正在配对…" else "正在更新…", color = palette.secondary)
+                }
             }
-            if (model.notice.isNotEmpty()) item {
-                if (locked) {
-                    Text(model.notice, Modifier.fillMaxWidth().background(palette.errorContainer, controlShape)
-                        .padding(12.dp), color = palette.error)
-                } else Text(model.notice, style = MaterialTheme.typography.bodyMedium)
-            }
-            if (management != null) item {
-                Text(if (pairing) "Pairing…" else "Updating…", color = palette.secondary)
-            }
-            if (result != null) {
-                item {
-                    Text("Verify pairing with ${result.peerId.take(12)}", style = MaterialTheme.typography.titleMedium)
-                    Text(result.sas, color = palette.secondary, fontFamily = FontFamily.Monospace,
-                        style = MaterialTheme.typography.displaySmall)
-                    Text("Compare this SAS with the desktop. Revoke if the codes differ.")
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Button(onClick = { verification = null }, enabled = available, shape = controlShape) {
-                            Text("Codes match")
-                        }
-                        TextButton(onClick = { manage(Management.RevokePeer(result.peerId)) }, enabled = available) {
-                            Text("Revoke", color = palette.error)
+            if (result != null) item(key = "sas") {
+                Surface(Modifier.fillMaxWidth(), shape = controlShape, color = palette.surface) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("请核对 6 位安全码（${result.peerId.take(12)}）", style = MaterialTheme.typography.titleMedium)
+                        Text(result.sas, color = palette.secondary, fontFamily = FontFamily.Monospace,
+                            style = MaterialTheme.typography.displaySmall)
+                        Text("请与 Windows 被控端屏幕显示的安全码逐位比对；若被控端为服务托管模式，还需在桌面端点击同意。如不一致请立即撤销。")
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(onClick = { manage(Management.ConfirmPair(result.peerId)) },
+                                enabled = available, shape = controlShape) { Text("确认安全码一致") }
+                            TextButton(onClick = { manage(Management.RevokePeer(result.peerId)) }, enabled = available) {
+                                Text("撤销配对", color = palette.error)
+                            }
                         }
                     }
                 }
-                return@LazyColumn
             }
             item {
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Button(onClick = { form = Form.Pair }, enabled = available && !locked && model.wifi,
-                        shape = controlShape) { Text("Pair Device") }
+                        shape = controlShape) { Text("配对新设备") }
                     OutlinedButton(onClick = { form = Form.Signal }, enabled = available && !locked,
-                        shape = controlShape) { Text("Signal server", color = palette.secondary) }
+                        shape = controlShape) { Text("信令设置", color = palette.secondary) }
                 }
-            }
-            if (peers.isEmpty()) item {
-                if (directory != null) Text("No paired devices.", color = palette.onSurfaceVariant)
-                Button(onClick = {}, enabled = false, shape = controlShape) { Text("Connect") }
+                if (peers.isEmpty() && directory != null) Text("暂无已配对设备", color = palette.onSurfaceVariant)
             }
             items(peers, key = { it.deviceId }) { peer ->
+                val needsCheck = peer.deviceId in pending || verification?.peerId == peer.deviceId
+                val status = when {
+                    peer.revoked -> "已撤销"
+                    needsCheck -> "待核对安全码"
+                    else -> "已配对"
+                }
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     HorizontalDivider(color = palette.onSurface.copy(alpha = 0.08f))
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f).padding(top = 8.dp)) {
-                            Text(peer.label.ifBlank { "Desktop" }, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            Text(peer.label.ifBlank { "Windows 主机" }, maxLines = 1, overflow = TextOverflow.Ellipsis,
                                 style = MaterialTheme.typography.titleMedium)
-                            Text(peer.deviceId.take(12) + if (peer.revoked) " · Revoked" else " · Paired",
+                            Text("${peer.deviceId.take(12)} · $status",
                                 color = if (peer.revoked) palette.error else palette.onSurfaceVariant,
                                 fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
                         }
-                        if (!peer.revoked) TextButton(onClick = { form = Form.Rename(peer) }, enabled = available) {
-                            Text("Rename", color = palette.secondary)
+                        if (!peer.revoked && !needsCheck) TextButton(onClick = { form = Form.Rename(peer) }, enabled = available) {
+                            Text("重命名", color = palette.secondary)
                         }
                     }
                     if (!peer.revoked) Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Button(onClick = { connect(peer.deviceId) }, shape = controlShape,
-                            enabled = available && model.copy(peer = peer.deviceId).canConnect) {
-                            Text("Read-only connect")
+                        if (needsCheck) {
+                            OutlinedButton(onClick = {
+                                selectedPeer = peer.deviceId
+                                scope.launch { list.animateScrollToItem(1) }
+                            }, enabled = available, shape = controlShape) { Text("核对安全码", color = palette.secondary) }
+                        } else {
+                            Button(onClick = { connect(peer.deviceId) }, shape = controlShape,
+                                enabled = available && model.copy(peer = peer.deviceId).canConnect) { Text("只读连接") }
                         }
                         TextButton(onClick = { manage(Management.RevokePeer(peer.deviceId)) }, enabled = available) {
-                            Text("Revoke", color = palette.error)
+                            Text("撤销", color = palette.error)
                         }
                     }
                 }
@@ -447,11 +519,9 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
 // Inline sheets stay in the secure activity window. Dropping the sheet on focus
 // loss discards the drafts without saving even the text field's internal state.
 @Composable
-private fun SettingsForm(form: Form, wifi: Boolean, send: (Management) -> Unit, cancel: () -> Unit) {
-    var secret by remember { mutableStateOf("") }
-    var endpoint by remember { mutableStateOf("") }
-    var pin by remember { mutableStateOf("") }
-    val pair = form == Form.Pair
+private fun SettingsForm(
+    form: Form, wifi: Boolean, summary: SignalSummary?, send: (Management) -> Unit, cancel: () -> Unit,
+) {
     CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
         Column(
             Modifier.widthIn(max = 500.dp).fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp),
@@ -460,52 +530,122 @@ private fun SettingsForm(form: Form, wifi: Boolean, send: (Management) -> Unit, 
             if (form is Form.Rename) {
                 val peer = form.peer
                 var label by remember(peer) { mutableStateOf(peer.label) }
-                Text("Rename ${peer.deviceId.take(12)}", style = MaterialTheme.typography.titleLarge)
+                Text("重命名 · ${peer.deviceId.take(12)}", style = MaterialTheme.typography.titleLarge)
                 OutlinedTextField(
-                    value = label, label = { Text("Device name") }, modifier = Modifier.fillMaxWidth(),
+                    value = label, label = { Text("设备名称") }, modifier = Modifier.fillMaxWidth(),
                     shape = controlShape, singleLine = true, onValueChange = {
                         if (it.codePointCount(0, it.length) <= 64 && it.none { c -> c.isISOControl() }) label = it
                     },
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Button(onClick = { send(Management.UpsertPeer(peer.copy(label = label.trim()))) },
-                        enabled = label.isNotBlank() && label.trim() != peer.label, shape = controlShape) { Text("Save") }
-                    TextButton(onClick = cancel) { Text("Cancel", color = palette.secondary) }
+                        enabled = label.isNotBlank() && label.trim() != peer.label, shape = controlShape) { Text("保存") }
+                    TextButton(onClick = cancel) { Text("取消", color = palette.secondary) }
                 }
                 return@Column
             }
-            Text(if (pair) "Pair Device" else "Signal server", style = MaterialTheme.typography.titleLarge)
-            if (pair) {
-                Field("Pairing code", secret, 64, sensitive = true) { secret = it }
-                Field("Host ID or host:port (optional)", endpoint, 260) { endpoint = it }
-                if (!wifi) Text("Connect to Wi-Fi to pair.", color = palette.error)
-            } else {
-                Field("WSS URL", endpoint, 2048) { endpoint = it }
-                Field("SHA-256 certificate pin (optional)", pin, 102) { pin = it }
-                Field("Token (optional)", secret, 4096, sensitive = true) { secret = it }
-                Text("Saving an empty token clears the previous one.", color = palette.onSurfaceVariant,
-                    style = MaterialTheme.typography.bodySmall)
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Button(onClick = {
-                    val request = if (pair) Management.Pair(secret, endpoint.trim())
-                    else Management.ConfigureSignal(endpoint.trim(), pin.trim(), secret)
-                    secret = ""
-                    send(request)
-                }, enabled = if (pair) wifi && secret.isNotBlank() else endpoint.trim().startsWith("wss://"),
-                    shape = controlShape) { Text(if (pair) "Pair" else "Save") }
-                TextButton(onClick = cancel) { Text("Cancel", color = palette.secondary) }
-            }
+            if (form == Form.Pair) {
+                var code by remember { mutableStateOf("") }
+                var hint by remember { mutableStateOf("") }
+                Text("配对新设备", style = MaterialTheme.typography.titleLarge)
+                Field("配对码", code, 64, sensitive = true) { code = it }
+                Field("直连地址 (IP:端口) 或主机设备 ID（可选）", hint, 260) { hint = it }
+                Text("局域网直连配对请填 Windows 端显示的 IP:端口（如 192.168.1.10:49152）；通过信令服务器配对可留空或填 64 位设备 ID。",
+                    color = palette.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                if (!wifi) Text("请连接局域网 Wi-Fi 后再配对。", color = palette.error)
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Button(onClick = {
+                        val submitted = code
+                        code = ""
+                        send(Management.Pair(submitted, hint.trim()))
+                    }, enabled = wifi && code.isNotBlank(), shape = controlShape) { Text("开始配对") }
+                    TextButton(onClick = cancel) { Text("取消", color = palette.secondary) }
+                }
+            } else SignalSettings(summary, send, cancel)
         }
     }
 }
 
 @Composable
-private fun Field(title: String, value: String, limit: Int, sensitive: Boolean = false, update: (String) -> Unit) {
+private fun SignalSettings(summary: SignalSummary?, send: (Management) -> Unit, cancel: () -> Unit) {
+    val source = when (summary?.source) {
+        "builtin" -> "内置默认"
+        "custom" -> "自定义"
+        "none" -> "未配置"
+        else -> "暂时无法读取"
+    }
+    Text("信令与连接设置", style = MaterialTheme.typography.titleLarge)
+    Text("当前生效：$source", color = palette.onSurfaceVariant)
+    Text("手动配置", style = MaterialTheme.typography.titleMedium)
+    val custom = summary?.takeIf { it.source == "custom" }
+    var endpoint by remember { mutableStateOf(custom?.url.orEmpty()) }
+    var pin by remember { mutableStateOf(custom?.certPin.orEmpty()) }
+    var token by remember { mutableStateOf("") }
+    val url = endpoint.trim()
+    val wss = url.startsWith("wss://")
+    val tls = wss || url.startsWith("tcp-tls://")
+    Field("信令地址 (wss://、tcp:// 或 tcp-tls://)", endpoint, 2048) {
+        endpoint = it
+        if (!it.trim().startsWith("wss://")) token = ""
+        if (it.trim().startsWith("tcp://")) pin = ""
+    }
+    Field("SHA-256 证书指纹（可选，wss:// 或 tcp-tls://）", pin, 102, enabled = tls) { pin = it }
+    Field("鉴权令牌（可选，仅 wss://，留空保存将清除旧令牌）", token, 4096,
+        sensitive = true, enabled = wss) { token = it }
+    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        Button(onClick = {
+            val submitted = token
+            token = ""
+            send(Management.ConfigureSignal(url, pin.trim(), submitted))
+        }, enabled = tls || url.startsWith("tcp://"), shape = controlShape) { Text("保存") }
+        TextButton(onClick = { send(Management.ConfigureSignal("", "", "")) }, enabled = custom != null) {
+            Text("恢复默认/清除", color = if (custom == null) palette.onSurfaceVariant else palette.secondary)
+        }
+        TextButton(onClick = cancel) { Text("取消", color = palette.secondary) }
+    }
+    HorizontalDivider()
+    Text("导入桌面端配置", style = MaterialTheme.typography.titleMedium)
+    var bundle by remember { mutableStateOf("") }
+    var importedToken by remember { mutableStateOf("") }
+    var clear by remember { mutableStateOf(false) }
     OutlinedTextField(
-        value = value, onValueChange = { if (it.length <= limit && it.none { c -> c.isISOControl() }) update(it) },
-        modifier = Modifier.fillMaxWidth(), label = { Text(title) }, shape = controlShape, singleLine = true,
-        keyboardOptions = KeyboardOptions(keyboardType = if (sensitive) KeyboardType.Password else KeyboardType.Uri),
-        visualTransformation = if (sensitive) PasswordVisualTransformation() else VisualTransformation.None,
+        value = bundle, onValueChange = { if (it.length <= WireCodec.MAX_JSON) bundle = it },
+        label = { Text("桌面端导出的脱敏配置 JSON") }, modifier = Modifier.fillMaxWidth(),
+        minLines = 3, maxLines = 7, shape = controlShape,
     )
+    Field("鉴权令牌（可选，留空将自动沿用同地址原令牌）", importedToken, 4096,
+        sensitive = true, enabled = !clear) { importedToken = it }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Checkbox(checked = clear, onCheckedChange = {
+            clear = it
+            if (it) importedToken = ""
+        })
+        Text("同时清除已保存令牌")
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Button(onClick = {
+            val credential = if (clear) "" else importedToken.takeUnless { it.isBlank() }
+            importedToken = ""
+            send(Management.ImportSignalConfig(bundle, credential))
+        }, enabled = bundle.isNotBlank(), shape = controlShape) { Text("导入") }
+        TextButton(onClick = cancel) { Text("取消", color = palette.secondary) }
+    }
+}
+
+@Composable
+private fun Field(
+    title: String, value: String, limit: Int, sensitive: Boolean = false, enabled: Boolean = true,
+    update: (String) -> Unit,
+) {
+    // Long Chinese captions need to wrap independently of the single-line input.
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(title, style = MaterialTheme.typography.bodySmall, color = palette.onSurfaceVariant)
+        OutlinedTextField(
+            value = value, onValueChange = { if (it.length <= limit && it.none { c -> c.isISOControl() }) update(it) },
+            modifier = Modifier.fillMaxWidth().semantics { contentDescription = title },
+            enabled = enabled, shape = controlShape, singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = if (sensitive) KeyboardType.Password else KeyboardType.Uri),
+            visualTransformation = if (sensitive) PasswordVisualTransformation() else VisualTransformation.None,
+        )
+    }
 }

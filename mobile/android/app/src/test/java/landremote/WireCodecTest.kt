@@ -223,8 +223,73 @@ class WireCodecTest {
         assertEquals("""{"command":"submit_touch_tap","x":1.5,"y":2.0}""", WireCodec.submitTouchTap(1.5, 2.0))
         assertEquals("""{"command":"submit_text_commit","text":"x"}""", WireCodec.submitTextCommit("x"))
         for (code in listOf("store_locked", "secret_store_unavailable", "peer_revoked", "peer_unknown",
-            "signal_unavailable", "pair_failed", "busy", "closed", "read_only", "platform_unavailable")) {
+            "signal_unavailable", "pair_failed", "busy", "closed", "read_only", "platform_unavailable",
+            "sas_unconfirmed", "network_unavailable")) {
             assertEquals(ControllerResponse(false, code), WireCodec.decodeResponse("""{"ok":false,"error":"$code"}"""))
+        }
+    }
+
+    @Test fun networkSnapshotAndRevocation() {
+        val network = NetworkConfig(ULong.MAX_VALUE, "wlan0", listOf("10.0.0.2/24", "fd00::1/64"))
+        assertEquals("""{"command":"set_network","network":null}""", WireCodec.setNetwork(null))
+        assertEquals(
+            """{"command":"set_network","network":{"generation":18446744073709551615,"interface":"wlan0","addresses":["10.0.0.2/24","fd00::1/64"]}}""",
+            WireCodec.setNetwork(network),
+        )
+        rejects { network.copy(generation = 0uL) }
+        for (name in listOf("", " wlan0", "wlan0 ", "a\nb", "界".repeat(65))) rejects { network.copy(interfaceName = name) }
+        for (ips in listOf(emptyList(), listOf(" "), listOf("x\t"), List(17) { "x" })) rejects { network.copy(addresses = ips) }
+    }
+
+    @Test fun signalRequestsPreserveTokenPresenceAndCheckTransport() {
+        assertEquals("""{"command":"get_signal_config"}""", WireCodec.getSignalConfig())
+        assertEquals("""{"command":"import_signal_config","bundle":"{}"}""", WireCodec.importSignalConfig("{}", null))
+        assertEquals("""{"command":"import_signal_config","bundle":"{}","token":""}""", WireCodec.importSignalConfig("{}", ""))
+        assertEquals("""{"command":"import_signal_config","bundle":"{\"v\":1}","token":"abc"}""",
+            WireCodec.importSignalConfig("""{"v":1}""", "abc"))
+        rejects { WireCodec.importSignalConfig("") }
+        rejects { WireCodec.importSignalConfig("界".repeat(22000)) }
+        for (token in listOf(" x", "x ", "a\tb", "界".repeat(1366))) rejects { WireCodec.importSignalConfig("{}", token) }
+        for (url in listOf("", "tcp://host:1", "tcp-tls://[fd00::1]:65535", "wss://host/ws")) {
+            assertEquals("""{"command":"configure_signal","url":"$url","cert_pin":"","token":""}""",
+                WireCodec.configureSignal(url))
+        }
+        val pin = "a".repeat(64)
+        assertEquals(pin, JSONObject(WireCodec.configureSignal("tcp-tls://host:443", pin)).getString("cert_pin"))
+        for (url in listOf("tcp://host", "tcp://:1", "tcp://a b:1", "tcp://a\nb:1", "tcp://a:80/",
+            "tcp://a:0", "tcp://a:01", "tcp://a:65536", "tcp://a:+1", "tcp://a:1?x", "tcp-tls://a:1#x",
+            "tcp://user@host:1", "tcp://::1:2", "tcp://[bad]:1", "tcp://999.1.2.3:1", "wss:///ws")) {
+            rejects { WireCodec.configureSignal(url) }
+        }
+        for (url in listOf("", "tcp://host:1")) rejects { WireCodec.configureSignal(url, pin) }
+        for (url in listOf("", "tcp://host:1", "tcp-tls://host:1")) rejects { WireCodec.configureSignal(url, token = "x") }
+    }
+
+    @Test fun exactSignalSummaryAndPendingCodes() {
+        val local = "a".repeat(64)
+        val host = "b".repeat(64)
+        val key = Base64.getEncoder().encodeToString(ByteArray(32))
+        val row = """{"device_id":"$host","pubkey":"$key","role":"host","paired_at":1,"revoked":false}"""
+        val base = """{"ok":true,"device_id":"$local","peers":[$row]"""
+        fun decode(map: String) = WireCodec.decodeResponse("""$base,"pending_sas":$map}""").directory
+        assertEquals(WireCodec.decodeResponse("$base}").directory, decode("{}"))
+        assertEquals(mapOf(host to "001234"), decode("""{"$host":"001234"}""")?.pendingSas)
+        assertEquals("""{"command":"confirm_pair","peer_id":"$host"}""", WireCodec.confirmPair(host))
+        rejects { WireCodec.confirmPair(host.uppercase()) }
+        for (map in listOf("null", "[]", "true", """{"$local":"001234"}""", """{"$host":123456}""",
+            """{"$host":"12345"}""", """{"$host":"１２３４５６"}""", """{"$host":"123456","$host":"123456"}""",
+            """{"${"c".repeat(64)}":"123456"}""", """{"bad":"123456"}""")) rejects { decode(map) }
+        val ids = (1..512).map { it.toString(16).padStart(64, '0') }
+        val rows = ids.joinToString(",") { row.replace(host, it) }
+        val pending = ids.joinToString(",") { "\"$it\":\"001234\"" }
+        val large = """{"ok":true,"device_id":"$local","peers":[$rows],"pending_sas":{$pending}}"""
+        assertEquals(512, WireCodec.decodeResponse(large).directory?.pendingSas?.size)
+        val signal = """{"ok":true,"signal":{"source":"custom","url":"wss://host","cert_pin":"","has_token":true}}"""
+        assertEquals(SignalSummary("custom", "wss://host", "", true), WireCodec.decodeResponse(signal).signal)
+        for (bad in listOf(signal.replace("custom", "other"), signal.replace("has_token", "token"),
+            signal.replace(":true}", ":\"true\"}"), signal.replace(":true}", ":true,\"extra\":1}"),
+            signal.replace(":true}", ":true,\"has_token\":true}"), signal.dropLast(1) + ",\"extra\":1}")) {
+            rejects { WireCodec.decodeResponse(bad) }
         }
     }
 

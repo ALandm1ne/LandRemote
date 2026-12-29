@@ -30,16 +30,22 @@ fun interface NativeFactory {
 /** Short-lived requests. Keep credentials out of generated data class diagnostics. */
 sealed class Management {
     object ListPeers : Management()
+    object GetSignalConfig : Management()
     class ConfigureSignal(val url: String, val certPin: String, val token: String) : Management()
+    class ImportSignalConfig(val bundle: String, val token: String? = null) : Management()
     class UpsertPeer(val peer: PeerRecord) : Management()
     class RevokePeer(val peerId: String) : Management()
+    class ConfirmPair(val peerId: String) : Management()
     class Pair(val code: String, val hostHint: String) : Management()
 
     internal fun encode() = when (this) {
         ListPeers -> WireCodec.listPeers()
+        GetSignalConfig -> WireCodec.getSignalConfig()
         is ConfigureSignal -> WireCodec.configureSignal(url, certPin, token)
+        is ImportSignalConfig -> WireCodec.importSignalConfig(bundle, token)
         is UpsertPeer -> WireCodec.upsertPeer(peer)
         is RevokePeer -> WireCodec.revokePeer(peerId)
+        is ConfirmPair -> WireCodec.confirmPair(peerId)
         is Pair -> WireCodec.pair(code, hostHint)
     }
 }
@@ -99,6 +105,7 @@ class ControllerClient(
                 failure(when (error.message) {
                     "store_locked" -> "store_locked"
                     "secret_store_unavailable" -> "secret_store_unavailable"
+                    "network_unavailable" -> "network_unavailable"
                     else -> "controller_error"
                 })
             } catch (_: LinkageError) {
@@ -123,6 +130,7 @@ class ControllerClient(
                 when {
                     !result.ok -> failure(result.error ?: "controller_error")
                     result.budget != null ||
+                        (command === Management.GetSignalConfig) != (result.signal != null) ||
                         (command is Management.Pair) != (result.pairing != null) ||
                         (command === Management.ListPeers) != (result.directory != null) -> failure("invalid_response")
                     else -> dispatch { it.managed(this, result) }
@@ -178,9 +186,10 @@ class ControllerClient(
         } catch (_: IllegalArgumentException) {
             return failure("invalid_state")
         }
-        if (!state.ok || !state.readOnly || !state.foreground) return failure("not_ready")
-        // SetForeground(true) also notifies with the pre-connect idle state.
-        if (connecting) dispatch { it.status(this, state) }
+        // Local management has no foreground grant. Idle can also precede Connect.
+        if (!connecting || state.state == "managing") return
+        if (!state.foreground && state.state !in setOf("idle", "closing", "closed")) return failure("not_ready")
+        dispatch { it.status(this, state) }
     }
 
     override fun onVideoConfig(configJSON: String, budgetJSON: String) {
