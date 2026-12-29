@@ -28,6 +28,7 @@ public:
     void present(PresentationReason reason);
     void cleanupTray();
     Q_INVOKABLE void syncTheme(bool dark);
+    Q_INVOKABLE void setViewerFullscreen(bool fullscreen);
     QScreen *currentScreen() const { return window ? window->screen() : nullptr; }
     Q_INVOKABLE void closeWindow();
     Q_INVOKABLE void hideToTray();
@@ -39,6 +40,7 @@ public:
 signals:
     void systemShuttingDownChanged();
     void settingsRequested();
+    void exitViewerFullscreenRequested();
     void updatesRequested();
     void installUpdateRequested();
     void shuttingDown();
@@ -57,6 +59,7 @@ private:
     std::unique_ptr<QSystemTrayIcon> tray;
     QAction *status, *revoke, *disconnectInbound, *toggle;
     QAction *updatesAction = nullptr;
+    QAction *exitViewerFullscreen = nullptr;
     QIcon sharingIcon;
     QTimer checkTray;
     bool hadTray = false, hiddenToTray = false, exiting = false;

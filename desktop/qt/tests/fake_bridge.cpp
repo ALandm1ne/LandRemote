@@ -368,9 +368,10 @@ public:
                 uploadBytes = 0;
                 resumed = false;
             } else if (op == "file-manager-download") {
-                // Hold the first attempt in preparation. The retry has received its first chunk.
-                downloadBytes = downloadState == "cancelled" ? 128 * 1024 : 0;
-                downloadState = "running";
+                // First attempt prepares, retry progresses, a subsequent download
+                // fails with a resumable prefix alongside the completed upload.
+                downloadBytes = downloadState.isEmpty() ? 0 : 128 * 1024;
+                downloadState = downloadState == "complete" ? "failed" : "running";
             } else if (op == "file-manager-task-action") {
                 const auto action = request["action"].toString();
                 const auto id = request["transferId"].toInteger();

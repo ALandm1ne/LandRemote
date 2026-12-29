@@ -25,6 +25,7 @@
 #include <QImageReader>
 #include <QVariantAnimation>
 #include <QQmlApplicationEngine>
+#include <QQmlComponent>
 #include <QQmlExpression>
 #include <QSettings>
 #include <QSignalSpy>
@@ -1071,6 +1072,32 @@ private slots:
         QCOMPARE(button->property("hint").toString(), "Ctrl+Shift+F11");
         auto *mute = viewer->findChild<QQuickItem *>("audioMenuMute");
         QVERIFY(mute && mute->property("hint").toString().isEmpty());
+        auto *exitFullscreen = shell.findChild<QAction *>("trayExitViewerFullscreen");
+        auto *hint = viewer->findChild<QQuickItem *>("fullscreenExitHint");
+        QVERIFY(exitFullscreen && hint);
+        QCOMPARE(exitFullscreen->text(), "退出远控全屏");
+        QVERIFY(!exitFullscreen->isVisible() && !hint->isVisible());
+        custom["fullscreen"] = "disabled";
+        QTRY_VERIFY(!b.busy());
+        b.setViewerShortcuts(custom);
+        QTRY_COMPARE(controller->shortcuts(), custom);
+        const auto bounds = viewer->geometry();
+        QVERIFY(click(viewer, "quickSettingsButton"));
+        QTRY_VERIFY(button->isVisible());
+        QVERIFY(click(viewer, "fullscreenButton"));
+        QTRY_COMPARE(viewer->visibility(), QWindow::FullScreen);
+        QTRY_VERIFY(exitFullscreen->isVisible() && hint->isVisible());
+        QVERIFY(hint->property("text").toString().contains("系统托盘「退出远控全屏」"));
+        QVERIFY(!hint->isEnabled());
+        QTest::keyClick(viewer, Qt::Key_Escape);
+        QTest::keyClick(viewer, Qt::Key_F11, Qt::ControlModifier | Qt::ShiftModifier);
+        QTRY_VERIFY(!hint->isVisible());
+        QCOMPARE(viewer->visibility(), QWindow::FullScreen);
+        QVERIFY(exitFullscreen->isVisible() && !button->isVisible());
+        exitFullscreen->trigger();
+        QTRY_COMPARE(viewer->visibility(), QWindow::Windowed);
+        QTRY_COMPARE(viewer->geometry(), bounds);
+        QVERIFY(!exitFullscreen->isVisible());
         viewer->close();
         QTRY_COMPARE(ended.size(),1);
         QVERIFY(workbench->isVisible());
@@ -1400,6 +1427,9 @@ private slots:
         QVERIFY(!quick->isVisible() && !titleBar->isVisible());
         QCOMPARE(quick->parentItem(),titleBar);
         QCOMPARE(fullscreen->property("text").toString(),"退出全屏");
+        auto *hint = window->findChild<QQuickItem *>("fullscreenExitHint");
+        QVERIFY(hint && hint->isVisible() && !hint->isEnabled());
+        QCOMPARE(hint->property("text").toString(), "按 Ctrl+Alt+F 退出全屏");
         QCOMPARE(surface->y(),0.);
         QTRY_COMPARE(surface->size(),QSizeF(window->size()));
         QCOMPARE(drop->position(),surface->position());
@@ -1410,12 +1440,15 @@ private slots:
         QVERIFY(!quick->isVisible());
         QTest::keyClick(window,Qt::Key_F,Qt::ControlModifier | Qt::AltModifier);
         QTRY_COMPARE(window->geometry(),normalGeometry);
+        QVERIFY(!hint->isVisible());
         auto custom = client->shortcuts();
         custom["fullscreen"] = "Ctrl+Shift+F11";
         window->setProperty("viewerShortcuts", custom);
         QTRY_COMPARE(client->shortcuts(), custom);
         QTest::keyClick(window, Qt::Key_F11, Qt::ControlModifier | Qt::ShiftModifier);
         QTRY_COMPARE(window->visibility(), QWindow::FullScreen);
+        QVERIFY(hint->isVisible());
+        QCOMPARE(hint->property("text").toString(), "按 Ctrl+Shift+F11 退出全屏");
         QTest::keyClick(window, Qt::Key_F11, Qt::ControlModifier | Qt::ShiftModifier);
         QTRY_COMPARE(window->geometry(),normalGeometry);
         QVERIFY(click(window,"maximizeButton"));
@@ -3515,6 +3548,7 @@ private slots:
         QCOMPARE(text("fileManagerBytes.9007199254740994"), "0 B / 512.0 KB");
         auto *downloadProgress = item("fileManagerProgress.9007199254740994");
         QVERIFY(downloadProgress);
+        QVERIFY(downloadProgress->property("indeterminate").toBool());
         QCOMPARE(downloadProgress->property("value").toDouble(), 0.0);
         QVERIFY(activate("fileManagerTaskCancel.9007199254740994"));
         QTRY_COMPARE(text("fileManagerTaskState.9007199254740994"), "已取消");
@@ -3548,6 +3582,19 @@ private slots:
         QTRY_VERIFY(enabled("remoteFileManagerEntry.local.txt"));
         QCOMPARE(app.fixture.operations().count("file-manager-list-local"), localLists + 3);
         QCOMPARE(app.fixture.operations().count("file-manager-list-remote"), remoteLists + 2);
+        QVERIFY(activate("remoteFileManagerEntry.remote.txt"));
+        QTRY_VERIFY(enabled("fileManagerDownload"));
+        QVERIFY(activate("fileManagerDownload"));
+        QTRY_COMPARE(text("fileManagerTaskState.9007199254740994"), "失败");
+        QVERIFY(activate("fileManagerClearTasks"));
+        QTRY_COMPARE(item("fileManagerQueue")->property("count").toInt(), 1);
+        QCOMPARE(text("fileManagerTaskState.9007199254740994"), "失败");
+        QCOMPARE(text("fileManagerBytes.9007199254740994"), "128.0 KB / 512.0 KB");
+        QVERIFY(!enabled("fileManagerClearTasks"));
+        QVERIFY(enabled("fileManagerTaskToggle.9007199254740994"));
+        QCOMPARE(text("fileManagerTaskCancel.9007199254740994"), "放弃传输");
+        QVERIFY(activate("fileManagerTaskCancel.9007199254740994"));
+        QTRY_COMPARE(text("fileManagerTaskState.9007199254740994"), "已取消");
         QVERIFY(activate("fileManagerClearTasks"));
         QTRY_VERIFY(app.bridge.fileManager()["tasks"].toList().isEmpty());
         QTRY_COMPARE(item("fileManagerQueue")->property("count").toInt(), 0);
@@ -6518,6 +6565,10 @@ private slots:
     Q_INVOKABLE void unexpectedReleaseUrl(const QUrl &) { QFAIL("Invalid release link reached the URL handler"); }
     void qmlViews() {
         Fixture f("ok"); Bridge b; Shell shell(b); QQmlApplicationEngine engine;
+        for (const auto *name : {"KleinCheckbox", "KleinFocusRing", "KleinDialogActions"}) {
+            QQmlComponent component(&engine, QUrl(QStringLiteral("qrc:/desktop/components/%1.qml").arg(name)));
+            QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        }
         QStringList warnings;
         connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
             for (const auto &e : errors) warnings << e.toString();

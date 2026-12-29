@@ -75,6 +75,9 @@ Shell::Shell(Bridge &backend, Foreground adapter) : bridge(backend), foreground(
         else present(PresentationReason::Interactive);
     });
     toggle->setObjectName("trayToggle");
+    exitViewerFullscreen = menu->addAction(tr("退出远控全屏"), this, &Shell::exitViewerFullscreenRequested);
+    exitViewerFullscreen->setObjectName("trayExitViewerFullscreen");
+    exitViewerFullscreen->setVisible(false);
     menu->addAction(tr("设置…"), this, [this] {
         present(PresentationReason::Interactive);
         if (!exiting) emit settingsRequested();
@@ -143,6 +146,10 @@ void Shell::attach(QQuickWindow *w, bool registerTray)
     tray->show(); syncTray();
     connect(&checkTray, &QTimer::timeout, this, &Shell::syncTray);
     checkTray.start(3000);
+}
+
+void Shell::setViewerFullscreen(bool fullscreen) {
+    exitViewerFullscreen->setVisible(fullscreen && !exiting);
 }
 
 void Shell::syncTheme(bool dark) {

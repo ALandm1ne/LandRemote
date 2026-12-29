@@ -413,6 +413,62 @@ func TestPairedTransferV2Negotiation(t *testing.T) {
 	}
 }
 
+func TestFileManagerClearPreservesFailedCheckpoint(t *testing.T) {
+	p := newFileManagerTestPair(t)
+	s := p.controller
+	source := filepath.Join(p.hostRoot, "sample.bin")
+	if err := os.WriteFile(source, bytes.Repeat([]byte("checkpoint"), 1<<18), 0600); err != nil {
+		t.Fatal(err)
+	}
+	p.stall.Store(true)
+	if err := s.enqueueFileManager("download", []string{"sample.bin"}, p.localRoot, transfer.ConflictRename); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-p.entered:
+	case <-time.After(8 * time.Second):
+		t.Fatal("download did not reach the receiver")
+	}
+	id := waitFileManagerTask(t, s, 0, "running").id
+	act := func(action string) {
+		t.Helper()
+		if err := s.fileManagerTaskAction(id, action); err != nil {
+			t.Fatal(err)
+		}
+	}
+	act("pause")
+	p.releaseReceiver(t)
+	waitFileManagerTask(t, s, 0, "paused")
+	// A missing source fails the next attempt before the receiver reopens its partial.
+	sharingWait(t, "release source", func() bool { return os.Remove(source) == nil })
+	act("resume")
+	failed := waitFileManagerTask(t, s, 0, "failed")
+	pattern := filepath.Join(p.localRoot, ".landremote-*.lrpart*")
+	files, err := filepath.Glob(pattern)
+	if err != nil || len(files) != 2 || failed.checkpoint.TransferID != id {
+		t.Fatalf("missing partial or metadata: %v, %v", files, err)
+	}
+	s.clearFileManagerTasks()
+	if tasks := s.fileManagerTasks(); len(tasks) != 1 || tasks[0].id != id ||
+		tasks[0].State != "failed" || tasks[0].discard || tasks[0].checkpoint.TransferID != id {
+		t.Fatalf("clear changed failed task: %+v", tasks)
+	}
+	for _, path := range files {
+		if info, err := os.Stat(path); err != nil || info.Size() == 0 {
+			t.Fatalf("checkpoint lost: %s, %v", path, err)
+		}
+	}
+	act("cancel")
+	waitFileManagerTask(t, s, 0, "cancelled")
+	if files, err := filepath.Glob(pattern); err != nil || len(files) != 0 {
+		t.Fatalf("discard left checkpoint: %v, %v", files, err)
+	}
+	s.clearFileManagerTasks()
+	if tasks := s.fileManagerTasks(); len(tasks) != 0 {
+		t.Fatalf("cancelled task retained: %+v", tasks)
+	}
+}
+
 func TestPairedTransferV2Loopback(t *testing.T) {
 	p := newFileManagerTestPair(t)
 	s := p.controller
@@ -495,7 +551,15 @@ func TestPairedTransferV2Loopback(t *testing.T) {
 	if err := s.enqueueFileManager("download", []string{"work"}, p.localRoot, transfer.ConflictSkip); err != nil {
 		t.Fatal(err)
 	}
-	waitFileManagerTask(t, s, 2, "failed")
+	failed := waitFileManagerTask(t, s, 2, "failed")
+	s.clearFileManagerTasks()
+	if tasks := s.fileManagerTasks(); len(tasks) != 1 || tasks[0].id != failed.id || tasks[0].State != "failed" {
+		t.Fatalf("expected only the failed task: %+v", tasks)
+	}
+	if err := s.fileManagerTaskAction(failed.id, "cancel"); err != nil {
+		t.Fatal(err)
+	}
+	waitFileManagerTask(t, s, 0, "cancelled")
 	s.clearFileManagerTasks()
 	if tasks := s.fileManagerTasks(); len(tasks) != 0 {
 		t.Fatalf("terminal queue: %+v", tasks)

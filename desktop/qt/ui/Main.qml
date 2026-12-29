@@ -197,6 +197,8 @@ ApplicationWindow {
         if (!id) blockInstall(qsTr("无法开始安装，请重新确认更新。"))
     }
     property var viewer: null
+    readonly property bool viewerFullscreen: !!viewer && viewer.visibility === Window.FullScreen
+    onViewerFullscreenChanged: shell.setViewerFullscreen(viewerFullscreen)
     Component {
         id: viewerFactory
         RemoteViewerWindow {
@@ -295,6 +297,9 @@ ApplicationWindow {
     }
     Connections {
         target: root.shell
+        function onExitViewerFullscreenRequested() {
+            if (root.viewerFullscreen) root.viewer.exitFullscreen()
+        }
         function onShuttingDown() {
             root.showUpdatesAfterModal = false
             root.clearUpdateIntent()
@@ -798,6 +803,7 @@ ApplicationWindow {
                         value: progressRow.info.bytesTotal > 0 ? progressRow.info.bytesTransferred / progressRow.info.bytesTotal : progressRow.info.state === "complete" ? 1 : 0
                     }
                     Views.PlainLabel {
+                        textRole: "numeric"
                         text: (progressRow.info.bytesTransferred || 0) + " / " + (progressRow.info.bytesTotal || 0) + " B"
                         font.pixelSize: Views.Theme.caption; color: Views.Theme.secondary
                     }
@@ -827,7 +833,7 @@ ApplicationWindow {
                         contentItem: Views.PlainLabel {
                             text: serviceLink.text
                             font.pixelSize: Views.Theme.caption
-                            color: Views.Theme.warning
+                            color: Views.Theme.warningText
                             verticalAlignment: Text.AlignVCenter
                         }
                         onClicked: settings.showPage(0)
@@ -853,7 +859,7 @@ ApplicationWindow {
                         contentItem: Views.PlainLabel {
                             text: firewallLink.text
                             font.pixelSize: Views.Theme.caption
-                            color: Views.Theme.warning
+                            color: Views.Theme.warningText
                             verticalAlignment: Text.AlignVCenter
                         }
                         onClicked: settings.showPage(2)
@@ -964,6 +970,7 @@ ApplicationWindow {
         }
     }
     Views.KleinDialog {
+        dialogRole: "alert"
         id: unpairDialog; objectName: "unpairDeviceDialog"
         property string peerId: ""
         property string peerName: ""
@@ -1008,6 +1015,7 @@ ApplicationWindow {
         }
     }
     Views.KleinDialog {
+        dialogRole: "alert"
         id: endInbound; objectName: "endInboundDialog"
         width: Math.min(416, root.width - 40)
         title: qsTr("断开本机屏幕共享？")
@@ -1036,6 +1044,7 @@ ApplicationWindow {
         }
     }
     Views.KleinDialog {
+        dialogRole: "alert"
         id: updateConfirmDialog
         objectName: "updateConfirmDialog"
         property string summary

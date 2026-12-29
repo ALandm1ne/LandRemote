@@ -63,6 +63,43 @@ Item {
         }
     }
 
+    // Passive video overlay. Never enter local UI mode or intercept remote input.
+    Timer {
+        id: exitHintTimer
+        interval: 2800
+    }
+    Connections {
+        target: chrome.root
+        function onVisibilityChanged() {
+            if (chrome.root.visibility === Window.FullScreen) exitHintTimer.restart()
+            else exitHintTimer.stop()
+        }
+    }
+    Views.PlainLabel {
+        objectName: "fullscreenExitHint"
+        visible: exitHintTimer.running
+        enabled: false
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: Views.Theme.spaceXXL
+        width: Math.min(implicitWidth, parent.width - 2 * Views.Theme.spaceLG)
+        padding: Views.Theme.spaceSM
+        leftPadding: Views.Theme.spaceMD
+        rightPadding: Views.Theme.spaceMD
+        horizontalAlignment: Text.AlignHCenter
+        wrapMode: Text.Wrap
+        font.pixelSize: Views.Theme.compact
+        color: Views.Theme.glassText
+        text: client.shortcuts.fullscreen === "disabled"
+            ? qsTr("全屏快捷键已关闭，可通过系统托盘「退出远控全屏」返回窗口模式")
+            : qsTr("按 %1 退出全屏").arg(client.shortcuts.fullscreen)
+        background: Rectangle {
+            radius: Views.Theme.radius
+            color: Views.Theme.glass
+            border.color: Views.Theme.glassBorder
+        }
+    }
+
     component ViewportScrollBar: ScrollBar {
         hoverEnabled: true
         policy: ScrollBar.AlwaysOn
@@ -164,6 +201,7 @@ Item {
             }
             Views.PlainLabel {
                 visible: root.width >= 500
+                textRole: "numeric"
                 color: Views.Theme.secondary
                 font.pixelSize: Views.Theme.caption
                 text: root.duration
@@ -608,6 +646,7 @@ Item {
             Views.PlainLabel {
                 Layout.preferredWidth: 44; horizontalAlignment: Text.AlignRight
                 color: Views.Theme.secondary; font.pixelSize: Views.Theme.compact
+                textRole: "numeric"
                 text: Math.round(volume.value) + "%"
             }
         }
@@ -636,6 +675,7 @@ Item {
                 Layout.preferredWidth: 48
                 horizontalAlignment: Text.AlignHCenter
                 font.pixelSize: Views.Theme.compact
+                textRole: "numeric"
                 text: Math.round(canvas.zoomFactor * 100) + "%"
             }
             OptionButton {

@@ -7,6 +7,7 @@ import "../components" as Views
 Views.KleinDialog {
     id: dialog
     objectName: "fileManagerDialog"
+    dialogRole: "workspace"
     required property var bridge
     property string deviceId: ""
     property string deviceName: ""
@@ -438,6 +439,7 @@ Views.KleinDialog {
                             verticalAlignment: Text.AlignVCenter
                         }
                         Views.PlainLabel {
+                            textRole: "numeric"
                             text: pane.path === "computer" ? qsTr("驱动器")
                                 : fileRow.modelData.isDir ? qsTr("文件夹") : dialog.bytes(fileRow.modelData.size || 0)
                             color: fileRow.selected ? Views.Theme.selectedSecondary : Views.Theme.secondary
@@ -684,7 +686,7 @@ Views.KleinDialog {
                 implicitHeight: 28
                 variant: "quiet"
                 enabled: dialog.available && (dialog.status.tasks || []).some(task =>
-                    ["complete", "skipped", "cancelled", "failed"].includes(task.state))
+                    ["complete", "skipped", "cancelled"].includes(task.state))
                 onClicked: dialog.bridge.clearFileManagerTasks(dialog.deviceId)
             }
         }
@@ -724,7 +726,7 @@ Views.KleinDialog {
                 objectName: "fileManagerTask." + transferId
 
                 width: queue.width - (queue.ScrollBar.vertical.visible ? 10 : 0)
-                height: 42; spacing: 2
+                height: Views.Theme.rowHeight; spacing: 2
                 RowLayout {
                     Layout.fillWidth: true; spacing: dialog.compact ? 4 : 8
                     Views.StatusBadge {
@@ -752,11 +754,13 @@ Views.KleinDialog {
                     }
                     Views.PlainLabel {
                         objectName: "fileManagerBytes." + task.transferId
+                        textRole: "numeric"
                         text: dialog.bytes(task.bytesTransferred) + " / " + dialog.bytes(task.bytesTotal)
                         font.pixelSize: Views.Theme.caption; color: Views.Theme.secondary
                     }
                     Views.PlainLabel {
                         Layout.preferredWidth: dialog.compact ? 76 : 90
+                        textRole: "numeric"
                         text: task.canPause && !task.preparing ? dialog.bytes(task.bytesPerSecond) + "/s" : ""
                         font.pixelSize: Views.Theme.caption; color: Views.Theme.secondary
                         horizontalAlignment: Text.AlignRight
@@ -780,7 +784,9 @@ Views.KleinDialog {
                         visible: task.canCancel
                         enabled: dialog.available
                         implicitHeight: 24; horizontalPadding: 8
-                        text: qsTr("取消")
+                        text: task.transferState === "failed" ? qsTr("放弃传输") : qsTr("取消")
+                        variant: task.transferState === "failed" ? "destructive" : "secondary"
+                        Accessible.description: task.transferState === "failed" ? qsTr("删除断点，无法继续此任务") : ""
                         onClicked: dialog.bridge.fileManagerTaskAction(dialog.deviceId, task.transferId, "cancel")
                     }
                 }
@@ -790,6 +796,7 @@ Views.KleinDialog {
                         objectName: "fileManagerProgress." + task.transferId
                         Layout.fillWidth: true
                         enabled: task.canPause || task.transferState === "complete"
+                        indeterminate: task.preparing
                         value: task.bytesTotal > 0 ? Math.min(1, task.bytesTransferred / task.bytesTotal)
                             : task.transferState === "complete" ? 1 : 0
                     }
