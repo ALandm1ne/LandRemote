@@ -9,7 +9,8 @@ import LandRemoteCore
     private let id = UUID()
     private var surface: UInt64 = 0
     private var thermal = ThermalBudget()
-    private var gate = InputGate()
+    @Published private(set) var control: DesktopControl?
+    @Published private(set) var mode = SessionMode.readOnly
     private var monitor: NetworkObserver?
     private var session: ControllerSession?
     private var timer: Timer?
@@ -17,8 +18,6 @@ import LandRemoteCore
     private let curtain = UIView()
     private var phase: ScenePhase = .inactive
     private var started = false
-    // M1 exposes no target authorization or foreground-proof exchange.
-    var permitsText: Bool { false }
 
     @Published private(set) var busy = false
     @Published private(set) var retiring = false
@@ -27,7 +26,6 @@ import LandRemoteCore
     @Published private(set) var path = NetworkStatus()
     @Published private(set) var fps: UInt32 = 30
     @Published var prefer60 = false { didSet { refresh() } }
-    @Published var editing = false { didSet { neutralize() } }
     @Published var peer = ""
     var pathInvalidated: (() -> Void)?
     var suspended: (() -> Void)?
@@ -93,7 +91,6 @@ import LandRemoteCore
               let window = canvas?.window, window.isKeyWindow,
               window.windowScene?.activationState == .foregroundActive else { return }
         curtain.removeFromSuperview()
-        gate.setForeground(true)
         active = true
         if timer == nil {
             let tick = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
@@ -107,14 +104,13 @@ import LandRemoteCore
 
     private func suspend() {
         // No IPC, Keychain call or drain on this revocation path.
-        gate.setForeground(false)
+        session?.fence()
         if let window = canvas?.window {
             curtain.frame = window.bounds
             window.addSubview(curtain)
         }
         if active { suspended?() }
         active = false
-        editing = false
         timer?.invalidate()
         timer = nil
         thermal = ThermalBudget()
@@ -125,6 +121,7 @@ import LandRemoteCore
         let next = thermal.ceiling(path: path, requested60: prefer60)
         if fps != next { fps = next }
         guard let session else { return }
+        control?.refresh()
         if session.video.expired() {
             disconnect("画面更新超时，请重新连接。")
         } else if next < session.video.limits.maxFPS {
@@ -138,10 +135,15 @@ import LandRemoteCore
             !peer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    func connect() {
+    func connect(mode: SessionMode = .readOnly) {
         refresh()
         guard canConnect, let network = path.snapshot, surface < .max else { return }
         guard Self.lease == nil else { status = "其他窗口正在使用查看器。"; return }
+        if mode == .desktop && canvas?.fullWindow != true {
+            status = "请全屏打开应用后再请求控制。"
+            return
+        }
+        self.mode = mode
         canvas?.window?.endEditing(true)
         Self.lease = id
         surface += 1
@@ -162,42 +164,59 @@ import LandRemoteCore
                     return
                 }
                 guard self.active, self.path.snapshot == network, let limits,
-                      limits.maxFPS <= self.fps, let layer = self.canvas?.start() else {
+                      limits.maxFPS <= self.fps, let canvas = self.canvas, mode == .readOnly || canvas.fullWindow,
+                      let layer = canvas.start() else {
                     Self.lease = nil
                     self.busy = false
+                    self.mode = .readOnly
                     self.status = SessionFailure.hardware.rawValue
                     return
                 }
                 let video = VideoSink(layer: layer, surface: ticket, limits: limits)
-                let next = ControllerSession(video: video, owner: self)
+                let next = ControllerSession(video: video, owner: self, mode: mode)
                 self.session = next
+                if mode == .desktop {
+                    self.control = DesktopControl(session: next, canvas: canvas)
+                    canvas.accessibilityLabel = "远程桌面，单指触控板"
+                }
                 self.status = "正在连接…"
                 next.connect(peer: self.peer, network: network)
             }
         }
     }
 
-    func neutralize() {
-        gate.revoke()
-        canvas?.neutralize()
+    func receive(_ client: ControllerSession, event: ControlEvent, at time: UInt64) {
+        guard session === client else { return }
+        control?.receive(event, at: time)
+    }
+
+    func rendered(_ client: ControllerSession, receipt: PresentReceipt,
+                  token: FrameTable.Token, geometry: FrameGeometry) {
+        guard session === client else { return }
+        control?.rendered(receipt, token: token, geometry: geometry)
+    }
+
+    func multipleContacts() {
+        if control != nil { disconnect("检测到多指触控，已停止控制。") }
     }
 
     func resized(_ view: RemoteCanvas) {
         guard canvas === view else { return }
-        neutralize()
+        if control != nil && !view.fullWindow { disconnect("分屏已停止控制。"); return }
+        control?.pause()
         session?.video.resize()
     }
 
     func reconfiguring(_ video: VideoSink) {
         guard session?.video === video else { return }
-        neutralize()
+        canvas?.neutralize()
         canvas?.coverSurface()
     }
 
     func visible(_ video: VideoSink) -> Bool {
         guard active, UIApplication.shared.isProtectedDataAvailable,
               session?.video === video, curtain.superview == nil,
-              let canvas, let window = canvas.window, window.isKeyWindow,
+              let canvas, let window = canvas.window, window.isKeyWindow, !window.isHidden,
               window.windowScene?.activationState == .foregroundActive,
               !canvas.isHidden, canvas.alpha == 1, canvas.hasSurface else { return false }
         var ancestor = canvas.superview
@@ -212,7 +231,8 @@ import LandRemoteCore
         guard visible(video), let canvas else { return }
         canvas.commit(config.visiblePixels) { [weak self, weak video, weak canvas] in
             guard let self, let video, let canvas, self.visible(video), canvas.uncovered else { return }
-            if !self.started || self.status != "正在查看" { self.status = "正在查看" }
+            let label = self.mode == .desktop ? "普通桌面" : "只读观察"
+            if self.status != label { self.status = label }
             self.started = true
             ready()
         }
@@ -233,18 +253,21 @@ import LandRemoteCore
     }
 
     func disconnect(_ reason: String = "已断开连接", revokeNetwork: Bool = false) {
-        neutralize()
-        editing = false
         guard busy else { return }
+        session?.fence(revokeNetwork: revokeNetwork)
+        let uncertain = control?.unresolved == true
+        control?.revoke()
+        control = nil
+        mode = .readOnly
         canvas?.coverSurface()
         canvas?.clearSurface()
         busy = false
         retiring = true
-        status = reason
+        status = uncertain ? DesktopControl.unknown : reason
         // A cancelled probe retains its lease until all trial sessions drain.
         guard let current = session else { return }
         session = nil
-        current.close(revokeNetwork: revokeNetwork) { [self] retired in
+        current.close { [self] retired in
             guard retired else {
                 status = SessionFailure.retirement.rawValue
                 return

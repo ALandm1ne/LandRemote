@@ -17,6 +17,7 @@ public struct KeyboardMapper {
     public private(set) var modifiers: UInt8 = 0
 
     public init() {}
+    public var holding: Bool { !order.isEmpty }
 
     /// internal/hid.KeyboardUsage, excluding the three lock-state keys.
     /// Raw edges cannot represent a known Caps/Num/Scroll snapshot.
@@ -43,6 +44,10 @@ public struct KeyboardMapper {
         let next = modifiers | Self.modifier(usage)
         if (usage == 0x4C || owners[0x4C] != nil) && next & 0x11 != 0 && next & 0x44 != 0 {
             return nil // Never synthesize Ctrl + Alt + Delete.
+        }
+        if (usage == 0x15 || owners[0x15] != nil) && next & 0x88 != 0 { return nil } // Win+R
+        if (usage == 0x29 || owners[0x29] != nil) && next & 0x11 != 0 && next & 0x22 != 0 {
+            return nil // Ctrl+Shift+Esc
         }
         let first = owners[usage] == nil
         owners[usage, default: []].insert(device)
@@ -80,5 +85,37 @@ public struct KeyboardMapper {
             }
         }
         return edges
+    }
+}
+
+/// One-shot modifiers never produce a remote down until the whole named chord validates.
+public struct ShortcutBar {
+    public static let labels = ["Esc", "Tab", "Backspace", "Enter", "←", "↑", "↓", "→",
+                                "Ctrl", "Alt", "Shift", "Win", "Ctrl+C", "Ctrl+V", "Ctrl+Z", "Alt+Tab"]
+    private static let modifiers = ["Ctrl": 0xe0, "Alt": 0xe2, "Shift": 0xe1, "Win": 0xe3]
+    private static let actions = [
+        "Esc": [0x29], "Tab": [0x2b], "Backspace": [0x2a], "Enter": [0x28],
+        "←": [0x50], "↑": [0x52], "↓": [0x51], "→": [0x4f],
+        "Ctrl+C": [0xe0, 6], "Ctrl+V": [0xe0, 0x19], "Ctrl+Z": [0xe0, 0x1d], "Alt+Tab": [0xe2, 0x2b]
+    ]
+    public private(set) var selected = Set<String>()
+    public init() {}
+    public mutating func cancel() { selected.removeAll() }
+
+    public mutating func press(_ name: String) -> [DesktopInput] {
+        if Self.modifiers[name] != nil {
+            if !selected.insert(name).inserted { selected.remove(name) }
+            return []
+        }
+        defer { cancel() }
+        guard let action = Self.actions[name] else { return [] }
+        var keyboard = KeyboardMapper()
+        let keys = selected.compactMap { Self.modifiers[$0] }.sorted().filter { !action.contains($0) } + action
+        var result: [DesktopInput] = []
+        for code in keys {
+            guard let edge = keyboard.keyDown(code) else { return [] }
+            result.append(.key(edge.usage, down: true))
+        }
+        return result + keyboard.neutralize().map { DesktopInput.key($0.usage, down: false) }
     }
 }

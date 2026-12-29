@@ -12,6 +12,13 @@ public struct TouchMapper {
     }
 
     private var viewport: ViewportGeometry?
+    private var video: PixelRect?
+    public var inContact: Bool { start != nil }
+    public var overlay: (x: Double, y: Double)? {
+        guard let cursor, position != nil else { return nil }
+        return (cursor.x / scale, cursor.y / scale)
+    }
+
     private var scale = 1.0
     private var start: Sample?
     private var last: Sample?
@@ -24,9 +31,10 @@ public struct TouchMapper {
 
     public init() {}
 
-    public mutating func bind(_ viewport: ViewportGeometry, scale: Double) {
-        guard viewport != self.viewport || self.scale != scale else { return }
+    public mutating func bind(_ viewport: ViewportGeometry, scale: Double, video: PixelRect? = nil) {
+        guard viewport != self.viewport || self.scale != scale || self.video != video else { return }
         cancel()
+        self.video = video
         self.viewport = viewport
         self.scale = scale
     }
@@ -35,7 +43,16 @@ public struct TouchMapper {
     /// applies each axis's (s-1)/(d-1) ratio before the final rounding.
     public var position: PixelPoint? {
         guard let viewport, let cursor else { return nil }
-        return viewport.map(x: cursor.x, y: cursor.y, revision: viewport.revision)
+        return viewport.map(x: cursor.x, y: cursor.y, revision: viewport.revision, video: video)
+    }
+
+    /// Absolute iPad pointer position shares the same anchor as the relative finger path.
+    @discardableResult
+    public mutating func hover(x: Double, y: Double) -> PixelPoint? {
+        guard !inContact, !blocked else { return nil }
+        guard admitted(x: x * scale, y: y * scale) else { cancel(); return nil }
+        cursor = (x * scale, y * scale)
+        return position
     }
 
     public static func gain(_ speed: Double) -> Double {
@@ -46,7 +63,7 @@ public struct TouchMapper {
     private func admitted(x: Double, y: Double) -> Bool {
         guard x.isFinite, y.isFinite, scale.isFinite, scale > 0 else { return false }
         guard let viewport else { return true }
-        return viewport.map(x: x, y: y, revision: viewport.revision) != nil
+        return viewport.map(x: x, y: y, revision: viewport.revision, video: video) != nil
     }
 
     public mutating func down(x: Double, y: Double, at time: TimeInterval) {

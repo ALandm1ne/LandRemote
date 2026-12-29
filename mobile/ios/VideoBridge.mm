@@ -246,6 +246,7 @@ VTDecompressionSessionRef makeHardwareSession(CMVideoFormatDescriptionRef format
 @interface LRAsyncFrameContext : NSObject
 @property(nonatomic, copy) LRFrameCompletion completion;
 @property(nonatomic) uint64_t ordinal;
+@property(nonatomic) uint64_t auSeq;
 @property(nonatomic) BOOL presented;
 @property(nonatomic) BOOL completed;
 @end
@@ -368,7 +369,7 @@ typedef NS_ENUM(NSInteger, LRFrameEvent) {
     }
     if (![self isOpen]) result = LRFrameResultSuperseded;
     const bool shown = result == LRFrameResultShown;
-    finish(result, shown ? uint32_t(_layout.visible.size.width) : 0,
+    finish(result, frame.auSeq, shown ? uint32_t(_layout.visible.size.width) : 0,
                    shown ? uint32_t(_layout.visible.size.height) : 0);
 }
 
@@ -390,6 +391,9 @@ typedef NS_ENUM(NSInteger, LRFrameEvent) {
     id<CAMetalDrawable> drawable = [_layer nextDrawable];
     if (!drawable || !drawable.texture.width || !drawable.texture.height ||
         drawable.texture.pixelFormat != MTLPixelFormatBGRA8Unorm_sRGB || ![self isOpen])
+        return NO;
+    const CGSize drawableSize = _layer.drawableSize;
+    if (drawable.texture.width != drawableSize.width || drawable.texture.height != drawableSize.height)
         return NO;
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
     pass.colorAttachments[0].texture = drawable.texture;
@@ -506,6 +510,9 @@ static void drainGeneration(VTDecompressionSessionRef session, CMVideoFormatDesc
         {1280, 720, 30, {0x67, 0x64, 0x00, 0x34, 0xac, 0xb4, 0x02, 0x80, 0x2d, 0xd0, 0x80, 0x00, 0x00, 0x03, 0x00, 0x80, 0x00, 0x00, 0x1e, 0x42}},
     };
     static const uint8_t pps[] = {0x68, 0xce, 0x3c, 0x80};
+#if TARGET_OS_SIMULATOR
+    return NO;
+#endif
     if (!VTIsHardwareDecodeSupported(kCMVideoCodecType_H264)) return NO;
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     if (!device) return NO;
@@ -563,9 +570,9 @@ static void drainGeneration(VTDecompressionSessionRef session, CMVideoFormatDesc
     return nil;
 }
 
-- (BOOL)submit:(NSData *)annexB idr:(BOOL)idr completion:(LRFrameCompletion)completion {
+- (BOOL)submit:(NSData *)annexB idr:(BOOL)idr auSeq:(uint64_t)auSeq completion:(LRFrameCompletion)completion {
     LRRenderGeneration *generation = _renderer;
-    if (![generation isOpen] || !completion || annexB.length < 5 || annexB.length > _maxAU)
+    if (!auSeq || ![generation isOpen] || !completion || annexB.length < 5 || annexB.length > _maxAU)
         return NO;
     AccessUnit au;
     if (!inspect(annexB, idr, au)) return NO;
@@ -591,6 +598,7 @@ static void drainGeneration(VTDecompressionSessionRef session, CMVideoFormatDesc
         return NO;
     }
 
+    frame.auSeq = auSeq;
     // Unlike an unretained sourceFrameRefCon, each output block keeps its own
     // context alive through out-of-order, synchronous or delayed VT callbacks.
     VTDecodeInfoFlags flags = {};

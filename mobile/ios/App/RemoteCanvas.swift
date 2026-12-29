@@ -1,5 +1,7 @@
 import SwiftUI
 import UIKit
+import UIKit.UIGestureRecognizerSubclass
+import GameController
 import QuartzCore
 import Metal
 import LandRemoteCore
@@ -20,11 +22,23 @@ final class RemoteCanvas: UIView {
     private var visible: PixelRect?
     private var holes: [PixelRect] = []
     private var pointer = TouchMapper()
-    private var keyboard = KeyboardMapper()
+    private var viewport: ViewportGeometry?
+    private var control: DesktopControl? { owner?.control }
+    private var button: UInt16?
+    private var lastMove: PixelPoint?
+    private var scrolling = false
+    private var scrollRemainder = CGPoint.zero
+    private let contactGuard = ContactGuard(target: nil, action: nil)
+    var tracking: Bool { !contacts.isEmpty || scrolling }
+    var fullWindow: Bool {
+        guard let window else { return false }
+        let size = window.bounds.size
+        let screen = window.screen.bounds.size
+        return size == screen || (size.width == screen.height && size.height == screen.width)
+    }
     private let marker = UIView()
     private let cover = UIView()
     private var contacts = Set<ObjectIdentifier>()
-    private var anchor: CGPoint?
     private var region: CGRect { bounds.inset(by: safeAreaInsets) }
     var hasSurface: Bool { metal != nil && !region.isEmpty }
     var uncovered: Bool { hasSurface && cover.isHidden && !revealing }
@@ -52,9 +66,29 @@ final class RemoteCanvas: UIView {
         marker.isUserInteractionEnabled = false
         marker.isHidden = true
         addSubview(marker)
+        contactGuard.cancelsTouchesInView = false
+        contactGuard.delaysTouchesEnded = false
+        contactGuard.owner = owner
+        let hover = UIHoverGestureRecognizer(target: self, action: #selector(hovered(_:)))
+        hover.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
+        addGestureRecognizer(hover)
+        let scroll = UIPanGestureRecognizer(target: self, action: #selector(scrolled(_:)))
+        scroll.allowedTouchTypes = [] // Scroll events only, never a finger or button drag.
+        scroll.allowedScrollTypesMask = .all
+        scroll.cancelsTouchesInView = false
+        addGestureRecognizer(scroll)
+        // Disconnect notifications only. UIKit remains the sole input producer.
+        for name in [Notification.Name.GCKeyboardDidDisconnect, .GCMouseDidDisconnect] {
+            NotificationCenter.default.addObserver(self, selector: #selector(deviceRemoved(_:)),
+                                                   name: name, object: nil)
+        }
     }
 
     required init?(coder: NSCoder) { return nil }
+
+    @objc private nonisolated func deviceRemoved(_ note: Notification) {
+        DispatchQueue.main.async { [weak self] in self?.control?.pause() }
+    }
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
@@ -75,12 +109,18 @@ final class RemoteCanvas: UIView {
         layer.insertSublayer(output, at: 0)
         isAccessibilityElement = true
         metal = output
+        if owner?.mode == .desktop { window?.addGestureRecognizer(contactGuard) }
         applyLayout()
         return metal
     }
 
     func clearSurface() {
+        contactGuard.view?.removeGestureRecognizer(contactGuard)
+        accessibilityLabel = "远程桌面，只读观察"
+        if isFirstResponder { resignFirstResponder() }
         neutralize()
+        visible = nil
+        viewport = nil
         cancelReveal()
         metal?.removeFromSuperlayer()
         metal = nil
@@ -128,6 +168,8 @@ final class RemoteCanvas: UIView {
         }
         revision += 1
         holes = excluded
+        visible = nil
+        viewport = nil
         coverSurface()
         owner?.resized(self)
         CATransaction.begin()
@@ -144,7 +186,7 @@ final class RemoteCanvas: UIView {
             let area = PixelRect(x: 0, y: 0, width: Int(metal.drawableSize.width), height: Int(metal.drawableSize.height))
             guard let fit = ViewportGeometry.fit(visible: pixels, safeArea: area,
                                                  revision: revision, holes: holes) else { return }
-            pointer.bind(fit, scale: Double(metal.contentsScale))
+            viewport = fit
             visible = pixels
         }
         // A drawable can be presented underneath the resize cover. Post only
@@ -169,96 +211,208 @@ final class RemoteCanvas: UIView {
         CATransaction.commit()
     }
 
+    func bind(video: PixelRect) {
+        guard let viewport, let metal else { return }
+        pointer.bind(viewport, scale: Double(metal.contentsScale), video: video)
+    }
+
     func neutralize() {
-        visible = nil
-        keyboard.neutralize()
         pointer.cancel()
         contacts.removeAll()
         pointer.allTouchesEnded()
-        anchor = nil
         marker.isHidden = true
+        button = nil
+        lastMove = nil
+        scrolling = false
+        scrollRemainder = .zero
     }
 
-    override var canBecomeFirstResponder: Bool { hasSurface }
+    override var canBecomeFirstResponder: Bool { hasSurface && control != nil }
     override func resignFirstResponder() -> Bool {
-        keyboard.neutralize()
-        pointer.cancel()
-        marker.isHidden = true
-        anchor = nil
-        return super.resignFirstResponder()
+        let wasResponder = isFirstResponder
+        let resigned = super.resignFirstResponder()
+        if wasResponder && resigned, let control {
+            if control.editing != nil { control.pause() }
+            else { owner?.disconnect("输入焦点已变化，已停止控制。") }
+        }
+        return resigned
     }
 
-    // UIKey.keyCode is UIKeyboardHIDUsage, including sided physical modifiers.
-    // M1 tracks local state only. UIKit retains system shortcuts.
-    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+    // Forward unhandled presses to UIKit. No global UIKeyCommand registrations.
+    private func route(_ presses: Set<UIPress>, down: Bool) -> Set<UIPress> {
+        guard isFirstResponder, let control, !control.textBusy else { return presses }
+        var unhandled = presses
         for press in presses {
-            if let key = press.key { keyboard.keyDown(Int(key.keyCode.rawValue)) }
+            guard let key = press.key else { continue }
+            let raw = Int(key.keyCode.rawValue)
+            if down && key.modifierFlags.contains(.control) &&
+                ((raw == 0x4c && key.modifierFlags.contains(.alternate)) ||
+                 (raw == 0x29 && key.modifierFlags.contains(.shift))) {
+                control.pause()
+                continue
+            }
+            if raw == 0xe3 || raw == 0xe7 || (down && key.modifierFlags.contains(.command)) {
+                // Leave system Command shortcuts entirely local. Win is an explicit bar modifier.
+                if down { control.pause() }
+                continue
+            }
+            if control.key(raw, down: down) { unhandled.remove(press) }
         }
-        super.pressesBegan(presses, with: event)
+        return unhandled
+    }
+
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let local = route(presses, down: true)
+        if !local.isEmpty { super.pressesBegan(local, with: event) }
     }
 
     override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        for press in presses {
-            if let key = press.key { keyboard.keyUp(Int(key.keyCode.rawValue)) }
-        }
-        super.pressesEnded(presses, with: event)
+        let local = route(presses, down: false)
+        if !local.isEmpty { super.pressesEnded(local, with: event) }
     }
 
     override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        keyboard.neutralize()
+        control?.pause()
         super.pressesCancelled(presses, with: event)
     }
 
+    private func local(_ p: CGPoint) -> CGPoint {
+        CGPoint(x: p.x - region.minX, y: p.y - region.minY)
+    }
+
+    @discardableResult
+    private func displayMove() -> Bool {
+        guard let p = pointer.position, let overlay = pointer.overlay else {
+            marker.isHidden = true
+            control?.position(nil)
+            lastMove = nil
+            if button != nil || !contacts.isEmpty { control?.pause() }
+            return false
+        }
+        marker.center = CGPoint(x: overlay.x + region.minX, y: overlay.y + region.minY)
+        marker.isHidden = false
+        control?.position(p)
+        if lastMove != p {
+            lastMove = p
+            control?.pointer(.pointer(p, button: 0, down: false))
+        }
+        return true
+    }
+
+    private func absolute(_ location: CGPoint) -> Bool {
+        let point = local(location)
+        pointer.hover(x: point.x, y: point.y)
+        return displayMove()
+    }
+
+    @objc private func hovered(_ hover: UIHoverGestureRecognizer) {
+        guard control?.acceptsPointer == true, !tracking, control?.dragArmed != true,
+              hover.state == .began || hover.state == .changed else { return }
+        _ = absolute(hover.location(in: self))
+    }
+
+    @objc private func scrolled(_ pan: UIPanGestureRecognizer) {
+        if pan.state == .began {
+            guard control?.acceptsPointer == true, !tracking, control?.dragArmed != true else { return }
+            scrolling = true
+            scrollRemainder = .zero
+        }
+        guard scrolling else { return }
+        guard pan.state == .began || pan.state == .changed, control?.acceptsPointer == true,
+              absolute(pan.location(in: self)) else { scrolling = false; return }
+        let delta = pan.translation(in: self)
+        pan.setTranslation(.zero, in: self)
+        guard delta.x.isFinite, delta.y.isFinite else { control?.pause(); return }
+        // UIKit reports content displacement in points. Windows uses 120 units per detent.
+        scrollRemainder.x -= delta.x * 3
+        scrollRemainder.y += delta.y * 3
+        let x = Int32(max(-480, min(480, scrollRemainder.x)))
+        let y = Int32(max(-480, min(480, scrollRemainder.y)))
+        scrollRemainder.x.formTruncatingRemainder(dividingBy: 1)
+        scrollRemainder.y.formTruncatingRemainder(dividingBy: 1)
+        if x != 0 || y != 0 { control?.pointer(.wheel(x: x, y: y)) }
+    }
+
+    func click(_ code: UInt16) {
+        guard let control, control.acceptsPointer, !tracking, !control.dragArmed,
+              let point = pointer.position, code == 1 || code == 2 else { return }
+        control.pointer(.pointer(point, button: code, down: true))
+        control.pointer(.pointer(point, button: code, down: false))
+    }
+
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        for sample in touches { contacts.insert(ObjectIdentifier(sample)) }
-        guard visible != nil, contacts.count == 1, let sample = touches.first,
-              sample.type == .direct || sample.type == .indirectPointer else { cancelGesture(); return }
-        becomeFirstResponder()
-        let point = sample.location(in: self)
-        pointer.down(x: point.x - region.minX, y: point.y - region.minY, at: sample.timestamp)
-        if pointer.position != nil && anchor == nil { anchor = point }
-        showPointer()
+        guard let control, control.acceptsPointer else { return }
+        guard contacts.isEmpty, touches.count == 1, let sample = touches.first else {
+            owner?.multipleContacts()
+            return
+        }
+        guard !scrolling else { control.pause(); return }
+        contacts.insert(ObjectIdentifier(sample))
+        let location = sample.location(in: self)
+        if sample.type == .indirectPointer {
+            guard !control.dragArmed, let mask = event?.buttonMask,
+                  mask == .primary || mask == .secondary else { control.pause(); return }
+            guard absolute(location) else { return }
+            button = mask == .secondary ? 2 : 1
+            control.startDragTimeout()
+        } else if sample.type == .direct {
+            let p = local(location)
+            pointer.down(x: p.x, y: p.y, at: sample.timestamp)
+            guard displayMove() else { return }
+            if control.dragArmed { button = 1 }
+        } else { control.pause(); return }
+        if let button, let point = pointer.position {
+            control.pointer(.pointer(point, button: button, down: true))
+        }
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard contacts.count == 1, let sample = touches.first else { cancelGesture(); return }
-        for touch in event?.coalescedTouches(for: sample) ?? [sample] {
-            let p = touch.location(in: self)
-            pointer.move(x: p.x - region.minX, y: p.y - region.minY, at: touch.timestamp)
+        guard let sample = touches.first, contacts.contains(ObjectIdentifier(sample)) else { return }
+        if sample.type == .indirectPointer {
+            _ = absolute(sample.location(in: self))
+            return
         }
-        showPointer()
-    }
-
-    private func showPointer() {
-        guard let anchor, pointer.position != nil else { cancelGesture(); return }
-        let delta = pointer.takeMotion()
-        marker.center = CGPoint(x: anchor.x + delta.dx, y: anchor.y + delta.dy)
-        self.anchor = marker.center
-        marker.isHidden = false
+        for touch in event?.coalescedTouches(for: sample) ?? [sample] {
+            let p = local(touch.location(in: self))
+            pointer.move(x: p.x, y: p.y, at: touch.timestamp)
+        }
+        displayMove()
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        if contacts.count == 1, let touch = touches.first {
-            let p = touch.location(in: self)
-            pointer.up(x: p.x - region.minX, y: p.y - region.minY, at: touch.timestamp)
-            showPointer()
+        guard let sample = touches.first, contacts.contains(ObjectIdentifier(sample)) else { return }
+        let location = sample.location(in: self)
+        var action: TouchMapper.Action?
+        if sample.type == .indirectPointer {
+            guard absolute(location) else { return }
+        } else {
+            let p = local(location)
+            action = pointer.up(x: p.x, y: p.y, at: sample.timestamp)
+            guard displayMove() else { return }
         }
-        release(touches)
-    }
-
-    private func cancelGesture() {
-        pointer.cancelUntilAllUp()
-        marker.isHidden = true
-        anchor = nil
-    }
-
-    private func release(_ touches: Set<UITouch>) {
-        for touch in touches { contacts.remove(ObjectIdentifier(touch)) }
-        if contacts.isEmpty { pointer.allTouchesEnded() }
+        contacts.removeAll()
+        pointer.allTouchesEnded()
+        if let code = button, let point = pointer.position {
+            button = nil
+            control?.pointer(.pointer(point, button: code, down: false))
+            control?.dragEnded()
+        } else if action == .tap { click(1) }
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        cancelGesture()
-        release(touches)
+        control?.pause()
     }
+}
+
+/// Observe across sibling controls without winning recognition or cancelling UIKit.
+private final class ContactGuard: UIGestureRecognizer {
+    weak var owner: SceneOwner?
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        let active = event.allTouches?.filter { $0.phase != .ended && $0.phase != .cancelled }
+        if (active?.count ?? 0) > 1 { owner?.multipleContacts() }
+    }
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) { state = .failed }
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) { state = .failed }
+    override func canPrevent(_ preventedGestureRecognizer: UIGestureRecognizer) -> Bool { false }
+    override func canBePrevented(by preventingGestureRecognizer: UIGestureRecognizer) -> Bool { false }
 }

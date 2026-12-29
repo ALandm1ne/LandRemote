@@ -1,4 +1,4 @@
-# Read-only source checks for the mobile worktree. Run from any directory.
+# Static S1/S2/S3A contract checks for the mobile worktree. Run from any directory.
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
@@ -65,6 +65,17 @@ foreach ($file in $files) {
     }
 }
 Write-Output "PASS scope, $($files.Count) UTF-8 files (CRLF normalized), $count balanced sources"
+if (Get-Command swiftc -ErrorAction SilentlyContinue) {
+    foreach ($group in 'App/', 'Sources/LandRemoteCore/', 'Sources/LandRemoteVideo/', 'Tests/') {
+        $sources = @($ios.Keys | Where-Object { $_.StartsWith($group) -and $_.EndsWith('.swift') } |
+            ForEach-Object { Join-Path $PSScriptRoot $_ })
+        & swiftc -frontend -parse @sources
+        Require-Condition ($LASTEXITCODE -eq 0) "Swift syntax $group"
+    }
+    Write-Output 'PASS Swift frontend parse'
+} else {
+    Write-Output 'SKIP swiftc unavailable. Delimiter checks only, compilation and XCTest require CI.'
+}
 
 $pbx = $ios['LandRemote.xcodeproj/project.pbxproj']
 [xml]$scheme = $ios['LandRemote.xcodeproj/xcshareddata/xcschemes/LandRemote.xcscheme']
@@ -115,7 +126,7 @@ foreach ($word in 'VideoBridge.h','Info.plist','CONTROLLER_FRAMEWORK_DIR','Contr
 }
 Write-Output "PASS Info.plist and scheme XML, $($objects.Count) unique PBX objects, sources and fixtures"
 
-$wire = $ios['Sources/LandRemoteCore/WireCodec.swift']
+$wire = $ios['Sources/LandRemoteCore/WireCodec.swift'] + $ios['Sources/LandRemoteCore/ControlWire.swift']
 $client = Read-Source 'mobile/controller/client.go'
 $secrets = Read-Source 'mobile/controller/secrets.go'
 $keychain = $ios['App/KeychainAdapter.swift']
@@ -172,6 +183,7 @@ Test-Schema ControllerStatus $client 6
 Test-Schema DecodeLimits (Read-Source 'internal/clientcore/budget.go') 10
 Test-Schema DecodeBudget (Read-Source 'internal/media/limits.go') 9
 Test-Schema PeerRecord (Read-Source 'internal/rendezvous/identity.go') 8
+Test-Schema PresentationID (Read-Source 'internal/viewerwire/presentation_v3.go') 8
 
 # The grouped Request case must actually dispatch to manage. Check each
 # handler's field accesses or string allowlist and its Swift encoding.
@@ -191,13 +203,16 @@ $management = 'configure_signal','get_signal_config','import_signal_config','con
 $control = 'set_render_caps','submit_foreground','bind_text_target','cancel_text_target'
 $commands = [ordered]@{
     set_network='network'; get_signal_config=''; import_signal_config='bundle,token'; confirm_pair='peer_id'
-    status=''; disconnect=''; set_budget='budget'; set_profile='profile'; connect='peer'
-    submit_present='present'; submit_touch_tap='x,y'; submit_text_commit='text'
+    status=''; disconnect=''; set_budget='budget'; set_profile='profile'; connect='peer,read_only,control_mode'
+    submit_present='present'; submit_touch_tap='x,y'; submit_text_commit='editorGeneration,editRevision,actionID,presentId,text'
+    set_render_caps='reliableRenderReceipt,supportsReorderID'
+    submit_foreground='challengeId,presentId,auSeq,visibilityEpoch,windowGeneration,focusGeneration'
+    bind_text_target='editorGeneration,presentId'; cancel_text_target='editorGeneration'
     configure_signal='url,cert_pin,token'; list_peers=''; upsert_peer='peer'; revoke_peer='peer_id'; pair='code,host_hint'
 }
 Require-Condition ($client.Contains('fields["command"]') -and
-    $dispatch.Count -eq ($commands.Count + $control.Count)) 'Request dispatch'
-Compare-Names (@($commands.Keys) + $control) @($dispatch.Keys) 'Go dispatch'
+    $dispatch.Count -eq $commands.Count) 'Request dispatch'
+Compare-Names @($commands.Keys) @($dispatch.Keys) 'Go dispatch'
 foreach ($name in $management) {
     Require-Condition ($dispatch[$name] -ceq 'return c.manage(cmd, fields)') "Go dispatch $name"
 }
@@ -206,14 +221,29 @@ foreach ($name in $control) {
 }
 Compare-Names $management @($handlers.Keys) 'management commands'
 $encoded = @([regex]::Matches($wire, 'encode\("(\w+)", forKey: \.command\)') | ForEach-Object { $_.Groups[1].Value })
-Compare-Names @($commands.Keys) $encoded 'Swift requests'
+Compare-Names (@($commands.Keys) + 'submit_text_commit') $encoded 'Swift requests including unbound text probe'
+$controlGo = Read-Source 'mobile/controller/control.go'
+Require-Condition ($dispatch['submit_text_commit'].Contains('return c.controlRequest(cmd, fields)') -and
+    $controlGo.Contains('ValidateInteractiveTextInput') -and $controlGo.Contains('delete(f, "text")') -and
+    $controlGo.Contains('decimal(n) != s') -and $controlGo.Contains('len(fields) != len(names)')) 'Go bound text and canonical IDs'
 $requestKeys = Require-Match $wire '(?s)enum ControllerCommand:.*?enum CodingKeys: [^{]+\{(.*?)\}'
 foreach ($command in $commands.Keys) {
     $branch = if ($command -cin $management) { $handlers[$command] } else { $dispatch[$command] }
     $strings = [regex]::Match($branch, 'stringArgs\(fields, (.*?)\)')
     if ($command -eq 'connect') {
         Require-Condition ($branch.Contains('fields["peer"]') -and $branch.Contains('len(fields) == 1') -and $branch.Contains('return c.connect(peer, false)')) 'Go arity connect'
-        $argsGo = @('peer')
+        Require-Condition ($branch.Contains('len(fields) == 3') -and $branch.Contains('return c.connect(peer, true)') -and
+            $branch.Contains('string(fields["read_only"]) == "false"') -and $branch.Contains('"desktop"') -and
+            $wire.Contains('mode: SessionMode = .readOnly') -and $wire.Contains('object.encode("desktop", forKey: .controlMode)')) 'Explicit control opt-in'
+        $argsGo = @([regex]::Matches($branch, 'fields\["(\w+)"\]') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+    } elseif ($command -eq 'set_render_caps') {
+        $caps = Require-Match $controlGo '(?s)if cmd == "set_render_caps" \{(.*?)s := c.controlSession'
+        Require-Condition ($caps.Contains('len(f) != 2')) 'Render caps arity'
+        $argsGo = @([regex]::Matches($caps, 'f\["(\w+)"\]') | ForEach-Object { $_.Groups[1].Value })
+    } elseif ($command -in $control -or $command -eq 'submit_text_commit') {
+        $names = Require-Match $controlGo ('(?s)case "' + $command + '":.*?readIDs\(f, (.*?)\)')
+        $argsGo = @([regex]::Matches($names, '"(\w+)"') | ForEach-Object { $_.Groups[1].Value })
+        if ($command -eq 'submit_text_commit') { $argsGo += 'text' }
     } elseif ($strings.Success) {
         $argsGo = @([regex]::Matches($strings.Groups[1].Value, '"(\w+)"') | ForEach-Object { $_.Groups[1].Value })
     } else {
@@ -254,12 +284,14 @@ foreach ($operation in 'getSignalConfig','importSignalConfig','confirmPair','con
         $wireTests.Contains("ControllerCommand.$operation")) "$operation workbench and tests"
 }
 Require-Condition ($screen -match 'SecureField\("\u4ee4\u724c' -and $screen -match 'SecureField\("\u914d\u5bf9\u7801' -and
-    -not ($screen + $native).Contains('ReadOnlyProbe')) 'Protected fields and read-only viewer'
-foreach ($pattern in '\u786e\u8ba4\u5b89\u5168\u7801\u4e00\u81f4','\u64a4\u9500\u914d\u5bf9','\u540c\u65f6\u6e05\u9664\u5df2\u4fdd\u5b58\u4ee4\u724c','\u5bfc\u5165\u914d\u7f6e','\u53ea\u8bfb\u8fde\u63a5','\u6062\u590d\u9ed8\u8ba4 / \u6e05\u9664',
+    $screen -match 'SecureField\("\u914d\u5bf9\u7801[^\n]*\n\s*TextField\("[^"]*\u76f4\u8fde\u5730\u5740' -and
+    -not ($screen + $native).Contains('ReadOnlyProbe')) 'Protected fields and pairing code first'
+foreach ($pattern in '\u786e\u8ba4\u5b89\u5168\u7801\u4e00\u81f4','\u64a4\u9500\u914d\u5bf9','\u540c\u65f6\u6e05\u9664\u5df2\u4fdd\u5b58\u4ee4\u724c','\u5bfc\u5165\u914d\u7f6e','\u53ea\u8bfb\u89c2\u5bdf','\u6062\u590d\u9ed8\u8ba4 / \u6e05\u9664',
     'pendingSAS','getSignalConfig','NavigationSplitView','NavigationStack') {
     Require-Condition ($screen -cmatch $pattern) "Missing Chinese UI or management flow $pattern"
 }
-Require-Condition ($ios['Info.plist'] -match 'LandRemote \u9700\u8981\u8bbf\u95ee\u672c\u5730\u7f51\u7edc\uff0c\u4ee5\u914d\u5bf9\u5e76\u53ea\u8bfb\u67e5\u770b\u4f60\u7684 Windows \u7535\u8111\u3002') 'Chinese LAN prompt'
+Require-Condition ($ios['Info.plist'] -match 'LandRemote \u9700\u8981\u8bbf\u95ee\u672c\u5730\u7f51\u7edc.*\u6388\u6743\u63a7\u5236.*Windows' -and
+    $ios['Info.plist'].Contains('UIApplicationSupportsIndirectInputEvents</key><true/>')) 'Chinese LAN prompt and indirect events'
 Require-Condition ($wire.Contains('encodeIfPresent(token') -and $wire.Contains('pending_sas') -and
     $wire.Contains('case signal(SignalSummary)') -and $wire.Contains('case budget(DecodeBudget)')) 'M1 replies'
 foreach ($path in 'App/ActionBar.swift','App/RemoteCanvas.swift','App/NetworkObserver.swift','App/SceneOwner.swift') {
@@ -294,7 +326,7 @@ foreach ($selector in 'onState(_ stateJSON: String?)','onVideoConfig(_ configJSO
 foreach ($signature in 'func NewClientWithSecrets(stateDir string, secrets SecretStore, events Events) (*Client, error)','Request(requestJSON string) string','SetForeground(active bool) error','Close() error','SendViewerFrame(frame []byte) error') {
     Require-Condition (($client+$sink).Contains($signature)) $signature
 }
-Write-Output 'PASS seven Go schemas, 17 request commands, peer and pairing replies, NewClientWithSecrets, SecretStore and gomobile signatures'
+Write-Output 'PASS eight Go schemas, 21 request commands, peer and pairing replies, NewClientWithSecrets, SecretStore and gomobile signatures'
 
 Require-Condition ($header.Contains('HeaderSize = 8') -and $wire.Contains('headerSize = 8') -and
     $au.Contains('AU2HeaderSize = 48') -and $wire.Contains('au2HeaderSize = 48')) 'Header sizes'
@@ -335,7 +367,27 @@ $hex = (Require-Match $test '(?s)func TestMobileAU2Golden.*?const want = (.*?)wi
 $literal = Require-Match $ios['Tests/LandRemoteCoreTests/WireCodecTests.swift'] '(?s)mobileAU = Data\(\[(.*?)\]\)'
 $actual = -join ($literal -split ',' | ForEach-Object { ([byte]$_.Trim()).ToString('x2') })
 Require-Condition ($hex -ceq $actual -and $hex.Length -eq 124) 'Go AU2 golden bytes'
-Write-Output 'PASS kind 31/32/33, all 8 + 48 byte offsets, flags and the 62-byte Go AU2 golden packet'
+foreach ($entry in 'clearInput 5','present3 37','mappedPointer 56','inputEvent2 60') {
+    $key,$id = $entry.Split(' ')
+    $matchesGo = if ([int]$id -lt 42) { $ids[[int]$id-1] -eq $key } else { $header -match "Kind$key\s+Kind = $id\b" }
+    Require-Condition ($matchesGo -and $sink -match "case viewerwire.Kind$key" -and $wire.Contains("$key = $id") -and
+        $wire.Contains(".$key")) "Control kind $key"
+}
+$inputGo = Read-Source 'internal/viewerwire/input_v3.go'
+foreach ($type in 'InputEvent2','MappedPointer') {
+    $goBody = Require-Match $inputGo ("(?s)type $type struct \{(.*?)\}")
+    $fieldsGo = @([regex]::Matches($goBody, 'json:"(\w+)"') | ForEach-Object { $_.Groups[1].Value })
+    $bodies = @([regex]::Matches($wire, 'fields = \[(.*?)\]') | Where-Object { $_.Value.Contains('"button"') -eq ($type -eq 'MappedPointer') })
+    Require-Condition ($bodies.Count -eq $(if ($type -eq 'MappedPointer') { 1 } else { 2 })) "$type bodies"
+    foreach ($body in $bodies) {
+        $fieldsSwift = @([regex]::Matches($body.Value, '"(\w+)":') | ForEach-Object { $_.Groups[1].Value })
+        Compare-Names $fieldsGo $fieldsSwift $type
+    }
+}
+foreach ($event in 'control_state','frame_geometry','source_state','foreground_challenge','foreground_verified','text_state') {
+    Require-Condition ($events.Contains('"' + $event + '"') -and $wire.Contains('"' + $event + '"')) "Callback $event"
+}
+Write-Output 'PASS kinds 5/31/32/33/37/56/60, input shapes, callbacks, AU2 offsets, flags and Go golden packet'
 
 $tests = $ios['Tests/LandRemoteCoreTests/ViewportGeometryTests.swift']
 foreach ($word in '../../testdata/viewport-geometry-golden.json','for fixture in fixtures','for sample in fixture.samples','sample.expected','UInt64(sample.revision)') {
@@ -398,3 +450,50 @@ $life = $ios['Sources/LandRemoteCore/ControllerLifecycle.swift']
 Require-Condition ($life.Contains('try client.close()') -and $life.Contains('status.state == "closed"') -and
     $life.Contains('0.020') -and $life.Contains('native.wait') -and $videoSink.Contains('effective?.permits')) 'Close and budget'
 Write-Output 'PASS Chinese UI, SAS, signal, close drain, High 5.2 trials, VT, Metal and shader source checks'
+
+$desktop = $ios['App/DesktopControl.swift']
+$canvas = $ios['App/RemoteCanvas.swift']
+$scene = $ios['App/SceneOwner.swift']
+$bar = $ios['App/ActionBar.swift']
+$gate = $ios['Sources/LandRemoteCore/InputGate.swift']
+$editor = $ios['Sources/LandRemoteCore/LocalEditor.swift']
+$keyboard = $ios['Sources/LandRemoteCore/KeyboardMapper.swift']
+Require-Condition ($ios['Package.swift'].Contains('path: "Sources/LandRemoteCore"') -and
+    $ios['Package.swift'].Contains('path: "Tests/LandRemoteCoreTests"')) 'SwiftPM paths'
+Require-Condition ($screen.Contains('owner.connect()') -and $screen.Contains('owner.connect(mode: .desktop)') -and
+    $screen -match '\u89e6\u63a7\u4e0e\u952e\u9f20\u63a7\u5236' -and $bar -match '\u63a7\u5236\u4e2d' -and
+    $life -match '(?s)try client.setForeground\(true\).*?DecodeSelection.intersect.*?status.verified.*?if mode == .desktop.*?submit\(\.setRenderCaps.*?submit\(\.connect') 'Explicit desktop, checked hardware and foreground'
+Require-Condition ($native.Contains('state.readOnly == (session.mode == .readOnly)') -and
+    $video.Contains('frame.auSeq = auSeq') -and $video.Contains('finish(result, frame.auSeq') -and
+    $ios['VideoBridge.h'].Contains('submit(_:idr:auSeq:completion:)') -and
+    $videoSink.Contains('seq != token.seq') -and $videoSink.Contains('geometry.auSeq == au.seq') -and
+    $videoSink.Contains('geometry.provisional != au.tagged') -and $videoSink.Contains('session.mode == .desktop') -and
+    $videoSink.Contains('WireCodec.frame(receipt)')) 'Mode isolation, AU and render identity'
+foreach ($marker in 'gate.begin','gate.observe','gate.verified','gate.answer','gate.allowsInput','gate.pause()',
+    'gate.setForeground(false)','live(shown, time)','source.sameMapping','guard bootstrapped','5_000_000_000',
+    '.submitForeground(','.bindTextTarget(','.cancelTextTarget(','.submitTextCommit(') {
+    Require-Condition ($desktop.Contains($marker)) "Desktop control $marker"
+}
+foreach ($marker in 'WireCodec.present3','WireCodec.frame(event, id: id)','held.record(event)','held.releases',
+    'inputGeneration = UUID()','ticket == inputGeneration','250_000_000','100_000_000','grant?.text == true') {
+    Require-Condition ($native.Contains($marker)) "Serial writer $marker"
+}
+Require-Condition ($gate.Contains('verifiedAt = lastIssue') -and $gate.Contains('let verifiedAt, now >= verifiedAt') -and
+    [regex]::Matches($native,'WireCodec\.clearInput\(\)').Count -eq 1 -and
+    $native -match '(?s)func close\(completion:.*?if mode == .desktop .*?WireCodec.clearInput\(\).*?handle.retire' -and
+    $scene -match '(?s)func resized\(.*?control\?\.pause\(\).*?video.resize\(\)' -and
+    $scene.Contains('protectedDataWillBecomeUnavailableNotification') -and $scene.Contains('revokeNetwork: true')) 'Resize releases vs terminal clear'
+foreach ($marker in 'pressesBegan','pressesEnded','pressesCancelled','key.keyCode.rawValue','UIHoverGestureRecognizer',
+    'UIPanGestureRecognizer','allowedScrollTypesMask','scroll.allowedTouchTypes = []','.indirectPointer',
+    'buttonMask','.secondary','multipleContacts','pointer.bind','pointer.hover','pointer.down','pointer.up','.wheel(') {
+    Require-Condition ($canvas.Contains($marker)) "Canvas $marker"
+}
+foreach ($shortcut in 'Esc','Tab','Backspace','Enter','Ctrl','Alt','Shift','Win','Ctrl+C','Ctrl+V','Ctrl+Z','Alt+Tab') {
+    Require-Condition ($keyboard.Contains('"' + $shortcut + '"')) "HID shortcut $shortcut"
+}
+Require-Condition ($bar -match '\u53d1\u9001\u6587\u5b57' -and [regex]::Matches($bar,'control\.sendText\(\)').Count -eq 1 -and
+    $bar.Contains('textViewDidEndEditing') -and $desktop.Contains('field.markedTextRange == nil') -and
+    $desktop.Contains('editor.claim(action)') -and $desktop.Contains('pending?.action == action') -and
+    $editor.Contains('text.utf8.count <= 256') -and $editor.Contains('text.utf16.count <= 64') -and
+    $editor.Contains('UnicodePolicy.init') -and ($desktop+$native+$canvas+$bar) -notmatch 'UIPasteboard|UIKeyCommand\(') 'Explicit local draft and HID scope'
+Write-Output 'PASS desktop lifecycle, single writer, input leases, pointer, keyboard and bound text source checks'

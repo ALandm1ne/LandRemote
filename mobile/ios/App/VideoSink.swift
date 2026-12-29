@@ -16,6 +16,7 @@ final class VideoSink {
     private var stopped = false
     private var bridge: LRVideoDecoderBridge?
     private var format: VideoConfig?
+    private var staged: FrameGeometry?
     private var generation: FrameTable.Generation
     private var table = FrameTable()
     private var needsIDR = true
@@ -40,7 +41,8 @@ final class VideoSink {
 
     func configure(_ config: VideoConfig, budget: DecodeBudget) {
         let queued = lock.withLock { () -> Bool in
-            guard !stopped, effective?.permits(budget) == true, generation.codecGen < .max else { return false }
+            guard !stopped, effective?.permits(budget) == true, generation.codecGen < .max,
+                  session?.mode != .desktop || generation.codecGen == 0 else { return false }
             let codec = generation.codecGen + 1
             generation = .init(codecGen: codec, surfaceGen: generation.surfaceGen, renderGen: generation.renderGen)
             let old = bridge
@@ -104,6 +106,19 @@ final class VideoSink {
         if !valid { session?.fail(.video) }
     }
 
+    /// Go emits geometry synchronously immediately before its corresponding AU.
+    /// Consume the slot even on overload. Never associate a later AU by timing.
+    func stage(_ geometry: FrameGeometry) {
+        let accepted = lock.withLock { () -> Bool in
+            guard !stopped, staged == nil, let format, geometry.geometryRevision == format.epoch,
+                  geometry.configId == format.configId, geometry.encodedW == format.visibleW,
+                  geometry.encodedH == format.visibleH else { return false }
+            staged = geometry
+            return true
+        }
+        if !accepted { session?.fail(.video) }
+    }
+
     /// 1 resets the M1 receive queue and coalesces PLI. A rejected callback
     /// never retains borrowed bytes. Accepted work owns its sole Annex-B copy.
     func accept(_ bytes: Data) -> Int32 {
@@ -113,6 +128,11 @@ final class VideoSink {
         return lock.withLock {
             guard !stopped, let bridge, let format, format.epoch == au.epoch,
                   format.configId == au.configId, size <= Int(format.maxAU) else { return 2 }
+            let geometry = staged
+            staged = nil
+            if session?.mode == .desktop {
+                guard let geometry, geometry.auSeq == au.seq, geometry.provisional != au.tagged else { return 2 }
+            }
             guard (!needsIDR || au.isIDR), inFlight < 4, pending < 2,
                   compressedBytes + size <= WireCodec.maxAU else {
                 needsIDR = true
@@ -134,17 +154,17 @@ final class VideoSink {
                     return !stopped && self.bridge === bridge
                 }
                 guard valid else { lock.withLock { inFlight -= 1 }; return }
-                let accepted = bridge.submit(au.annexB, idr: au.isIDR) { [weak self] result, w, h in
-                    let mismatch = result == .shown && (w != receipt.width || h != receipt.height)
-                    self?.finish(token, receipt, result: mismatch ? .failed : result)
+                let accepted = bridge.submit(au.annexB, idr: au.isIDR, auSeq: au.seq) { [weak self] result, seq, w, h in
+                    let mismatch = result == .shown && (seq != token.seq || w != receipt.width || h != receipt.height)
+                    self?.finish(token, receipt, geometry: geometry, result: mismatch ? .failed : result)
                 }
-                if !accepted { finish(token, receipt, result: .failed) }
+                if !accepted { finish(token, receipt, geometry: geometry, result: .failed) }
             }
             return 0
         }
     }
 
-    private func finish(_ token: FrameTable.Token, _ receipt: PresentReceipt, result: LRFrameResult) {
+    private func finish(_ token: FrameTable.Token, _ receipt: PresentReceipt, geometry: FrameGeometry?, result: LRFrameResult) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             let visible = self.session?.owner?.visible(self) == true
@@ -155,12 +175,22 @@ final class VideoSink {
                       self.table.consume(token, presented: result == .shown && visible, now: now) else { return nil }
                 return self.format
             }
-            guard let config, let frame = try? WireCodec.frame(receipt) else {
+            guard let config else {
                 if result == .failed && self.current(token) { self.session?.fail(.video) }
                 return
             }
             self.session?.owner?.presented(self, config: config) { [weak self] in
-                self?.session?.send(frame) { [weak self] in
+                guard let self, let session = self.session, self.current(token) else { return }
+                if session.mode == .desktop {
+                    guard let geometry, self.lock.withLock({ self.table.shown == token }) else {
+                        session.fail(.video)
+                        return
+                    }
+                    session.owner?.rendered(session, receipt: receipt, token: token, geometry: geometry)
+                    return
+                }
+                guard let frame = try? WireCodec.frame(receipt) else { session.fail(.video); return }
+                session.send(frame) { [weak self] in
                     guard let self else { return false }
                     let stamp = DispatchTime.now().uptimeNanoseconds
                     return stamp >= token.arrival && stamp - token.arrival < FrameTable.freshness &&

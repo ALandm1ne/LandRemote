@@ -21,11 +21,11 @@ public struct LocalEditor {
     public private(set) var text = ""
     public private(set) var marked = false
 
-    public init() {}
+    public init(generation: UInt64 = 1) { editorGeneration = generation }
 
     public var canSend: Bool {
         !marked && batchDepth == 0 && pending == nil
-            && editorGeneration != .max && lastActionID != .max
+            && editorGeneration > 0 && editorGeneration != .max && lastActionID != .max
             && Self.isSafe(text)
     }
 
@@ -112,7 +112,7 @@ public struct LocalEditor {
         return action
     }
 
-    /// A future authorized sender must also pass the live input/target gate.
+    /// The sender must also pass the live input/target gate.
     /// A mismatch cannot consume a newer user's action.
     public mutating func claim(_ action: Action) -> [UInt8]? {
         guard pending == action else { return nil }

@@ -77,6 +77,14 @@ final class ControllerLifecycleTests: XCTestCase {
         XCTAssertEqual(client.commands.last, "status")
     }
 
+    func testControlRequiresExplicitIntentAndRenderCaps() throws {
+        let op = ControllerLifecycle(), client = FakeHandle()
+        let limits = try XCTUnwrap(DecodeSelection.select(ceiling: 30) { _ in true })
+        try op.view("peer", on: client, network: network, limits: limits, mode: .desktop) { _ in }
+        XCTAssertEqual(client.commands.suffix(3), ["status", "set_render_caps", "connect"])
+        try op.drain(client, native: DispatchGroup())
+    }
+
     func testNotReadyAndRetirementTimeouts() throws {
         let op = ControllerLifecycle(), client = FakeHandle()
         client.ready = false

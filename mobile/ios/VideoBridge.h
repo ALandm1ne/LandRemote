@@ -10,7 +10,7 @@ typedef NS_ENUM(NSInteger, LRFrameResult) {
 };
 
 /// Bind the Swift frame token in this closure. Completion may arrive on any queue.
-typedef void (^LRFrameCompletion)(LRFrameResult result, uint32_t visibleWidth, uint32_t visibleHeight);
+typedef void (^LRFrameCompletion)(LRFrameResult result, uint64_t auSeq, uint32_t visibleWidth, uint32_t visibleHeight);
 
 /// One instance per decoder/surface/render generation. Use a serial worker for
 /// initialization, submit and drain. The layer must cover the safe area only.
@@ -30,8 +30,9 @@ typedef void (^LRFrameCompletion)(LRFrameResult result, uint32_t visibleWidth, u
 /// callback, including on cancellation. Only LRFrameResultShown proves presentation.
 - (BOOL)submit:(NSData *)annexB
            idr:(BOOL)idr
+         auSeq:(uint64_t)auSeq
     completion:(LRFrameCompletion)completion
-    NS_SWIFT_NAME(submit(_:idr:completion:));
+    NS_SWIFT_NAME(submit(_:idr:auSeq:completion:));
 
 /// Any thread. Irreversible. Does not wait for VT, a drawable or the GPU.
 - (void)fence;

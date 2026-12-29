@@ -100,4 +100,14 @@ public struct ViewportGeometry: Equatable, Sendable {
         guard visible.contains(x: Double(result.x), y: Double(result.y)) else { return nil }
         return result
     }
+    /// Metal fits the entire clean aperture. The host's video rectangle is
+    /// expressed relative to that aperture, even with a nonzero codec crop.
+    public func map(x: Double, y: Double, revision: UInt64, video: PixelRect?) -> PixelPoint? {
+        guard let point = map(x: x, y: y, revision: revision) else { return nil }
+        guard let video else { return point }
+        let p = PixelPoint(x: point.x - visible.x, y: point.y - visible.y)
+        guard video.valid, video.x + video.width <= visible.width, video.y + video.height <= visible.height,
+              video.contains(x: Double(p.x), y: Double(p.y)) else { return nil }
+        return p
+    }
 }

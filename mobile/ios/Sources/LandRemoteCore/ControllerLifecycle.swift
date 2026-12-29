@@ -50,7 +50,8 @@ public final class ControllerLifecycle {
     }
 
     public func view(_ peer: String, on client: ControllerPort, network: NetworkConfig,
-                     limits: DecodeLimits, authorize: (DecodeBudget) throws -> Void) throws {
+                     limits: DecodeLimits, mode: SessionMode = .readOnly,
+                     authorize: (DecodeBudget) throws -> Void) throws {
         try submit(.setNetwork(network), to: client)
         try client.setForeground(true)
         guard case .budget(let budget) = try submit(.setBudget(limits), to: client) else {
@@ -61,7 +62,8 @@ public final class ControllerLifecycle {
         guard case .status(let status) = try submit(.status, to: client),
               status.state == "idle", status.ok, status.readOnly, status.foreground,
               status.verified, status.profile.isEmpty else { throw ControllerFailure.notReady }
-        try submit(.connect(peer), to: client)
+        if mode == .desktop { try submit(.setRenderCaps, to: client) }
+        try submit(.connect(peer, mode: mode), to: client)
     }
 
     /// Called once on the ownership queue. Close itself can wait on Go work,

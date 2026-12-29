@@ -147,8 +147,12 @@ private struct Workbench: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                if owner.busy && owner.status != "正在查看" { ProgressView().controlSize(.small) }
-                Text(owner.status).foregroundStyle(Palette.text)
+                if owner.busy && !["只读观察", "普通桌面"].contains(owner.status) { ProgressView().controlSize(.small) }
+                if let control = owner.control {
+                    ControlStatus(control: control)
+                } else {
+                    Text(owner.status).foregroundStyle(Palette.text)
+                }
                 Spacer()
                 Label(owner.path.label, systemImage: owner.path.permitsLAN ? "network" : "network.slash")
                     .foregroundStyle(owner.path.permitsLAN ? Palette.accent : Palette.muted)
@@ -163,7 +167,9 @@ private struct Workbench: View {
                     .accessibilityHidden(!owner.busy)
             }
             .clipped()
-            ActionBar(owner: owner).padding(.horizontal, 12).padding(.vertical, 8)
+            if owner.busy {
+                ActionBar(owner: owner).padding(.horizontal, 8).padding(.vertical, 4)
+            }
         }
         .background(Palette.canvas)
         .onAppear {
@@ -193,8 +199,8 @@ private struct Workbench: View {
             } detail: {
                 VStack(spacing: 12) {
                     Image(systemName: "desktopcomputer").font(.system(size: 48)).foregroundStyle(Palette.accent)
-                    Text("在侧栏选择电脑，只读查看桌面。")
-                    Text("键盘、触控和剪贴板内容不会发送到电脑。").font(.footnote)
+                    Text("在侧栏选择电脑，默认只读观察。")
+                    Text("每次连接都需单独请求控制，仅限普通桌面。").font(.footnote)
                 }
                 .foregroundStyle(Palette.muted)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -283,7 +289,7 @@ private struct Workbench: View {
                 .background(Palette.canvas, in: RoundedRectangle(cornerRadius: 12))
             } else {
                 HStack {
-                    Button("只读连接") {
+                    Button("只读观察") {
                         owner.peer = peer.deviceID
                         owner.connect()
                     }
@@ -292,6 +298,12 @@ private struct Workbench: View {
                     Spacer(minLength: 4)
                     revoke(peer)
                 }
+                Button("触控与键鼠控制") {
+                    owner.peer = peer.deviceID
+                    owner.connect(mode: .desktop)
+                }
+                .buttonStyle(.bordered).controlSize(.large)
+                .disabled(!owner.path.permitsLAN || owner.fps == 0)
             }
         }
     }
@@ -359,7 +371,7 @@ private struct DeviceSheet: View {
                     case .pair:
                         SecureField("配对码", text: $credential).privacySensitive()
                         TextField("一次性直连地址（可选，主机:端口）", text: $hostHint)
-                        Text("例如 192.168.1.10:9000。此地址仅用于本次配对，之后查看桌面仍需在“信令设置”中配置连接地址。")
+                        Text("此地址仅用于本次配对，之后查看桌面仍需在“信令设置”中配置连接地址。")
                             .font(.footnote).foregroundStyle(Palette.muted)
                         Button("开始配对") { submit(.pair(code: credential, hostHint: hostHint)) }
                             .buttonStyle(.borderedProminent)

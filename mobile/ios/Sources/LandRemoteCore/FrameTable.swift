@@ -4,7 +4,11 @@ public struct FrameTable {
     public static let freshness: UInt64 = 500_000_000
     public static let revocation: UInt64 = 1_500_000_000
 
-    public struct Generation: Equatable {
+    public static func fresh(_ arrival: UInt64, at now: UInt64) -> Bool {
+        now >= arrival && now - arrival < freshness
+    }
+
+    public struct Generation: Equatable, Sendable {
         public let codecGen, surfaceGen, renderGen: UInt64
 
         public init(codecGen: UInt64, surfaceGen: UInt64, renderGen: UInt64) {
@@ -16,7 +20,7 @@ public struct FrameTable {
         var valid: Bool { codecGen != 0 && surfaceGen != 0 && renderGen != 0 }
     }
 
-    public struct Token: Equatable {
+    public struct Token: Equatable, Sendable {
         public let epoch: UInt64
         public let configId: UInt32
         public let seq: UInt64
@@ -101,8 +105,8 @@ public struct FrameTable {
         let slot = index(token)
         guard slots[slot] == token, generation == token.generation else { return false }
         slots[slot] = nil
-        guard age(at: now) != .revoked, presented, now >= token.arrival,
-              (now - token.arrival < Self.freshness), token.seq > (shown?.seq ?? 0) else { return false }
+        guard age(at: now) != .revoked, presented, Self.fresh(token.arrival, at: now),
+              token.seq > (shown?.seq ?? 0) else { return false }
         shown = token
         return true
     }

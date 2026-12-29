@@ -75,7 +75,8 @@ public enum WireCodec {
     public static let maxAU = 4 << 20
     public static let maxJSON = 65_536
     public enum Kind: UInt16 {
-        case videoAU2 = 31, configAck = 32, present2 = 33
+        case clearInput = 5, videoAU2 = 31, configAck = 32, present2 = 33
+        case present3 = 37, mappedPointer = 56, inputEvent2 = 60
     }
 
     public static func decode<T: WireRecord>(_ type: T.Type, from text: String) throws -> T {
@@ -109,7 +110,7 @@ public enum WireCodec {
         try packet(.present2, body: encode(receipt))
     }
 
-    private static func packet(_ kind: Kind, body: Data) -> Data {
+    static func packet(_ kind: Kind, body: Data) -> Data {
         var packet = Data(capacity: headerSize + body.count)
         var length = UInt32(body.count).littleEndian
         var type = kind.rawValue.littleEndian
@@ -122,7 +123,7 @@ public enum WireCodec {
 }
 
 /// Check key uniqueness and lexical values before Foundation can coerce them.
-private struct RecordScanner {
+struct RecordScanner {
     let bytes: [UInt8]
     var index = 0
 
@@ -156,13 +157,18 @@ private struct RecordScanner {
                 try record(keys: Set(DecodeBudget.CodingKeys.allCases.map(\.stringValue)))
             } else if index < bytes.count && bytes[index] == 0x22 {
                 let value = try quoted()
-                if ["epoch", "seq", "captureNs", "receivedNs"].contains(key),
+                if ["epoch", "seq", "captureNs", "receivedNs", "presentId", "auSeq", "challengeId",
+                    "editorGeneration", "editRevision", "actionID", "sourceRevision", "displayRevision",
+                    "geometryRevision"].contains(key),
                    value.contains(0x5c) { throw WireError.invalidRecord }
             } else if bytes[index...].starts(with: "true".utf8) {
                 index += 4
             } else if bytes[index...].starts(with: "false".utf8) {
                 index += 5
             } else {
+                if (key == "captureX" || key == "captureY"), index < bytes.count, bytes[index] == 45 {
+                    index += 1
+                }
                 let start = index
                 while index < bytes.count && (48...57).contains(bytes[index]) { index += 1 }
                 guard index > start, index == start + 1 || bytes[start] != 48 else {
@@ -446,7 +452,7 @@ public struct ControllerStatus: WireRecord, Equatable {
         // status() also forwards the intermediate states of clientcore.Session.
         let states = ["idle", "managing", "authorizing", "negotiating", "connecting", "connected", "await_idr",
                       "configuring", "await_present", "streaming", "closing", "closed"]
-        guard ok, readOnly, states.contains(state), validProfile(profile) else {
+        guard ok, states.contains(state), validProfile(profile) else {
             throw WireError.invalidRecord
         }
     }
@@ -623,9 +629,13 @@ public enum ControllerFailure: String, Error {
     case platformUnavailable = "platform_unavailable"
     case invalidRequest = "invalid_request"
     case storeError = "store_error"
+    case controlDenied = "control_denied"
+    case uncertifiedRender = "uncertified_render"
+    case unsupportedControl = "unsupported_control"
 }
 
-/// The public command surface never submits input to a remote machine.
+public enum SessionMode: Sendable { case readOnly, desktop }
+
 public enum ControllerCommand: Encodable, Sendable {
     case status
     case setNetwork(NetworkConfig?)
@@ -634,7 +644,12 @@ public enum ControllerCommand: Encodable, Sendable {
     case confirmPair(String)
     case setBudget(DecodeLimits)
     case setProfile(String)
-    case connect(String)
+    case connect(String, mode: SessionMode = .readOnly)
+    case setRenderCaps
+    case submitForeground(UInt64, PresentationID)
+    case bindTextTarget(UInt64, UInt64)
+    case cancelTextTarget(UInt64)
+    case submitTextCommit(LocalEditor.Action, UInt64)
     case disconnect
     case submitPresent(PresentReceipt)
     case configureSignal(url: String, certPin: String, token: String)
@@ -646,6 +661,9 @@ public enum ControllerCommand: Encodable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case command, network, bundle, budget, profile, peer, present, url, certPin = "cert_pin", token
         case peerID = "peer_id", code, hostHint = "host_hint"
+        case readOnly = "read_only", controlMode = "control_mode", reliableRenderReceipt, supportsReorderID
+        case challengeId, presentId, auSeq, visibilityEpoch, windowGeneration, focusGeneration
+        case editorGeneration, editRevision, actionID, text
     }
 
     public func json() throws -> String {
@@ -692,10 +710,44 @@ public enum ControllerCommand: Encodable, Sendable {
             guard validProfile(profile) else { throw WireError.invalidCommand }
             try object.encode("set_profile", forKey: .command)
             try object.encode(profile, forKey: .profile)
-        case .connect(let peer):
+        case .connect(let peer, let mode):
             guard !peer.isEmpty else { throw WireError.invalidCommand }
             try object.encode("connect", forKey: .command)
             try object.encode(peer, forKey: .peer)
+            try object.encode(mode == .readOnly, forKey: .readOnly)
+            if mode == .desktop { try object.encode("desktop", forKey: .controlMode) }
+        case .setRenderCaps:
+            try object.encode("set_render_caps", forKey: .command)
+            try object.encode(true, forKey: .reliableRenderReceipt)
+            try object.encode(true, forKey: .supportsReorderID)
+        case .submitForeground(let challenge, let id):
+            guard challenge > 0 else { throw WireError.invalidCommand }
+            try id.validate()
+            try object.encode("submit_foreground", forKey: .command)
+            try object.encode(String(challenge), forKey: .challengeId)
+            try object.encode(String(id.presentId), forKey: .presentId)
+            try object.encode(String(id.auSeq), forKey: .auSeq)
+            try object.encode(String(id.visibilityEpoch), forKey: .visibilityEpoch)
+            try object.encode(String(id.windowGeneration), forKey: .windowGeneration)
+            try object.encode(String(id.focusGeneration), forKey: .focusGeneration)
+        case .bindTextTarget(let editor, let present):
+            guard editor > 0, present > 0 else { throw WireError.invalidCommand }
+            try object.encode("bind_text_target", forKey: .command)
+            try object.encode(String(editor), forKey: .editorGeneration)
+            try object.encode(String(present), forKey: .presentId)
+        case .cancelTextTarget(let editor):
+            guard editor > 0 else { throw WireError.invalidCommand }
+            try object.encode("cancel_text_target", forKey: .command)
+            try object.encode(String(editor), forKey: .editorGeneration)
+        case .submitTextCommit(let action, let present):
+            guard present > 0, action.editorGeneration > 0, action.editRevision > 0,
+                  action.actionID > 0, LocalEditor.isSafeUTF8(action.utf8) else { throw WireError.invalidCommand }
+            try object.encode("submit_text_commit", forKey: .command)
+            try object.encode(String(action.editorGeneration), forKey: .editorGeneration)
+            try object.encode(String(action.editRevision), forKey: .editRevision)
+            try object.encode(String(action.actionID), forKey: .actionID)
+            try object.encode(String(present), forKey: .presentId)
+            try object.encode(String(decoding: action.utf8, as: UTF8.self), forKey: .text)
         case .disconnect:
             try object.encode("disconnect", forKey: .command)
         case .submitPresent(let receipt):
@@ -788,7 +840,7 @@ public enum ControllerCommand: Encodable, Sendable {
     }
 }
 
-/// Test the two read_only responses without exposing an input command in the app.
+/// Legacy unbound probes for read_only response tests only.
 enum ReadOnlyProbe: Encodable {
     case touchTap(x: Double, y: Double)
     case textCommit(String)

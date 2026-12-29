@@ -13,7 +13,7 @@
     <key>CFBundleVersion</key><string>$(CURRENT_PROJECT_VERSION)</string>
     <key>LSRequiresIPhoneOS</key><true/>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>LandRemote 需要访问本地网络，以配对并只读查看你的 Windows 电脑。</string>
+    <string>LandRemote 需要访问本地网络，以配对、查看或经授权控制你的 Windows 电脑。</string>
     <key>UIApplicationSceneManifest</key>
     <dict>
         <key>UIApplicationSupportsMultipleScenes</key><false/>

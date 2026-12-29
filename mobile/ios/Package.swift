@@ -6,7 +6,8 @@ let package = Package(
     platforms: [.iOS(.v16), .macOS(.v13)],
     products: [.library(name: "LandRemoteCore", targets: ["LandRemoteCore"])],
     targets: [
-        .target(name: "LandRemoteCore"),
-        .testTarget(name: "LandRemoteCoreTests", dependencies: ["LandRemoteCore"])
+        .target(name: "LandRemoteCore", path: "Sources/LandRemoteCore"),
+        .testTarget(name: "LandRemoteCoreTests", dependencies: ["LandRemoteCore"],
+                    path: "Tests/LandRemoteCoreTests")
     ]
 )
