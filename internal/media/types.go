@@ -20,16 +20,17 @@ type FrameTag struct {
 }
 
 type AccessUnit struct {
-	ID            AUIdentity
-	Data          []byte // Annex B with the private SEI removed
-	RawRTP90k     uint32
-	ContinuousPTS uint64
-	ReceivedNS    int64
-	CaptureNS     int64
-	MonoRecvNS    int64 // local dwell measurement only
-	Keyframe      bool
-	Tagged        bool
-	Tag           FrameTag `json:"-"`
+	SourceGeometry *SourceGeometry `json:"-"`
+	ID             AUIdentity
+	Data           []byte // Annex B with the private SEI removed
+	RawRTP90k      uint32
+	ContinuousPTS  uint64
+	ReceivedNS     int64
+	CaptureNS      int64
+	MonoRecvNS     int64 // local dwell measurement only
+	Keyframe       bool
+	Tagged         bool
+	Tag            FrameTag `json:"-"`
 }
 
 type CodecCaps struct {

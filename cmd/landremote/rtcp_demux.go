@@ -11,6 +11,7 @@ import (
 
 	"github.com/pion/interceptor"
 	"github.com/pion/rtcp"
+	"landremote/internal/media"
 )
 
 type rtcpDirection uint8
@@ -288,9 +289,10 @@ func (d *rtcpDemux) app(name string, data []byte) (chan rtcp.Packet, bool) {
 		}
 		return d.resize, true
 	case "LRLQ":
-		return d.probe, d.probe != nil && toHost && len(data) == 32 && state == 0 && reason == 0 && seq != 0
+		q, err := media.DecodeSourceLease(data)
+		return d.probe, d.probe != nil && toHost && err == nil && q.State == media.LeaseQuery
 	case "LRLS":
-		if d.direction != rtcpToViewer || len(data) != 32 || reason > 7 {
+		if _, err := media.DecodeSourceLease(data); d.direction != rtcpToViewer || err != nil {
 			return nil, false
 		}
 		if state == 1 {

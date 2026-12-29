@@ -148,6 +148,20 @@ func stripSEI(n []byte, tag *FrameTag, found *bool) ([]byte, error) {
 	return stripMessages(n, 1, tag, found)
 }
 func stripMessages(n []byte, header int, tag *FrameTag, found *bool) ([]byte, error) {
+	return stripPrivate(n, header, frameUUID, func(data []byte) error {
+		if len(data) != 48 {
+			return ErrFrameTag
+		}
+		t := FrameTag{binary.BigEndian.Uint64(data[16:]), binary.BigEndian.Uint64(data[24:]), [16]byte(data[32:])}
+		if *found && t != *tag {
+			return ErrFrameTag
+		}
+		*tag, *found = t, true
+		return nil
+	})
+}
+
+func stripPrivate(n []byte, header int, id [16]byte, decode func([]byte) error) ([]byte, error) {
 	// Annex B trailing_zero_8bits are outside the SEI RBSP.
 	body, ok := UnescapeRBSP(bytes.TrimRight(n[header:], "\x00"))
 	if !ok {
@@ -176,19 +190,13 @@ func stripMessages(n []byte, header int, tag *FrameTag, found *bool) ([]byte, er
 		}
 		data := body[p : p+size]
 		p += size
-		if typ != 5 || !bytes.HasPrefix(data, frameUUID[:]) {
+		if typ != 5 || !bytes.HasPrefix(data, id[:]) {
 			kept = append(kept, body[start:p]...)
 			continue
 		}
-		if size != 48 {
-			return nil, ErrFrameTag
+		if err := decode(data); err != nil {
+			return nil, err
 		}
-		t := FrameTag{binary.BigEndian.Uint64(data[16:]), binary.BigEndian.Uint64(data[24:]), [16]byte(data[32:])}
-		if *found && t != *tag {
-			return nil, ErrFrameTag
-		}
-		*tag = t
-		*found = true
 		ours = true
 	}
 	return nil, ErrFrameTag

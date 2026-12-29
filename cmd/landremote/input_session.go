@@ -34,14 +34,17 @@ func viewerMode(m string) winmedia.ViewerMode {
 // Headless integration seam. A pattern source must supply BOTH its geometry
 // and a device. No CLI or IPC message can construct these options.
 type videoFixture struct {
-	testRect   *input.Rect
-	testDevice input.Device
-	cursor     input.CursorSource
-	peer       func(*webrtc.PeerConnection)
-	viewer     func(*viewerInput)
-	host       func(*hostInput)
-	shown      func([]byte, bool, winmedia.FrameTag, bool) bool
-	observed   func(byte, error)
+	mobileSlot    input.MobileSlot
+	mobileSetup   func(*mobileGeneration)
+	mobileChannel func(*webrtc.DataChannel)
+	testRect      *input.Rect
+	testDevice    input.Device
+	cursor        input.CursorSource
+	peer          func(*webrtc.PeerConnection)
+	viewer        func(*viewerInput)
+	host          func(*hostInput)
+	shown         func([]byte, bool, winmedia.FrameTag, bool) bool
+	observed      func(byte, error)
 }
 
 // Refuse SCTP negotiation itself in read-only mode, not just input messages.
@@ -242,6 +245,9 @@ func orderedInput(d *webrtc.DataChannel) bool {
 	return d.Label() == inputwire.Label && d.Ordered() && d.MaxPacketLifeTime() == nil && d.MaxRetransmits() == nil
 }
 func dispatchDesktopInput(h *input.Host, verified bool, m webrtc.DataChannelMessage) error {
+	if len(m.Data) > 0 && (m.Data[0] == inputwire.MsgTextCommit || m.Data[0] == inputwire.MsgMobileGuard || m.Data[0] == 12) {
+		return inputwire.ErrWire
+	}
 	if len(m.Data) > 0 && m.Data[0] == input.MsgLockKeys {
 		if !verified || h == nil {
 			return inputwire.ErrRoute

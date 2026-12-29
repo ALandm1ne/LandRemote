@@ -28,6 +28,20 @@ func (m *Memory) State() State { m.mu.Lock(); defer m.mu.Unlock(); return m.stat
 func (m *Memory) Apply(e input.Event) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.apply(e)
+}
+func (m *Memory) ApplyAtomicMoveAndButtonDown(pos input.Event, button uint16) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.apply(pos); err != nil {
+		return err
+	}
+	return m.apply(input.Event{Kind: input.Button, Code: button, Down: true})
+}
+func (m *Memory) ApplyButtonUp(button uint16) error {
+	return m.Apply(input.Event{Kind: input.Button, Code: button})
+}
+func (m *Memory) apply(e input.Event) error {
 	s := &m.state
 	switch e.Kind {
 	case input.Key:

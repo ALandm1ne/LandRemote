@@ -45,7 +45,7 @@ func (h *Host) SyncLockKeys(epoch uint64, k LockKeys) error {
 	if err := h.gate(epoch); err != nil {
 		return err
 	}
-	if !k.Valid() {
+	if h.mobile != nil || !k.Valid() {
 		return ErrEvent
 	}
 	if d, ok := h.device.(LockDevice); ok {

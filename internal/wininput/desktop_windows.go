@@ -29,6 +29,10 @@ func DesktopKind() hostaccess.Desktop {
 	return kind
 }
 
+func MobileDesktopActive(logon string) bool {
+	return logon != "" && LogonSessionInstance() == logon && OrdinaryDesktopActive()
+}
+
 func OrdinaryDesktopActive() bool { return DesktopKind() == hostaccess.UserDesktop }
 
 func processSessionID() (uint32, error) {
