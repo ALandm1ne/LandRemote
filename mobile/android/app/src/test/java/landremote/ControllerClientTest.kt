@@ -12,12 +12,37 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ControllerClientTest : ControllerClient.Listener {
+    @Test fun boundAarExportsAudioEventsWithGomobileJavaNames() {
+        org.junit.Assume.assumeTrue("Requires controller.aar", java.lang.Boolean.getBoolean("controllerBound"))
+        // Loading without initialization keeps libgojni off the build machine.
+        val loader = javaClass.classLoader
+        val client = Class.forName("controller.Client", false, loader)
+        val audio = Class.forName("controller.AudioEvents", false, loader)
+        assertTrue(audio.isInterface)
+        assertEquals(Void.TYPE, client.getMethod("setAudioEvents", audio).returnType)
+        assertEquals(Void.TYPE, audio.getMethod("onAudioConfig", String::class.java).returnType)
+        assertEquals(Void.TYPE, audio.getMethod("onAudioPacket", ByteArray::class.java).returnType)
+    }
+
     private val limits = DecodeLimits(true, 1280, 720, 30, maxMemoryBytes = 64000000L)
     private val config = VideoConfig(
         7, 9uL, "h264", "high", 31, "", "annexb", 1280, 720, 0, 0,
         1280, 720, "4:2:0", 8, "bt709", "bt709", "bt709", "limited", 4194304
     )
     private val calls = CopyOnWriteArrayList<String>()
+    private val requests = CopyOnWriteArrayList<String>()
+    private val samples = LinkedBlockingQueue<SessionNetworkStats>()
+    private val displays = LinkedBlockingQueue<DisplayStateSnapshot>()
+    private val settingErrors = LinkedBlockingQueue<String>()
+    private val statsReply = """{"ok":true,"active":true,"duration_ms":4200,"rtt_ms":12,"rx_bitrate_bps":8250000,
+        "loss_pct":0.25,"rx_fps":29.5,"effective_fps_cap":30,"max_fps_for_res":60,"h264_level":52,
+        "capture_path":"dxgi-vp","codec":"h264","transport_path":"LAN","target_bitrate_mbps":14,
+        "requested_fps_cap":30,"audio_enabled":true,"audio_active":true,"audio_muted":false}"""
+    private val displayReply = """{"ok":true,"available":true,"super_screen_active":false,"sudovda_installed":true,
+        "current_width":1920,"current_height":1080,"current_hz":60,"current_dpi":125,"recommended_dpi":125,
+        "modes":[],"dpi_options":[100,125],"orientation":"landscape","switching":false,
+        "encoded_width":1280,"encoded_height":720,"user_pinned_dpi":0,"cutout_avoidance":false,
+        "mobile_safe_area":{"left":0,"top":0,"right":0,"bottom":0},"remembered":false}"""
     private val acked = CountDownLatch(1)
     private val closed = CountDownLatch(1)
     private val presented = CountDownLatch(1)
@@ -34,15 +59,30 @@ class ControllerClientTest : ControllerClient.Listener {
         controls.add(event)
     }
     private val replies = LinkedBlockingQueue<ControllerResponse>()
+    override fun onStats(source: ControllerClient, stats: SessionNetworkStats?) {
+        if (stats != null) samples.add(stats)
+    }
+    override fun onDisplay(source: ControllerClient, display: DisplayStateSnapshot) {
+        displays.add(display)
+    }
+    override fun onSettingError(source: ControllerClient, setting: String, error: String) {
+        settingErrors.add("$setting/$error")
+    }
 
     private inner class Bridge(private val handler: ((JSONObject) -> String)? = null) : NativeControllerBridge {
         override fun request(requestJSON: String): String {
+            requests.add(requestJSON)
             val request = JSONObject(requestJSON)
             val command = request.getString("command")
             calls.add(command)
             if (command == "bind_text_target") bindRequested.countDown()
             if (handler != null && command != "disconnect") return handler(request)
             when (command) {
+                "set_audio" -> return """{"ok":true,"enabled":true,"muted":${request.getBoolean("muted")}}"""
+                "set_media_prefs" -> return """{"ok":true,"target_bitrate_mbps":14,"requested_fps_cap":30}"""
+                "stats" -> return statsReply
+                "get_display_state" -> return displayReply
+                "set_super_screen" -> return """{"ok":false,"error":"display_unavailable"}"""
                 "status" -> return WireCodec.encodeStatus(ControllerStatus(true, "idle", true, true, "", true))
                 "set_budget" -> return """{"ok":true,"budget":${WireCodec.encodeBudget(limits.budget())}}"""
                 "connect" -> events.onVideoConfig(
@@ -309,7 +349,7 @@ class ControllerClientTest : ControllerClient.Listener {
             assertTrue(closed.await(3, TimeUnit.SECONDS))
             assertNotSame(Thread.currentThread(), closeThread)
             assertEquals(
-                listOf("foreground-true", "set_budget", "set_profile", "status", "connect",
+                listOf("foreground-true", "set_budget", "set_profile", "status", "set_audio", "connect",
                     "frame-32", "foreground-false", "disconnect", "close"),
                 calls.toList()
             )
@@ -329,6 +369,10 @@ class ControllerClientTest : ControllerClient.Listener {
         client.start("test", "a".repeat(64), "", 30)
         assertTrue(acked.await(3, TimeUnit.SECONDS))
         events.onState(activeEvent)
+        events.onState(displayReply.dropLast(1) + ""","event":"display_state"}""")
+        client.getDisplayState()
+        client.restoreDisplay()
+        client.setSuperScreen(SuperScreenRequest(width = 1920, height = 1080))
         client.sendInputEvent2(InputEvent2(id, 5, true))
         client.sendWheel(id, 120, -120)
         client.sendMappedPointer(MappedPointer(id, 0, 0, 1, true))
@@ -337,6 +381,8 @@ class ControllerClientTest : ControllerClient.Listener {
         client.close()
         assertTrue(closed.await(3, TimeUnit.SECONDS))
         assertTrue(controls.isEmpty())
+        assertTrue(displays.isEmpty())
+        assertTrue(calls.none { "display" in it || it == "set_super_screen" })
         assertEquals(listOf("frame-32"), calls.filter { it.startsWith("frame-") })
         assertFalse("set_render_caps" in calls || "bind_text_target" in calls)
     }
@@ -346,6 +392,8 @@ class ControllerClientTest : ControllerClient.Listener {
         client.start("test", "a".repeat(64), "", 30, SessionMode.CONTROL_DESKTOP)
         assertTrue(acked.await(3, TimeUnit.SECONDS))
         assertTrue(calls.indexOf("set_render_caps") in 0 until calls.indexOf("connect"))
+        assertTrue(WireCodec.setDisplayEnabled(true) in requests)
+        assertFalse("set_super_screen" in calls)
         events.onState(activeEvent)
         assertEquals(ControlStateEvent(9uL, "active", true), controls.poll(1, TimeUnit.SECONDS))
         client.present(PresentReceipt(true, true, true, 1280, 720, 8uL, 0, 0, 9uL, 7), 1)
@@ -356,6 +404,127 @@ class ControllerClientTest : ControllerClient.Listener {
         assertTrue(closed.await(3, TimeUnit.SECONDS))
         assertEquals(listOf("frame-32", "frame-5"), calls.filter { it.startsWith("frame-") })
         assertTrue(calls.indexOf("frame-5") < calls.indexOf("foreground-false"))
+    }
+
+    @Test fun thermalDownshiftAndMuteAreLivePartialUpdatesWithoutDisconnect() {
+        val client = ControllerClient(this, Executor { it.run() }, { 1L },
+            NativeFactory { _, proxy -> events = proxy; Bridge() }, { limits.copy(maxFps = 60) })
+        try {
+            client.start("test", "a".repeat(64), "", 60, audioEnabled = false)
+            assertTrue(acked.await(3, TimeUnit.SECONDS))
+            assertTrue(requests.indexOf(WireCodec.setAudio(true, true)) in 0 until calls.indexOf("connect"))
+            client.setMediaPrefs(targetBitrateMbps = 14)
+            client.setMediaPrefs(maxFps = ThermalBudget.mediaCap(60, 30))
+            client.setAudio(muted = false)
+            client.pollStats()
+            val stats = checkNotNull(samples.poll(3, TimeUnit.SECONDS))
+            assertTrue(stats.audioActive)
+            assertEquals(30, stats.effectiveFpsCap)
+            assertEquals(0.25, stats.lossPct, 0.0)
+            assertEquals(listOf(WireCodec.setMediaPrefs(14), WireCodec.setMediaPrefs(maxFps = 30)),
+                requests.filter { it.contains("set_media_prefs") })
+            assertTrue(WireCodec.setAudio(muted = false) in requests)
+            assertEquals(1, calls.count { it == "connect" })
+            assertTrue(calls.none { it == "failed" || it == "disconnect" || it == "frame-5" })
+            assertTrue(settingErrors.isEmpty())
+            assertEquals(30, ThermalBudget.mediaCap(0, 30))
+            assertEquals(0, ThermalBudget.mediaCap(0, 60))
+            assertEquals(30, ThermalBudget.mediaCap(30, 60))
+            assertEquals(60, ThermalBudget.mediaCap(60, 60))
+            assertThrows(IllegalArgumentException::class.java) { ThermalBudget.mediaCap(0, 0) }
+        } finally {
+            client.close()
+        }
+        assertTrue(closed.await(3, TimeUnit.SECONDS))
+        client.pollStats()
+        events.onAudioPacket(ByteArray(7))
+        assertEquals(1, calls.count { it == "stats" })
+    }
+
+    @Test fun audioRegistrationFailureLeavesVideoAndStatsAvailable() {
+        val client = ControllerClient(this, Executor { it.run() }, { 1L },
+            NativeFactory { _, proxy ->
+                events = proxy
+                proxy.onAudioUnavailable()
+                Bridge()
+            }, { limits })
+        try {
+            client.start("test", "a".repeat(64), "", 30)
+            assertTrue(acked.await(3, TimeUnit.SECONDS))
+            assertEquals("audio/playback_failed", settingErrors.poll(1, TimeUnit.SECONDS))
+            client.setAudio(muted = false)
+            client.pollStats()
+            assertNotNull(samples.poll(3, TimeUnit.SECONDS))
+            assertFalse("set_audio" in calls || "failed" in calls || "disconnect" in calls)
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test fun optedInDesktopNegotiatesBeforeConnectAndDisplayFailuresStayLocal() {
+        val client = viewer()
+        val peer = "a".repeat(64)
+        try {
+            client.start("test", peer, "", 30, SessionMode.CONTROL_DESKTOP, displayEnabled = true)
+            assertTrue(acked.await(3, TimeUnit.SECONDS))
+            assertTrue(requests.indexOf(WireCodec.setDisplayEnabled(true, peer)) in 0 until calls.indexOf("connect"))
+            assertFalse("set_super_screen" in calls)
+            events.onState(displayReply.dropLast(1) + ""","event":"display_state"}""")
+            assertEquals(1920, displays.poll(1, TimeUnit.SECONDS)?.currentWidth)
+            assertTrue(controls.isEmpty())
+            client.setSuperScreen(SuperScreenRequest(width = 1260, height = 2800, remember = true))
+            assertEquals("display/display_unavailable", settingErrors.poll(3, TimeUnit.SECONDS))
+            assertTrue(checkNotNull(displays.poll(3, TimeUnit.SECONDS)).available)
+            client.restoreDisplay()
+            assertNotNull(displays.poll(3, TimeUnit.SECONDS))
+            assertTrue("restore_display" in calls)
+            assertFalse("failed" in calls || "frame-5" in calls || "disconnect" in calls)
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test fun switchDropsQueuedEdgesAndAcceptsTheNextConfigEvenWhenSizeIsUnchanged() {
+        val blocked = CountDownLatch(1)
+        blockPresent = blocked
+        val client = desktop()
+        try {
+            client.sendWheel(id, 0, 120)
+            client.bindTextTarget(1uL, id.presentId)
+            client.cancelTextTarget(1uL)
+            events.onState(activeEvent.replace("active", "display_switching"))
+            client.pauseInput()
+            client.sendInputEvent2(InputEvent2(id, 4, true))
+            events.onState(activeEvent.replace("active", "waiting_visible_frame"))
+            events.onVideoConfig(WireCodec.encodeVideoConfig(config.copy(configId = 8)),
+                WireCodec.encodeBudget(limits.budget()))
+            client.pollStats()
+            blocked.countDown()
+            assertNotNull(samples.poll(3, TimeUnit.SECONDS))
+            assertTrue(inputFrames.isEmpty())
+            assertFalse("bind_text_target" in calls || "cancel_text_target" in calls)
+            assertEquals(2, calls.count { it == "frame-32" })
+            assertFalse("frame-5" in calls || "failed" in calls)
+        } finally {
+            blocked.countDown()
+            client.close()
+        }
+    }
+
+    @Test fun imeResizePreservesPendingTextWorkOnTheSameDisplay() {
+        val blocked = CountDownLatch(1)
+        blockPresent = blocked
+        val client = desktop()
+        try {
+            client.bindTextTarget(1uL, id.presentId)
+            client.pauseInput()
+            blocked.countDown()
+            assertTrue(bindRequested.await(3, TimeUnit.SECONDS))
+            assertFalse("frame-5" in calls || "failed" in calls)
+        } finally {
+            blocked.countDown()
+            client.close()
+        }
     }
 
     @Test fun uncertifiedHardwareCannotRequestControl() {

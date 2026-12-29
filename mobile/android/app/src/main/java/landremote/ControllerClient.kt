@@ -19,6 +19,9 @@ interface NativeControllerBridge : AutoCloseable {
 
 interface NativeEvents {
     fun onState(stateJSON: String)
+    fun onAudioConfig(configJSON: String) = Unit
+    fun onAudioPacket(packet: ByteArray) = Unit
+    fun onAudioUnavailable() = Unit
     fun onVideoConfig(configJSON: String, budgetJSON: String)
     fun onVideoAU(packet: ByteArray): Int
     fun onError(code: String, message: String)
@@ -77,6 +80,9 @@ class ControllerClient(
     interface Listener {
         fun managed(source: ControllerClient, response: ControllerResponse)
         fun status(source: ControllerClient, status: ControllerStatus)
+        fun onStats(source: ControllerClient, stats: SessionNetworkStats?) = Unit
+        fun onDisplay(source: ControllerClient, display: DisplayStateSnapshot) = Unit
+        fun onSettingError(source: ControllerClient, setting: String, error: String) = Unit
         fun onControlEvent(source: ControllerClient, event: ControlEvent, receivedNs: Long) = Unit
         fun configure(source: ControllerClient, config: VideoConfig, budget: DecodeBudget)
         // Called on Go's delivery thread. Only enqueue owned data here.
@@ -98,10 +104,16 @@ class ControllerClient(
     private val delivery = ReentrantReadWriteLock()
     private val pendingFrames = AtomicInteger()
     private val pendingEvents = AtomicInteger()
+    private val sampling = AtomicBoolean()
+    private val audio = AudioPlayer(::onAudioUnavailable)
+    @Volatile private var audioUnavailable = false
     private val fenced = AtomicBoolean()
     private val cleared = AtomicBoolean()
     private val pending = ArrayDeque<Work>()
-    private class Work(val input: Boolean, val run: (NativeControllerBridge) -> Unit)
+    // IME layout changes keep bound text work. A display transition invalidates
+    // both the editor and all held edges, including any queued releases.
+    private enum class WorkKind { PRESENT, INPUT, TEXT, RELEASE }
+    private class Work(val kind: WorkKind, val run: (NativeControllerBridge) -> Unit)
     private var draining = false
     // The owner tracks only successful native writes, including an in-flight press during a resize.
     private val heldKeys = linkedSetOf<Int>()
@@ -170,7 +182,8 @@ class ControllerClient(
                 val result = WireCodec.decodeResponse(client.request(request))
                 when {
                     !result.ok -> failure(result.error ?: "controller_error")
-                    result.budget != null ||
+                    result.budget != null || result.stats != null || result.mediaPrefs != null ||
+                        result.audio != null || result.display != null ||
                         (command === Management.GetSignalConfig) != (result.signal != null) ||
                         (command is Management.Pair) != (result.pairing != null) ||
                         (command === Management.ListPeers) != (result.directory != null) -> failure("invalid_response")
@@ -180,9 +193,13 @@ class ControllerClient(
         }
     }
 
-    fun start(stateDir: String, peer: String, profile: String, maxFps: Int, mode: SessionMode = SessionMode.READ_ONLY) {
+    fun start(
+        stateDir: String, peer: String, profile: String, maxFps: Int, mode: SessionMode = SessionMode.READ_ONLY,
+        audioEnabled: Boolean = true, displayEnabled: Boolean = false,
+    ) {
         check(started.compareAndSet(false, true))
         this.mode = mode
+        audio.setMuted(!audioEnabled)
         runOnOwner {
             if (retirementFailed) return@runOnOwner failure("retirement_failed")
             val limits = probe(maxFps)
@@ -219,12 +236,113 @@ class ControllerClient(
             if (!state.ok || !state.foreground || !state.verified || !state.readOnly || state.profile != profile) {
                 return@runOnOwner failure("not_ready")
             }
+            // Audio negotiation happens once. Keep the track for live unmute, including
+            // when the user ended the last session muted.
+            if (!audioUnavailable) {
+                setting("audio", WireCodec.setAudio(enabled = true, muted = !audioEnabled)) {
+                    it.audio == AudioPrefs(true, !audioEnabled)
+                }
+            }
             if (mode == SessionMode.CONTROL_DESKTOP) {
+                // An unsaved, one-connection capability only queries the host. Only
+                // Go's confirmed, per-pairing OnConnect mode can switch automatically.
+                setting("display", WireCodec.setDisplayEnabled(true, peer.takeIf { displayEnabled })) {
+                    it == ControllerResponse(true)
+                }
                 if (!request(WireCodec.setRenderCaps(RenderAttestationCaps(true, true)))) return@runOnOwner
             }
             connecting = true
             request(WireCodec.connect(peer, mode))
         }
+    }
+
+    private fun settingError(setting: String, error: String) =
+        dispatch { it.onSettingError(this, setting, error) }
+
+    // Additive commands must never turn a transient settings error into ClearInput.
+    // All requests run on the existing owner so they cannot race retirement.
+    private fun setting(name: String, json: String, accept: (ControllerResponse) -> Boolean) {
+        if (closing.get()) return
+        val reply = try {
+            WireCodec.decodeResponse(checkNotNull(bridge).request(json))
+        } catch (_: Exception) {
+            null
+        }
+        if (reply == null || !reply.ok || !accept(reply)) {
+            if (name == "stats") dispatch { it.onStats(this, null) }
+            else settingError(name, reply?.error ?: "invalid_response")
+        }
+    }
+
+    fun pollStats() {
+        if (!connecting || closing.get() || !sampling.compareAndSet(false, true)) return
+        runOnOwner {
+            try {
+                setting("stats", WireCodec.stats()) { result ->
+                    val sample = result.stats ?: return@setting false
+                    dispatch { it.onStats(this, sample) }
+                    true
+                }
+            } finally {
+                sampling.set(false)
+            }
+        }
+    }
+
+    fun setMediaPrefs(targetBitrateMbps: Int? = null, maxFps: Int? = null) {
+        val json = WireCodec.setMediaPrefs(targetBitrateMbps, maxFps)
+        runOnOwner {
+            if (connecting) setting("media", json) { it.mediaPrefs != null }
+        }
+    }
+
+    fun setAudio(muted: Boolean) {
+        if (audioUnavailable) return
+        audio.setMuted(muted)
+        runOnOwner {
+            if (connecting) setting("audio", WireCodec.setAudio(muted = muted)) { it.audio?.muted == muted }
+        }
+    }
+
+    fun getDisplayState() {
+        if (mode != SessionMode.CONTROL_DESKTOP) return
+        runOnOwner { if (connecting) readDisplay() }
+    }
+
+    private fun readDisplay() {
+        setting("display", WireCodec.getDisplayState()) { result ->
+            val display = result.display ?: return@setting false
+            dispatch { it.onDisplay(this, display) }
+            true
+        }
+    }
+
+    fun setSuperScreen(request: SuperScreenRequest) = changeDisplay(WireCodec.setSuperScreen(request))
+    fun restoreDisplay() = changeDisplay(WireCodec.restoreDisplay())
+
+    private fun changeDisplay(json: String) {
+        if (mode != SessionMode.CONTROL_DESKTOP) return
+        runOnOwner {
+            if (connecting && !fenced.get()) {
+                setting("display", json) { it == ControllerResponse(true) }
+                // Go may set pendingID before the first host notification.
+                readDisplay()
+            }
+        }
+    }
+
+    override fun onAudioConfig(configJSON: String) {
+        if (connecting && !closing.get()) audio.onAudioConfig(configJSON)
+    }
+
+    override fun onAudioPacket(packet: ByteArray) {
+        if (connecting && !closing.get()) audio.onAudioPacket(packet)
+    }
+
+    override fun onAudioUnavailable() {
+        audioUnavailable = true
+        audio.close()
+        settingError("audio", "playback_failed")
     }
 
     override fun onState(stateJSON: String) {
@@ -235,9 +353,26 @@ class ControllerClient(
         } catch (_: IllegalArgumentException) {
             return failure("invalid_state")
         }
+        if (state is DisplayStateSnapshot) {
+            if (connecting && mode == SessionMode.CONTROL_DESKTOP) dispatch { it.onDisplay(this, state) }
+            return
+        }
         if (state is ControlEvent) {
             if (!connecting || mode != SessionMode.CONTROL_DESKTOP) return
-            if (state is ControlStateEvent) controlState = state
+            if (state is ControlStateEvent) {
+                controlState = state
+                if (state.phase == "display_switching") {
+                    // Go and Windows already neutralized the outgoing input lease.
+                    // Never send releases, presentations or editor work against it.
+                    // A new IDR may already have been configured. Keep Present3
+                    // work for that configuration, never old input.
+                    synchronized(pending) { pending.removeAll { it.kind != WorkKind.PRESENT } }
+                    runOnOwner {
+                        heldKeys.clear()
+                        heldButton = null
+                    }
+                }
+            }
             if (state is ControlStateEvent && state.phase == "revoked" ||
                 state is SourceStateEvent && state.phase != "running") sendClearInput()
             if (pendingEvents.incrementAndGet() > 64) {
@@ -332,12 +467,12 @@ class ControllerClient(
 
     // Preserve presentation/edge order. Releases on a local fence preempt queued work.
     // A terminal fence invalidates the entire queue before returning to the caller.
-    private fun enqueue(input: Boolean = false, priority: Boolean = false, run: (NativeControllerBridge) -> Unit) {
+    private fun enqueue(kind: WorkKind, priority: Boolean = false, run: (NativeControllerBridge) -> Unit) {
         if (mode != SessionMode.CONTROL_DESKTOP || !connecting || current == null) return
         synchronized(pending) {
-            if (closing.get() || fenced.get()) return
+            if (closing.get() || fenced.get() || kind != WorkKind.PRESENT && controlState?.phase == "display_switching") return
             if (pending.size >= 48) return failure("input_overflow")
-            val work = Work(input, run)
+            val work = Work(kind, run)
             if (priority) pending.addFirst(work) else pending.addLast(work)
             if (!draining) {
                 draining = true
@@ -366,8 +501,9 @@ class ControllerClient(
     override fun sendPresent3(value: Present3, arrivalNs: Long) {
         val config = current ?: return
         if (value.receipt.epoch != config.epoch || value.receipt.configId != config.configId) return
-        enqueue { native ->
-            if (current !== config || !FrameTable.fresh(arrivalNs, clock())) return@enqueue failure("presentation_expired")
+        enqueue(WorkKind.PRESENT) { native ->
+            if (current !== config) return@enqueue
+            if (!FrameTable.fresh(arrivalNs, clock())) return@enqueue failure("presentation_expired")
             native.sendViewerFrame(WireCodec.present3Frame(value))
             sent = value.id
             sentArrival = arrivalNs
@@ -383,7 +519,8 @@ class ControllerClient(
 
     private fun edge(id: PresentationId, action: (NativeControllerBridge) -> Unit) {
         val at = clock()
-        enqueue(input = true) {
+        enqueue(WorkKind.INPUT) {
+            if (controlState?.phase == "display_switching") return@enqueue
             if (id != sent || !granted(id.presentId) || clock() - at !in 0L until 250_000_000L) {
                 return@enqueue failure("control_denied")
             }
@@ -405,18 +542,18 @@ class ControllerClient(
     }
 
     override fun submitForeground(challenge: ULong, id: PresentationId, issuedNs: Long) =
-        enqueue(input = true, priority = true) {
+        enqueue(WorkKind.INPUT, priority = true) {
             if (sent == id && clock() - issuedNs in 0L until 100_000_000L) {
                 it.command(WireCodec.submitForeground(challenge, id))
             }
         }
 
-    override fun bindTextTarget(editor: ULong, present: ULong) = enqueue {
+    override fun bindTextTarget(editor: ULong, present: ULong) = enqueue(WorkKind.TEXT) {
         if (!granted(present, text = true)) return@enqueue failure("control_denied")
         it.command(WireCodec.bindTextTarget(editor, present))
     }
 
-    override fun submitTextCommit(frozen: LocalEditor.Frozen, present: ULong) = enqueue {
+    override fun submitTextCommit(frozen: LocalEditor.Frozen, present: ULong) = enqueue(WorkKind.TEXT) {
         if (!granted(present, text = true)) return@enqueue failure("control_denied")
         val bytes = frozen.takeOnce() ?: return@enqueue
         try {
@@ -428,11 +565,13 @@ class ControllerClient(
         }
     }
 
-    override fun cancelTextTarget(editor: ULong) = enqueue { it.command(WireCodec.cancelTextTarget(editor)) }
+    override fun cancelTextTarget(editor: ULong) = enqueue(WorkKind.TEXT) { it.command(WireCodec.cancelTextTarget(editor)) }
 
     override fun pauseInput() {
-        synchronized(pending) { pending.removeAll { it.input } }
-        enqueue(priority = true) { native ->
+        synchronized(pending) { pending.removeAll { it.kind == WorkKind.INPUT } }
+        if (controlState?.phase == "display_switching") return
+        enqueue(WorkKind.RELEASE, priority = true) { native ->
+            if (controlState?.phase == "display_switching") return@enqueue
             val id = sent ?: return@enqueue
             heldButton?.let { native.sendViewerFrame(WireCodec.mappedPointerFrame(it.copy(id = id, down = false))) }
             heldButton = null
@@ -458,6 +597,7 @@ class ControllerClient(
 
     override fun close() {
         if (!closing.compareAndSet(false, true)) return
+        audio.close()
         sendClearInput()
         target.clear()
         owner.execute {
@@ -473,8 +613,13 @@ class ControllerClient(
     }
 }
 
+// Match media.FitsVideoDimensions. Only the full product budget is rotatable.
+internal fun fitsVideoDimensions(w: Int, h: Int, maxW: Int, maxH: Int) =
+    minOf(w, h) in 1..2160 && maxOf(w, h) <= 3840 &&
+        (w <= maxW && h <= maxH || maxW == 3840 && maxH == 2160)
+
 private fun DecodeBudget.within(limit: DecodeBudget) =
-    maxWidth <= limit.maxWidth && maxHeight <= limit.maxHeight && maxFps <= limit.maxFps &&
+    fitsVideoDimensions(maxWidth, maxHeight, limit.maxWidth, limit.maxHeight) && maxFps <= limit.maxFps &&
         maxAU <= limit.maxAU && maxProfile <= limit.maxProfile && maxLevel <= limit.maxLevel &&
         maxDpb <= limit.maxDpb && maxRefs <= minOf(maxDpb, limit.maxRefs) &&
         maxMemoryBytes <= limit.maxMemoryBytes
