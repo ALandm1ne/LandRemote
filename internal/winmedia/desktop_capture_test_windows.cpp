@@ -166,6 +166,27 @@ static bool testModeAndCursor() {
            duplicationCursor(false, true, true) == DupCursor::Composite;
 }
 
+static constexpr bool testDuplicationWait() {
+    using namespace std::chrono_literals;
+    for (int attempt = 0; attempt <= 3; ++attempt) {
+        const auto wait = duplicationWait(8, attempt, attempt * 1ms);
+        if (wait.timeoutMs != 8 - attempt || !wait.retryAfterSkip) return false;
+    }
+    for (auto elapsed : {8ms, 9ms, 1000ms}) {
+        const auto drain = duplicationWait(8, 4, elapsed);
+        if (drain.timeoutMs != 0 || drain.retryAfterSkip) return false;
+    }
+    // Even with a frozen clock, both polling and timed grabs must terminate.
+    for (int budget : {0, 16}) {
+        for (int attempt = 0; attempt < 32; ++attempt) {
+            const auto wait = duplicationWait(budget, attempt, 0ms);
+            if (wait.timeoutMs != budget || wait.retryAfterSkip != (attempt < 31)) return false;
+        }
+    }
+    return true;
+}
+static_assert(testDuplicationWait());
+
 static bool testDuplicationRecoveryBudget() {
     bool deliveredInitial = false;
     int consecutiveRecoveries = 3;
