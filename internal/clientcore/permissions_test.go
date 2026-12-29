@@ -17,8 +17,9 @@ import (
 
 func TestNoWindowsOrCgoDependencies(t *testing.T) {
 	// Parse all sources under these roots, including tests and ignored
-	// build tags. Follow module imports into production files only, since
-	// tests of a dependency are not linked into its consumers.
+	// build tags. Follow module imports into production files only. Shared
+	// packages can have Windows implementations alongside portable ones,
+	// but the mobile roots themselves cannot contain platform adapters.
 	type directory struct {
 		path string
 		root bool
@@ -65,6 +66,13 @@ func TestNoWindowsOrCgoDependencies(t *testing.T) {
 					t.Fatal(err)
 				}
 				if forbiddenPortableImport(pkg) {
+					// The shared transfer engine has a Windows filesystem
+					// adapter. Go excludes *_windows.go on mobile. Continue
+					// checking cgo and project imports even in that adapter.
+					if !dir.root && dir.path == "internal/transfer" && strings.HasSuffix(name, "_windows.go") &&
+						(pkg == "golang.org/x/sys/windows" || pkg == "syscall") {
+						continue
+					}
 					t.Errorf("%s imports %q", fset.Position(imp.Pos()), pkg)
 					continue
 				}

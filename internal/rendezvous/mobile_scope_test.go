@@ -13,3 +13,25 @@ func TestMobileSignedCapsStrict(t *testing.T) {
 		t.Fatal(h)
 	}
 }
+
+func TestMobileSignedTransferCaps(t *testing.T) {
+	if HasMobileCaps(map[string]bool{CapFileTransfer: true, CapFileTransferV2: true}) {
+		t.Fatal("legacy desktop transfer misidentified as mobile")
+	}
+	for _, raw := range []string{
+		`{"file_transfer_version":null}`, `{"File_Transfer_Version":2}`,
+		`{"clipboard_version":null}`, `{"Clipboard_Version":2}`,
+	} {
+		if DecodeVideoLeg([]byte(raw), new(VideoHello)) == nil || DecodeVideoLeg([]byte(raw), new(VideoReady)) == nil {
+			t.Errorf("accepted %s", raw)
+		}
+	}
+	for _, raw := range []string{
+		`{"file_transfer":true}`, `{"caps":{"File_Transfer_V2":true}}`,
+		`{"caps":{"file_transfer":null}}`, `{"caps":{"clipboard_Lazy_Files":true}}`,
+	} {
+		if DecodeVideoLeg([]byte(raw), new(SDPPayload)) == nil {
+			t.Errorf("accepted %s", raw)
+		}
+	}
+}

@@ -45,9 +45,10 @@ type NetworkPolicySnapshot struct {
 type ApprovedConnectionContext struct {
 	Control bool
 	Audio   bool
-	// Display authorizes offering a channel. It is usable only after the
-	// signed Answer and reciprocal input path have both been verified.
+	// These optional channels may be offered after Ready. Bind only after
+	// the signed Answer and reciprocal input path have both been verified.
 	Display           bool
+	FileTransfer      bool
 	PeerID, SessionID string
 	Epoch             uint64
 	Policy            NetworkPolicySnapshot
@@ -84,6 +85,12 @@ type InputPeer interface {
 	Guards() <-chan inputwire.MobileGuard
 	Leases() <-chan media.SourceLease
 	Probe(media.SourceLease) error
+}
+
+// FileTransferPeer opens the optional v2 channel on the authenticated control
+// connection. A binding failure leaves transfer unavailable for this session.
+type FileTransferPeer interface {
+	BindFileTransfer() error
 }
 
 type SignalTransport interface {

@@ -145,6 +145,13 @@ func encodeV2(k FrameType, id uint64, v any) ([]byte, error) {
 	return b, nil
 }
 
+// CancelFrameV2 also allows a controller to cancel a checkpoint before
+// the next attempt finishes hashing its source and sends ResumeQuery.
+func CancelFrameV2(id uint64) []byte {
+	b, _ := encodeV2(ResumeCancelFrame, id, nil)
+	return b
+}
+
 func decodeV2(b []byte, v any) error {
 	if len(b) < header || len(b) > MaxWireMessageBytes {
 		return malformed

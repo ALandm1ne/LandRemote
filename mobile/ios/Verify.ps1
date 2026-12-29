@@ -236,8 +236,9 @@ $commands = [ordered]@{
     bind_text_target='editorGeneration,presentId'; cancel_text_target='editorGeneration'
     configure_signal='url,cert_pin,token'; list_peers=''; upsert_peer='peer'; revoke_peer='peer_id'; pair='code,host_hint'
 }
-Require-Condition ($client.Contains('fields["command"]') -and $dispatch.Count -eq 29) 'Request dispatch'
-Compare-Names @($commands.Keys) @($dispatch.Keys) 'Go dispatch'
+$goOnly = 'set_transfer_enabled','transfer_list_dir','transfer_upload','transfer_download','transfer_cancel','transfer_status'
+Require-Condition ($client.Contains('fields["command"]') -and $dispatch.Count -eq (29 + $goOnly.Count)) 'Request dispatch'
+Compare-Names (@($commands.Keys) + $goOnly) @($dispatch.Keys) 'Go dispatch'
 $statusReply = Require-Match $peerGo '(?s)func peerStatusesJSON\(statuses \[\]peerStatus\).*?json.Marshal\(struct \{(.*?)\}'
 Compare-Names @('ok','statuses') @([regex]::Matches($statusReply, 'json:"(\w+)"') | ForEach-Object { $_.Groups[1].Value }) 'Peer status reply'
 Require-Condition ($dispatch['probe_peer_statuses'].Contains('return c.probePeerStatuses()') -and

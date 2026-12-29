@@ -18,7 +18,7 @@ import (
 // SCTP BufferedAmount tracks the local network queue. A second, bounded
 // window tracks chunks consumed by the remote disk worker. Even a stalled
 // disk leaves room on this ordered stream for opposite-direction replies.
-const diskWindowChunks = 64
+const diskWindowChunks = transfer.DiskWindowChunks
 
 type diskCredit struct {
 	ID     uint64 `json:"id"`

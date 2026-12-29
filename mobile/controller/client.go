@@ -36,6 +36,7 @@ type Client struct {
 	audioEnabled        bool
 	audioMuted          bool
 	nextDisplay         *bool // one explicit override, consumed by the next control connect
+	nextTransfer        bool  // explicit, one control connection only
 	network             *networkAuthority
 	networkRevision     uint64 // advances on every approval and explicit revocation
 	ctx                 context.Context
@@ -198,6 +199,8 @@ func (c *Client) Request(requestJSON string) string {
 		return c.setAudio(fields)
 	case "set_display_enabled", "set_super_screen", "restore_display", "get_display_state":
 		return c.displayRequest(cmd, fields)
+	case "set_transfer_enabled", "transfer_list_dir", "transfer_upload", "transfer_download", "transfer_cancel", "transfer_status":
+		return c.transferRequest(cmd, fields)
 	case "set_network":
 		if len(fields) != 1 {
 			return invalid
@@ -603,10 +606,21 @@ func (c *Client) connect(peer string, control bool) string {
 		if req.Display {
 			sink.display = &displayControl{sink: sink, record: record, pref: pref}
 		}
+		req.FileTransfer, c.nextTransfer = c.nextTransfer, false
+		if req.FileTransfer {
+			namespace := peer + "/" + decimal(uint64(record.PairedAt)) + "/" + decimal(record.RevokedEpoch)
+			if c.store != nil {
+				namespace += "/" + c.store.identity.DeviceID
+			}
+			sink.transfer = newTransferControl(c.ctx, namespace)
+		}
 	}
 	c.mu.Unlock()
 
 	release := func() {
+		if sink.transfer != nil {
+			sink.transfer.close()
+		}
 		if c.ports != nil {
 			c.ports.close()
 		}
@@ -617,7 +631,7 @@ func (c *Client) connect(peer string, control bool) string {
 	var session *clientcore.Session
 	var err error
 	if c.store != nil {
-		err = c.ports.open(c.ctx, network, c.store, &req, sink.display)
+		err = c.ports.open(c.ctx, network, c.store, &req, sink)
 	}
 	c.mu.Lock()
 	if err == nil {
@@ -660,7 +674,7 @@ func (c *Client) stopPeer(id string) {
 	}
 	session := c.runtime.Current()
 	if c.sink != nil {
-		c.sink.stopped = true
+		c.sink.stopLocked()
 	}
 	c.mu.Unlock()
 	if session != nil {
@@ -677,7 +691,7 @@ func (c *Client) SetForeground(active bool) error {
 	c.foreground = active
 	session := c.runtime.Current()
 	if !active && c.sink != nil {
-		c.sink.stopped = true
+		c.sink.stopLocked()
 	}
 	c.mu.Unlock()
 	if !active && session != nil {

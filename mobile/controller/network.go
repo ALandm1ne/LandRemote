@@ -69,7 +69,7 @@ func (c *Client) setNetwork(raw []byte) string {
 	c.networkRevision++
 	c.network = next
 	if c.sink != nil {
-		c.sink.stopped = true
+		c.sink.stopLocked()
 	}
 	session := c.runtime.Current()
 	c.mu.Unlock()

@@ -16,7 +16,7 @@ func (r *Request) normalizeMode() error {
 	switch r.ControlMode {
 	case "":
 		// Zero-value legacy requests always mean S1.
-		if r.Display {
+		if r.Display || r.FileTransfer {
 			return ErrReadOnly
 		}
 		r.ReadOnly = true

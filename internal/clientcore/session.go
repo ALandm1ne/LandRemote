@@ -215,6 +215,9 @@ func (s *Session) connect() error {
 	if s.control != nil {
 		hello = controlHello()
 		hello.Display = s.req.Display
+		if s.req.FileTransfer {
+			hello.FileTransfer, hello.FileTransferVersion = true, 2
+		}
 	}
 	hello.Audio = s.req.Audio
 	f := rendezvous.BaselineH264VideoFormat()
@@ -255,7 +258,7 @@ func (s *Session) connect() error {
 	audioOn := s.req.Audio && ready.Audio
 	peer, release, err := p.Factory.Open(ctx, ApprovedConnectionContext{
 		PeerID: rec.DeviceID, SessionID: s.id, Epoch: wireEpoch, Policy: policy, LocalEndpoint: policy.LocalEndpoint,
-		SelectedFormat: f, Control: s.control != nil, Audio: audioOn, Display: scope.Display,
+		SelectedFormat: f, Control: s.control != nil, Audio: audioOn, Display: scope.Display, FileTransfer: scope.FileTransfer,
 	})
 	if release != nil {
 		defer release()
@@ -346,6 +349,10 @@ func (s *Session) connect() error {
 			if err = s.control.bindDisplay(peer); err != nil {
 				return err
 			}
+		}
+		if files, ok := peer.(FileTransferPeer); ok && scope.FileTransfer && answer.Caps[rendezvous.CapFileTransferV2] {
+			// An unavailable file manager must not tear down video or input.
+			_ = files.BindFileTransfer()
 		}
 	}
 	cancel()

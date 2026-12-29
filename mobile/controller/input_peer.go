@@ -13,11 +13,12 @@ import (
 
 type inputPeer struct {
 	*videoPeer
-	displayControl *displayControl
-	dc             *webrtc.DataChannel
-	opened         chan struct{}
-	guards         chan inputwire.MobileGuard
-	leases         chan media.SourceLease
+	displayControl  *displayControl
+	transferControl *transferControl
+	dc              *webrtc.DataChannel
+	opened          chan struct{}
+	guards          chan inputwire.MobileGuard
+	leases          chan media.SourceLease
 }
 
 func openInput(v *videoPeer) (*inputPeer, error) {

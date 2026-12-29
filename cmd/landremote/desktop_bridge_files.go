@@ -39,10 +39,7 @@ type fileManagerRequest struct {
 	action            string
 }
 
-type fileManagerQuickRoot struct {
-	Name string `json:"name"`
-	Path string `json:"path"`
-}
+type fileManagerQuickRoot = transfer.QuickRoot
 
 var resolveLocalFileManagerRoots func([]fileManagerQuickRoot)
 var openLocalManagerDirectory = os.Open
