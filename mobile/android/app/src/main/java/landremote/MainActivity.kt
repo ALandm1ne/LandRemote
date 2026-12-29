@@ -1,6 +1,7 @@
 package landremote
 
 import android.content.res.Configuration
+import android.content.pm.ActivityInfo
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -33,6 +34,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
@@ -42,6 +45,9 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import java.util.ArrayDeque
 import java.util.concurrent.Executor
 import kotlinx.coroutines.launch
@@ -63,7 +69,7 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
     private lateinit var thermal: ThermalBudget
     private val gate = InputGate()
     private var control by mutableStateOf<ControlCoordinator?>(null)
-    private var selectedMode by mutableStateOf(SessionMode.READ_ONLY)
+    private var desktop by mutableStateOf<DesktopSession?>(null)
     private var viewToken = 0uL
     private var path: NetworkObserver.Path? = null
     private var requestedFps = 0
@@ -136,11 +142,11 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
                 }
                 else -> "Wi-Fi 不可用"
             }
-            model = model.copy(network = route, wifi = updated?.allowed == true)
+            model = model.copy(network = route, wifi = updated?.allowed == true, vpnBypassed = updated?.vpnBypassed == true)
         }
         setContent {
             if (ControllerBinding.factory == null) {
-                ControllerScreen(viewer, model, onPeer = {}, onConnect = {}, onDisconnect = {})
+                ControllerScreen(viewer, model)
             } else {
                 Workbench()
             }
@@ -247,7 +253,9 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
         viewer.mask()
         session = client
         requestedFps = thermal.fps
-        selectedMode = SessionMode.READ_ONLY
+        viewer.startSession()
+        immersive(true)
+        val prefs = preferences(peer)
         model = model.copy(active = true, peer = "", mode = mode, control = ControlUi(),
             notice = if (mode == SessionMode.READ_ONLY) "正在连接…" else "")
         if (mode == SessionMode.CONTROL_DESKTOP) {
@@ -256,14 +264,18 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
                 density = resources.displayMetrics.density.toDouble(),
                 publish = {
                     if (session === client) {
+                        if (!it.inputReady) viewer.mouse.clear()
                         model = model.copy(control = it)
                         viewer.invalidate()
                     }
                 },
                 stopped = { if (session === client) disconnect(it) },
+                initialMode = prefs.mode,
+                zoom = viewer::pinch,
             )
             viewer.control = control
         }
+        desktop = DesktopSession(viewer, control, prefs)
         // Go resolves the default signal profile and any policy bound to this peer.
         client.start(noBackupFilesDir.absolutePath, peer, "", requestedFps, mode)
     }
@@ -275,7 +287,12 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
         control?.revoke()
         control = null
         viewer.control = null
-        selectedMode = SessionMode.READ_ONLY
+        desktop = null
+        viewer.onZoom = {}
+        if (previous != null) {
+            immersive(false)
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
         gate.revoke()
         viewer.mask()
         previous?.close()
@@ -283,6 +300,27 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
             active = false, peer = "", mode = SessionMode.READ_ONLY, control = ControlUi(),
             notice = if (previous == null) model.notice else if (uncertain) UNKNOWN_TEXT else reason
         )
+    }
+
+    private fun preferences(peer: String) = DesktopPreferences(
+        getSharedPreferences("desktop-controls", MODE_PRIVATE), peer, resources.configuration.smallestScreenWidthDp,
+    )
+
+    private fun immersive(active: Boolean) {
+        val bars = WindowCompat.getInsetsController(window, window.decorView)
+        if (active) {
+            bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            bars.hide(WindowInsetsCompat.Type.systemBars())
+        } else {
+            bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_DEFAULT
+            bars.show(WindowInsetsCompat.Type.systemBars())
+        }
+    }
+
+    private fun rotate() {
+        viewer.fenceLayout()
+        requestedOrientation = if (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE)
+            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT else ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
     }
 
     override fun onControlEvent(source: ControllerClient, event: ControlEvent, receivedNs: Long) {
@@ -396,17 +434,17 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
     }
 
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
-        foreground.windowChanged()
+        foreground.windowChanged(isInPictureInPictureMode)
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
     }
 
     override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean, newConfig: Configuration) {
-        foreground.windowChanged()
+        foreground.windowChanged(isInMultiWindowMode)
         super.onMultiWindowModeChanged(isInMultiWindowMode, newConfig)
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
-        foreground.windowChanged()
+        if (foreground.refresh()) viewer.fenceLayout()
         super.onConfigurationChanged(newConfig)
     }
 
@@ -422,29 +460,37 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
     @Composable
     private fun Workbench() {
         val editor = form
+        val active = desktop
+        val leave = { disconnect("已断开连接") }
         BackHandler(enabled = model.active || editor != null) {
-            if (model.control.editor != null) control?.closeEditor()
-            else if (model.active) disconnect("已断开连接") else form = null
+            if (active == null) form = null else if (!active.back()) leave()
         }
         MaterialTheme(colorScheme = palette) {
-            Column(Modifier.fillMaxSize().background(palette.background).windowInsetsPadding(WindowInsets.safeContent).imePadding()) {
-                ActionBar(model) { disconnect("已断开连接") }
-                Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
-                    // Keep the covered surface mounted while managing peers so its size is known before Connect.
-                    AndroidView(factory = { viewer }, modifier = Modifier.fillMaxSize())
-                    if (model.active) {
-                        if (model.notice.isNotEmpty()) Text(model.notice, color = palette.onBackground)
-                    } else {
-                        Surface(Modifier.fillMaxSize(), color = palette.background) {
-                            Box(Modifier.fillMaxSize().imePadding(), contentAlignment = Alignment.TopCenter) {
-                                if (editor == null) Devices()
-                                else SettingsForm(editor, model.wifi, signalSummary, ::manage) { form = null }
+            BoxWithConstraints(Modifier.fillMaxSize().background(if (active == null) palette.background else Color.Black)
+                .windowInsetsPadding(WindowInsets.safeContent).imePadding()) {
+                val keyboardLimit = maxHeight * .63f
+                Column(Modifier.fillMaxSize()) {
+                    if (active == null) ActionBar()
+                    Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                        // The same secure SurfaceView stays mounted across chrome and orientation changes.
+                        AndroidView(factory = { viewer }, modifier = Modifier.fillMaxSize()
+                            .onGloballyPositioned { viewer.windowPosition(it.positionInWindow()) },
+                            update = { it.mouse.configure(active?.showMouse == true, active?.prefs?.onLeft == true) })
+                        if (active != null) {
+                            SessionChrome(active, model, ::rotate, leave)
+                        } else {
+                            Surface(Modifier.fillMaxSize(), color = palette.background) {
+                                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+                                    if (editor == null) Devices()
+                                    else SettingsForm(editor, model.wifi, signalSummary, ::manage) { form = null }
+                                }
                             }
                         }
                     }
-                }
-                if (model.active && model.mode == SessionMode.CONTROL_DESKTOP) {
-                    control?.let { ControlBar(model.control, it) }
+                    if (active?.panel == Panel.KEYBOARD && active.owner != null) {
+                        KeyboardDrawer(model.control, active.owner, { active.open(Panel.NONE) },
+                            Modifier.heightIn(max = keyboardLimit))
+                    }
                 }
             }
         }
@@ -477,7 +523,8 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
                     else -> "${model.network} · 最高 ${model.fps} fps"
                 }
                 Text(hint, color = palette.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
-                ModeSelector(selectedMode) { selectedMode = it }
+                Text("进入桌面将请求普通桌面控制权限。锁屏、登录和安全提示期间自动停止控制。",
+                    color = palette.secondary, style = MaterialTheme.typography.bodySmall)
                 directory?.let {
                     Text("本机 ID · ${it.deviceId.take(12)}", color = palette.onSurfaceVariant,
                         fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
@@ -546,6 +593,8 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
                         if (!peer.revoked && !needsCheck) TextButton(onClick = { form = Form.Rename(peer) }, enabled = available) {
                             Text("重命名", color = palette.secondary)
                         }
+                        if (!peer.revoked) TextButton(onClick = { manage(Management.RevokePeer(peer.deviceId)) },
+                            enabled = available) { Text("撤销", color = palette.error) }
                     }
                     if (!peer.revoked) Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         if (needsCheck) {
@@ -554,14 +603,9 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
                                 scope.launch { list.animateScrollToItem(1) }
                             }, enabled = available, shape = controlShape) { Text("核对安全码", color = palette.secondary) }
                         } else {
-                            Button(onClick = { connect(peer.deviceId, selectedMode) }, shape = controlShape,
-                                modifier = Modifier.heightIn(min = 48.dp),
-                                enabled = available && model.copy(peer = peer.deviceId).canConnect) {
-                                Text(if (selectedMode == SessionMode.READ_ONLY) "只读连接" else "请求触控控制")
+                            PeerActions(available && model.copy(peer = peer.deviceId).canConnect) { mode ->
+                                connect(peer.deviceId, mode)
                             }
-                        }
-                        TextButton(onClick = { manage(Management.RevokePeer(peer.deviceId)) }, enabled = available) {
-                            Text("撤销", color = palette.error)
                         }
                     }
                 }

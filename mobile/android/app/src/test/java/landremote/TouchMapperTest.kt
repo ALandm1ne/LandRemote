@@ -1,6 +1,7 @@
 package landremote
 
 import landremote.TouchMapper.Action.*
+import landremote.TouchMapper.Finger
 import landremote.TouchMapper.Kind
 import org.junit.Assert.*
 import org.junit.Test
@@ -92,5 +93,134 @@ class TouchMapperTest {
         assertFalse(pad.inContact)
         assertNull(pad.anchor)
         assertEquals(Kind.ANCHOR, pad.onTouch(DOWN, resized, 150.0, 30.0, 60)?.kind)
+    }
+
+    private val a = Finger(3, 100.0, 100.0)
+    private val b = Finger(9, 200.0, 100.0)
+    private fun sample(action: TouchMapper.Action, ms: Long, vararg fingers: Finger) =
+        pad.onSample(action, view, fingers.toList(), ms)
+
+    @Test fun pointerTapsUseCurrentPositionAndLongPressFiresOnlyOnce() {
+        val center = checkNotNull(pad.ensureAnchor(view))
+        assertEquals(PixelPoint(250, 250), center)
+        assertTrue(sample(DOWN, 10, a).isEmpty())
+        assertEquals(center, sample(UP, 90, a).single().point)
+        sample(DOWN, 130, a)
+        assertEquals(Kind.TAP, sample(UP, 170, a).single().kind)
+        sample(DOWN, 800, b)
+        assertNull(pad.longPress(1299))
+        assertEquals(Kind.RIGHT_CLICK, pad.longPress(1300)?.kind)
+        assertNull(pad.longPress(1600))
+        assertTrue(sample(UP, 1700, b).isEmpty())
+        sample(DOWN, 1800, a)
+        assertEquals(Kind.RIGHT_CLICK, sample(UP, 2450, a).single().kind)
+    }
+
+    @Test fun doubleTapHoldDragsAndExternalHoldNeverSynthesizesASecondClick() {
+        pad.ensureAnchor(view)
+        sample(DOWN, 0, a)
+        assertEquals(Kind.TAP, sample(UP, 20, a).single().kind)
+        sample(DOWN, 100, a)
+        assertEquals(Kind.LEFT_DOWN, pad.longPress(600)?.kind)
+        val moved = a.copy(x = 140.0)
+        assertEquals(Kind.MOVE, sample(MOVE, 630, moved).single().kind)
+        assertEquals(Kind.LEFT_UP, sample(UP, 650, moved).single().kind)
+        assertFalse(pad.inContact)
+        pad.onSample(DOWN, view, listOf(a), 700, held = true)
+        assertEquals(Kind.MOVE, sample(MOVE, 720, moved).single().kind)
+        assertTrue(sample(UP, 730, moved).isEmpty())
+        sample(DOWN, 800, a)
+        pad.buttonPressed()
+        assertTrue(sample(UP, 870, a).isEmpty())
+        sample(DOWN, 900, a)
+        pad.buttonPressed()
+        assertNull(pad.longPress(1400))
+        assertTrue(sample(UP, 1410, a).isEmpty())
+    }
+
+    @Test fun directTouchPlacesClicksAndDragsFromThePressedPixel() {
+        pad.mode = InputMode.DIRECT
+        assertEquals(PixelPoint(100, 100), sample(DOWN, 0, a).single().point)
+        val click = sample(UP, 10, a).single()
+        assertEquals(Kind.TAP, click.kind)
+        assertEquals(PixelPoint(100, 100), click.point)
+        sample(DOWN, 100, b)
+        val moved = b.copy(x = 280.0, y = 250.0)
+        val updates = sample(MOVE, 150, moved)
+        assertEquals(listOf(Kind.LEFT_DOWN, Kind.MOVE), updates.map { it.kind })
+        assertEquals(PixelPoint(200, 100), updates.first().point)
+        assertEquals(PixelPoint(280, 250), updates.last().point)
+        assertEquals(Kind.LEFT_UP, sample(UP, 200, moved).single().kind)
+        sample(DOWN, 250, b)
+        sample(MOVE, 275, moved)
+        assertEquals(Kind.CANCEL, sample(CANCEL, 280).single().kind)
+        assertFalse(pad.inContact)
+        assertNull(pad.anchor)
+        assertTrue(sample(UP, 300, moved).isEmpty())
+    }
+
+    @Test fun dualAxisScrollLocksOutPinchAndRemainingFingerCannotClick() {
+        for (mode in InputMode.entries) {
+            pad.mode = mode
+            pad.ensureAnchor(view)
+            sample(DOWN, 0, a)
+            assertTrue(sample(POINTER_DOWN, 5, a, b).isEmpty())
+            val movedA = a.copy(x = 114.5, y = 91.0)
+            val movedB = b.copy(x = 214.5, y = 91.0)
+            val scroll = sample(MOVE, 22, movedB, movedA).single()
+            assertEquals(Kind.WHEEL, scroll.kind)
+            assertEquals(-43.5, scroll.dx, 0.0)
+            assertEquals(-27.0, scroll.dy, 0.0)
+            val wide = movedB.copy(x = 280.0)
+            assertEquals(Kind.WHEEL, sample(MOVE, 34, movedA, wide).single().kind)
+            assertTrue(sample(POINTER_UP, 40, wide, movedA).isEmpty())
+            assertTrue(sample(MOVE, 50, movedA).isEmpty())
+            assertTrue(sample(UP, 60, movedA).isEmpty())
+            assertFalse(pad.pinching)
+            assertFalse(pad.inContact)
+        }
+    }
+
+    @Test fun pinchThenPanStaysLocalAcrossLayoutRevisionsInBothModes() {
+        for (mode in InputMode.entries) {
+            pad.mode = mode
+            pad.ensureAnchor(view)
+            sample(DOWN, 0, a)
+            sample(POINTER_DOWN, 1, b, a)
+            val wideA = a.copy(x = 60.0)
+            val wideB = b.copy(x = 260.0)
+            val start = sample(MOVE, 15, wideA, wideB).single()
+            assertEquals(Kind.PINCH, start.kind)
+            assertEquals(TouchMapper.Pinch(2.0, 150.0, 100.0, 160.0, 100.0), start.pinch)
+            assertTrue(pad.pinching)
+            val zoom = checkNotNull(view.transform(2.0, 150.0, 100.0, 160.0, 100.0, 21uL))
+            val pan = listOf(wideB.copy(y = 135.0), wideA.copy(y = 135.0))
+            val move = pad.onSample(MOVE, zoom, pan, 30).single()
+            assertEquals(TouchMapper.Pinch(1.0, 160.0, 100.0, 160.0, 135.0), move.pinch)
+            assertTrue(pad.onSample(POINTER_UP, zoom, pan, 40).isEmpty())
+            assertFalse(pad.pinching)
+            assertTrue(sample(UP, 45, a).isEmpty())
+        }
+    }
+
+    @Test fun twoFingerTapDragInterruptionAndInvalidIdsHaveDistinctOutcomes() {
+        pad.mode = InputMode.DIRECT
+        sample(DOWN, 50, a)
+        sample(POINTER_DOWN, 55, b, a)
+        assertEquals(Kind.RIGHT_CLICK, sample(POINTER_UP, 130, b, a).single().kind)
+        assertTrue(sample(UP, 140, b).isEmpty())
+        sample(DOWN, 200, a)
+        val moved = a.copy(y = 130.0)
+        sample(MOVE, 215, moved)
+        assertEquals(Kind.LEFT_UP, sample(POINTER_DOWN, 230, moved, b).single().kind)
+        assertTrue(sample(POINTER_UP, 260, moved, b).isEmpty())
+        sample(DOWN, 300, a)
+        sample(POINTER_DOWN, 315, a, b)
+        assertEquals(Kind.CANCEL, sample(MOVE, 330, a, b.copy(id = 77)).single().kind)
+        assertNull(pad.anchor)
+        assertFalse(pad.inContact)
+        sample(DOWN, 400, a)
+        assertEquals(Kind.CANCEL, sample(POINTER_DOWN, 420, a, b.copy(x = 500.0)).single().kind)
+        assertNull(pad.anchor)
     }
 }

@@ -4,6 +4,7 @@ import org.json.JSONArray
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.File
+import kotlin.math.roundToInt
 
 class ViewportGeometryTest {
     private fun JSONArray.rect() = PixelRect(getInt(0), getInt(1), getInt(2), getInt(3))
@@ -87,5 +88,79 @@ class ViewportGeometryTest {
         assertEquals(PixelPoint(20, 10), video.map(40.0, 70.0, 3uL))
         assertEquals(PixelPoint(359, 229), video.overlay(PixelPoint(179, 89)))
         assertNull(video.map(40.0, 70.0, 2uL))
+    }
+
+    @Test fun fourCornersUseTheActualSurfaceEvenWhenScrolledBeyondBothEdges() {
+        val frame = PixelRect(0, 0, 1600, 1000)
+        val base = checkNotNull(ViewportGeometry.fit(frame, 420, 280, 1uL, SafeInsets(10, 15, 10, 15)))
+        for (scale in listOf(1.0, 1.125, 2.0, 3.25, 4.0, 10.0)) {
+            for (dx in listOf(-9999.0, 0.0, 9999.0)) for (dy in listOf(-9999.0, 0.0, 9999.0)) {
+                val view = checkNotNull(base.transform(scale, 210.0, 140.0, 210 + dx, 140 + dy, 2uL))
+                val s = view.surfaceRect
+                val d = view.dest
+                assertEquals(minOf(scale, 4.0).toFloat(), view.zoom, 0f)
+                assertEquals(base.dest, d)
+                assertTrue(s.x <= d.x && s.y <= d.y && s.right >= d.right && s.bottom >= d.bottom)
+                assertEquals(PixelRect(d.x - s.x, d.y - s.y, 400, 250), view.localClip)
+                for (x in listOf(10, 409)) for (y in listOf(15, 264)) {
+                    val point = PixelPoint(
+                        ((x - s.x) * 1599.0 / (s.width - 1)).roundToInt(),
+                        ((y - s.y) * 999.0 / (s.height - 1)).roundToInt(),
+                    )
+                    assertEquals(point, view.map(x.toDouble(), y.toDouble(), 2uL))
+                    assertEquals(PixelPoint(x, y), view.overlay(point))
+                }
+                assertNull(view.map(9.99, 25.0, 2uL))
+                assertNull(view.map(409.0, 265.0, 2uL))
+                assertNull(view.map(409.0, 264.0, 1uL))
+                assertEquals(view.map(409.0, 264.0, 2uL), view.map(409.99, 264.99, 2uL))
+            }
+        }
+    }
+
+    @Test fun encodedLetterboxIsExcludedAfterZoomAndPan() {
+        val base = checkNotNull(ViewportGeometry.fit(PixelRect(2, 2, 200, 100), 400, 400, 7uL))
+        val content = PixelRect(20, 10, 160, 80)
+        val zoomed = checkNotNull(base.transform(2.0, 199.5, 199.5, 199.5, 199.5, 8uL, content))
+        assertEquals(PixelRect(-200, 0, 800, 400), zoomed.surfaceRect)
+        assertEquals(PixelRect(200, 0, 400, 400), zoomed.localClip)
+        val view = checkNotNull(zoomed.video(content))
+        assertEquals(PixelRect(0, 40, 400, 320), view.dest)
+        assertNull(view.map(0.0, 39.99, 8uL))
+        assertNull(view.map(12.0, 360.0, 8uL))
+        assertNull(view.overlay(PixelPoint(20, 10)))
+        assertEquals(PixelPoint(50, 10), view.map(0.0, 40.0, 8uL))
+        assertEquals(PixelPoint(149, 89), view.map(399.0, 359.0, 8uL))
+        val left = checkNotNull(view.transform(1.0, 0.0, 0.0, 900.0, 900.0, 9uL))
+        val right = checkNotNull(left.transform(1.0, 0.0, 0.0, -900.0, -900.0, 10uL))
+        assertEquals(PixelPoint(20, 10), left.map(0.0, 40.0, 9uL))
+        assertEquals(PixelPoint(179, 89), right.map(399.0, 359.0, 10uL))
+        val reset = checkNotNull(right.reset(11uL))
+        assertEquals(1f, reset.zoom, 0f)
+        assertEquals(base.video(content)?.dest, reset.dest)
+        assertEquals(base.surfaceRect, reset.surfaceRect)
+    }
+
+    @Test fun invalidTransformCannotReuseRevisionOrLoseExclusions() {
+        val base = checkNotNull(ViewportGeometry.fit(PixelRect(0, 0, 400, 300), 400, 300, 1uL,
+            holes = listOf(PixelRect(10, 10, 20, 30))))
+        for (bad in listOf(0.0, -1.0, Double.NaN, Double.POSITIVE_INFINITY)) {
+            assertNull(base.transform(bad, 120.0, 140.0, 130.0, 150.0, 2uL))
+        }
+        assertNull(base.transform(2.0, Double.NaN, 140.0, 130.0, 150.0, 2uL))
+        assertNull(base.transform(2.0, 120.0, 140.0, 130.0, 150.0, 1uL))
+        assertNull(base.reset(0uL))
+        val zoom = checkNotNull(base.transform(2.0, 120.0, 140.0, 130.0, 150.0, 2uL))
+        assertNull(zoom.map(11.0, 12.0, 2uL))
+        assertEquals(base.map(120.0, 140.0, 1uL), zoom.map(130.0, 150.0, 2uL))
+        var panned = zoom
+        repeat(8) {
+            panned = checkNotNull(panned.transform(1.0, 120.0, 140.0, 120.25, 139.75, panned.revision + 1uL))
+        }
+        assertEquals(zoom.surfaceRect.x + 2, panned.surfaceRect.x)
+        assertEquals(zoom.surfaceRect.y - 2, panned.surfaceRect.y)
+        val out = checkNotNull(zoom.transform(0.1, 200.0, 250.0, 10.0, 15.0, 3uL))
+        assertEquals(base.dest, out.dest)
+        assertEquals(1f, out.zoom, 0f)
     }
 }

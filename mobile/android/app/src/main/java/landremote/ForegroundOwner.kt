@@ -61,10 +61,10 @@ class ForegroundOwner(
         if (!hasFocus) deny() else refresh()
     }
 
-    fun windowChanged() {
-        deny()
-        focused = activity.hasWindowFocus()
-        refresh()
+    // A configuration callback is not evidence of focus loss (or focus gain).
+    // Real focus transitions still come exclusively from focusChanged / resume.
+    fun windowChanged(inRestrictedWindow: Boolean) {
+        if (inRestrictedWindow) deny() else refresh()
     }
 
     fun refresh(): Boolean {

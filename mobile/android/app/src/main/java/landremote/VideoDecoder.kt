@@ -293,8 +293,10 @@ class VideoDecoder internal constructor(
                         checkOutput(decoder.getOutputFormat(index))
                         outstanding = maxOf(0, outstanding - 1)
                     }
-                    val release = picture && !retired && surface.isValid &&
+                    // One timestamp for both output validation and the local decode-age metric.
+                    val release = if (picture && !retired && surface.isValid) {
                         table.release(generation, info.presentationTimeUs, SystemClock.elapsedRealtimeNanos())
+                    } else false
                     decoder.releaseOutputBuffer(index, release)
                 }
             }

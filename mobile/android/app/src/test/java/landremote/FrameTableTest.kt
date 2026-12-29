@@ -34,8 +34,24 @@ class FrameTableTest {
         assertEquals(packet.receivedNs, frame.receivedNs)
         assertEquals(packet.captureNs, frame.captureNs)
         assertEquals(2L, frame.arrivalNs)
+        assertEquals(3L, frame.decodedNs)
         assertNull(table.consume(key, pts, 7))
         assertNull(table.submit(key, packet, 7))
+    }
+
+    @Test fun hudCountsPresentationsInSlidingSecondAndUsesLocalTimesOnly() {
+        val stats = PresentationStats(0)
+        assertNull(stats.snapshot(1).ageMs)
+        for (n in 1..2) {
+            val start = n * 500_000_000L
+            val pts = table.submit(key, packet(n.toULong()), start)!!
+            assertTrue(table.release(key, pts, start + 5_000_000))
+            val frame = table.consume(key, pts, start + 8_000_000)!!
+            stats.presented(frame, 1920, 1080, start + 10_000_000)
+        }
+        assertEquals(SessionStats(1, 2, 1920, 1080, 200, 5), stats.snapshot(1_200_000_000))
+        assertEquals(1, stats.snapshot(1_510_000_000).fps)
+        assertEquals(0, stats.snapshot(2_100_000_000).fps)
     }
 
     @Test fun ringWrapCannotAttributeOldTokenToNewAu() {

@@ -19,6 +19,7 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
 import android.widget.FrameLayout
+import androidx.compose.ui.geometry.Offset
 
 /** The parent allocates the safe area outside all bars, gestures, cutouts and IME.
  * Only offer() runs off the UI thread. The secure surface stays behind the window
@@ -52,6 +53,18 @@ class ViewerSurface(context: Context) : FrameLayout(context), SurfaceHolder.Call
     private val readOnlyFrames = FrameTable()
     private val controlFrames = FrameTable(strictCapacity = true)
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    internal val mouse = FloatingMouse(this) { control }
+    private val hold = Runnable { control?.longPress(SystemClock.uptimeMillis()) }
+    private var stats = PresentationStats(0L)
+    fun startSession() { stats = PresentationStats(SystemClock.elapsedRealtimeNanos()) }
+    internal fun snapshot() = stats.snapshot(SystemClock.elapsedRealtimeNanos())
+    var onZoom: (Float) -> Unit = {}
+    private var origin: Offset? = null
+    internal fun windowPosition(next: Offset) {
+        val previous = origin
+        origin = next
+        if (previous != null && previous != next) fenceLayout()
+    }
     private var revision = 0uL
     private val video = SurfaceView(context).apply { setSecure(true) }
     private val cover = View(context).apply {
@@ -79,6 +92,9 @@ class ViewerSurface(context: Context) : FrameLayout(context), SurfaceHolder.Call
         var last: FrameIdentity? = null
         var pending: FrameIdentity? = null
         var afterDraw: (() -> Unit)? = null
+        var nextLayout: ViewportGeometry? = null
+        var crop: PixelRect? = null
+        var fence = 0L
     }
     private var current: Request? = null
     @Volatile private var decoder: VideoDecoder? = null
@@ -122,19 +138,61 @@ class ViewerSurface(context: Context) : FrameLayout(context), SurfaceHolder.Call
         fenceLayout(request)
         val geometry = ViewportGeometry.fit(request.geometry.visible, w, h, ++revision) ?: return
         request.geometry = geometry
+        onZoom(geometry.zoom)
         main.post {
             if (current === request && request.geometry === geometry) layoutVideo(request)
         }
     }
 
-    private fun fenceLayout(request: Request) {
-        cover.visibility = VISIBLE
+    /** Also fence overlays and inset changes which leave the bounds unchanged. */
+    fun fenceLayout(overlayOnly: Boolean = false) {
+        val request = current ?: return
+        fenceLayout(request, keepImage = overlayOnly)
+        postOnAnimation { if (current === request) layoutVideo(request) }
+    }
+
+    private fun fenceLayout(request: Request, pinch: Boolean = false, keepImage: Boolean = false) {
+        mouse.clear()
+        main.removeCallbacks(hold)
+        request.fence++
+        request.nextLayout = null
+        // In-window chrome can leave the last verified image in place. Actual
+        // bounds changes independently put the opaque cover up in onSizeChanged.
+        if ((!pinch && !keepImage) || request.pending != null) cover.visibility = VISIBLE
         request.pending = null
         request.afterDraw = null
         request.resizing = true
         request.earliestNs = Long.MAX_VALUE
-        control?.resize()
+        control?.resize(pinch)
         invalidate()
+    }
+
+    fun resetZoom() {
+        val request = current ?: return
+        val next = request.geometry.reset(++revision) ?: return
+        fenceLayout(request)
+        request.geometry = next
+        onZoom(next.zoom)
+        layoutVideo(request)
+    }
+
+    fun pinch(delta: TouchMapper.Pinch) {
+        val request = current ?: return
+        val base = request.nextLayout ?: request.geometry
+        val next = base.transform(delta.factor, delta.fromX, delta.fromY, delta.toX, delta.toY,
+            ++revision, request.crop) ?: return
+        // Coalesce high-frequency input. Let each layout present before applying
+        // the next one so a long pinch cannot starve the foreground handshake.
+        if (request.nextLayout != null || request.resizing || request.earliestNs > (request.last?.arrivalNs ?: 0L)) {
+            request.nextLayout = next
+        } else applyZoom(request, next)
+    }
+
+    private fun applyZoom(request: Request, geometry: ViewportGeometry) {
+        fenceLayout(request, pinch = true)
+        request.geometry = geometry
+        onZoom(geometry.zoom)
+        layoutVideo(request)
     }
 
     internal fun visibleForInput(): Boolean {
@@ -166,7 +224,7 @@ class ViewerSurface(context: Context) : FrameLayout(context), SurfaceHolder.Call
     }
 
     private fun layoutVideo(request: Request) {
-        val d = request.geometry.dest
+        val d = request.geometry.surfaceRect
         if (!laidOut(d)) {
             video.layoutParams = LayoutParams(d.width, d.height, Gravity.TOP or Gravity.LEFT).apply {
                 leftMargin = d.x
@@ -196,7 +254,7 @@ class ViewerSurface(context: Context) : FrameLayout(context), SurfaceHolder.Call
     }
 
     private fun prepareIfReady(request: Request) {
-        if (current !== request || width == 0 || height == 0 || !fits(request.geometry.dest)) return
+        if (current !== request || width == 0 || height == 0 || !fits(request.geometry.surfaceRect)) return
         if (request.resizing) {
             request.resizing = false
             // Reject outputs already in the codec or queued on the UI thread before layout settled.
@@ -235,7 +293,7 @@ class ViewerSurface(context: Context) : FrameLayout(context), SurfaceHolder.Call
     private fun visible(request: Request, key: FrameGeneration): Boolean {
         if (surfaceGen != key.surfaceGen || renderGen != key.renderGen || codecGen != key.codecGen ||
             !video.isShown || windowVisibility != VISIBLE || !hasWindowFocus() ||
-            !fits(request.geometry.dest)
+            !fits(request.geometry.surfaceRect)
         ) return false
         var view: View? = video
         while (view != null) {
@@ -243,8 +301,9 @@ class ViewerSurface(context: Context) : FrameLayout(context), SurfaceHolder.Call
             view = view.parent as? View
         }
         val local = Rect()
+        val clip = request.geometry.localClip
         return video.getLocalVisibleRect(local) &&
-            local == Rect(0, 0, video.width, video.height)
+            local == Rect(clip.x, clip.y, clip.right.toInt(), clip.bottom.toInt())
     }
 
     private fun rendered(request: Request, key: FrameGeneration, frame: FrameIdentity) {
@@ -259,13 +318,13 @@ class ViewerSurface(context: Context) : FrameLayout(context), SurfaceHolder.Call
         // only the latest eligible frame until the window removes the cover.
         request.pending = frame
         if (!covered) return
-        val layout = request.geometry
+        val fence = request.fence
         if (Build.VERSION.SDK_INT >= 29 && isHardwareAccelerated) {
             viewTreeObserver.registerFrameCommitCallback {
-                main.post { if (request.geometry === layout) uncovered(request, key) }
+                main.post { if (request.fence == fence) uncovered(request, key) }
             }
         } else {
-            request.afterDraw = { if (request.geometry === layout) uncovered(request, key) }
+            request.afterDraw = { if (request.fence == fence) uncovered(request, key) }
         }
         cover.visibility = INVISIBLE
         invalidate()
@@ -287,6 +346,7 @@ class ViewerSurface(context: Context) : FrameLayout(context), SurfaceHolder.Call
             paint.style = Paint.Style.FILL
             canvas.drawCircle(x, y, 2 * dp, paint)
         }
+        if (!covered) mouse.draw(canvas)
         // Older APIs expose traversal, not compositor completion.
         val request = current ?: return
         val complete = request.afterDraw ?: return
@@ -309,29 +369,52 @@ class ViewerSurface(context: Context) : FrameLayout(context), SurfaceHolder.Call
         request.last = frame
         val owner = control
         val receipt = frame.receipt(request.config)
+        stats.presented(frame, receipt.width, receipt.height, SystemClock.elapsedRealtimeNanos())
         if (owner == null) onPresent(receipt, frame.arrivalNs)
         else owner.rendered(receipt, frame.arrivalNs, request.geometry)
+        if (current !== request) return
+        owner?.shown?.let { request.crop = it.viewport.source }
+        if (request.nextLayout != null) {
+            val fence = request.fence
+            postOnAnimation {
+                if (current === request && request.fence == fence) request.nextLayout?.let { applyZoom(request, it) }
+            }
+        }
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val owner = control ?: return false
-        if (!visibleForInput()) return false
+        if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
+            mouse.clear()
+            main.removeCallbacks(hold)
+            owner.cancel()
+            return true
+        }
+        if (!owner.pinching && !visibleForInput()) return false
+        if (mouse.route(event)) return true
+        val indices = (0 until event.pointerCount).filterNot { mouse.owns(event.getPointerId(it)) }
+        if (indices.isEmpty()) return true
         val action = when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> TouchMapper.Action.DOWN
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN ->
+                if (indices.size == 1) TouchMapper.Action.DOWN else TouchMapper.Action.POINTER_DOWN
             MotionEvent.ACTION_MOVE -> TouchMapper.Action.MOVE
-            MotionEvent.ACTION_UP -> TouchMapper.Action.UP
-            MotionEvent.ACTION_POINTER_DOWN -> TouchMapper.Action.POINTER_DOWN
-            MotionEvent.ACTION_POINTER_UP -> TouchMapper.Action.POINTER_UP
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP ->
+                if (indices.size == 1) TouchMapper.Action.UP else TouchMapper.Action.POINTER_UP
             else -> TouchMapper.Action.CANCEL
         }
-        if (event.pointerCount == 1 && (action == TouchMapper.Action.MOVE || action == TouchMapper.Action.UP)) {
-            for (i in 0 until event.historySize) {
-                owner.touch(TouchMapper.Action.MOVE, event.getHistoricalX(i).toDouble(), event.getHistoricalY(i).toDouble(),
-                    event.getHistoricalEventTime(i), event.getPointerId(0), event.deviceId, 1)
+        if (action != TouchMapper.Action.MOVE) main.removeCallbacks(hold)
+        if (action == TouchMapper.Action.DOWN) main.postAtTime(hold, event.eventTime + TouchMapper.HOLD_MS)
+        if (action == TouchMapper.Action.MOVE || action == TouchMapper.Action.UP) {
+            for (sample in 0 until event.historySize) {
+                val fingers = indices.map { i -> TouchMapper.Finger(event.getPointerId(i),
+                    event.getHistoricalX(i, sample).toDouble(), event.getHistoricalY(i, sample).toDouble()) }
+                owner.touch(TouchMapper.Action.MOVE, fingers, event.getHistoricalEventTime(sample), event.deviceId)
             }
         }
-        owner.touch(action, event.x.toDouble(), event.y.toDouble(), event.eventTime,
-            event.getPointerId(0), event.deviceId, event.pointerCount)
+        val fingers = indices.map { i ->
+            TouchMapper.Finger(event.getPointerId(i), event.getX(i).toDouble(), event.getY(i).toDouble())
+        }
+        owner.touch(action, fingers, event.eventTime, event.deviceId)
         invalidate()
         return true
     }
@@ -391,6 +474,7 @@ class ViewerSurface(context: Context) : FrameLayout(context), SurfaceHolder.Call
     }
 
     private fun retire() {
+        mouse.clear()
         cover.visibility = VISIBLE
         invalidate()
         renderGen = Math.incrementExact(renderGen)
