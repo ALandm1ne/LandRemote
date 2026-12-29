@@ -15,6 +15,7 @@ Views.KleinDialog {
     readonly property bool available: !!status.available && status.deviceId === deviceId
     readonly property string conflictPolicy: policy.currentValue || "rename"
     readonly property bool compact: width < 660
+    readonly property bool iconOnly: width < 820
     property string activeSide: "local"
     property var localListing: ({})
     property var remoteListing: ({})
@@ -28,6 +29,10 @@ Views.KleinDialog {
     property bool feedbackError: false
     property string promptOp: ""
     property var promptEntry: null
+    function requestClose() {
+        if (deleteAlert.visible) deleteAlert.close()
+        else close()
+    }
 
     width: Math.min(920, parent ? parent.width - 36 : 920)
     height: Math.min(620, parent ? parent.height - 36 : 620)
@@ -160,12 +165,13 @@ Views.KleinDialog {
     function openPrompt(op, entry) {
         if (!available || remotePending || !remoteWritable) return
         feedback = ""
+        activeSide = "remote"
         promptEntry = entry
         promptOp = op
-        recursiveDelete.checked = false
+        deleteAlert.recursive = false
         promptField.text = op === "rename" && entry ? entry.name : ""
         if (op === "delete") {
-            cancelPrompt.forceActiveFocus(Qt.TabFocusReason)
+            deleteAlert.open()
         } else {
             promptField.forceActiveFocus(Qt.TabFocusReason)
             promptField.selectAll()
@@ -186,7 +192,10 @@ Views.KleinDialog {
         remotePending = "file-manager-" + op
         if (op === "mkdir") bridge.remoteMkdir(deviceId, destination)
         else if (op === "rename") bridge.remoteRename(deviceId, original, destination, conflictPolicy)
-        else bridge.remoteDelete(deviceId, original, recursiveDelete.checked)
+        else if (op === "delete") {
+            deleteAlert.close()
+            bridge.remoteDelete(deviceId, original, entry.isDir && deleteAlert.recursive)
+        }
     }
 
     onStatusChanged: if (visible) syncTasks()
@@ -198,6 +207,7 @@ Views.KleinDialog {
         }
         else {
             remotePending = ""
+            deleteAlert.close()
             promptOp = ""
         }
     }
@@ -208,7 +218,10 @@ Views.KleinDialog {
         requestRemote("")
         policy.forceActiveFocus(Qt.PopupFocusReason)
     }
-    onClosed: bridge.setFileManagerOpen(false)
+    onClosed: {
+        deleteAlert.close()
+        bridge.setFileManagerOpen(false)
+    }
 
     Connections {
         target: dialog.bridge
@@ -239,6 +252,61 @@ Views.KleinDialog {
         }
     }
 
+    Views.KleinDialog {
+        id: deleteAlert
+        objectName: "fileManagerDeleteAlert"
+        dialogRole: "alert"
+        property bool recursive: false
+        readonly property bool folder: !!dialog.promptEntry?.isDir
+        title: folder ? qsTr("删除远程文件夹？") : qsTr("删除远程文件？")
+        onOpened: cancelDelete.forceActiveFocus(Qt.TabFocusReason)
+        onClosed: {
+            if (dialog.promptOp === "delete") dialog.promptOp = ""
+            if (dialog.visible) remotePane.refreshFocus()
+        }
+        body: ColumnLayout {
+            spacing: Views.Theme.spaceSM
+            Views.PlainLabel {
+                objectName: "fileManagerDeleteTarget"
+                Layout.fillWidth: true
+                wrapMode: Text.WrapAnywhere
+                elide: Text.ElideNone
+                text: qsTr("将从远程设备“%1”删除“%2”。")
+                    .arg(dialog.deviceName || dialog.deviceId).arg(dialog.promptEntry?.name || "")
+            }
+            Views.PlainLabel {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                color: Views.Theme.secondary
+                text: !deleteAlert.folder ? qsTr("只删除远程文件，本机副本不受影响。")
+                    : deleteAlert.recursive ? qsTr("将同时删除其中的所有文件和文件夹。")
+                                              : qsTr("仅删除空文件夹。")
+            }
+            Views.KleinCheckbox {
+                objectName: "fileManagerRecursiveDelete"
+                visible: deleteAlert.folder
+                text: qsTr("包含子项")
+                checked: deleteAlert.recursive
+                onToggled: deleteAlert.recursive = checked
+            }
+        }
+        footer: Views.KleinDialogActions {
+            Views.ViewButton {
+                id: cancelDelete
+                objectName: "fileManagerDeleteCancel"
+                text: qsTr("取消")
+                onClicked: deleteAlert.close()
+            }
+            Views.ViewButton {
+                objectName: "fileManagerDeleteConfirm"
+                text: qsTr("删除")
+                role: "destructive"
+                enabled: dialog.available && !dialog.remotePending && dialog.remoteWritable && dialog.promptOp === "delete"
+                onClicked: dialog.finishPrompt()
+            }
+        }
+    }
+
     ListModel { id: queueModel }
 
     component FileAction: Views.ViewButton {
@@ -248,7 +316,7 @@ Views.KleinDialog {
         implicitHeight: 28
         horizontalPadding: 6
         Accessible.name: text
-        ToolTip.visible: (hovered || visualFocus) && dialog.compact
+        ToolTip.visible: (hovered || visualFocus) && dialog.iconOnly
         ToolTip.text: text
         contentItem: RowLayout {
             spacing: 4
@@ -257,7 +325,7 @@ Views.KleinDialog {
                 implicitWidth: 16; implicitHeight: 16
             }
             Views.PlainLabel {
-                visible: !dialog.compact
+                visible: !dialog.iconOnly
                 text: action.text; color: action.foreground
                 font.pixelSize: Views.Theme.compact
             }
@@ -275,28 +343,44 @@ Views.KleinDialog {
         readonly property bool busy: local ? dialog.localPending : !!dialog.remotePending
         readonly property bool canBrowse: !busy && (local || (dialog.available && !dialog.promptOp))
         property var selected: []
+        property int anchorIndex: -1
+        readonly property var selectedNames: new Set(selected.map(entry => entry.name))
         readonly property var selectedFilePaths: selected.filter(entry => !entry.isDir)
             .map(entry => dialog.joinPath(path, entry.name, local))
         readonly property var selectedEntry: selected.length === 1 ? selected[0] : null
         readonly property string key: local ? "local" : "remote"
 
-        spacing: 5
-        onListingChanged: selected = []
+        spacing: dialog.compact ? 3 : 5
+        onListingChanged: {
+            selected = []
+            anchorIndex = -1
+        }
+        Keys.onPressed: event => {
+            if (!canBrowse || !event.matches(StandardKey.SelectAll)) return
+            dialog.activeSide = key
+            selected = entries.slice()
+            anchorIndex = selected.length ? 0 : -1
+            event.accepted = true
+        }
         function openPath(next) {
             if (!canBrowse) return
             if (local) dialog.requestLocal(next)
             else dialog.requestRemote(next)
         }
         function refreshFocus() { refresh.forceActiveFocus(Qt.TabFocusReason) }
-        function selectEntry(entry) {
+        function selectEntry(index, modifiers) {
             dialog.activeSide = key
-            if (entry.isDir) {
-                selected = selectedEntry && selectedEntry.name === entry.name ? [] : [entry]
+            const entry = entries[index]
+            const toggle = modifiers & Qt.ControlModifier
+            if ((modifiers & Qt.ShiftModifier) && anchorIndex >= 0) {
+                const range = entries.slice(Math.min(anchorIndex, index), Math.max(anchorIndex, index) + 1)
+                selected = toggle ? selected.concat(range.filter(row => !selectedNames.has(row.name))) : range
                 return
             }
-            const found = selected.some(selectedFile => selectedFile.name === entry.name)
-            selected = found ? selected.filter(selectedFile => selectedFile.name !== entry.name)
-                : selected.filter(selectedFile => !selectedFile.isDir).concat(entry)
+            anchorIndex = index
+            if (!toggle) selected = [entry]
+            else if (selectedNames.has(entry.name)) selected = selected.filter(row => row.name !== entry.name)
+            else selected = selected.concat(entry)
         }
 
         RowLayout {
@@ -305,7 +389,13 @@ Views.KleinDialog {
             spacing: 2
             Views.PlainLabel {
                 Layout.fillWidth: true
-                text: pane.local ? qsTr("主控端文件") : qsTr("被控端文件")
+                objectName: pane.key + "FileManagerHeading"
+                readonly property string title: dialog.compact
+                    ? (pane.listing.truncated ? qsTr("仅显示部分文件") : qsTr("%1 项").arg(pane.entries.length))
+                    : pane.local ? qsTr("主控端文件") : qsTr("被控端文件")
+                text: pane.selected.length ? qsTr("%1 · 已选 %2 项").arg(title).arg(pane.selected.length) : title
+                font.pixelSize: dialog.iconOnly ? Views.Theme.compact : Views.Theme.body
+                Layout.minimumWidth: 0
                 font.weight: Font.DemiBold
             }
             FileAction {
@@ -397,6 +487,11 @@ Views.KleinDialog {
                 ScrollBar.vertical: ScrollBar {}
                 delegate: Views.ViewButton {
                     id: fileRow
+                    required property int index
+                    property int clickModifiers: Qt.NoModifier
+                    TapHandler {
+                        onPressedChanged: if (pressed) fileRow.clickModifiers = point.modifiers
+                    }
                     required property var modelData
                     objectName: pane.key + "FileManagerEntry." + modelData.name
                     width: files.width - (files.ScrollBar.vertical.visible ? 10 : 0)
@@ -410,15 +505,20 @@ Views.KleinDialog {
                              : fileRow.hovered ? Views.Theme.hoverSurface : "transparent"
                         border.color: fileRow.visualFocus ? Views.Theme.accent : "transparent"
                     }
-                    selected: pane.selected.some(entry => entry.name === modelData.name)
+                    selected: pane.selectedNames.has(modelData.name)
                     Accessible.name: modelData.isDir ? qsTr("文件夹 %1").arg(modelData.name) : modelData.name
-                    onClicked: pane.selectEntry(modelData)
+                    onClicked: {
+                        forceActiveFocus(Qt.MouseFocusReason)
+                        pane.selectEntry(index, clickModifiers)
+                        clickModifiers = Qt.NoModifier
+                    }
+                    onCanceled: clickModifiers = Qt.NoModifier
                     function openEntry() {
                         pane.openPath(dialog.joinPath(pane.path, modelData.name, pane.local))
                     }
                     function activateEntry() {
                         if (modelData.isDir) openEntry()
-                        else pane.selectEntry(modelData)
+                        else pane.selectEntry(index, Qt.NoModifier)
                     }
                     onDoubleClicked: if (modelData.isDir) openEntry()
                     Keys.onReturnPressed: activateEntry()
@@ -463,18 +563,38 @@ Views.KleinDialog {
             Layout.fillWidth: true; spacing: 4
             Views.PlainLabel {
                 Layout.fillWidth: true; Layout.minimumWidth: 0
+                HoverHandler { id: targetHover }
+                id: targetStatus
+                ToolTip {
+                    visible: targetHover.hovered && targetStatus.truncated
+                    delay: 500
+                    width: Math.min(implicitWidth, dialog.width - 24)
+                    contentItem: Views.PlainLabel {
+                        text: targetStatus.text
+                        wrapMode: Text.WrapAnywhere
+                        font.pixelSize: Views.Theme.caption
+                    }
+                    background: Rectangle {
+                        color: Views.Theme.surface; border.color: Views.Theme.lineStrong; radius: Views.Theme.radius
+                    }
+                }
                 objectName: pane.local ? "fileManagerUploadStatus" : "fileManagerDownloadStatus"
-                wrapMode: Text.Wrap
+                elide: Text.ElideMiddle
                 text: {
-                    if (pane.busy && pane.entries.length) return qsTr("正在处理…")
-                    const truncated = pane.listing.truncated
+                    if (!dialog.compact && pane.busy && pane.entries.length) return qsTr("正在处理…")
                     const count = pane.selectedFilePaths.length
                     if (count && pane.local && dialog.remoteListing.path === "computer")
                         return qsTr("请先在被控端打开目标文件夹")
                     if (count && !pane.local && dialog.localListing.path === "computer")
                         return qsTr("请先在主控端打开目标文件夹")
-                    if (truncated) return qsTr("仅显示部分文件")
-                    return count ? qsTr("已选 %1 项").arg(count) : ""
+                    if (dialog.compact) {
+                        const path = pane.local ? dialog.remoteListing.path : dialog.localListing.path
+                        const target = path === undefined ? "…" : dialog.displayPath(path, !pane.local)
+                        const destination = (pane.local ? qsTr("上传至远程设备 · %1") : qsTr("下载至本机 · %1")).arg(target)
+                        return pane.selected.length > count ? qsTr("不含文件夹 · %1").arg(destination) : destination
+                    }
+                    if (pane.listing.truncated) return qsTr("仅显示部分文件")
+                    return pane.selected.length > count ? qsTr("仅传输文件，不含文件夹") : ""
                 }
                 color: Views.Theme.secondary
                 font.pixelSize: Views.Theme.caption
@@ -482,7 +602,8 @@ Views.KleinDialog {
             Views.ViewButton {
                 objectName: pane.local ? "fileManagerUpload" : "fileManagerDownload"
                 id: transfer
-                text: pane.local ? qsTr("上传到被控端") : qsTr("下载到主控端")
+                text: dialog.compact ? (pane.local ? qsTr("上传") : qsTr("下载"))
+                    : pane.local ? qsTr("上传到被控端") : qsTr("下载到主控端")
                 contentItem: RowLayout {
                     spacing: 5
                     UtilityIcon {
@@ -499,6 +620,7 @@ Views.KleinDialog {
                     dialog.remoteListing.path !== undefined &&
                     (pane.local ? dialog.remoteWritable : dialog.localListing.path !== "computer")
                 onClicked: {
+                    dialog.activeSide = pane.key
                     dialog.feedback = ""
                     if (pane.local)
                         dialog.bridge.uploadFilesV2(dialog.deviceId, pane.selectedFilePaths, dialog.remoteListing.path, dialog.conflictPolicy)
@@ -510,7 +632,7 @@ Views.KleinDialog {
     }
 
     contentItem: ColumnLayout {
-        spacing: 8
+        spacing: dialog.compact ? 5 : 8
 
         RowLayout {
             Layout.fillWidth: true
@@ -518,7 +640,7 @@ Views.KleinDialog {
             Views.PlainLabel {
                 Layout.fillWidth: true; Layout.minimumWidth: 0
                 text: dialog.deviceName ? qsTr("文件管理 · %1").arg(dialog.deviceName) : qsTr("文件管理")
-                font.pixelSize: Views.Theme.title
+                font.pixelSize: dialog.compact ? Views.Theme.body : Views.Theme.title
                 font.weight: Font.DemiBold
             }
             Views.StatusBadge {
@@ -528,7 +650,7 @@ Views.KleinDialog {
             ComboBox {
                 id: policy
                 objectName: "fileManagerConflictPolicy"
-                Layout.preferredWidth: dialog.compact ? 112 : 126
+                Layout.preferredWidth: 126
                 implicitHeight: 32
                 Accessible.name: qsTr("同名文件处理方式")
                 textRole: "label"; valueRole: "value"
@@ -605,48 +727,55 @@ Views.KleinDialog {
             }
         }
 
+        Views.KleinSegmented {
+            visible: dialog.compact
+            Layout.fillWidth: true
+            enabled: !dialog.promptOp
+            currentValue: dialog.activeSide
+            model: [
+                {objectName: "fileManagerLocalTab", label: qsTr("本机"), value: "local"},
+                {objectName: "fileManagerRemoteTab", label: qsTr("远程设备"), value: "remote"}
+            ]
+            onChosen: side => {
+                dialog.activeSide = side
+                if (side === "local") localPane.forceActiveFocus()
+                else remotePane.forceActiveFocus()
+            }
+        }
+
         RowLayout {
             Layout.fillWidth: true; Layout.fillHeight: true
-            spacing: dialog.compact ? 6 : 12
+            spacing: 12
             BrowserPane {
                 id: localPane
+                visible: !dialog.compact || dialog.activeSide === key
                 local: true
                 Layout.fillWidth: true; Layout.fillHeight: true; Layout.preferredWidth: 1
             }
-            Rectangle { Layout.fillHeight: true; implicitWidth: 1; color: Views.Theme.line }
+            Rectangle { visible: !dialog.compact; Layout.fillHeight: true; implicitWidth: 1; color: Views.Theme.line }
             BrowserPane {
                 id: remotePane
+                visible: !dialog.compact || dialog.activeSide === key
                 local: false
                 Layout.fillWidth: true; Layout.fillHeight: true; Layout.preferredWidth: 1
             }
         }
 
         RowLayout {
-            visible: !!dialog.promptOp
+            visible: dialog.promptOp === "rename" || dialog.promptOp === "mkdir"
             Layout.fillWidth: true; spacing: 6
             Views.PlainLabel {
-                Layout.fillWidth: dialog.promptOp === "delete"; Layout.minimumWidth: 0
-                text: dialog.promptOp === "delete" ? qsTr("删除「%1」？").arg(dialog.promptEntry ? dialog.promptEntry.name : "")
-                    : dialog.promptOp === "mkdir" ? qsTr("文件夹名称") : qsTr("新名称")
-                color: dialog.promptOp === "delete" ? Views.Theme.danger : Views.Theme.ink
+                text: dialog.promptOp === "mkdir" ? qsTr("文件夹名称") : qsTr("新名称")
                 font.pixelSize: Views.Theme.compact
             }
             Views.KleinField {
                 id: promptField
                 objectName: "fileManagerPromptField"
-                visible: dialog.promptOp !== "delete"
                 Layout.fillWidth: true; Layout.minimumWidth: 0
                 Accessible.name: dialog.promptOp === "mkdir" ? qsTr("文件夹名称") : qsTr("新名称")
                 onAccepted: dialog.finishPrompt()
             }
-            Views.KleinSwitch {
-                id: recursiveDelete
-                objectName: "fileManagerRecursiveDelete"
-                visible: dialog.promptOp === "delete" && !!dialog.promptEntry && dialog.promptEntry.isDir
-                text: qsTr("包含子项")
-            }
             Views.ViewButton {
-                id: cancelPrompt
                 objectName: "fileManagerPromptCancel"
                 text: qsTr("取消")
                 onClicked: {
@@ -656,9 +785,9 @@ Views.KleinDialog {
             }
             Views.ViewButton {
                 objectName: "fileManagerPromptConfirm"
-                text: dialog.promptOp === "delete" ? qsTr("确认删除") : qsTr("确定")
-                variant: dialog.promptOp === "delete" ? "danger" : "primary"
-                enabled: dialog.promptOp === "delete" || !!promptField.text.trim() && !/[\\/:]/.test(promptField.text)
+                text: dialog.promptOp === "mkdir" ? qsTr("新建") : qsTr("重命名")
+                role: "primary"
+                enabled: !!promptField.text.trim() && !/[\\/:]/.test(promptField.text)
                     && promptField.text !== "." && promptField.text !== ".."
                 onClicked: dialog.finishPrompt()
             }
@@ -696,7 +825,9 @@ Views.KleinDialog {
             objectName: "fileManagerQueue"
             Layout.bottomMargin: 4
             Layout.fillWidth: true
-            Layout.preferredHeight: Math.min(dialog.compact ? 84 : 124, Math.max(22, count * 42))
+            Layout.preferredHeight: count ? Math.min(dialog.height < 540 ? 86 : 154, contentHeight) : 22
+            Layout.minimumHeight: count ? 54 : 22
+            spacing: Views.Theme.spaceSM
             clip: true
             model: queueModel
             boundsBehavior: Flickable.StopAtBounds
@@ -708,7 +839,7 @@ Views.KleinDialog {
                 font.pixelSize: Views.Theme.caption
             }
 
-            delegate: ColumnLayout {
+            delegate: Rectangle {
                 id: task
                 required property string transferId
                 required property string direction
@@ -726,86 +857,113 @@ Views.KleinDialog {
                 objectName: "fileManagerTask." + transferId
 
                 width: queue.width - (queue.ScrollBar.vertical.visible ? 10 : 0)
-                height: Views.Theme.rowHeight; spacing: 2
-                RowLayout {
-                    Layout.fillWidth: true; spacing: dialog.compact ? 4 : 8
-                    Views.StatusBadge {
-                        text: task.direction === "upload" ? qsTr("上传") : qsTr("下载")
-                    }
-                    Views.PlainLabel {
-                        id: file
-                        Layout.fillWidth: true; Layout.minimumWidth: 0
-                        text: task.fileName
-                        font.pixelSize: Views.Theme.compact
-                        HoverHandler { id: fileHover }
-                        ToolTip {
-                            visible: fileHover.hovered && (file.truncated || !!task.transferError || !!task.resolvedPath)
-                            delay: 550
-                            width: Math.min(implicitWidth, dialog.width - 24)
-                            contentItem: Views.PlainLabel {
-                                text: [task.fileName, task.resolvedPath, task.transferError].filter(Boolean).join("\n")
-                                wrapMode: Text.WrapAnywhere
-                                font.pixelSize: Views.Theme.compact
-                            }
-                            background: Rectangle {
-                                color: Views.Theme.surface; border.color: Views.Theme.lineStrong; radius: Views.Theme.radius
+                height: taskContent.implicitHeight + 2 * Views.Theme.spaceSM
+                radius: Views.Theme.radius
+                color: Views.Theme.inset
+                border.color: transferState === "failed" ? Views.Theme.dangerBorder : Views.Theme.line
+                ColumnLayout {
+                    id: taskContent
+                    anchors.fill: parent
+                    anchors.margins: Views.Theme.spaceSM
+                    spacing: Views.Theme.spaceXS
+                    RowLayout {
+                        Layout.fillWidth: true; spacing: dialog.compact ? 4 : 8
+                        Views.StatusBadge {
+                            text: task.direction === "upload" ? qsTr("上传") : qsTr("下载")
+                        }
+                        Views.PlainLabel {
+                            id: file
+                            Layout.fillWidth: true; Layout.minimumWidth: 0
+                            text: task.fileName
+                            elide: Text.ElideMiddle
+                            font.weight: Font.DemiBold
+                            font.pixelSize: Views.Theme.compact
+                            HoverHandler { id: fileHover }
+                            ToolTip {
+                                visible: fileHover.hovered && (file.truncated || !!task.transferError || !!task.resolvedPath)
+                                delay: 550
+                                width: Math.min(implicitWidth, dialog.width - 24)
+                                contentItem: Views.PlainLabel {
+                                    text: [task.fileName, task.resolvedPath, task.transferError].filter(Boolean).join("\n")
+                                    wrapMode: Text.WrapAnywhere
+                                    font.pixelSize: Views.Theme.compact
+                                }
+                                background: Rectangle {
+                                    color: Views.Theme.surface; border.color: Views.Theme.lineStrong; radius: Views.Theme.radius
+                                }
                             }
                         }
+                        Views.StatusBadge {
+                            objectName: "fileManagerTaskState." + task.transferId
+                            text: task.preparing ? qsTr("准备中…") : dialog.taskState(task.transferState)
+                            tone: task.transferState === "failed" ? "danger" : task.transferState === "complete" ? "online"
+                                : task.canPause ? "brand" : task.transferState === "paused" ? "warning" : "neutral"
+                        }
+                        Views.ViewButton {
+                            objectName: "fileManagerTaskToggle." + task.transferId
+                            visible: task.canPause || task.canResume
+                            enabled: dialog.available
+                            implicitHeight: Views.Theme.compactControlHeight; horizontalPadding: 8
+                            text: task.canPause ? qsTr("暂停") : qsTr("继续")
+                            onClicked: dialog.bridge.fileManagerTaskAction(dialog.deviceId, task.transferId, task.canPause ? "pause" : "resume")
+                        }
+                        Views.ViewButton {
+                            objectName: "fileManagerTaskCancel." + task.transferId
+                            visible: task.canCancel
+                            enabled: dialog.available
+                            implicitHeight: Views.Theme.compactControlHeight; horizontalPadding: 8
+                            text: task.transferState === "failed" ? qsTr("放弃传输") : qsTr("取消")
+                            variant: task.transferState === "failed" ? "destructive" : "secondary"
+                            Accessible.description: task.transferState === "failed" ? qsTr("删除断点，无法继续此任务") : ""
+                            onClicked: dialog.bridge.fileManagerTaskAction(dialog.deviceId, task.transferId, "cancel")
+                        }
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true; spacing: 5
+                        Views.KleinProgress {
+                            objectName: "fileManagerProgress." + task.transferId
+                            Layout.fillWidth: true
+                            enabled: task.canPause || task.transferState === "complete"
+                            indeterminate: task.preparing
+                            value: task.bytesTotal > 0 ? Math.min(1, task.bytesTransferred / task.bytesTotal)
+                                : task.transferState === "complete" ? 1 : 0
+                        }
+                        Views.PlainLabel {
+                            objectName: "fileManagerBytes." + task.transferId
+                            textRole: "numeric"
+                            text: dialog.bytes(task.bytesTransferred) + " / " + dialog.bytes(task.bytesTotal)
+                            font.pixelSize: Views.Theme.caption; color: Views.Theme.secondary
+                        }
+                        Views.PlainLabel {
+                            visible: !!text
+                            textRole: "numeric"
+                            text: task.canPause && !task.preparing ? dialog.bytes(task.bytesPerSecond) + "/s" : ""
+                            font.pixelSize: Views.Theme.caption; color: Views.Theme.secondary
+                            horizontalAlignment: Text.AlignRight
+                        }
+                    }
+                    TextEdit {
+                        objectName: "fileManagerTaskError." + task.transferId
+                        Layout.fillWidth: true; Layout.minimumWidth: 0
+                        visible: !!text
+                        readOnly: true
+                        selectByMouse: true
+                        textFormat: TextEdit.PlainText
+                        wrapMode: TextEdit.Wrap
+                        text: task.transferError
+                        font.family: Views.Theme.fontFamily
+                        font.pixelSize: Views.Theme.caption
+                        color: Views.Theme.danger
+                        selectionColor: Views.Theme.primary
+                        selectedTextColor: Views.Theme.primaryText
                     }
                     Views.PlainLabel {
-                        objectName: "fileManagerBytes." + task.transferId
-                        textRole: "numeric"
-                        text: dialog.bytes(task.bytesTransferred) + " / " + dialog.bytes(task.bytesTotal)
-                        font.pixelSize: Views.Theme.caption; color: Views.Theme.secondary
-                    }
-                    Views.PlainLabel {
-                        Layout.preferredWidth: dialog.compact ? 76 : 90
-                        textRole: "numeric"
-                        text: task.canPause && !task.preparing ? dialog.bytes(task.bytesPerSecond) + "/s" : ""
-                        font.pixelSize: Views.Theme.caption; color: Views.Theme.secondary
-                        horizontalAlignment: Text.AlignRight
-                    }
-                    Views.StatusBadge {
-                        objectName: "fileManagerTaskState." + task.transferId
-                        text: task.preparing ? qsTr("准备中…") : dialog.taskState(task.transferState)
-                        tone: task.transferState === "failed" ? "danger" : task.transferState === "complete" ? "online"
-                            : task.canPause ? "brand" : task.transferState === "paused" ? "warning" : "neutral"
-                    }
-                    Views.ViewButton {
-                        objectName: "fileManagerTaskToggle." + task.transferId
-                        visible: task.canPause || task.canResume
-                        enabled: dialog.available
-                        implicitHeight: 24; horizontalPadding: 8
-                        text: task.canPause ? qsTr("暂停") : qsTr("继续")
-                        onClicked: dialog.bridge.fileManagerTaskAction(dialog.deviceId, task.transferId, task.canPause ? "pause" : "resume")
-                    }
-                    Views.ViewButton {
-                        objectName: "fileManagerTaskCancel." + task.transferId
-                        visible: task.canCancel
-                        enabled: dialog.available
-                        implicitHeight: 24; horizontalPadding: 8
-                        text: task.transferState === "failed" ? qsTr("放弃传输") : qsTr("取消")
-                        variant: task.transferState === "failed" ? "destructive" : "secondary"
-                        Accessible.description: task.transferState === "failed" ? qsTr("删除断点，无法继续此任务") : ""
-                        onClicked: dialog.bridge.fileManagerTaskAction(dialog.deviceId, task.transferId, "cancel")
-                    }
-                }
-                RowLayout {
-                    Layout.fillWidth: true; spacing: 5
-                    Views.KleinProgress {
-                        objectName: "fileManagerProgress." + task.transferId
-                        Layout.fillWidth: true
-                        enabled: task.canPause || task.transferState === "complete"
-                        indeterminate: task.preparing
-                        value: task.bytesTotal > 0 ? Math.min(1, task.bytesTransferred / task.bytesTotal)
-                            : task.transferState === "complete" ? 1 : 0
-                    }
-                    Views.PlainLabel {
-                        Layout.maximumWidth: dialog.width / 2
-                        visible: !!task.transferError || !!task.resolvedPath
-                        text: task.transferError || task.resolvedPath
-                        font.family: task.transferError ? Views.Theme.fontFamily : Views.Theme.monoFontFamily
-                        color: task.transferError ? Views.Theme.danger : Views.Theme.secondary
+                        Layout.fillWidth: true; Layout.minimumWidth: 0
+                        visible: !!text && !task.transferError
+                        text: task.resolvedPath
+                        elide: Text.ElideMiddle
+                        font.family: Views.Theme.monoFontFamily
+                        color: Views.Theme.secondary
                         font.pixelSize: Views.Theme.caption
                     }
                 }
