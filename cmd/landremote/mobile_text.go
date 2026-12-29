@@ -17,6 +17,8 @@ import (
 var mobileDeviceSlot input.MobileSlot
 
 type mobileGeneration struct {
+	slot       *input.MobileSlot
+	renew      func() *mobileGeneration
 	source     mobileSource
 	foreground mobileForeground
 	execution  *input.MobileExecution
@@ -43,19 +45,25 @@ func (h *pairedHostInput) newMobileGeneration(ctx context.Context, cfg PairedVid
 		return h.access.session() == h.access.instance && h.access.desktop() == hostOrdinaryDesktop
 	}
 	slot := &mobileDeviceSlot
+	watch, cancel := context.WithCancel(ctx)
 	if cfg.Fixture != nil {
 		slot = &cfg.Fixture.mobileSlot
 		if cfg.Fixture.mobileSetup != nil {
 			cfg.Fixture.mobileSetup(m)
 		}
 	} else {
-		device = m.nativeDevice(ctx, h.access.instance, cfg.CertifyTextTarget, h.scope.Text)
+		device = m.nativeDevice(watch, h.access.instance, cfg.CertifyTextTarget, h.scope.Text)
 	}
+	m.slot = slot
 	m.execution = slot.Open(device, m.live, pinned, m.source.current)
 	if m.execution == nil {
+		cancel()
 		return nil
 	}
-	m.foreground.close = func() { m.execution.Close(); m.source.revoke() }
+	m.foreground.close = func() { cancel(); m.execution.Close(); m.source.revoke() }
+	if h.scope.Display {
+		m.renew = func() *mobileGeneration { return h.newMobileGeneration(ctx, cfg, epoch, send, route) }
+	}
 	if h.scope.Text {
 		m.text = input.NewTextGuard(&h.textLimit, inputwire.ValidateInteractiveTextInput)
 	}
