@@ -15,11 +15,12 @@ const (
 	CapSourceLease           = "source_lease_v1"
 	CapTextInput             = "text_input_v1"
 	CapTextTarget            = "text_target_v1"
+	CapAudio                 = "audio"
 )
 
 var ErrMobileScope = errors.New("invalid mobile control agreement")
 
-type MobileScope struct{ OrdinaryOnly, Text bool }
+type MobileScope struct{ OrdinaryOnly, Text, Audio bool }
 
 func (h VideoHello) HasMobileFields() bool {
 	return h.DesktopScope != "" || h.MobileForegroundV1 || h.FrameGeometryV1 || h.SourceLeaseV1 || h.TextInputV1 || h.TextTargetV1
@@ -47,6 +48,9 @@ func (s MobileScope) Caps() map[string]bool {
 	if s.Text {
 		c[CapTextInput] = true
 		c[CapTextTarget] = true
+	}
+	if s.Audio {
+		c[CapAudio] = true
 	}
 	return c
 }
@@ -126,7 +130,11 @@ func MobileReadyScope(h VideoHello, r VideoReady) (MobileScope, error) {
 		}
 		candidate.MaxWidth, candidate.MaxHeight, candidate.MaxFPS, candidate.MaxAU = f.MaxWidth, f.MaxHeight, f.MaxFPS, f.MaxAU
 		if candidate == f {
-			return MobileScope{true, h.TextInputV1 && h.TextTargetV1 && r.TextInputV1 && r.TextTargetV1}, nil
+			return MobileScope{
+				OrdinaryOnly: true,
+				Text:         h.TextInputV1 && h.TextTargetV1 && r.TextInputV1 && r.TextTargetV1,
+				Audio:        h.Audio && r.Audio,
+			}, nil
 		}
 	}
 	return MobileScope{}, ErrMobileScope
@@ -149,6 +157,7 @@ func IntersectMobileScope(h VideoHello, r VideoReady, offer, answer SDPPayload) 
 			return MobileScope{}, ErrMobileScope
 		}
 		s.Text = s.Text && p.Caps[CapTextInput] && p.Caps[CapTextTarget]
+		s.Audio = s.Audio && p.Caps[CapAudio]
 	}
 	return s, nil
 }

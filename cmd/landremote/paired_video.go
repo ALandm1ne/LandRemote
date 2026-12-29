@@ -1719,7 +1719,8 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 						}
 					}
 				}
-				if hp.HasMobileFields() && (cfg.Resident != nil && cfg.Resident.execution != nil || cfg.desktopState() != hostOrdinaryDesktop || mobileReady(hp, &ready) != nil) {
+				textEnabled := cfg.CertifyTextTarget != nil || (cfg.Fixture != nil && cfg.Fixture.mobileSetup != nil)
+				if hp.HasMobileFields() && (cfg.Resident != nil && cfg.Resident.execution != nil || cfg.desktopState() != hostOrdinaryDesktop || mobileReady(hp, &ready, textEnabled) != nil) {
 					reject("mobile_scope_unavailable")
 					sendBye(msg.From, env.SessionID, env.Epoch, rendezvous.ByeModeMismatch)
 					continue
@@ -2209,8 +2210,12 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					if aTrack != nil {
 						aTrack.confirmBindingSDP(pc.RemoteDescription(), full)
 					}
+					ansCaps := mobileScope.Caps()
+					if mobileScope.OrdinaryOnly && aTrack == nil {
+						delete(ansCaps, rendezvous.CapAudio)
+					}
 					ansEnv, err := rendezvous.SignEnvelope(cfg.Identity, s.peerID, rendezvous.KindAnswer, s.sessionID, s.epoch, env.Attempt,
-						rendezvous.SDPPayload{SDP: full.SDP, ControlMode: mode, Caps: mobileScope.Caps(), VideoV2: (*rendezvous.VideoSDPV2)(hello.ready.VideoV2)}, cfg.Now())
+						rendezvous.SDPPayload{SDP: full.SDP, ControlMode: mode, Caps: ansCaps, VideoV2: (*rendezvous.VideoSDPV2)(hello.ready.VideoV2)}, cfg.Now())
 					if err != nil || cfg.Client.SendRelay(s.peerID, ansEnv) != nil {
 						return
 					}

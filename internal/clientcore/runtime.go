@@ -20,6 +20,7 @@ var (
 
 type Request struct {
 	ReadOnly                   bool
+	Audio                      bool
 	ControlMode                string
 	PresentAttestationCaps     media.PresentAttestationCaps
 	OnControl                  func(ControlEvent)

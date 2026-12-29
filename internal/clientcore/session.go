@@ -212,6 +212,7 @@ func (s *Session) connect() error {
 	if s.control != nil {
 		hello = controlHello()
 	}
+	hello.Audio = s.req.Audio
 	f := rendezvous.BaselineH264VideoFormat()
 	f.MaxWidth, f.MaxHeight, f.MaxFPS, f.MaxAU, f.Level = b.MaxWidth, b.MaxHeight, b.MaxFPS, b.MaxAU, int(b.MaxLevel)
 	hello.VideoV2 = &rendezvous.VideoHelloV2{PreferredCodec: f.Codec, Formats: []rendezvous.VideoFormat{f}}
@@ -228,7 +229,7 @@ func (s *Session) connect() error {
 		if err != nil {
 			return err
 		}
-	} else if !readOnlyReady(ready) {
+	} else if !readOnlyReadyFor(hello, ready) {
 		return ErrReadOnly
 	}
 	if v := ready.VideoV2; v != nil {
@@ -247,7 +248,8 @@ func (s *Session) connect() error {
 	if err = s.transition(Connecting); err != nil {
 		return err
 	}
-	peer, release, err := p.Factory.Open(ctx, ApprovedConnectionContext{PeerID: rec.DeviceID, SessionID: s.id, Epoch: wireEpoch, Policy: policy, LocalEndpoint: policy.LocalEndpoint, SelectedFormat: f, Control: s.control != nil})
+	audioOn := s.req.Audio && ready.Audio
+	peer, release, err := p.Factory.Open(ctx, ApprovedConnectionContext{PeerID: rec.DeviceID, SessionID: s.id, Epoch: wireEpoch, Policy: policy, LocalEndpoint: policy.LocalEndpoint, SelectedFormat: f, Control: s.control != nil, Audio: audioOn})
 	if release != nil {
 		defer release()
 		if s.control != nil {
@@ -264,7 +266,7 @@ func (s *Session) connect() error {
 	if err != nil {
 		return err
 	}
-	if err = validateSDP(offer, s.control != nil); err != nil {
+	if err = ValidateSessionSDP(offer, s.control != nil, audioOn); err != nil {
 		return err
 	}
 	if _, _, err = s.checkPair(&rec); err != nil {
@@ -275,6 +277,8 @@ func (s *Session) connect() error {
 	if s.control != nil {
 		request.ControlMode = "desktop"
 		request.Caps = scope.Caps()
+	} else if audioOn {
+		request.Caps = map[string]bool{rendezvous.CapAudio: true}
 	}
 	if err = s.exchange(ctx, pub, rendezvous.KindOffer, request, rendezvous.KindAnswer, &answer); err != nil {
 		return err
@@ -287,11 +291,11 @@ func (s *Session) connect() error {
 			return err
 		}
 	} else {
-		if answer.ControlMode != "" || ValidateVideoOnlySDP(answer.SDP) != nil || rendezvous.VerifyVideoSDPAgreement(ready.VideoV2, answer.VideoV2) != nil {
+		if answer.ControlMode != "" || ValidateSessionSDP(answer.SDP, false, audioOn) != nil || rendezvous.VerifyVideoSDPAgreement(ready.VideoV2, answer.VideoV2) != nil {
 			return ErrNegotiation
 		}
-		for _, enabled := range answer.Caps {
-			if enabled {
+		for k, enabled := range answer.Caps {
+			if enabled && !(audioOn && k == rendezvous.CapAudio) {
 				return ErrReadOnly
 			}
 		}

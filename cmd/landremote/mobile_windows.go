@@ -6,6 +6,10 @@ import (
 	"landremote/internal/wininput"
 )
 
+func defaultMobileTextCertifier() wininput.TargetCertification {
+	return wininput.DefaultTextTargetCertification()
+}
+
 func (m *mobileGeneration) nativeDevice(ctx context.Context, logon string, certify wininput.TargetCertification, text bool) input.Device {
 	if text && certify != nil {
 		go m.focus.Watch(ctx, logon, certify)

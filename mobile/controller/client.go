@@ -31,6 +31,10 @@ type Client struct {
 	profile             string
 	store               *mobileStore
 	ports               *livePorts
+	mediaPrefs          *mediaPrefs
+	audioEvents         AudioEvents
+	audioEnabled        bool
+	audioMuted          bool
 	network             *networkAuthority
 	networkRevision     uint64 // advances on every approval and explicit revocation
 	ctx                 context.Context
@@ -73,12 +77,13 @@ func NewClientWithSecrets(stateDir string, secrets SecretStore, events Events) (
 	if err != nil {
 		return nil, err
 	}
-	live := &livePorts{}
+	prefs := newMediaPrefs()
+	live := &livePorts{prefs: prefs}
 	c := newClient(events, clientcore.Ports{
 		Identity: store.identity, Secrets: &store.secrets, Repository: store,
 		Policy: live, Signal: live, Factory: peerFactory{live: live},
 	})
-	c.store, c.ports = store, live
+	c.store, c.ports, c.mediaPrefs = store, live, prefs
 	return c, nil
 }
 
@@ -92,7 +97,8 @@ func validateClient(stateDir string, events Events) error {
 func newClient(events Events, ports clientcore.Ports) *Client {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Client{events: events, runtime: clientcore.NewRuntime(ports), ctx: ctx, cancel: cancel,
-		network: newAuthority(0, nil), drained: make(chan struct{}), done: make(chan struct{})}
+		mediaPrefs: newMediaPrefs(),
+		network:    newAuthority(0, nil), drained: make(chan struct{}), done: make(chan struct{})}
 }
 
 func (c *Client) status() string {
@@ -173,6 +179,15 @@ func (c *Client) Request(requestJSON string) string {
 			return invalid
 		}
 		return c.status()
+	case "stats":
+		if len(fields) != 0 {
+			return invalid
+		}
+		return c.sessionStats()
+	case "set_media_prefs":
+		return c.setMediaPrefs(fields)
+	case "set_audio":
+		return c.setAudio(fields)
 	case "set_network":
 		if len(fields) != 1 {
 			return invalid
@@ -556,7 +571,7 @@ func (c *Client) connect(peer string, control bool) string {
 	c.sink = sink
 	c.activePeer = peer
 	network := c.network
-	req := clientcore.Request{PeerID: peer, ProfileID: c.profile, Hardware: c.hardware, Sink: sink, ReadOnly: !control}
+	req := clientcore.Request{PeerID: peer, ProfileID: c.profile, Hardware: c.hardware, Sink: sink, ReadOnly: !control, Audio: c.audioEnabled}
 	if control {
 		req.ControlMode = "desktop"
 		req.PresentAttestationCaps = c.render

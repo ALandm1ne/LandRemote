@@ -99,28 +99,19 @@ func (p *inputPeer) Probe(q media.SourceLease) error {
 	return p.pc.WriteRTCP([]rtcp.Packet{&rtcp.ApplicationDefined{Name: "LRLQ", SSRC: uint32(t.SSRC()), Data: b}})
 }
 
-// The sole RTCP reader for the negotiated video receiver.
-func (p *inputPeer) readLeases(r *webrtc.RTPReceiver) {
-	defer p.stop()
-	for {
-		packets, _, err := r.ReadRTCP()
-		if err != nil {
-			return
-		}
-		for _, packet := range packets {
-			a, ok := packet.(*rtcp.ApplicationDefined)
-			if !ok || a.Name != "LRLS" {
-				continue
-			}
-			l, err := media.DecodeSourceLease(a.Data)
-			if err != nil || a.SubType != 0 || a.SSRC != uint32(p.track.Load().SSRC()) || l.State == media.LeaseQuery {
-				return
-			}
-			select {
-			case p.leases <- l:
-			default:
-				return
-			}
-		}
+func (p *inputPeer) handleLease(a *rtcp.ApplicationDefined) bool {
+	t := p.track.Load()
+	if t == nil {
+		return false
+	}
+	l, err := media.DecodeSourceLease(a.Data)
+	if err != nil || a.SubType != 0 || a.SSRC != uint32(t.SSRC()) || l.State == media.LeaseQuery {
+		return false
+	}
+	select {
+	case p.leases <- l:
+		return true
+	default:
+		return false
 	}
 }

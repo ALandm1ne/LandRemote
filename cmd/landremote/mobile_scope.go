@@ -4,7 +4,7 @@ import (
 	"landremote/internal/rendezvous"
 )
 
-func mobileReady(h rendezvous.VideoHello, r *rendezvous.VideoReady) error {
+func mobileReady(h rendezvous.VideoHello, r *rendezvous.VideoReady, textEnabled bool) error {
 	if !h.HasMobileFields() {
 		return nil
 	}
@@ -12,7 +12,7 @@ func mobileReady(h rendezvous.VideoHello, r *rendezvous.VideoReady) error {
 	r.MobileForegroundV1 = h.MobileForegroundV1
 	r.FrameGeometryV1 = h.FrameGeometryV1
 	r.SourceLeaseV1 = h.SourceLeaseV1
-	r.TextInputV1 = h.TextInputV1 && h.TextTargetV1
+	r.TextInputV1 = textEnabled && h.TextInputV1 && h.TextTargetV1
 	r.TextTargetV1 = r.TextInputV1
 	_, err := rendezvous.MobileReadyScope(h, *r)
 	return err

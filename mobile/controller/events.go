@@ -69,6 +69,26 @@ type Events interface {
 	OnError(code string, message string)
 }
 
+// AudioEvents is an optional additive callback sink for negotiated Opus audio
+// frames. Packet layout is [seq:uint16 BE][rtpTimestamp:uint32 BE][opusPayload].
+// Callers must copy the packet synchronously and never block.
+type AudioEvents interface {
+	OnAudioConfig(configJSON string)
+	OnAudioPacket(packet []byte)
+}
+
+// SetAudioEvents registers or clears the optional audio callback sink without
+// changing the NewClientWithSecrets constructor signature.
+func (c *Client) SetAudioEvents(events AudioEvents) {
+	c.mu.Lock()
+	c.audioEvents = events
+	ports := c.ports
+	c.mu.Unlock()
+	if ports != nil {
+		ports.setAudioEvents(events)
+	}
+}
+
 // Acquire the strong reference and a drain ticket in one critical section.
 // No callback may acquire a ticket after Close fences the client.
 func (c *Client) acquire(s *videoSink) Events {

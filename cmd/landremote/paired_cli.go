@@ -700,8 +700,9 @@ func pairedStreamCommand(ctx context.Context, args []string, policy pairPolicy, 
 	defer client.Close()
 
 	cfg := PairedVideoHostConfig{Sharing: nativeSharing(),
-		AudioPolicy:     newHostAudioPolicy(),
-		DisableAudio:    *noAudio,
+		AudioPolicy:       newHostAudioPolicy(),
+		CertifyTextTarget: defaultMobileTextCertifier(),
+		DisableAudio:      *noAudio,
 		Identity:        id,
 		Store:           store,
 		Client:          client,
