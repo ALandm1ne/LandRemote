@@ -372,6 +372,9 @@ func (d *desktopSource) checkPrimary(now time.Time) error {
 		return nil
 	}
 	d.rect = rect
+	if d.ready && d.capturedDesktop == hostaccess.UserDesktop && d.ctl.ObserveSource != nil {
+		d.ctl.ObserveSource()
+	}
 	return nil
 }
 
@@ -624,7 +627,7 @@ func (d *desktopSource) nextFrame(now time.Time, timeout int, raw []byte, key, w
 				d.log("capture cursor: separate DXGI pointer plane unavailable, switching to in-video cursor")
 			}
 		}
-		publishSelection := d.ctl.Mode != ViewerReadOnly && !d.revoked && (d.ctl.SelectedDesktop != nil || d.ctl.Selected != nil)
+		publishSelection := d.ctl.Mode != ViewerReadOnly && !d.revoked && (d.ctl.SelectedGeometry != nil || d.ctl.SelectedDesktop != nil || d.ctl.Selected != nil)
 		if publishSelection || probeReady {
 			if err := d.checkPrimary(now); err != nil {
 				return false, err
@@ -635,7 +638,17 @@ func (d *desktopSource) nextFrame(now time.Time, timeout int, raw []byte, key, w
 		}
 		if publishSelection {
 			var err error
-			if d.ctl.SelectedDesktop != nil {
+			if d.ctl.SelectedGeometry != nil {
+				src, ok := d.cap.(interface{ physicalPrimary() (input.Rect, bool) })
+				if !ok || d.capturedDesktop != hostaccess.UserDesktop {
+					return false, ErrOrdinaryDesktopUnavailable
+				}
+				physical, ok := src.physicalPrimary()
+				if !ok {
+					return false, ErrOrdinaryDesktopUnavailable
+				}
+				err = d.ctl.SelectedGeometry(d.capturedDesktop, d.rect, d.owner, physical, d.width, d.height)
+			} else if d.ctl.SelectedDesktop != nil {
 				err = d.ctl.SelectedDesktop(d.capturedDesktop, d.rect, d.owner)
 			} else if d.capturedDesktop != hostaccess.UserDesktop {
 				err = ErrOrdinaryDesktopUnavailable

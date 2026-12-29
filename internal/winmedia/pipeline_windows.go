@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"landremote/internal/hostaccess"
 	"landremote/internal/input"
+	"landremote/internal/media"
 	"runtime/cgo"
 	"strings"
 	"sync/atomic"
@@ -340,6 +341,16 @@ func runSourceWithBackend(ctx context.Context, mode string, force *atomic.Bool, 
 					tag, tagged = ctl.Issue()
 				}
 				if tagged {
+					if ctl.Geometry != nil {
+						g, ok := ctl.Geometry(tag)
+						if !ok {
+							continue
+						}
+						b, e = media.AttachSourceGeometryForCodec(format.codec, b, g)
+						if e != nil {
+							return e
+						}
+					}
 					b, e = AttachFrameTagForCodec(format.codec, b, tag)
 					if e != nil {
 						return e

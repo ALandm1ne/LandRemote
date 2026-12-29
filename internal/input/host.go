@@ -50,6 +50,7 @@ type control struct {
 }
 
 type Host struct {
+	mobile                 *MobileExecution
 	seen                   Observation // local diagnostics only; never consulted by a gate
 	mu                     sync.Mutex
 	device                 Device
@@ -81,6 +82,9 @@ func NewHostAt(device Device, clock Clock, base uint64) *Host {
 
 // barrier invalidates outstanding receipts and queued input before resuming.
 func (h *Host) barrier() {
+	if h.mobile != nil && h.last.Serial != 0 {
+		h.mobile.Close()
+	}
 	if len(h.held) != 0 {
 		h.device.ReleaseAll()
 		clear(h.held)
@@ -111,6 +115,9 @@ func (h *Host) Revoke() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.barrier()
+	if h.mobile != nil {
+		h.mobile.Close()
+	}
 	h.restoreLocks()
 	h.granted = false
 }
@@ -118,6 +125,9 @@ func (h *Host) Disconnect() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.barrier()
+	if h.mobile != nil {
+		h.mobile.Close()
+	}
 	h.restoreLocks()
 	h.closed = true
 	h.granted = false
@@ -159,7 +169,7 @@ func (h *Host) SetView(v ViewState) error {
 	return nil
 }
 func (h *Host) eligible() bool {
-	return h.granted && !h.closed && h.view.Focused && h.picture.valid() && h.device != nil
+	return (h.mobile == nil || !h.mobile.Closed()) && h.granted && !h.closed && h.view.Focused && h.picture.valid() && h.device != nil
 }
 
 // ActivePresentation checks the current presentation without extending its lifetime.
@@ -281,6 +291,9 @@ func (h *Host) deviceRejected() error {
 	h.device.ReleaseAll()
 	clear(h.held)
 	h.barrier()
+	if h.mobile != nil {
+		h.mobile.Close()
+	}
 	h.restoreLocks()
 	h.granted = false
 	return ErrDevice // backend errors can contain private input data
@@ -294,8 +307,23 @@ func (h *Host) apply(e Event) error {
 }
 func (h *Host) Input(epoch uint64, e Event) error {
 	h.mu.Lock()
+	if m := h.mobile; m != nil {
+		h.mu.Unlock()
+		if !h.ClaimMobile(epoch) {
+			return ErrPaused
+		}
+		err := m.apply(e)
+		m.Finish()
+		h.mu.Lock()
+ defer h.mu.Unlock()
+ h.seen.record(e.Kind, e.Down, err)
+		if err == ErrDevice {
+			h.seen.DeviceFailed = true
+		}
+		return err
+	}
 	defer h.mu.Unlock()
-	err := h.inputLocked(epoch, e)
+ err := h.inputLocked(epoch, e)
 	h.seen.record(e.Kind, e.Down, err)
 	return err
 }

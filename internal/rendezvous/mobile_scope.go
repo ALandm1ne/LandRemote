@@ -1,0 +1,154 @@
+package rendezvous
+
+import (
+	"encoding/json/jsontext"
+	"encoding/json/v2"
+	"errors"
+	"strings"
+)
+
+const (
+	DesktopScopeOrdinaryOnly = "ordinary_only"
+	CapOrdinaryDesktop       = "desktop_scope_ordinary_only"
+	CapMobileForeground      = "mobile_foreground_v1"
+	CapFrameGeometry         = "frame_geometry_v1"
+	CapSourceLease           = "source_lease_v1"
+	CapTextInput             = "text_input_v1"
+	CapTextTarget            = "text_target_v1"
+)
+
+var ErrMobileScope = errors.New("invalid mobile control agreement")
+
+type MobileScope struct{ OrdinaryOnly, Text bool }
+
+func (h VideoHello) HasMobileFields() bool {
+	return h.DesktopScope != "" || h.MobileForegroundV1 || h.FrameGeometryV1 || h.SourceLeaseV1 || h.TextInputV1 || h.TextTargetV1
+}
+func (r VideoReady) HasMobileFields() bool {
+	return r.DesktopScope != "" || r.MobileForegroundV1 || r.FrameGeometryV1 || r.SourceLeaseV1 || r.TextInputV1 || r.TextTargetV1
+}
+
+var mobileKeys = [...]string{CapOrdinaryDesktop, CapMobileForeground, CapFrameGeometry, CapSourceLease, CapTextInput, CapTextTarget}
+
+func HasMobileCaps(c map[string]bool) bool {
+	for _, k := range mobileKeys {
+		if _, ok := c[k]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (s MobileScope) Caps() map[string]bool {
+	if !s.OrdinaryOnly {
+		return nil
+	}
+	c := map[string]bool{CapOrdinaryDesktop: true, CapMobileForeground: true, CapFrameGeometry: true, CapSourceLease: true}
+	if s.Text {
+		c[CapTextInput] = true
+		c[CapTextTarget] = true
+	}
+	return c
+}
+
+// DecodeVideoLeg checks signed payloads before any legacy decoder can fold
+// case, merge duplicate objects or interpret null as an omitted restriction.
+func DecodeVideoLeg(raw []byte, dst any) error {
+	var fields map[string]jsontext.Value
+	if json.Unmarshal(raw, &fields) != nil || fields == nil {
+		return ErrMobileScope
+	}
+	_, sdp := dst.(*SDPPayload)
+	for k, v := range fields {
+		key := strings.ToLower(k)
+		switch key {
+		case "desktop_scope", CapMobileForeground, CapFrameGeometry, CapSourceLease, CapTextInput, CapTextTarget:
+			if sdp || key != k || v.Kind() == 'n' {
+				return ErrMobileScope
+			}
+			if key == "desktop_scope" {
+				var scope string
+				if json.Unmarshal(v, &scope) != nil || scope != DesktopScopeOrdinaryOnly {
+					return ErrMobileScope
+				}
+			}
+		case CapOrdinaryDesktop:
+			return ErrMobileScope
+		case "caps":
+			var caps map[string]jsontext.Value
+			if !sdp || k != key || json.Unmarshal(v, &caps) != nil || caps == nil {
+				return ErrMobileScope
+			}
+			for name, flag := range caps {
+				if flag.Kind() != 't' && flag.Kind() != 'f' || strings.EqualFold(name, "desktop_scope") {
+					return ErrMobileScope
+				}
+				for _, want := range mobileKeys {
+					if strings.EqualFold(name, want) && name != want {
+						return ErrMobileScope
+					}
+				}
+			}
+		case "video", "video_v2", "control_mode", "read_only", "sdp", "display", "clipboard", "file_transfer", "audio", "clipboard_lazy_files":
+			if key != k || v.Kind() == 'n' {
+				return ErrMobileScope
+			}
+		}
+	}
+	switch d := dst.(type) {
+	case *VideoHello:
+		*d = VideoHello{}
+	case *VideoReady:
+		*d = VideoReady{}
+	case *SDPPayload:
+		*d = SDPPayload{}
+	default:
+		return ErrMobileScope
+	}
+	return json.Unmarshal(raw, dst)
+}
+
+func MobileReadyScope(h VideoHello, r VideoReady) (MobileScope, error) {
+	if !h.HasMobileFields() && !r.HasMobileFields() {
+		return MobileScope{}, nil
+	}
+	if !h.Video || h.ReadOnly || h.DesktopScope != DesktopScopeOrdinaryOnly || r.DesktopScope != h.DesktopScope ||
+		!h.MobileForegroundV1 || !r.MobileForegroundV1 || !h.FrameGeometryV1 || !r.FrameGeometryV1 ||
+		!h.SourceLeaseV1 || !r.SourceLeaseV1 || r.ControlMode != "desktop" || h.VideoV2 == nil || r.VideoV2 == nil ||
+		!r.VideoV2.Format.FrameProof || VerifyVideoSDPAgreement(r.VideoV2, (*VideoSDPV2)(r.VideoV2)) != nil {
+		return MobileScope{}, ErrMobileScope
+	}
+	f := r.VideoV2.Format
+	for _, candidate := range h.VideoV2.Formats {
+		within := func(n, limit uint32) bool { return limit == 0 || n > 0 && n <= limit }
+		if !within(f.MaxWidth, candidate.MaxWidth) || !within(f.MaxHeight, candidate.MaxHeight) || !within(f.MaxFPS, candidate.MaxFPS) || !within(f.MaxAU, candidate.MaxAU) {
+			continue
+		}
+		candidate.MaxWidth, candidate.MaxHeight, candidate.MaxFPS, candidate.MaxAU = f.MaxWidth, f.MaxHeight, f.MaxFPS, f.MaxAU
+		if candidate == f {
+			return MobileScope{true, h.TextInputV1 && h.TextTargetV1 && r.TextInputV1 && r.TextTargetV1}, nil
+		}
+	}
+	return MobileScope{}, ErrMobileScope
+}
+
+func IntersectMobileScope(h VideoHello, r VideoReady, offer, answer SDPPayload) (MobileScope, error) {
+	s, err := MobileReadyScope(h, r)
+	if err != nil {
+		return MobileScope{}, err
+	}
+	for _, p := range []SDPPayload{offer, answer} {
+		if !s.OrdinaryOnly {
+			if HasMobileCaps(p.Caps) {
+				return MobileScope{}, ErrMobileScope
+			}
+			continue
+		}
+		if p.ControlMode != r.ControlMode || VerifyVideoSDPAgreement(r.VideoV2, p.VideoV2) != nil ||
+			!p.Caps[CapOrdinaryDesktop] || !p.Caps[CapMobileForeground] || !p.Caps[CapFrameGeometry] || !p.Caps[CapSourceLease] {
+			return MobileScope{}, ErrMobileScope
+		}
+		s.Text = s.Text && p.Caps[CapTextInput] && p.Caps[CapTextTarget]
+	}
+	return s, nil
+}

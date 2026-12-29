@@ -180,7 +180,7 @@ func DecodeMobileGuard(isString bool, b []byte, dir Direction) (MobileGuard, err
 			m.RemainingMS = be.Uint16(body[9:])
 		}
 	}
-	if m.Status > StatusUnknown {
+	if op == OpTargetBound && m.RemainingMS > 30000 || op == OpTextReady && m.RemainingMS > 500 || m.Status > StatusUnknown {
 		return MobileGuard{}, ErrWire
 	}
 	if (op == OpTargetBound || op == OpTextReady) && (m.Status == StatusOK) != (m.RemainingMS != 0) {

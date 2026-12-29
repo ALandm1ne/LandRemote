@@ -2,7 +2,7 @@ package main
 
 import (
 	"context"
-	"encoding/json"
+
 	"errors"
 	"os"
 	"reflect"
@@ -93,7 +93,7 @@ func validLazyHello(hello rendezvous.VideoHello) bool {
 }
 
 func replacementHelloAllowed(next, limit rendezvous.VideoHello) bool {
-	return validLazyHello(next) && (!next.ClipboardLazyFiles || limit.ClipboardLazyFiles) &&
+	return sameMobileHello(next, limit) && validLazyHello(next) && (!next.ClipboardLazyFiles || limit.ClipboardLazyFiles) &&
 		next.Video && limit.Video && (!limit.ReadOnly || next.ReadOnly) &&
 		(!next.Audio || limit.Audio) && (!next.Display || limit.Display) &&
 		(!next.Clipboard || limit.Clipboard) && (!next.FileTransfer || limit.FileTransfer) &&
@@ -159,7 +159,7 @@ func serveWorkbenchViewer(ctx context.Context, c workbenchConn, r *residentRun, 
 			}
 			if e.Kind == rendezvous.KindHello {
 				var hello rendezvous.VideoHello
-				if json.Unmarshal(e.Payload, &hello) != nil || !validLazyHello(hello) {
+				if rendezvous.DecodeVideoLeg(e.Payload, &hello) != nil || !validLazyHello(hello) {
 					return
 				}
 				if pin == "" {
@@ -183,7 +183,7 @@ func serveWorkbenchViewer(ctx context.Context, c workbenchConn, r *residentRun, 
 				switch e.Kind {
 				case rendezvous.KindReady:
 					var ready rendezvous.VideoReady
-					if e.Epoch == 1 && json.Unmarshal(e.Payload, &ready) == nil && validControlMode(ready.ControlMode) {
+					if e.Epoch == 1 && rendezvous.DecodeVideoLeg(e.Payload, &ready) == nil && validControlMode(ready.ControlMode) {
 						limit = agreedVideoCapabilities(limit, ready)
 					}
 				case rendezvous.KindBye:

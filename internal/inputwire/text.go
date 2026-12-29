@@ -9,11 +9,13 @@ import (
 )
 
 const (
-	MsgTextCommit byte = 11
-	textHeader         = 19
-	maxTextBytes       = 4096
-	maxSafeBytes       = 256
-	maxSafeUnits       = 64
+	MsgTextCommit                byte = 11
+	textHeader                        = 19
+	maxTextBytes                      = 4096
+	MaxInteractiveTextUTF8Bytes       = 256
+	maxSafeBytes                      = MaxInteractiveTextUTF8Bytes
+	MaxInteractiveTextUTF16Units      = 64
+	maxSafeUnits                      = MaxInteractiveTextUTF16Units
 )
 
 type TextCommit struct {
@@ -46,6 +48,8 @@ func DecodeTextCommit(isString bool, b []byte) (TextCommit, error) {
 	}
 	return TextCommit{epoch, serial, bytes.Clone(b[textHeader:])}, nil
 }
+
+func ValidateInteractiveTextInput(raw []byte) error { return ValidateSafeTextInput(raw) }
 
 // ValidateSafeTextInput checks the original byte sequence. A malformed rune
 // must never be repaired into the otherwise legal literal U+FFFD.

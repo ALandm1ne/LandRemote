@@ -147,6 +147,20 @@ func (d *SendInputDevice) Apply(e input.Event) error {
 		return input.ErrEvent
 	}
 }
+func (d *SendInputDevice) ApplyAtomicMoveAndButtonDown(pos input.Event, button uint16) error {
+	if pos.Kind != input.Absolute || pos.X < 0 || pos.X > 65535 || pos.Y < 0 || pos.Y > 65535 || button < 1 || button > 5 || d.buttons[button] || len(d.pendingRelease) > 0 {
+		return input.ErrEvent
+	}
+	d.buttons[button] = true
+	return d.send([]Action{{Flags: move | absolute, X: pos.X, Y: pos.Y}, buttonAction(button, true)})
+}
+func (d *SendInputDevice) ApplyButtonUp(button uint16) error {
+	if button < 1 || button > 5 {
+		return input.ErrEvent
+	}
+	return d.edge(buttonAction(button, false), &d.buttons[button], false)
+}
+
 func (d *SendInputDevice) ReleaseAll() {
 	var a []Action
 	for i, b := range d.buttons {

@@ -59,7 +59,7 @@ type managedSignalRoute struct {
 var _ ControllerSignaling = (*managedSignalRoute)(nil)
 
 func (v *managedSignalRoute) SendHello(ctx context.Context, h HelloIntent) error {
-	if !h.Video || !validLazyHello(h) || v.readOnly && !h.ReadOnly ||
+	if h.HasMobileFields() || !h.Video || !validLazyHello(h) || v.readOnly && !h.ReadOnly ||
 		h.ReadOnly && (h.Display || h.Clipboard || h.FileTransfer) {
 		return manageipc.ErrAccessDenied
 	}
@@ -456,7 +456,7 @@ func (s *trustedViewSignaling) intent(cmd manageipc.Command) (rendezvous.Envelop
 			h.Clipboard, h.FileTransfer, h.ClipboardLazyFiles = false, false, false
 			h.ClipboardVersion, h.FileTransferVersion = 0, 0
 		}
-		if op != rendezvous.KindHello || v.RouteID != s.route || s.readOnly != h.ReadOnly || !h.Video || !validLazyHello(h) ||
+		if h.HasMobileFields() || op != rendezvous.KindHello || v.RouteID != s.route || s.readOnly != h.ReadOnly || !h.Video || !validLazyHello(h) ||
 			h.ReadOnly && (h.Display || h.Clipboard || h.FileTransfer) || h.VideoV2 == nil || len(h.VideoV2.Formats) == 0 ||
 			len(h.VideoV2.Formats) > 16 || s.baseline || s.reconnect() != nil {
 			return none, denied
@@ -558,7 +558,7 @@ func (s *trustedViewSignaling) accept(sent, e rendezvous.Envelope) bool {
 	switch e.Kind {
 	case rendezvous.KindReady:
 		var ready rendezvous.VideoReady
-		if e.Attempt != sent.Attempt || json.Unmarshal(e.Payload, &ready) != nil || !validControlMode(ready.ControlMode) ||
+		if e.Attempt != sent.Attempt || rendezvous.DecodeVideoLeg(e.Payload, &ready) != nil || ready.HasMobileFields() || !validControlMode(ready.ControlMode) ||
 			s.hello.ReadOnly && ready.ControlMode != "" || validateVideoReady(s.hello.VideoV2, ready.VideoV2, ready.ControlMode != "") != nil ||
 			s.baseline && (!ready.SameBaselineSessionScope(s.ready) || ready.VideoV2 == nil ||
 				ready.VideoV2.Format.Codec != "h264" || ready.VideoV2.Format.Chroma != rendezvous.Chroma420) {
@@ -567,7 +567,7 @@ func (s *trustedViewSignaling) accept(sent, e rendezvous.Envelope) bool {
 		s.ready = ready
 	case rendezvous.KindAnswer:
 		var answer rendezvous.SDPPayload
-		if json.Unmarshal(e.Payload, &answer) != nil || answer.ControlMode != s.ready.ControlMode || verifyVideoSDP(s.ready.VideoV2, answer, "sendonly") != nil {
+		if rendezvous.DecodeVideoLeg(e.Payload, &answer) != nil || rendezvous.HasMobileCaps(answer.Caps) || answer.ControlMode != s.ready.ControlMode || verifyVideoSDP(s.ready.VideoV2, answer, "sendonly") != nil {
 			return false
 		}
 		if _, err := s.ep.verifiedPeer(answer.SDP, false); err != nil {
