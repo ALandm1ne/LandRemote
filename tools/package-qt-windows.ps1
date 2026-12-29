@@ -8,7 +8,7 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Validate')][switch]$ValidateOnly,
     [switch]$Archive,
     [ValidatePattern('\Av?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\z')]
-    [string]$Version = '0.3.2',
+    [string]$Version = '0.3.3',
     [ValidatePattern('\A[A-Za-z0-9._-]*\z')][string]$Commit = '',
     [ValidatePattern('\A(?:[A-Za-z0-9._-]{1,100}/[A-Za-z0-9._-]{1,100})?\z')][string]$DefaultUpdateRepo = '',
     [string]$DefaultUpdateMirror = '',

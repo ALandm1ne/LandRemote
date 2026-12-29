@@ -2,7 +2,7 @@ package main
 
 import "strings"
 
-var appVersion = "0.3.2"
+var appVersion = "0.3.3"
 var appCommit = ""
 
 func currentAppVersion() string { return strings.TrimSpace(appVersion) }

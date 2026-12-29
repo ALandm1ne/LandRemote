@@ -1,7 +1,7 @@
 # Build release files only. The compiler never runs the installer.
 [CmdletBinding(DefaultParameterSetName = 'Build')]
 param(
-    [string]$Version = '0.3.2',
+    [string]$Version = '0.3.3',
     [string]$Commit = '',
     [string]$DefaultUpdateRepo = '',
     [string]$DefaultUpdateMirror = '',
