@@ -123,6 +123,13 @@ func (s *Session) receive(ctx context.Context, units <-chan media.AccessUnit, b 
 			if err != nil {
 				return err
 			}
+			clean, geometry, hasGeometry, err := media.ExtractSourceGeometry(clean)
+			if err != nil {
+				return err
+			}
+			if s.control != nil && tagged && !hasGeometry {
+				return media.ErrSourceGeometry
+			}
 			sps, key, err := media.ValidateH264AU(clean, b)
 			if err != nil {
 				return err
@@ -134,6 +141,9 @@ func (s *Session) receive(ctx context.Context, units <-chan media.AccessUnit, b 
 			au := media.AccessUnit{ID: media.AUIdentity{Epoch: s.epoch, Seq: seq}, Data: clean, Tag: tag, Tagged: tagged,
 				RawRTP90k: raw.RawRTP90k, ContinuousPTS: rtp.Unwrap(raw.RawRTP90k), Keyframe: key,
 				ReceivedNS: now.UnixNano(), CaptureNS: raw.CaptureNS, MonoRecvNS: now.Sub(start).Nanoseconds()}
+			if hasGeometry {
+				au.SourceGeometry = &geometry
+			}
 			q.push(receivedAU{au: au, at: now, sps: sps})
 		}
 	}
@@ -157,7 +167,7 @@ func (s *Session) configure(c VideoConfig, b DecodeBudget, events <-chan ViewerE
 		return context.DeadlineExceeded
 	case event := <-events:
 		ack := event.Ack
-		if ack == nil || event.Present != nil || !ack.OK || ack.ConfigID != c.ConfigID || ack.Epoch != c.Epoch {
+		if ack == nil || event.Present3 != nil || event.Present != nil || !ack.OK || ack.ConfigID != c.ConfigID || ack.Epoch != c.Epoch {
 			return ErrNegotiation
 		}
 	}
@@ -173,6 +183,13 @@ func (s *Session) stream(peer Peer, b DecodeBudget, pub ed25519.PublicKey) error
 	stopped := make(chan error, 1)
 	go func() { defer close(stopped); stopped <- s.receive(ctx, peer.Units(), b, q) }()
 	defer func() { cancel(); <-stopped }()
+	var notifications <-chan ControlEvent
+	if c := s.control; c != nil {
+		notifications = c.events
+		done := make(chan struct{})
+		go func() { defer close(done); c.run(ctx) }()
+		defer func() { c.fence(); cancel(); <-done }()
+	}
 	events := s.req.Sink.Events()
 	incoming := s.runtime.ports.Signal.Incoming()
 	clock := s.runtime.ports.Clock
@@ -188,6 +205,8 @@ func (s *Session) stream(peer Peer, b DecodeBudget, pub ed25519.PublicKey) error
 			return err
 		case <-deadline.C:
 			return context.DeadlineExceeded
+		case e := <-notifications:
+			s.emit(e)
 		case msg, ok := <-incoming:
 			if !ok {
 				return ErrClosed
@@ -196,10 +215,27 @@ func (s *Session) stream(peer Peer, b DecodeBudget, pub ed25519.PublicKey) error
 				if err := s.verify(msg, pub); err != nil {
 					return err
 				}
+				// A live desktop SID has no renegotiation or path migration.
+				if s.control != nil {
+					return ErrNegotiation
+				}
 			}
 		case event, ok := <-events:
 			if !ok {
 				return ErrClosed
+			}
+			if s.control != nil {
+				if event.Present3 == nil || event.Ack != nil || event.Present != nil {
+					return ErrNegotiation
+				}
+				if err := s.control.present(*event.Present3); err != nil {
+					return err
+				}
+				if err := s.transition(Streaming); err != nil {
+					return err
+				}
+				deadline.Reset(5 * time.Second)
+				continue
 			}
 			if event.Present == nil || event.Ack != nil {
 				return ErrNegotiation
@@ -222,7 +258,7 @@ func (s *Session) stream(peer Peer, b DecodeBudget, pub ed25519.PublicKey) error
 			}
 			au := u.au
 			if au.Keyframe && u.sps != previous {
-				if config.ConfigID == math.MaxUint32 {
+				if config.ConfigID == math.MaxUint32 || s.control != nil && config.ConfigID != 0 {
 					return ErrRetired
 				}
 				au.ID.ConfigID = config.ConfigID + 1
@@ -241,7 +277,16 @@ func (s *Session) stream(peer Peer, b DecodeBudget, pub ed25519.PublicKey) error
 				q.drop()
 				continue
 			}
+			if s.control != nil {
+				g, err := s.control.geometry(au, config)
+				if err != nil {
+					return err
+				}
+				au.SourceGeometry = &g
+				s.emit(ControlEvent{Event: "frame_geometry", AUSeq: au.ID.Seq, ConfigID: au.ID.ConfigID, Geometry: g, Provisional: !g.Valid()})
+			}
 			public := au
+			public.SourceGeometry = nil
 			public.Tag = media.FrameTag{}
 			if err := s.req.Sink.Submit(public); err != nil {
 				if !errors.Is(err, ErrOverloaded) {

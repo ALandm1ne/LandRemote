@@ -32,6 +32,7 @@ const (
 const wireEpoch uint64 = 1
 
 type Session struct {
+	control          *control
 	runtime          *Runtime
 	req              Request
 	id               string
@@ -65,8 +66,14 @@ func (s *Session) transition(state State) error {
 
 func (s *Session) run() {
 	defer close(s.workerDone)
+	if s.control != nil {
+		s.emit(ControlEvent{Event: "control_state", Phase: "disabled"})
+	}
 	err := s.connect()
 	s.finish(err)
+	if s.control != nil {
+		s.control.publishTerminal(err)
+	}
 	if err := s.req.Sink.Close(); err != nil {
 		s.fail(err)
 	}
@@ -149,7 +156,13 @@ func (s *Session) exchange(ctx context.Context, pub ed25519.PublicKey, kind stri
 			if err := s.verify(msg, pub); err != nil {
 				return err
 			}
-			if e.Kind != want || json.Unmarshal(e.Payload, dst) != nil {
+			if e.Kind != want || s.control != nil && ((want == rendezvous.KindAnswer && e.Attempt != 1) || (want != rendezvous.KindAnswer && e.Attempt != 0)) {
+				return ErrNegotiation
+			}
+			if s.control != nil && (want == rendezvous.KindReady || want == rendezvous.KindAnswer) {
+				return rendezvous.DecodeVideoLeg(e.Payload, dst)
+			}
+			if json.Unmarshal(e.Payload, dst) != nil {
 				return ErrNegotiation
 			}
 			return nil
@@ -173,9 +186,12 @@ func (s *Session) connect() error {
 		policy.ProfileID != s.req.ProfileID || policy.Mode == Configured && (policy.ProfileID == "" || policy.CandidateFilter == nil) {
 		return ErrNegotiation
 	}
-	caps, _, err := s.req.Sink.Capabilities(ctx)
+	caps, render, err := s.req.Sink.Capabilities(ctx)
 	if err != nil {
 		return err
+	}
+	if s.control != nil && render != s.req.PresentAttestationCaps {
+		return ErrAttestation
 	}
 	if !caps.Codecs["h264"].NV12 || caps.MaxWidth == 0 || caps.MaxHeight == 0 || caps.MaxFPS == 0 || caps.MaxDPB == 0 {
 		return ErrBudget
@@ -193,6 +209,9 @@ func (s *Session) connect() error {
 		return err
 	}
 	hello := ReadOnlyHello()
+	if s.control != nil {
+		hello = controlHello()
+	}
 	f := rendezvous.BaselineH264VideoFormat()
 	f.MaxWidth, f.MaxHeight, f.MaxFPS, f.MaxAU, f.Level = b.MaxWidth, b.MaxHeight, b.MaxFPS, b.MaxAU, int(b.MaxLevel)
 	hello.VideoV2 = &rendezvous.VideoHelloV2{PreferredCodec: f.Codec, Formats: []rendezvous.VideoFormat{f}}
@@ -203,7 +222,13 @@ func (s *Session) connect() error {
 	if err = s.exchange(ctx, pub, rendezvous.KindHello, hello, rendezvous.KindReady, &ready); err != nil {
 		return err
 	}
-	if !readOnlyReady(ready) {
+	var scope rendezvous.MobileScope
+	if s.control != nil {
+		scope, err = controlReady(hello, ready)
+		if err != nil {
+			return err
+		}
+	} else if !readOnlyReady(ready) {
 		return ErrReadOnly
 	}
 	if v := ready.VideoV2; v != nil {
@@ -214,15 +239,20 @@ func (s *Session) connect() error {
 		b.MaxWidth, b.MaxHeight, b.MaxFPS, b.MaxAU, b.MaxLevel = f.MaxWidth, f.MaxHeight, f.MaxFPS, f.MaxAU, uint32(f.Level)
 	}
 	pair := PairGeneration{rec.DeviceID, rec.PairedAt, rec.RevokedEpoch}
-	if err = s.runtime.history.Observe(pair, Capabilities{VideoV2: ready.VideoV2 != nil, FrameProof: ready.VideoV2 != nil && f.FrameProof, OrdinaryOnly: ready.DesktopScope == DesktopScopeOrdinaryOnly}); err != nil {
-		return err
+	if s.control == nil {
+		if err = s.runtime.history.Observe(pair, Capabilities{VideoV2: ready.VideoV2 != nil, FrameProof: ready.VideoV2 != nil && f.FrameProof, OrdinaryOnly: ready.DesktopScope == DesktopScopeOrdinaryOnly}); err != nil {
+			return err
+		}
 	}
 	if err = s.transition(Connecting); err != nil {
 		return err
 	}
-	peer, release, err := p.Factory.Open(ctx, ApprovedConnectionContext{PeerID: rec.DeviceID, SessionID: s.id, Epoch: wireEpoch, Policy: policy, LocalEndpoint: policy.LocalEndpoint, SelectedFormat: f})
+	peer, release, err := p.Factory.Open(ctx, ApprovedConnectionContext{PeerID: rec.DeviceID, SessionID: s.id, Epoch: wireEpoch, Policy: policy, LocalEndpoint: policy.LocalEndpoint, SelectedFormat: f, Control: s.control != nil})
 	if release != nil {
 		defer release()
+		if s.control != nil {
+			defer s.control.fence()
+		}
 	}
 	if err != nil {
 		return err
@@ -234,7 +264,7 @@ func (s *Session) connect() error {
 	if err != nil {
 		return err
 	}
-	if err = ValidateVideoOnlySDP(offer); err != nil {
+	if err = validateSDP(offer, s.control != nil); err != nil {
 		return err
 	}
 	if _, _, err = s.checkPair(&rec); err != nil {
@@ -242,15 +272,28 @@ func (s *Session) connect() error {
 	}
 	var answer rendezvous.SDPPayload
 	request := rendezvous.SDPPayload{SDP: offer, VideoV2: (*rendezvous.VideoSDPV2)(ready.VideoV2)}
+	if s.control != nil {
+		request.ControlMode = "desktop"
+		request.Caps = scope.Caps()
+	}
 	if err = s.exchange(ctx, pub, rendezvous.KindOffer, request, rendezvous.KindAnswer, &answer); err != nil {
 		return err
 	}
-	if answer.ControlMode != "" || ValidateVideoOnlySDP(answer.SDP) != nil || rendezvous.VerifyVideoSDPAgreement(ready.VideoV2, answer.VideoV2) != nil {
-		return ErrNegotiation
-	}
-	for _, enabled := range answer.Caps {
-		if enabled {
-			return ErrReadOnly
+	if s.control != nil {
+		if err = controlAgreement(hello, ready, request, answer, scope); err != nil {
+			return err
+		}
+		if err = s.runtime.controlHistory.Observe(pair, controlCapabilities(scope)); err != nil {
+			return err
+		}
+	} else {
+		if answer.ControlMode != "" || ValidateVideoOnlySDP(answer.SDP) != nil || rendezvous.VerifyVideoSDPAgreement(ready.VideoV2, answer.VideoV2) != nil {
+			return ErrNegotiation
+		}
+		for _, enabled := range answer.Caps {
+			if enabled {
+				return ErrReadOnly
+			}
 		}
 	}
 	path, err := peer.ApplyAnswer(ctx, answer.SDP)
@@ -269,6 +312,25 @@ func (s *Session) connect() error {
 	}
 	if _, _, err = s.checkPair(&rec); err != nil {
 		return err
+	}
+	if s.control != nil {
+		ip, ok := peer.(InputPeer)
+		if !ok || ip.WaitInput(ctx) != nil || !ip.InputBound() {
+			return ErrNegotiation
+		}
+		var proof rendezvous.PathPayload
+		if err = s.exchange(ctx, pub, rendezvous.KindInputPath, path, rendezvous.KindInputPath, &proof); err != nil {
+			return err
+		}
+		if !matchingInputPath(ip, remote, proof) {
+			return ErrNegotiation
+		}
+		if _, _, err = s.checkPair(&rec); err != nil {
+			return err
+		}
+		if err = s.control.bind(ip, scope.Text); err != nil {
+			return err
+		}
 	}
 	cancel()
 	return s.stream(peer, b, pub)

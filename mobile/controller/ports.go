@@ -29,6 +29,7 @@ import (
 type peerFactory struct{ live *livePorts }
 
 type videoPeer struct {
+	control   bool
 	pc        *webrtc.PeerConnection
 	dtls      *webrtc.DTLSTransport
 	policy    clientcore.NetworkPolicySnapshot
@@ -97,7 +98,7 @@ func (factory peerFactory) Open(ctx context.Context, c clientcore.ApprovedConnec
 		return nil, nil, err
 	}
 	p := &videoPeer{
-		pc: pc, dtls: tr.Receiver().Transport(), policy: policy, level: f.Level,
+		control: c.Control, pc: pc, dtls: tr.Receiver().Transport(), policy: policy, level: f.Level,
 		connected: make(chan struct{}), stopped: make(chan struct{}), units: make(chan media.AccessUnit),
 	}
 	p.stop = sync.OnceFunc(func() { close(p.stopped) })
@@ -122,6 +123,22 @@ func (factory peerFactory) Open(ctx context.Context, c clientcore.ApprovedConnec
 	// Open's context expires when negotiation succeeds. Release owns the
 	// longer-lived reader and closes Pion outside callbacks to unblock ReadRTP.
 	var workers sync.WaitGroup
+	var result clientcore.Peer = p
+	if c.Control {
+		ip, err := openInput(p)
+		if err != nil {
+			_ = pc.GracefulClose()
+			return nil, nil, err
+		}
+		result = ip
+		workers.Go(func() {
+			select {
+			case <-ready:
+				ip.readLeases(tr.Receiver())
+			case <-p.stopped:
+			}
+		})
+	}
 	workers.Go(func() {
 		<-p.stopped
 		_ = pc.GracefulClose()
@@ -135,7 +152,7 @@ func (factory peerFactory) Open(ctx context.Context, c clientcore.ApprovedConnec
 		case <-p.stopped:
 		}
 	})
-	return p, func() { p.stop(); workers.Wait() }, nil
+	return result, func() { p.stop(); workers.Wait() }, nil
 }
 
 func allowedRemote(p clientcore.NetworkPolicySnapshot, addr netip.AddrPort) bool {
@@ -192,7 +209,43 @@ func validH264Parameters(value string, level int) bool {
 func (p *videoPeer) checkSDP(desc webrtc.SessionDescription, direction string) (map[netip.AddrPort]bool, string, error) {
 	bad := clientcore.ErrNegotiation
 	sdp, err := desc.Unmarshal()
-	if err != nil || len(sdp.MediaDescriptions) != 1 || clientcore.ValidateVideoOnlySDP(desc.SDP) != nil {
+	if err != nil {
+		return nil, "", bad
+	}
+	if p.control {
+		if len(sdp.MediaDescriptions) != 2 || clientcore.ValidateControlSDP(desc.SDP) != nil {
+			return nil, "", bad
+		}
+		video, app := sdp.MediaDescriptions[0], sdp.MediaDescriptions[1]
+		mid, _ := video.Attribute("mid")
+		data, _ := app.Attribute("mid")
+		group, _ := sdp.Attribute("group")
+		if mid == "" || data == "" || data == mid || group != "BUNDLE "+mid+" "+data {
+			return nil, "", bad
+		}
+		for _, key := range []string{"ice-ufrag", "ice-pwd", "setup"} {
+			a, _ := video.Attribute(key)
+			b, _ := app.Attribute(key)
+			if a == "" || a != b {
+				return nil, "", bad
+			}
+		}
+		seen := map[string]bool{}
+		for _, a := range app.Attributes {
+			switch a.Key {
+			case "mid", "ice-ufrag", "ice-pwd", "setup", "sendrecv", "sctp-port", "max-message-size":
+				if seen[a.Key] {
+					return nil, "", bad
+				}
+				seen[a.Key] = true
+			default:
+				return nil, "", bad
+			}
+		}
+		if !seen["sendrecv"] {
+			return nil, "", bad
+		}
+	} else if len(sdp.MediaDescriptions) != 1 || clientcore.ValidateVideoOnlySDP(desc.SDP) != nil {
 		return nil, "", bad
 	}
 	m := sdp.MediaDescriptions[0]

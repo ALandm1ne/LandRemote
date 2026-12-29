@@ -7,6 +7,53 @@ import (
 	"landremote/internal/inputwire"
 )
 
+type ForegroundResponse struct {
+	ChallengeID, PresentID, AUSeq, VisibilityEpoch, WindowGeneration, FocusGeneration uint64
+}
+
+func (c *control) issue(m inputwire.MobileGuard, now time.Time) error {
+	if m.RequestSeq <= c.lastChallenge || m.SourceRevision != c.id.SourceRevision || m.DisplayRevision != c.id.DisplayRevision || m.FrameSerial > c.current.tag.Serial {
+		return c.revoke("invalid_challenge")
+	}
+	c.lastChallenge = m.RequestSeq
+	c.challenge = pendingChallenge{message: m, at: now}
+	c.notify(ControlEvent{Event: "foreground_challenge", ChallengeID: m.RequestSeq, PresentID: c.id.PresentID, AUSeq: c.id.AUSeq})
+	return nil
+}
+
+// SubmitForeground uses only the retained receipt for the most recently
+// ordered Presented. Host RequestSeq is single-use and scoped to the SID.
+func (s *Session) SubmitForeground(r ForegroundResponse) error {
+	c := s.control
+	if c == nil {
+		return ErrReadOnly
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := c.now()
+	p, id := c.challenge, c.id
+	if c.closed || c.expired(now) || r.ChallengeID == 0 || r.ChallengeID != p.message.RequestSeq ||
+		now.Before(p.at) || now.Sub(p.at) >= 100*time.Millisecond || c.current.tag.Serial <= c.verifiedSerial ||
+		r.PresentID != id.PresentID || r.AUSeq != id.AUSeq || r.WindowGeneration != id.WindowGeneration ||
+		r.FocusGeneration != id.FocusGeneration || r.VisibilityEpoch != id.VisibilityEpoch {
+		return ErrPresentation
+	}
+	m, err := s.presentation.Reply(p.message, UIObservation{PresentID: id.PresentID, SourceRevision: id.SourceRevision, DisplayRevision: id.DisplayRevision,
+		VisibilityEpoch: id.VisibilityEpoch, WindowGeneration: id.WindowGeneration, FocusGeneration: id.FocusGeneration, CheckedAt: now}, now)
+	if err != nil {
+		return err
+	}
+	c.challenge = pendingChallenge{}
+	if err = c.guard(m); err != nil {
+		return err
+	}
+	c.verifiedSerial = m.FrameSerial
+	c.foregroundUntil = p.at.Add(2 * time.Second)
+	c.notify(ControlEvent{Event: "foreground_verified", ChallengeID: r.ChallengeID, PresentID: id.PresentID, AUSeq: id.AUSeq})
+	c.updatePhase(now)
+	return nil
+}
+
 // UIObservation is sampled on the UI thread after the visible swap.
 type UIObservation struct {
 	PresentID, SourceRevision, DisplayRevision         uint64

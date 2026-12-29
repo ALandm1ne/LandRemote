@@ -1,12 +1,41 @@
 package clientcore
 
 import (
+	"maps"
+
 	"landremote/internal/media"
 	"landremote/internal/rendezvous"
 )
 
-const DesktopScopeOrdinaryOnly = "ordinary_only"
-const desktopScopeEcho = "desktop_scope_ordinary_only"
+const DesktopScopeOrdinaryOnly = rendezvous.DesktopScopeOrdinaryOnly
+
+func controlHello() rendezvous.VideoHello {
+	return rendezvous.VideoHello{
+		VideoHelloPayload: rendezvous.VideoHelloPayload{Video: true, FrameGeometryV1: true, SourceLeaseV1: true},
+		DesktopScope:      DesktopScopeOrdinaryOnly, MobileForegroundV1: true, TextInputV1: true, TextTargetV1: true}
+}
+
+func controlReady(h rendezvous.VideoHello, r rendezvous.VideoReady) (rendezvous.MobileScope, error) {
+	scope, err := rendezvous.MobileReadyScope(h, r)
+	if err != nil || !scope.OrdinaryOnly || r.TextInputV1 != r.TextTargetV1 || r.Audio || r.Clipboard || r.ClipboardLazyFiles || r.Display || r.FileTransfer || r.ClipboardVersion != 0 || r.FileTransferVersion != 0 {
+		return rendezvous.MobileScope{}, rendezvous.ErrMobileScope
+	}
+	return scope, nil
+}
+
+func controlAgreement(h rendezvous.VideoHello, r rendezvous.VideoReady, o, a rendezvous.SDPPayload, want rendezvous.MobileScope) error {
+	scope, err := rendezvous.IntersectMobileScope(h, r, o, a)
+	if err != nil || !scope.OrdinaryOnly || scope != want || !maps.Equal(o.Caps, want.Caps()) || !maps.Equal(o.Caps, a.Caps) {
+		return rendezvous.ErrMobileScope
+	}
+	return ValidateControlSDP(a.SDP)
+}
+
+func matchingInputPath(p InputPeer, video, proof rendezvous.PathPayload) bool {
+	return p != nil && p.InputBound() && video == proof
+}
+
+const desktopScopeEcho = rendezvous.CapOrdinaryDesktop
 
 // OrdinaryDesktop requires all four signed legs. Absence is read-only.
 func OrdinaryDesktop(hello rendezvous.VideoHello, ready rendezvous.VideoReady, offer, answer rendezvous.SDPPayload) bool {
@@ -19,6 +48,15 @@ func OrdinaryDesktop(hello rendezvous.VideoHello, ready rendezvous.VideoReady, o
 type MobilePermissions struct{ Input, Text bool }
 
 func EligibleMobile(hello rendezvous.VideoHello, ready rendezvous.VideoReady, offer, answer rendezvous.SDPPayload, render media.PresentAttestationCaps) MobilePermissions {
+	// The original eligibility query predates video_v2. For negotiated
+	// sessions require the entire B1 agreement, including the paired text bits.
+	if hello.VideoV2 != nil || ready.VideoV2 != nil || offer.VideoV2 != nil || answer.VideoV2 != nil {
+		scope, err := controlReady(hello, ready)
+		if err != nil || !render.ReliableRenderReceipt || !render.SupportsReorderID || controlAgreement(hello, ready, offer, answer, scope) != nil {
+			return MobilePermissions{}
+		}
+		return MobilePermissions{Input: true, Text: scope.Text}
+	}
 	echo := func(k string) bool { return offer.Caps[k] && answer.Caps[k] }
 	control := hello.Video && !hello.ReadOnly && ready.ControlMode == "desktop" &&
 		offer.ControlMode == ready.ControlMode && answer.ControlMode == ready.ControlMode &&

@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"time"
 
+	"landremote/internal/inputwire"
 	"landremote/internal/media"
 	"landremote/internal/rendezvous"
 	"landremote/internal/viewerwire"
@@ -42,6 +43,7 @@ type NetworkPolicySnapshot struct {
 }
 
 type ApprovedConnectionContext struct {
+	Control           bool
 	PeerID, SessionID string
 	Epoch             uint64
 	Policy            NetworkPolicySnapshot
@@ -67,6 +69,19 @@ type Peer interface {
 	RequestPLI(context.Context) error
 }
 
+// InputPeer is implemented only by a desktop connection. WaitInput must
+// check the open DCEP channel against the already authenticated media DTLS.
+// InputBound and SendInput must not wait for a peer or invoke callbacks.
+// SendInput copies the borrowed record before returning.
+type InputPeer interface {
+	WaitInput(context.Context) error
+	InputBound() bool
+	SendInput([]byte) error
+	Guards() <-chan inputwire.MobileGuard
+	Leases() <-chan media.SourceLease
+	Probe(media.SourceLease) error
+}
+
 type SignalTransport interface {
 	Incoming() <-chan rendezvous.RelayMessage
 	Events() <-chan rendezvous.ClientEvent
@@ -87,8 +102,9 @@ type SecretStore interface {
 type VideoConfig = viewerwire.VideoConfig
 
 type ViewerEvent struct {
-	Ack     *viewerwire.ConfigAck
-	Present *viewerwire.PresentReceipt
+	Present3 *viewerwire.Present3
+	Ack      *viewerwire.ConfigAck
+	Present  *viewerwire.PresentReceipt
 }
 
 type VideoSink interface {
