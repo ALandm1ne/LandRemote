@@ -34,6 +34,13 @@ on:
       - 'go.sum'
       - '.github/workflows/ios.yml'
   workflow_dispatch:
+    inputs:
+      build_channel:
+        description: Signal defaults for manual builds
+        required: false
+        type: choice
+        default: oss
+        options: [oss, beta]
 
 permissions:
   contents: read
@@ -79,8 +86,14 @@ jobs:
             -configuration Debug -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
             -derivedDataPath "$OUT/Simulator" CODE_SIGNING_ALLOWED=NO build
       - name: Bind authenticated arm64 controller in an isolated module
+        env:
+          SIGNAL_URL: ${{ github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.build_channel == 'beta') && secrets.BETA_SIGNAL_URL || '' }}
+          SIGNAL_CERT_PIN: ${{ github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.build_channel == 'beta') && secrets.BETA_SIGNAL_CERT_PIN || '' }}
+          SIGNAL_TOKEN: ${{ github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.build_channel == 'beta') && secrets.BETA_SIGNAL_TOKEN || '' }}
         run: |
+          set +x
           set -euo pipefail
+          export -n SIGNAL_URL SIGNAL_CERT_PIN SIGNAL_TOKEN
           mkdir -p "$OUT/src/mobile" "$OUT/bin"
           cp go.mod go.sum "$OUT/src/"
           cp -R internal "$OUT/src/"
@@ -96,8 +109,36 @@ jobs:
             [[ "$version" == "$MOBILE_VERSION" ]]
           done
           go get "golang.org/x/mobile/bind@$MOBILE_VERSION"
-          gomobile bind -target=ios/arm64 -iosversion=16.0 -ldflags="-s -w" \
-            -o "$OUT/Controller.xcframework" ./mobile/controller
+          flags=(-s -w)
+          if [[ "$GITHUB_EVENT_NAME" != pull_request && -n "$SIGNAL_URL" ]]; then
+            [[ "$SIGNAL_URL" == wss://* ]]
+            # Go splits -ldflags again. Quote the complete assignment as one argument.
+            add_default() {
+              local key="$1" value="$2"
+              [[ -n "$value" ]] || return 0
+              [[ "$value" != *[[:cntrl:]]* ]]
+              if [[ "$value" != *"'"* ]]; then
+                flags+=(-X "'landremote/mobile/controller.$key=$value'")
+              elif [[ "$value" != *'"'* ]]; then
+                flags+=(-X "\"landremote/mobile/controller.$key=$value\"")
+              else
+                echo "Cannot quote a build default containing both quote types" >&2
+                exit 1
+              fi
+            }
+            add_default defaultSignalURL "$SIGNAL_URL"
+            add_default defaultSignalCertPin "$SIGNAL_CERT_PIN"
+            add_default defaultSignalToken "$SIGNAL_TOKEN"
+          fi
+          bind_controller() {
+            gomobile bind -target=ios/arm64 -iosversion=16.0 -ldflags="${flags[*]}" \
+              -o "$OUT/Controller.xcframework" ./mobile/controller
+          }
+          if [[ -n "$SIGNAL_URL" ]]; then
+            bind_controller >/dev/null 2>&1 || { echo "Controller bind failed with embedded defaults" >&2; exit 1; }
+          else
+            bind_controller
+          fi
           framework="$OUT/Controller.xcframework/ios-arm64/Controller.framework"
           test -s "$framework/Modules/module.modulemap"
           xcrun lipo "$framework/Controller" -verify_arch arm64

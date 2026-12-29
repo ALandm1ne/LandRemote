@@ -375,7 +375,7 @@ private struct DeviceSheet: View {
                     case .pair:
                         SecureField("配对码", text: $credential).privacySensitive()
                         TextField("一次性直连地址（可选，主机:端口）", text: $hostHint)
-                        Text("此地址仅用于本次配对，之后查看桌面仍需在“信令设置”中配置连接地址。")
+                        Text("直连地址仅用于本次配对。已有内置或自定义信令时，留空并输入配对码即可。可在“信令设置”中查看当前配置。")
                             .font(.footnote).foregroundStyle(Palette.muted)
                         Button("开始配对") { submit(.pair(code: credential, hostHint: hostHint)) }
                             .buttonStyle(.borderedProminent)
@@ -414,7 +414,7 @@ private struct DeviceSheet: View {
             VStack(alignment: .leading, spacing: 8) {
                 Text("当前配置").font(.headline)
                 LabeledContent("来源", value: current.source == "custom" ? "自定义" :
-                               current.source == "builtin" ? "内置" : "未配置")
+                               current.source == "builtin" ? "默认内测信令" : "未配置")
                 LabeledContent("地址", value: current.url.isEmpty ? "未设置" : current.url)
                 LabeledContent("指纹", value: current.certPin.isEmpty ? "未设置" : current.certPin)
                 LabeledContent("令牌状态", value: current.hasToken ? "已设置" : "未设置")
