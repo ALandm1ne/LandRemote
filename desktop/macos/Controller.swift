@@ -16,6 +16,34 @@ struct Response: Decodable {
     var peers: [Device]?
     var peer: Device?
     var sas: String?
+    var builtinSignal: Bool?
+    var builtinSignalHost: String?
+}
+
+struct PairingForm {
+    var mode = "direct"
+    var address = ""
+    var customSignal = false
+    var server = ""
+    var pin = ""
+    var token = ""
+    var code = ""
+    var label = "Mac"
+
+    func usesBuiltinSignal(_ available: Bool) -> Bool {
+        mode == "wss" && available && !customSignal
+    }
+
+    func request(builtinSignal: Bool) -> [String: String]? {
+        let custom = mode == "wss" && !usesBuiltinSignal(builtinSignal)
+        let endpoint = server.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !code.isEmpty, !custom || !endpoint.isEmpty else { return nil }
+        return [
+            "op": "pair", "mode": mode, "label": label, "code": code,
+            "address": mode == "direct" ? address : (custom ? endpoint : ""),
+            "pin": custom ? pin : "", "token": custom ? token : "",
+        ]
+    }
 }
 
 enum SessionMode: String {
@@ -43,6 +71,8 @@ protocol ViewerWindow: AnyObject {
 final class Controller: ObservableObject {
     @Published var local = ""
     @Published var network = ""
+    @Published var builtinSignal = false
+    @Published var builtinSignalHost = ""
     @Published var devices = [Device]()
     @Published var busy = false
     @Published var pending: Response?
@@ -194,6 +224,8 @@ final class Controller: ObservableObject {
         }
         local = id
         network = response.network ?? ""
+        builtinSignal = response.builtinSignal ?? false
+        builtinSignalHost = response.builtinSignalHost ?? ""
         devices = (response.peers ?? []).sorted { $0.since > $1.since }
         failed = false
         if op == "pair" { message = "Mac 已保存设备。若 Windows 显示待审批，请先在 Windows 完成审批，再尝试只读观察。" }
@@ -203,24 +235,18 @@ final class Controller: ObservableObject {
 
 struct Workspace: View {
     @StateObject private var model = Controller()
-    @State private var mode = "direct"
-    @State private var address: String = {
+    @State private var pair = PairingForm(address: {
         let args = CommandLine.arguments
         guard let i = args.firstIndex(of: "--windows"), args.indices.contains(i + 1),
             IPv4Address(args[i + 1]) != nil
         else { return "" }
         return args[i + 1]
-    }()
-    @State private var server = ""
-    @State private var pin = ""
-    @State private var token = ""
-    @State private var code = ""
-    @State private var label = "Mac"
+    }())
     @AppStorage("viewer.format") private var preference = "auto"
     @State private var pairing = false
     @State private var removing: Device?
-    private var direct: Bool { mode == "direct" }
-    private var endpoint: String { direct ? address : server }
+    private var direct: Bool { pair.mode == "direct" }
+    private var pairRequest: [String: String]? { pair.request(builtinSignal: model.builtinSignal) }
     private let cancelled = "已取消。请在 Windows 检查待审批请求和设备记录。"
 
     var body: some View {
@@ -237,8 +263,8 @@ struct Workspace: View {
                         if !model.devices.isEmpty {
                             Button("返回我的设备") {
                                 pairing = false
-                                code = ""
-                                token = ""
+                                pair.code = ""
+                                pair.token = ""
                             }.disabled(model.busy)
                         }
                         form
@@ -288,7 +314,7 @@ struct Workspace: View {
                         .foregroundStyle(.secondary)
                     VStack(alignment: .leading, spacing: 4) {
                         Text(device.name).font(.headline).lineLimit(1)
-                        Text("本机已保存 · 局域网").font(.callout).foregroundStyle(.secondary)
+                        Text(model.builtinSignal ? "本机已保存" : "本机已保存 · 局域网").font(.callout).foregroundStyle(.secondary)
                     }
                     Spacer()
                     if model.viewing == device.id {
@@ -394,51 +420,62 @@ struct Workspace: View {
             )
             .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             VStack(alignment: .leading, spacing: 14) {
-                Picker("配对方式", selection: $mode) {
+                Picker("配对方式", selection: $pair.mode) {
                     Text("局域网 / 直连").tag("direct")
                     Text("信令服务器").tag("wss")
-                }.pickerStyle(.segmented).labelsHidden().onChange(of: mode) { _ in
-                    code = ""
-                    token = ""
+                }.pickerStyle(.segmented).labelsHidden().onChange(of: pair.mode) { _ in
+                    pair.code = ""
+                    pair.token = ""
                     model.message = ""
                 }
                 if direct {
-                    field("Windows 地址（可选）", "留空自动发现，或输入 IP、IP:端口", $address)
+                    field("Windows 地址（可选）", "留空自动发现，或输入 IP、IP:端口", $pair.address)
                     Text(
-                        address.isEmpty
+                        pair.address.isEmpty
                             ? "用配对码在本地子网内查找设备。"
-                            : address.contains(":") ? "将直接连接指定端口。请使用本次配对生成的地址。" : "仅查找这个 IP 的配对端口。找不到时可补填端口。"
+                            : pair.address.contains(":") ? "将直接连接指定端口。请使用本次配对生成的地址。" : "仅查找这个 IP 的配对端口。找不到时可补填端口。"
                     )
                     .font(.caption).foregroundStyle(.secondary)
                 } else {
-                    field("信令地址", "wss://signal.example.com:8443/v1/ws", $server)
-                    field("证书 SHA-256 指纹", "留空使用系统信任，使用自签名证书时必填", $pin)
-                    SecureField("访问令牌（可选，仅本次使用）", text: $token)
-                    Text("未内置校园网配置。请使用与你的 Windows 端相同的信令服务器。").font(.caption).foregroundStyle(.secondary)
+                    signalFields
                 }
-                field("本机名称", "Mac", $label)
-                field("一次性配对码", "XXXX-XXXX-XXXX-XXXX", $code)
+                field("本机名称", "Mac", $pair.label)
+                field("一次性配对码", "XXXX-XXXX-XXXX-XXXX", $pair.code)
             }.disabled(model.busy).textFieldStyle(.roundedBorder).controlSize(.large)
             HStack {
                 if model.busy {
                     ProgressView().controlSize(.small)
-                    Text(!model.local.isEmpty && direct && !address.contains(":") ? "查找配对设备中…" : "处理中…")
+                    Text(!model.local.isEmpty && direct && !pair.address.contains(":") ? "查找配对设备中…" : "处理中…")
                         .foregroundStyle(.secondary)
                     Spacer()
                     Button("取消") { model.stop(cancelled) }.keyboardShortcut(.cancelAction)
                 } else {
                     Spacer()
                     Button("开始配对") {
-                        model.start([
-                            "op": "pair", "mode": mode, "address": endpoint, "label": label,
-                            "code": code, "pin": direct ? "" : pin, "token": direct ? "" : token,
-                        ])
-                        token = ""
-                        code = ""
+                        guard let request = pairRequest else { return }
+                        model.start(request)
+                        pair.token = ""
+                        pair.code = ""
                     }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
-                        .disabled((!direct && endpoint.isEmpty) || code.isEmpty || model.local.isEmpty)
+                        .disabled(pairRequest == nil || model.local.isEmpty)
                 }
             }.controlSize(.large)
+        }
+    }
+
+    @ViewBuilder private var signalFields: some View {
+        if model.builtinSignal {
+            Toggle("使用自定义信令服务器", isOn: $pair.customSignal)
+                .toggleStyle(.checkbox)
+                .onChange(of: pair.customSignal) { _ in pair.token = "" }
+        }
+        if pair.usesBuiltinSignal(model.builtinSignal) {
+            let host = model.builtinSignalHost.isEmpty ? "" : "（\(model.builtinSignalHost)）"
+            Text("已内置默认内测信令\(host)，只需输入配对码即可配对。").font(.caption).foregroundStyle(.secondary)
+        } else {
+            field("信令地址", "wss://signal.example.com:8443/v1/ws", $pair.server)
+            field("证书 SHA-256 指纹", "留空使用系统信任，使用自签名证书时必填", $pair.pin)
+            SecureField("访问令牌（可选，仅本次使用）", text: $pair.token)
         }
     }
 

@@ -137,7 +137,88 @@ func TestDirectTransaction(t *testing.T) {
 	}
 }
 
+func setBuiltinSignal(t *testing.T, address, pin, token string) {
+	t.Helper()
+	oldURL, oldPin, oldToken := defaultSignalURL, defaultSignalCertPin, defaultSignalToken
+	t.Cleanup(func() {
+		defaultSignalURL, defaultSignalCertPin, defaultSignalToken = oldURL, oldPin, oldToken
+	})
+	defaultSignalURL, defaultSignalCertPin, defaultSignalToken = address, pin, token
+}
+
+func TestBuiltinSignalList(t *testing.T) {
+	const host = "signal.example.test:8443"
+	const address = "wss://" + host + "/v1/ws"
+	const token = "test-enrollment"
+	pin := strings.Repeat("a", 64)
+	for _, tc := range []struct {
+		name, url, pin, wantHost string
+	}{
+		{"empty", "", "", ""},
+		{"pinned", address, pin, host},
+		{"system CA", address, "", host},
+		{"invalid URL", "wss://", pin, ""},
+		{"insecure", "ws://" + host, pin, ""},
+		{"invalid pin", address, "invalid", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setBuiltinSignal(t, tc.url, tc.pin, token)
+			var out bytes.Buffer
+			serve(t.Context(), state(t), strings.NewReader(`{"op":"list"}`), &out)
+			var r reply
+			if err := json.Unmarshal(out.Bytes(), &r); err != nil {
+				t.Fatal(err)
+			}
+			enabled := tc.wantHost != ""
+			if r.Status != "ready" || r.BuiltinSignal != enabled || r.BuiltinSignalHost != tc.wantHost {
+				t.Fatal("incorrect built-in signal metadata")
+			}
+			for _, secret := range []string{token, pin, "wss://", "/v1/ws"} {
+				if strings.Contains(out.String(), secret) {
+					t.Fatal("list exposed private signal settings")
+				}
+			}
+			if _, err := pairingSignalConfig(request{Mode: "wss"}); (err == nil) != enabled {
+				t.Fatal("empty address must select only a valid built-in signal")
+			}
+		})
+	}
+}
+
+func TestPairingSignalCredentialsStayWithDestination(t *testing.T) {
+	const address = "wss://signal.example.test:8443/v1/ws"
+	const custom = "wss://custom.example.test/v1/ws"
+	const token = "test-enrollment"
+	pin := strings.Repeat("a", 64)
+	setBuiltinSignal(t, address, pin, token)
+	cfg, err := pairingSignalConfig(request{Mode: "wss", Address: "  "})
+	if err != nil || cfg.URL != address || cfg.Token != token || cfg.CertPin != pin {
+		t.Fatal("missing built-in settings")
+	}
+	for _, q := range []request{
+		{Mode: "wss", Address: custom},
+		{Mode: "wss", Address: address},
+		{Mode: "wss", Address: custom, Pin: strings.Repeat("b", 64)},
+		{Mode: "wss", Address: custom, Token: "custom-token"},
+	} {
+		cfg, err := pairingSignalConfig(q)
+		if err != nil || cfg.URL != q.Address || cfg.Token != q.Token || cfg.CertPin != q.Pin {
+			t.Fatal("explicit address must use only its own credentials")
+		}
+	}
+	for _, q := range []request{{Pin: pin}, {Token: "custom-token"}, {Token: " "}} {
+		if _, err := pairingSignalConfig(q); err == nil {
+			t.Fatal("accepted a partial override without an address")
+		}
+	}
+}
+
 func TestWSS(t *testing.T) {
+	t.Run("custom", func(t *testing.T) { testWSS(t, false) })
+	t.Run("builtin", func(t *testing.T) { testWSS(t, true) })
+}
+
+func testWSS(t *testing.T, builtin bool) {
 	dir := t.TempDir()
 	cert, key := filepath.Join(dir, "cert"), filepath.Join(dir, "key")
 	pin, err := rv.GenerateSelfSignedCert(cert, key, []string{"127.0.0.1"})
@@ -152,7 +233,8 @@ func TestWSS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := &http.Server{Handler: rv.NewServer(rv.ServerConfig{EnrollmentToken: "test-enrollment"}).Handler()}
+	const token = "test-enrollment"
+	server := &http.Server{Handler: rv.NewServer(rv.ServerConfig{EnrollmentToken: token}).Handler()}
 	go server.Serve(listener)
 	defer server.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -161,14 +243,18 @@ func TestWSS(t *testing.T) {
 	mac, _ := rv.NewEphemeralIdentity()
 	code, _ := rv.GeneratePairCode()
 	url := "wss://" + listener.Addr().String() + "/v1/ws"
-	q := request{Mode: "wss", Address: url, Token: "test-enrollment", Code: code, Pin: strings.Repeat("0", 64)}
+	q := request{Mode: "wss", Address: url, Token: token, Code: code, Pin: strings.Repeat("0", 64)}
 	if _, err := pair(ctx, mac, q); err == nil {
 		t.Fatal("wrong pin")
 	}
 	q.Pin = pin
+	if builtin {
+		setBuiltinSignal(t, url, pin, token)
+		q = request{Mode: "wss", Code: code}
+	}
 	done := make(chan rv.PairResult, 1)
 	go func() {
-		result, e := rv.RunPairHost(ctx, rv.ClientConfig{URL: url, Identity: host, Token: q.Token, CertPin: pin}, code, "Windows", time.Minute)
+		result, e := rv.RunPairHost(ctx, rv.ClientConfig{URL: url, Identity: host, Token: token, CertPin: pin}, code, "Windows", time.Minute)
 		if e != nil {
 			t.Error(e)
 		}

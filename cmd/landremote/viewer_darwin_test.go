@@ -1,11 +1,13 @@
 package main
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/netip"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -16,6 +18,106 @@ import (
 	rv "landremote/internal/rendezvous"
 	"landremote/internal/winmedia"
 )
+
+func TestMacViewerSignalProfiles(t *testing.T) {
+	oldURL, oldPin, oldToken := defaultSignalURL, defaultSignalCertPin, defaultSignalToken
+	t.Cleanup(func() {
+		defaultSignalURL, defaultSignalCertPin, defaultSignalToken = oldURL, oldPin, oldToken
+	})
+	const address = "wss://signal.example.test:8443/v1/ws"
+	const peer = "paired-host"
+	for _, tc := range []struct{ url, pin string }{
+		{"", ""}, {"not-a-url", ""}, {address, "bad-pin"},
+	} {
+		defaultSignalURL, defaultSignalCertPin, defaultSignalToken = tc.url, tc.pin, ""
+		cfg := viewerSignalProfiles(peer)
+		if cfg.DefaultProfileID != "" || len(cfg.Profiles) != 0 || len(cfg.PeerPolicies) != 0 {
+			t.Fatal("absent or invalid defaults must leave the viewer LAN-only")
+		}
+	}
+	defaultSignalURL, defaultSignalCertPin, defaultSignalToken = address, strings.Repeat("a", 64), "test-enrollment"
+	cfg := viewerSignalProfiles(peer)
+	p := peerProfile(cfg, peer)
+	if p.ID != builtinSignalProfileID || p.Mode != rv.ModeSignalServer || p.URL != address ||
+		p.TLSPolicy != rv.TLSPinnedCert || p.CertPinSHA256 != defaultSignalCertPin {
+		t.Fatal("viewer did not resolve the pinned server for the selected peer")
+	}
+	if token, ok := builtinTokenFor(p); !ok || token != defaultSignalToken {
+		t.Fatal("missing built-in credential")
+	}
+	p.URL = "wss://custom.example.test/v1/ws"
+	if _, ok := builtinTokenFor(p); ok {
+		t.Fatal("credential followed a different destination")
+	}
+	fallback, required := runtimeProfiles(cfg)
+	if !required[builtinSignalProfileID] || !directMode(peerProfile(cfg, "")) {
+		t.Fatal("expected server and direct routes")
+	}
+	// No socket or server connection is needed to test route selection.
+	client := &multiSignalClient{directSignalClient: &directSignalClient{ctx: t.Context(), cfg: cfg}, fallback: fallback}
+	if !client.Connected() || client.WaitConnected(t.Context()) != nil {
+		t.Fatal("unavailable server blocked direct discovery")
+	}
+	server := &rv.Client{}
+	client.servers = map[string]*rv.Client{builtinSignalProfileID: server}
+	if client.server(peer) != server || client.server("other-host") != nil {
+		t.Fatal("wrong host subscription")
+	}
+}
+
+func TestMacViewerDiscoveryRace(t *testing.T) {
+	for _, route := range []string{"LAN", "server", "OSS"} {
+		t.Run(route, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				lan, presence := make(chan struct{}, 1), make(chan struct{}, 1)
+				if route == "OSS" {
+					presence = nil
+				}
+				var online atomic.Bool
+				start := time.Now()
+				go func() {
+					if presence != nil {
+						pulse(presence) // unrelated change while the host is offline
+					}
+					time.Sleep(time.Second)
+					if route == "server" {
+						online.Store(true)
+						pulse(presence)
+					} else {
+						pulse(lan)
+					}
+				}()
+				if err := waitViewerDiscovery(t.Context(), lan, presence, online.Load); err != nil || time.Since(start) != time.Second {
+					t.Fatal("did not start on first available route", err)
+				}
+			})
+		})
+	}
+}
+
+func TestMacViewerEndpointFallback(t *testing.T) {
+	var hint netip.AddrPort
+	serverIP := netip.MustParseAddr("192.0.2.2")
+	lanIP := netip.MustParseAddr("192.168.10.2")
+	s := lanSampler{
+		hint: func() netip.AddrPort { return hint },
+		resolve: func(ip netip.Addr) (endpoint, error) {
+			if !ip.IsValid() {
+				return endpoint{}, errDirectDial
+			}
+			return endpoint{IP: lanIP}, nil
+		},
+		fallback: func(context.Context) (endpoint, error) { return endpoint{IP: serverIP}, nil },
+		refresh:  func() {},
+	}
+	if ep, err := s.sample(t.Context()); err != nil || ep.IP != serverIP {
+		t.Fatal("missing server route without a LAN hint", err)
+	}
+	hint = netip.MustParseAddrPort("192.168.10.3:51270")
+	if ep, err := s.sample(t.Context()); err != nil || ep.IP != lanIP {
+		t.Fatal("did not prefer the verified LAN interface", err)
+	}
+}
 
 func TestMacInputLease(t *testing.T) {
 	p := newQtViewerPipe(nil, qtViewerSession{})

@@ -15,8 +15,45 @@ import Foundation
 }
 
 @main struct Regression {
+    static func checkSignalPairing() throws {
+        let decoder = JSONDecoder()
+        let oss = try decoder.decode(Response.self, from: Data(#"{"status":"ready","local":"mac"}"#.utf8))
+        precondition(oss.builtinSignal == nil && oss.builtinSignalHost == nil)
+        let beta = try decoder.decode(
+            Response.self,
+            from: Data(#"{"status":"ready","local":"mac","builtinSignal":true,"builtinSignalHost":"signal.example.test:8443"}"#.utf8)
+        )
+        precondition(beta.builtinSignal == true && beta.builtinSignalHost == "signal.example.test:8443")
+
+        var form = PairingForm()
+        precondition(form.mode == "direct" && !form.usesBuiltinSignal(true))
+        form.mode = "wss"
+        precondition(form.usesBuiltinSignal(true) && !form.usesBuiltinSignal(false))
+        precondition(form.request(builtinSignal: true) == nil)
+        form.code = "fixture"
+        precondition(form.request(builtinSignal: true)?["address"] == "")
+        precondition(form.request(builtinSignal: false) == nil)
+        form.customSignal = true
+        form.server = "   "
+        precondition(form.request(builtinSignal: true) == nil)
+        form.server = "wss://custom.example.test"
+        form.pin = "custom-pin"
+        form.token = "custom-token"
+        let custom = form.request(builtinSignal: true)
+        precondition(custom?["address"] == form.server && custom?["pin"] == form.pin && custom?["token"] == form.token)
+        form.customSignal = false
+        precondition(form.request(builtinSignal: false) == custom)
+        let builtin = form.request(builtinSignal: true)
+        precondition(builtin?["address"] == "" && builtin?["pin"] == "" && builtin?["token"] == "")
+        form.mode = "direct"
+        form.address = "192.0.2.1"
+        let direct = form.request(builtinSignal: true)
+        precondition(direct?["address"] == form.address && direct?["pin"] == "" && direct?["token"] == "")
+    }
+
     @MainActor static func main() throws {
         signal(SIGPIPE, SIG_IGN)
+        try checkSignalPairing()
         for mode in [SessionMode.watch, .control] {
             let d = Device(id: "fixture", name: "peer", since: 1)
             var windows = [TestWindow]()
