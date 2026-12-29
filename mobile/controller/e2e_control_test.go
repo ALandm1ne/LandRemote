@@ -22,38 +22,45 @@ import (
 	"landremote/internal/inputwire"
 	"landremote/internal/media"
 	"landremote/internal/rendezvous"
+	displaywire "landremote/internal/rendezvous/displaywire"
 	"landremote/internal/viewerwire"
 )
 
 const certify = `{"command":"set_render_caps","reliableRenderReceipt":true,"supportsReorderID":true}`
 
 type controlLoop struct {
-	t         *testing.T
-	ctx       context.Context
-	client    *Client
-	session   *clientcore.Session
-	host      *rendezvous.Identity
-	viewer    rendezvous.PeerRecord
-	receive   func() rendezvous.Envelope
-	send      func(rendezvous.Envelope) error
-	sid       string
-	pc        *webrtc.PeerConnection
-	track     *webrtc.TrackLocalStaticRTP
-	sender    *webrtc.RTPSender
-	dc        *webrtc.DataChannel
-	wire      chan []byte
-	events    chan string
-	video     chan loopbackEvent
-	device    inputtest.Memory
-	execution *input.Host
-	verified  bool
-	geometry  media.SourceGeometry
-	seq       uint16
-	id        viewerwire.PresentationID
-	tag       input.Frame
+	t               *testing.T
+	ctx             context.Context
+	client          *Client
+	session         *clientcore.Session
+	host            *rendezvous.Identity
+	viewer          rendezvous.PeerRecord
+	receive         func() rendezvous.Envelope
+	send            func(rendezvous.Envelope) error
+	sid             string
+	pc              *webrtc.PeerConnection
+	track           *webrtc.TrackLocalStaticRTP
+	sender          *webrtc.RTPSender
+	dc              *webrtc.DataChannel
+	displayOpened   chan *webrtc.DataChannel
+	displayMessages chan displaywire.Message
+	wire            chan []byte
+	events          chan string
+	video           chan loopbackEvent
+	device          inputtest.Memory
+	execution       *input.Host
+	verified        bool
+	geometry        media.SourceGeometry
+	seq             uint16
+	id              viewerwire.PresentationID
+	tag             input.Frame
 }
 
 func newControlLoop(t *testing.T, direct bool) *controlLoop {
+	return newControlLoopWithDisplay(t, direct, false)
+}
+
+func newControlLoopWithDisplay(t *testing.T, direct, display bool) *controlLoop {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
 	t.Cleanup(cancel)
@@ -110,11 +117,20 @@ func newControlLoop(t *testing.T, direct bool) *controlLoop {
 	}
 	saveLoopbackProfile(t, dir, profile)
 	h.must(`{"command":"set_profile","profile":"loopback"}`)
-	if !strings.Contains(c.Request(budgetRequest), `"ok":true`) {
+	budget := budgetRequest
+	if display {
+		budget = strings.NewReplacer(`"max_width":1920`, `"max_width":3840`, `"max_height":1080`, `"max_height":2160`).Replace(budget)
+	}
+	if !strings.Contains(c.Request(budget), `"ok":true`) {
 		t.Fatal("budget")
 	}
 	h.must(certify)
 	loopbackCheck(t, c.SetForeground(true))
+	if display {
+		h.displayOpened = make(chan *webrtc.DataChannel, 1)
+		h.displayMessages = make(chan displaywire.Message, 4)
+		h.must(`{"command":"set_display_enabled","enabled":true}`)
+	}
 	h.must(fmt.Sprintf(`{"command":"connect","peer":%q,"read_only":false,"control_mode":"desktop"}`, id.DeviceID))
 	h.session = c.runtime.Current()
 	if direct {
@@ -169,12 +185,16 @@ func (h *controlLoop) negotiate(fault string) {
 	t := h.t
 	var hello rendezvous.VideoHello
 	h.read(rendezvous.KindHello, &hello)
+	if hello.Display != (h.displayOpened != nil) || hello.Clipboard || hello.FileTransfer || hello.ClipboardLazyFiles {
+		t.Fatal("unexpected control extensions")
+	}
 	if hello.ReadOnly || !hello.Video || hello.VideoV2 == nil || len(hello.VideoV2.Formats) != 1 || !hello.TextInputV1 || !hello.TextTargetV1 {
 		t.Fatal("control hello")
 	}
 	f := hello.VideoV2.Formats[0]
 	ready := rendezvous.VideoReady{DesktopScope: "ordinary_only", MobileForegroundV1: true, TextInputV1: true, TextTargetV1: true}
 	ready.ControlMode, ready.FrameGeometryV1, ready.SourceLeaseV1 = "desktop", true, true
+	ready.Display = hello.Display
 	ready.VideoV2 = &rendezvous.VideoReadyV2{SelectionID: "mobile", Format: f, Digest: f.Digest()}
 	scope, err := rendezvous.MobileReadyScope(hello, ready)
 	loopbackCheck(t, err)
@@ -215,6 +235,22 @@ func (h *controlLoop) negotiate(fault string) {
 	h.pc, h.track, h.sender = answerLoopback(t, h.ctx, offer.SDP)
 	opened := make(chan *webrtc.DataChannel, 2)
 	h.pc.OnDataChannel(func(d *webrtc.DataChannel) {
+		if d.Label() == displaywire.ChannelLabel {
+			if h.displayOpened == nil {
+				t.Error("unexpected display channel")
+				return
+			}
+			d.OnMessage(func(m webrtc.DataChannelMessage) {
+				var msg displaywire.Message
+				if m.IsString || json.Unmarshal(m.Data, &msg) != nil {
+					t.Error("bad display message")
+					return
+				}
+				h.displayMessages <- msg
+			})
+			d.OnOpen(func() { h.displayOpened <- d })
+			return
+		}
 		d.OnMessage(func(m webrtc.DataChannelMessage) {
 			if m.IsString {
 				t.Error("string input")
@@ -228,7 +264,7 @@ func (h *controlLoop) negotiate(fault string) {
 		delete(answer.Caps, name)
 	}
 	h.reply(rendezvous.KindAnswer, e.Attempt, answer)
-	if strings.HasPrefix(fault, "answer/") {
+	if strings.HasPrefix(fault, "answer/") && fault != "answer/display" {
 		h.rejected()
 		return
 	}
@@ -260,19 +296,29 @@ func (h *controlLoop) negotiate(fault string) {
 	if fault == "path" {
 		remote.Remote = "127.0.0.1:1"
 	}
+	select {
+	case <-h.displayOpened:
+		t.Fatal("display opened before input proof")
+	default:
+	}
 	h.reply(rendezvous.KindInputPath, 0, remote)
 	if fault == "path" {
 		h.rejected()
 		return
 	}
-	h.execution = input.NewHost(&h.device, nil)
+	h.installExecution()
+	h.await("control_state", "waiting_visible_frame")
+}
+
+func (h *controlLoop) installExecution() {
+	t := h.t
+	h.execution = input.NewHostAt(&h.device, nil, h.tag.Epoch)
 	slot := new(input.MobileSlot)
 	mobile := slot.Open(&h.device, func(epoch uint64) bool { return h.verified && epoch == h.tag.Epoch }, func() bool { return true }, func() media.SourceGeometry { return h.geometry })
 	loopbackCheck(t, h.execution.EnableMobile(mobile))
 	h.execution.Grant()
-	h.execution.CaptureChanged(input.Rect{Width: 16, Height: 16})
+	h.execution.CaptureChanged(input.Rect{Width: int32(h.geometry.EncodedW), Height: int32(h.geometry.EncodedH)})
 	t.Cleanup(h.execution.Disconnect)
-	h.await("control_state", "waiting_visible_frame")
 }
 
 func (h *controlLoop) rejected() {
@@ -359,8 +405,16 @@ func (h *controlLoop) lease(revoke bool) {
 	loopbackCheck(t, h.pc.WriteRTCP([]rtcp.Packet{&rtcp.ApplicationDefined{Name: "LRLS", SSRC: ssrc, Data: b}}))
 }
 func (h *controlLoop) present(tagged bool) {
+	h.presentFrame(tagged, h.id.AUSeq == 0)
+}
+
+func (h *controlLoop) presentFrame(tagged, newConfig bool) {
 	t := h.t
 	idr := media.AppendNAL(nil, []byte{0x67, 0x64, 0, 0x34, 0xac, 0xb4, 0xf4, 0x03, 0xc5, 0x8b, 0xa8})
+	if h.geometry.EncodedH == 2800 {
+		// Level 5.1, 1264×2800 cropped to 1260×2800, 60 fps, two-picture DPB.
+		idr = media.AppendNAL(nil, []byte{0x67, 0x64, 0, 0x33, 0xac, 0xb4, 0x02, 0x78, 0x0a, 0xff, 0x7c, 0xd4, 0x04, 0x04, 0x05, 0, 0, 3, 0, 1, 0, 0, 3, 0, 0x78, 0x8f, 0xee})
+	}
 	idr = media.AppendNAL(idr, []byte{0x68, 0xce, 0x3c, 0x80})
 	idr = media.AppendNAL(idr, []byte{0x65, 0xb8, 0x4a, 0x0d, 0})
 	idr = append(idr, bytes.Repeat([]byte{128}, 384)...)
@@ -384,11 +438,14 @@ func (h *controlLoop) present(tagged bool) {
 		h.seq++
 		loopbackCheck(t, h.track.WriteRTP(&rtp.Packet{Header: rtp.Header{Version: 2, SequenceNumber: h.seq, Timestamp: uint32(seq) * 1500, Marker: i == len(payloads)-1}, Payload: b}))
 	}
-	if seq == 1 {
+	if newConfig {
 		select {
 		case v := <-h.video:
 			cfg, err := viewerwire.DecodeVideoConfig([]byte(v.config))
 			loopbackCheck(t, err)
+			if cfg.VisibleW != h.geometry.EncodedW || cfg.VisibleH != h.geometry.EncodedH {
+				t.Fatalf("unexpected decoder config %+v", cfg)
+			}
 			ack, err := json.Marshal(viewerwire.ConfigAck{Epoch: cfg.Epoch, ConfigID: cfg.ConfigID, OK: true, Reason: "copied"})
 			loopbackCheck(t, err)
 			loopbackCheck(t, h.client.SendViewerFrame(frame(viewerwire.KindConfigAck, string(ack))))
@@ -419,7 +476,7 @@ func (h *controlLoop) present(tagged bool) {
 	if g["sourceRevision"] != decimal(h.id.SourceRevision) || g["displayRevision"] != decimal(h.id.DisplayRevision) || g["geometryRevision"] != decimal(h.id.GeometryRevision) {
 		t.Fatal("incorrect geometry event")
 	}
-	body, err := viewerwire.EncodePresent3(viewerwire.Present3{PresentationID: h.id, PresentReceipt: viewerwire.PresentReceipt{Shown: true, Active: true, Tagged: tagged, Width: 16, Height: 16, Epoch: au.ID.Epoch, Seq: seq, ConfigID: au.ID.ConfigID, ReceivedNS: au.ReceivedNS, CaptureNS: au.CaptureNS}})
+	body, err := viewerwire.EncodePresent3(viewerwire.Present3{PresentationID: h.id, PresentReceipt: viewerwire.PresentReceipt{Shown: true, Active: true, Tagged: tagged, Width: h.geometry.EncodedW, Height: h.geometry.EncodedH, Epoch: au.ID.Epoch, Seq: seq, ConfigID: au.ID.ConfigID, ReceivedNS: au.ReceivedNS, CaptureNS: au.CaptureNS}})
 	loopbackCheck(t, err)
 	loopbackCheck(t, h.client.SendViewerFrame(frame(viewerwire.KindPresent3, string(body))))
 	if seq == 1 {
@@ -448,12 +505,17 @@ func (h *controlLoop) activate() {
 	if h.pointer(true) == nil {
 		t.Fatal("no foreground")
 	}
+	h.verifyForeground(1)
+}
+
+func (h *controlLoop) verifyForeground(request uint64) {
+	t := h.t
 	ref := inputwire.FrameRef{FrameSerial: h.tag.Serial, SourceRevision: h.geometry.SourceRevision, DisplayRevision: h.geometry.DisplayRevision}
-	h.guard(inputwire.MobileGuard{Op: inputwire.OpForegroundChallenge, RequestSeq: 1, InputEpoch: h.tag.Epoch, FrameRef: ref})
+	h.guard(inputwire.MobileGuard{Op: inputwire.OpForegroundChallenge, RequestSeq: request, InputEpoch: h.tag.Epoch, FrameRef: ref})
 	m := h.await("foreground_challenge", "")
 	h.must(fmt.Sprintf(`{"command":"submit_foreground","challengeId":%q,"presentId":%q,"auSeq":%q,"visibilityEpoch":"1","windowGeneration":"1","focusGeneration":"1"}`, m["challengeId"], m["presentId"], m["auSeq"]))
 	r := h.readGuard(inputwire.OpForegroundReply)
-	if r.FrameRef != ref || r.RequestSeq != 1 || r.PresentID != 2 || !h.execution.ActivePresentation(r.InputEpoch) {
+	if r.FrameRef != ref || r.RequestSeq != request || r.PresentID != h.id.PresentID || !h.execution.ActivePresentation(r.InputEpoch) {
 		t.Fatal("foreground binding")
 	}
 	h.verified = true

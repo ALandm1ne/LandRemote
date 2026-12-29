@@ -13,10 +13,11 @@ import (
 
 type inputPeer struct {
 	*videoPeer
-	dc     *webrtc.DataChannel
-	opened chan struct{}
-	guards chan inputwire.MobileGuard
-	leases chan media.SourceLease
+	displayControl *displayControl
+	dc             *webrtc.DataChannel
+	opened         chan struct{}
+	guards         chan inputwire.MobileGuard
+	leases         chan media.SourceLease
 }
 
 func openInput(v *videoPeer) (*inputPeer, error) {
@@ -68,13 +69,16 @@ func (p *inputPeer) WaitInput(ctx context.Context) error {
 }
 
 func (p *inputPeer) InputBound() bool {
+	return p.channelBound(p.dc, inputwire.Label)
+}
+
+func (p *inputPeer) channelBound(d *webrtc.DataChannel, label string) bool {
 	select {
 	case <-p.stopped:
 		return false
 	default:
 	}
-	d := p.dc
-	return d != nil && d.Label() == inputwire.Label && d.Protocol() == "" && !d.Negotiated() && d.Ordered() &&
+	return d != nil && d.Label() == label && d.Protocol() == "" && !d.Negotiated() && d.Ordered() &&
 		d.MaxRetransmits() == nil && d.MaxPacketLifeTime() == nil && d.ReadyState() == webrtc.DataChannelStateOpen &&
 		d.Transport() != nil && d.Transport() == p.pc.SCTP() && d.Transport().Transport() == p.dtls && p.dtls.State() == webrtc.DTLSTransportStateConnected
 }

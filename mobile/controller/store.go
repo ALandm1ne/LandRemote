@@ -54,6 +54,26 @@ type peerSnapshot struct {
 	DeviceID   string                           `json:"device_id"`
 	Peers      map[string]rendezvous.PeerRecord `json:"peers"`
 	PendingSAS map[string]string                `json:"pending_sas,omitempty"`
+	Display    displayPreferences               `json:"display,omitempty"`
+}
+
+// A damaged optional setting must not lock out an otherwise valid pairing.
+// Ignore such settings with consent off, retaining the strict peer schema.
+type displayPreferences map[string]savedDisplayPreference
+
+type savedDisplayPreference struct {
+	PairedAt     int64             `json:"paired_at"`
+	RevokedEpoch uint64            `json:"revoked_epoch"`
+	Settings     displayPreference `json:"settings"`
+}
+
+func (prefs *displayPreferences) UnmarshalJSON(raw []byte) error {
+	type values displayPreferences
+	var decoded values
+	if json.Unmarshal(raw, &decoded, json.RejectUnknownMembers(true)) == nil {
+		*prefs = displayPreferences(decoded)
+	}
+	return nil
 }
 
 func openStore(stateDir string, secrets SecretStore) (*mobileStore, error) {
@@ -225,27 +245,70 @@ func (s *mobileStore) confirmPair(id string) error {
 }
 
 func (s *mobileStore) CheckAllowed(id string) (rendezvous.PeerRecord, ed25519.PublicKey, error) {
+	r, _, err := s.allowedPeer(id)
+	if err != nil {
+		return r, nil, err
+	}
+	pub, err := r.PublicKey()
+	return r, pub, err
+}
+
+func (s *mobileStore) allowedPeer(id string) (rendezvous.PeerRecord, displayPreference, error) {
 	if !s.secrets.Available() {
-		return rendezvous.PeerRecord{}, nil, errStoreLocked
+		return rendezvous.PeerRecord{}, displayPreference{}, errStoreLocked
 	}
 	peersMu.Lock()
 	defer peersMu.Unlock()
 	data, err := s.readPeers()
 	if err != nil {
-		return rendezvous.PeerRecord{}, nil, err
+		return rendezvous.PeerRecord{}, displayPreference{}, err
 	}
 	r, ok := data.Peers[id]
 	if !ok {
-		return r, nil, rendezvous.ErrPeerUnknown
+		return r, displayPreference{}, rendezvous.ErrPeerUnknown
 	}
 	if r.IsRevoked() {
-		return r, nil, rendezvous.ErrPeerRevoked
+		return r, displayPreference{}, rendezvous.ErrPeerRevoked
 	}
 	if _, pending := data.PendingSAS[id]; pending {
-		return r, nil, errSASUnconfirmed
+		return r, displayPreference{}, errSASUnconfirmed
 	}
-	pub, err := r.PublicKey()
-	return r, pub, err
+	entry := data.Display[id]
+	pref := entry.Settings
+	if entry.PairedAt != r.PairedAt || entry.RevokedEpoch != r.RevokedEpoch || !pref.Enabled {
+		return r, displayPreference{}, nil
+	}
+	if pref.OnConnect != nil {
+		if _, _, ok := pref.OnConnect.target(); !ok {
+			return r, displayPreference{}, nil
+		}
+	}
+	return r, pref, nil
+}
+
+// Never let a late acknowledgement restore consent across re-pairing.
+func (s *mobileStore) saveDisplay(peer rendezvous.PeerRecord, pref displayPreference) error {
+	peersMu.Lock()
+	defer peersMu.Unlock()
+	data, err := s.readPeers()
+	if err != nil {
+		return err
+	}
+	id := peer.DeviceID
+	r, ok := data.Peers[id]
+	if !ok || r.IsRevoked() || r.PairedAt != peer.PairedAt || r.RevokedEpoch != peer.RevokedEpoch ||
+		r.PubKey != peer.PubKey || data.PendingSAS[id] != "" {
+		return rendezvous.ErrPeerRevoked
+	}
+	if pref.Enabled {
+		if data.Display == nil {
+			data.Display = make(displayPreferences)
+		}
+		data.Display[id] = savedDisplayPreference{r.PairedAt, r.RevokedEpoch, pref}
+	} else {
+		delete(data.Display, id)
+	}
+	return s.writeJSON(peerFile, data)
 }
 
 func (s *mobileStore) Upsert(r rendezvous.PeerRecord) error {
@@ -288,6 +351,7 @@ func (s *mobileStore) savePeer(r rendezvous.PeerRecord, sas string) error {
 	}
 	r.RevokedEpoch = max(r.RevokedEpoch, old.RevokedEpoch+1)
 	data.Peers[r.DeviceID] = r
+	delete(data.Display, r.DeviceID)
 	return s.writeJSON(peerFile, data)
 }
 
@@ -308,6 +372,7 @@ func (s *mobileStore) SetRevoked(id string, revoked bool, epoch uint64) (rendezv
 	r.Revoked, r.RevokedEpoch = &revoked, max(epoch, r.RevokedEpoch+1)
 	data.Peers[id] = r
 	delete(data.PendingSAS, id)
+	delete(data.Display, id)
 	return r, s.writeJSON(peerFile, data)
 }
 
