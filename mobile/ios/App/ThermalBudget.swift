@@ -1,18 +1,15 @@
 import Foundation
+import LandRemoteCore
 
 struct ThermalBudget {
-    private var stableSince: TimeInterval?
+    private var policy = ThermalPolicy()
 
     /// Only promote after a continuous minute in the approved state.
-    mutating func ceiling(path: NetworkStatus, requested60: Bool,
+    mutating func ceiling(path: NetworkStatus,
                           process: ProcessInfo = .processInfo) -> UInt32 {
         let thermal = process.thermalState
-        guard requested60, path.permitsLAN, thermal == .nominal, !process.isLowPowerModeEnabled else {
-            stableSince = nil
-            return thermal == .critical ? 0 : 30
-        }
-        let now = process.systemUptime
-        if stableSince == nil || now < (stableSince ?? now) { stableSince = now }
-        return now - (stableSince ?? now) >= 60 ? 60 : 30
+        return policy.ceiling(now: process.systemUptime,
+                              stable: path.permitsLAN && thermal == .nominal && !process.isLowPowerModeEnabled,
+                              critical: thermal == .critical)
     }
 }

@@ -66,7 +66,12 @@ extension AU2Packet {
 /// duplicate keys, escaped decimal strings, and integer token spelling.
 public protocol WireRecord: Codable, Sendable {
     associatedtype CodingKeys: CodingKey & CaseIterable
+    static var optionalKeys: Set<String> { get }
     func validate() throws
+}
+
+extension WireRecord {
+    public static var optionalKeys: Set<String> { [] }
 }
 
 public enum WireCodec {
@@ -85,11 +90,16 @@ public enum WireCodec {
     }
 
     public static func decode<T: WireRecord>(_ type: T.Type, from data: Data) throws -> T {
+        try decode(type, from: data, additionalKeys: [])
+    }
+
+    static func decode<T: WireRecord>(_ type: T.Type, from data: Data, additionalKeys: Set<String>) throws -> T {
         guard data.count <= maxJSON, String(data: data, encoding: .utf8) != nil else {
             throw WireError.invalidRecord
         }
         var scanner = RecordScanner(bytes: Array(data))
-        try scanner.check(keys: Set(T.CodingKeys.allCases.map(\.stringValue)))
+        try scanner.check(keys: additionalKeys.union(T.CodingKeys.allCases.map(\.stringValue)),
+                          optional: T.optionalKeys)
         let value = try JSONDecoder().decode(type, from: data)
         try value.validate()
         return value
@@ -148,7 +158,15 @@ struct RecordScanner {
             try expect(0x3a) // :
             skipSpace()
             if key == "peers" {
-                try peerArray()
+                let keys = Set(PeerRecord.CodingKeys.allCases.map(\.stringValue))
+                try array { try $0.record(keys: keys, optional: ["label", "revoked_epoch", "last_lan_ip"]) }
+            } else if key == "modes" {
+                let keys = Set(DisplayMode.CodingKeys.allCases.map(\.stringValue))
+                try array { try $0.record(keys: keys) }
+            } else if key == "dpi_options" || key == "refresh_rates_hz" {
+                try array { try $0.unsignedInteger() }
+            } else if key == "mobile_safe_area" {
+                try record(keys: Set(MobileSafeArea.CodingKeys.allCases.map(\.stringValue)))
             } else if key == "pending_sas" {
                 try pendingCodes()
             } else if key == "signal" {
@@ -166,13 +184,17 @@ struct RecordScanner {
             } else if bytes[index...].starts(with: "false".utf8) {
                 index += 5
             } else {
-                if (key == "captureX" || key == "captureY"), index < bytes.count, bytes[index] == 45 {
+                if (key == "captureX" || key == "captureY" || key == "rtt_ms"),
+                   index < bytes.count, bytes[index] == 45 {
                     index += 1
                 }
-                let start = index
-                while index < bytes.count && (48...57).contains(bytes[index]) { index += 1 }
-                guard index > start, index == start + 1 || bytes[start] != 48 else {
-                    throw WireError.invalidRecord
+                try unsignedInteger()
+                // Go rounds these measurements to hundredths and tenths respectively.
+                if (key == "loss_pct" || key == "rx_fps"), index < bytes.count, bytes[index] == 46 {
+                    index += 1
+                    let start = index
+                    while index < bytes.count && (48...57).contains(bytes[index]) { index += 1 }
+                    guard index > start else { throw WireError.invalidRecord }
                 }
             }
             skipSpace()
@@ -203,13 +225,19 @@ struct RecordScanner {
         try expect(0x7d)
     }
 
-    private mutating func peerArray() throws {
+    private mutating func unsignedInteger() throws {
+        let start = index
+        while index < bytes.count && (48...57).contains(bytes[index]) { index += 1 }
+        guard index > start, index == start + 1 || bytes[start] != 48 else { throw WireError.invalidRecord }
+    }
+
+    private mutating func array(_ element: (inout RecordScanner) throws -> Void) throws {
         try expect(0x5b) // [
         skipSpace()
         if index < bytes.count && bytes[index] != 0x5d {
-            let keys = Set(PeerRecord.CodingKeys.allCases.map(\.stringValue))
             repeat {
-                try record(keys: keys, optional: ["label", "revoked_epoch", "last_lan_ip"])
+                skipSpace()
+                try element(&self)
                 skipSpace()
             } while consumeComma()
         }
@@ -458,6 +486,107 @@ public struct ControllerStatus: WireRecord, Equatable {
     }
 }
 
+private func validMediaPrefs(_ bitrate: Int, _ fps: Int) -> Bool {
+    (0...300).contains(bitrate) && (fps == 0 || (15...60).contains(fps))
+}
+
+public struct SessionNetworkStats: WireRecord, Equatable {
+    public let ok, active: Bool
+    public let durationMs, rttMs, rxBitrateBps: Int64
+    public let lossPct, rxFPS: Double
+    public let effectiveFPSCap, maxFPSForRes, h264Level: Int
+    public let capturePath, codec, transportPath: String
+    public let targetBitrateMbps, requestedFPSCap: Int
+    public let audioEnabled, audioActive, audioMuted: Bool
+
+    public enum CodingKeys: String, CodingKey, CaseIterable {
+        case ok, active, durationMs = "duration_ms", rttMs = "rtt_ms", rxBitrateBps = "rx_bitrate_bps"
+        case lossPct = "loss_pct", rxFPS = "rx_fps", effectiveFPSCap = "effective_fps_cap"
+        case maxFPSForRes = "max_fps_for_res", h264Level = "h264_level", capturePath = "capture_path"
+        case codec, transportPath = "transport_path", targetBitrateMbps = "target_bitrate_mbps"
+        case requestedFPSCap = "requested_fps_cap", audioEnabled = "audio_enabled"
+        case audioActive = "audio_active", audioMuted = "audio_muted"
+    }
+
+    public func validate() throws {
+        guard ok, durationMs >= 0, rttMs >= -1, rxBitrateBps >= 0, (0...100).contains(lossPct),
+              rxFPS.isFinite, rxFPS >= 0, effectiveFPSCap >= 0, maxFPSForRes >= 0, h264Level >= 0,
+              validMediaPrefs(targetBitrateMbps, requestedFPSCap) else { throw WireError.invalidRecord }
+    }
+}
+
+public enum DisplayOrientation: String, CaseIterable, Codable, Hashable, Sendable {
+    case follow, landscape, portrait
+}
+
+private func fitsUInt32(_ value: Int) -> Bool { UInt32(exactly: value) != nil }
+
+public struct MobileSafeArea: Codable, Equatable, Sendable {
+    public let left, top, right, bottom: Int
+
+    public enum CodingKeys: String, CodingKey, CaseIterable {
+        case left, top, right, bottom
+    }
+
+    public init(left: Int = 0, top: Int = 0, right: Int = 0, bottom: Int = 0) {
+        self.left = left
+        self.top = top
+        self.right = right
+        self.bottom = bottom
+    }
+
+    fileprivate var valid: Bool { [left, top, right, bottom].allSatisfy(fitsUInt32) }
+}
+
+public struct DisplayMode: Codable, Equatable, Sendable {
+    public let width, height: Int
+    public let refreshRatesHz: [Int]
+
+    public enum CodingKeys: String, CodingKey, CaseIterable {
+        case width, height, refreshRatesHz = "refresh_rates_hz"
+    }
+
+    fileprivate var valid: Bool {
+        fitsUInt32(width) && fitsUInt32(height) && refreshRatesHz.allSatisfy(fitsUInt32)
+    }
+}
+
+public struct DisplayStateSnapshot: WireRecord, Equatable {
+    public let ok, available, superScreenActive, sudoVDAInstalled: Bool
+    public let currentWidth, currentHeight, currentHz, currentDPI, recommendedDPI: Int
+    public let modes: [DisplayMode]
+    public let dpiOptions: [Int]
+    public let orientation: DisplayOrientation
+    public let switching: Bool
+    public let encodedWidth, encodedHeight, userPinnedDPI: Int
+    public let cutoutAvoidance: Bool
+    public let mobileSafeArea: MobileSafeArea
+    public let remembered: Bool
+    public let lastError: String?
+
+    public enum CodingKeys: String, CodingKey, CaseIterable {
+        case ok, available, superScreenActive = "super_screen_active", sudoVDAInstalled = "sudovda_installed"
+        case currentWidth = "current_width", currentHeight = "current_height", currentHz = "current_hz"
+        case currentDPI = "current_dpi", recommendedDPI = "recommended_dpi", modes, dpiOptions = "dpi_options"
+        case orientation, switching, encodedWidth = "encoded_width", encodedHeight = "encoded_height"
+        case userPinnedDPI = "user_pinned_dpi", cutoutAvoidance = "cutout_avoidance"
+        case mobileSafeArea = "mobile_safe_area", remembered, lastError = "last_error"
+    }
+
+    public static var optionalKeys: Set<String> { [CodingKeys.lastError.rawValue] }
+
+    public func validate() throws {
+        guard ok, [currentWidth, currentHeight, currentHz, currentDPI, recommendedDPI,
+                   encodedWidth, encodedHeight, userPinnedDPI].allSatisfy(fitsUInt32),
+              modes.allSatisfy(\.valid), dpiOptions.allSatisfy(fitsUInt32), mobileSafeArea.valid else {
+            throw WireError.invalidRecord
+        }
+        if let lastError, !["display_failed", "display_unavailable", "store_error"].contains(lastError) {
+            throw WireError.invalidRecord
+        }
+    }
+}
+
 private func validProfile(_ profile: String) -> Bool {
     profile.utf8.count <= 128 && !profile.utf8.contains { $0 == 0 || $0 == 10 || $0 == 13 }
 }
@@ -603,6 +732,10 @@ public struct PairResult: Decodable, Equatable, Sendable {
 public enum ControllerReply: Equatable, Sendable {
     case success
     case status(ControllerStatus)
+    case stats(SessionNetworkStats)
+    case mediaPrefs(targetBitrateMbps: Int, requestedFPSCap: Int)
+    case audio(enabled: Bool, muted: Bool)
+    case displayState(DisplayStateSnapshot)
     case peers(PeerList)
     case paired(PairResult)
     case signal(SignalSummary)
@@ -637,12 +770,22 @@ public enum ControllerFailure: String, Error {
     case controlDenied = "control_denied"
     case uncertifiedRender = "uncertified_render"
     case unsupportedControl = "unsupported_control"
+    case displayUnavailable = "display_unavailable"
 }
 
 public enum SessionMode: Sendable { case readOnly, desktop }
 
 public enum ControllerCommand: Encodable, Sendable {
     case status
+    case stats
+    case setMediaPrefs(targetBitrateMbps: Int? = nil, maxFPS: Int? = nil)
+    case setAudio(enabled: Bool? = nil, muted: Bool? = nil)
+    case setDisplayEnabled(enabled: Bool, peerID: String? = nil)
+    case getDisplayState
+    case setSuperScreen(enabled: Bool, width: Int = 0, height: Int = 0, dpi: Int = 0,
+                        orientation: DisplayOrientation = .follow, cutoutAvoidance: Bool = false,
+                        mobileSafeArea: MobileSafeArea? = nil, remember: Bool? = nil)
+    case restoreDisplay
     case setNetwork(NetworkConfig?)
     case getSignalConfig
     case importSignalConfig(bundle: String, token: String?)
@@ -665,6 +808,9 @@ public enum ControllerCommand: Encodable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case command, network, bundle, budget, profile, peer, present, url, certPin = "cert_pin", token
+        case targetBitrateMbps = "target_bitrate_mbps", maxFPS = "max_fps", enabled, muted
+        case width, height, dpi, orientation, cutoutAvoidance = "cutout_avoidance"
+        case mobileSafeArea = "mobile_safe_area", remember
         case peerID = "peer_id", code, hostHint = "host_hint"
         case readOnly = "read_only", controlMode = "control_mode", reliableRenderReceipt, supportsReorderID
         case challengeId, presentId, auSeq, visibilityEpoch, windowGeneration, focusGeneration
@@ -682,6 +828,54 @@ public enum ControllerCommand: Encodable, Sendable {
         switch self {
         case .status:
             try object.encode("status", forKey: .command)
+        case .stats:
+            try object.encode("stats", forKey: .command)
+        case .setMediaPrefs(let bitrate, let fps):
+            guard bitrate != nil || fps != nil, validMediaPrefs(bitrate ?? 0, fps ?? 0) else {
+                throw WireError.invalidCommand
+            }
+            try object.encode("set_media_prefs", forKey: .command)
+            try object.encodeIfPresent(bitrate, forKey: .targetBitrateMbps)
+            try object.encodeIfPresent(fps, forKey: .maxFPS)
+        case .setAudio(let enabled, let muted):
+            guard enabled != nil || muted != nil else { throw WireError.invalidCommand }
+            try object.encode("set_audio", forKey: .command)
+            try object.encodeIfPresent(enabled, forKey: .enabled)
+            try object.encodeIfPresent(muted, forKey: .muted)
+        case .setDisplayEnabled(let enabled, let peerID):
+            if let peerID, !validDeviceID(peerID) { throw WireError.invalidCommand }
+            try object.encode("set_display_enabled", forKey: .command)
+            try object.encode(enabled, forKey: .enabled)
+            try object.encodeIfPresent(peerID, forKey: .peerID)
+        case .getDisplayState:
+            try object.encode("get_display_state", forKey: .command)
+        case .setSuperScreen(let enabled, let width, let height, let dpi, let orientation,
+                             let avoid, let area, let remember):
+            try object.encode("set_super_screen", forKey: .command)
+            try object.encode(enabled, forKey: .enabled)
+            if enabled || width != 0 || height != 0 || dpi != 0 || avoid || area != nil || orientation != .follow {
+                let insets = area ?? MobileSafeArea()
+                guard fitsUInt32(width), fitsUInt32(height), insets.valid,
+                      insets.left + insets.right < width, insets.top + insets.bottom < height,
+                      orientation != .portrait || height >= width,
+                      orientation != .landscape || width >= height else { throw WireError.invalidCommand }
+                // The core subtracts these physical pixels once, before validating the output size.
+                let w = avoid ? width - insets.left - insets.right : width
+                let h = avoid ? height - insets.top - insets.bottom : height
+                guard w >= 640, h >= 480, max(w, h) <= 3840, min(w, h) <= 2160,
+                      [0, 100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500].contains(dpi) else {
+                    throw WireError.invalidCommand
+                }
+                try object.encode(width, forKey: .width)
+                try object.encode(height, forKey: .height)
+                try object.encode(dpi, forKey: .dpi)
+                try object.encode(orientation, forKey: .orientation)
+                try object.encode(avoid, forKey: .cutoutAvoidance)
+            }
+            try object.encodeIfPresent(remember, forKey: .remember)
+            try object.encodeIfPresent(area, forKey: .mobileSafeArea)
+        case .restoreDisplay:
+            try object.encode("restore_display", forKey: .command)
         case .setNetwork(let network):
             try object.encode("set_network", forKey: .command)
             if let network {
@@ -789,6 +983,13 @@ public enum ControllerCommand: Encodable, Sendable {
     private struct ResultHeader: Decodable { let ok: Bool; let error: String? }
     private struct SignalReply: Decodable { let signal: SignalSummary }
     private struct BudgetReply: Decodable { let budget: DecodeBudget }
+    private struct MediaReply: Decodable {
+        let bitrate, fps: Int
+        enum CodingKeys: String, CodingKey {
+            case bitrate = "target_bitrate_mbps", fps = "requested_fps_cap"
+        }
+    }
+    private struct AudioReply: Decodable { let enabled, muted: Bool }
 
     public func decodeResponse(_ text: String) throws -> ControllerReply {
         // Reserve room for extra JSON escaping in a response from the 1 MiB peer store.
@@ -810,6 +1011,19 @@ public enum ControllerCommand: Encodable, Sendable {
         switch self {
         case .status:
             return .status(try WireCodec.decode(ControllerStatus.self, from: data))
+        case .stats:
+            return .stats(try WireCodec.decode(SessionNetworkStats.self, from: data))
+        case .setMediaPrefs:
+            try scanner.check(keys: ["ok", "target_bitrate_mbps", "requested_fps_cap"])
+            let prefs = try decoder.decode(MediaReply.self, from: data)
+            guard validMediaPrefs(prefs.bitrate, prefs.fps) else { throw WireError.invalidRecord }
+            return .mediaPrefs(targetBitrateMbps: prefs.bitrate, requestedFPSCap: prefs.fps)
+        case .setAudio:
+            try scanner.check(keys: ["ok", "enabled", "muted"])
+            let prefs = try decoder.decode(AudioReply.self, from: data)
+            return .audio(enabled: prefs.enabled, muted: prefs.muted)
+        case .getDisplayState:
+            return .displayState(try WireCodec.decode(DisplayStateSnapshot.self, from: data))
         case .listPeers:
             try scanner.check(keys: ["ok", "device_id", "peers"], optional: ["pending_sas"])
             let list = try decoder.decode(PeerList.self, from: data)
