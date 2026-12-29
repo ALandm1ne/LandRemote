@@ -667,10 +667,27 @@ func (a *h264Assembler) appendPayload(payload []byte) bool {
 // A profile is resolved once per session. Credentials from the mobile
 // store are scoped to the exact WSS endpoint and certificate policy.
 type signalRoute struct {
-	profile rendezvous.SignalProfile
-	server  rendezvous.ClientConfig
-	direct  rendezvous.DirectEndpointSpec
-	tlsName string
+	profile  rendezvous.SignalProfile
+	server   rendezvous.ClientConfig
+	direct   rendezvous.DirectEndpointSpec
+	tlsName  string
+	policies map[string]rendezvous.PeerConnectPolicy
+}
+
+// A shared status connection must obey the same per-peer binding and
+// first-path restrictions as an individual session.
+func (r signalRoute) allowsPeer(peer string) bool {
+	policy := r.policies[peer]
+	if policy.BoundProfileID != "" && policy.BoundProfileID != r.profile.ID {
+		return false
+	}
+	if len(policy.Paths) == 0 {
+		return true
+	}
+	path := policy.Paths[0]
+	return path == rendezvous.PathSignalServer && r.profile.Mode == rendezvous.ModeSignalServer ||
+		path == rendezvous.PathVirtualMesh && r.profile.Mode == rendezvous.ModeVirtualMesh ||
+		(path == rendezvous.PathDirectLAN || path == rendezvous.PathTunnelEndpoint) && r.profile.Mode == rendezvous.ModeDirectEndpoint
 }
 
 func (s *mobileStore) route(id, peer string) (signalRoute, error) {
@@ -718,12 +735,9 @@ func (s *mobileStore) route(id, peer string) (signalRoute, error) {
 		return r, nil
 	}
 
-	policy := cfg.PeerPolicies[peer]
-	if bound := policy.BoundProfileID; bound != "" {
-		if id != "" && id != bound {
-			return r, rendezvous.ErrNoSignalProfile
-		}
-		id = bound
+	r.policies = cfg.PeerPolicies
+	if id == "" {
+		id = r.policies[peer].BoundProfileID
 	}
 	if id == "" {
 		id = cfg.DefaultProfileID
@@ -736,16 +750,8 @@ func (s *mobileStore) route(id, peer string) (signalRoute, error) {
 	}
 	p := r.profile
 	// A desktop file reference is never a mobile secret-store handle.
-	if p.ID == "" || p.TokenRef != "" || len(p.ICEServers) != 0 {
+	if p.ID == "" || p.TokenRef != "" || len(p.ICEServers) != 0 || !r.allowsPeer(peer) {
 		return r, rendezvous.ErrNoSignalProfile
-	}
-	if len(policy.Paths) != 0 {
-		path := policy.Paths[0]
-		if !(path == rendezvous.PathSignalServer && p.Mode == rendezvous.ModeSignalServer ||
-			path == rendezvous.PathVirtualMesh && p.Mode == rendezvous.ModeVirtualMesh ||
-			(path == rendezvous.PathDirectLAN || path == rendezvous.PathTunnelEndpoint) && p.Mode == rendezvous.ModeDirectEndpoint) {
-			return r, rendezvous.ErrNoSignalProfile
-		}
 	}
 	switch p.Mode {
 	case rendezvous.ModeSignalServer:

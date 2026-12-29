@@ -25,6 +25,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -42,7 +43,6 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
@@ -50,6 +50,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import java.util.ArrayDeque
 import java.util.concurrent.Executor
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private sealed class Form {
@@ -71,7 +72,7 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
     private var control by mutableStateOf<ControlCoordinator?>(null)
     private var desktop by mutableStateOf<DesktopSession?>(null)
     private var viewToken = 0uL
-    private var path: NetworkObserver.Path? = null
+    private var path by mutableStateOf<NetworkObserver.Path?>(null)
     @Volatile private var session: ControllerClient? = null
     private var model by mutableStateOf(ViewerModel())
     private var management by mutableStateOf<ControllerClient?>(null)
@@ -83,6 +84,12 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
     private var currentCommand by mutableStateOf<Management?>(null)
     private var signalSummary by mutableStateOf<SignalSummary?>(null)
     private var selectedPeer by mutableStateOf<String?>(null)
+    private var homeId by mutableStateOf<String?>(null)
+    private var onlineExpanded by mutableStateOf(true)
+    private var offlineExpanded by mutableStateOf(true)
+    private var probe by mutableStateOf<ControllerClient?>(null)
+    private var statuses by mutableStateOf(emptyMap<String, PeerStatus>())
+    private var directoryRevision by mutableStateOf(0L)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -103,6 +110,8 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
             } else {
                 form = null
                 selectedPeer = null
+                homeId = null
+                statuses = emptyMap()
                 signalSummary = null
                 verification = null
                 directory = null
@@ -130,6 +139,8 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
         }
         networks = NetworkObserver(applicationContext) { updated ->
             if (path?.generation != updated?.generation) {
+                stopProbe()
+                statuses = emptyMap()
                 if (session != null) disconnect("网络已切换，请连接 Wi-Fi 后重试。")
                 if (currentCommand is Management.Pair) {
                     retireManagement()
@@ -178,8 +189,26 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
         manage(Management.GetSignalConfig)
     }
 
+    // A probe never occupies the management queue. Close retires its Wi-Fi
+    // pin on the shared owner before another client can open.
+    private fun probeStatuses() {
+        val factory = ControllerBinding.factory ?: return
+        val wifi = path?.takeIf { it.allowed } ?: return
+        if (!foreground.refresh() || probe != null || session != null || management != null ||
+            form != null || directory?.confirmedHosts().isNullOrEmpty()) return
+        val operation = client(wifi.pinned(networks, factory))
+        probe = operation
+        operation.manage(noBackupFilesDir.absolutePath, Management.ProbePeerStatuses)
+    }
+
+    private fun stopProbe() {
+        probe?.close()
+        probe = null
+    }
+
     private fun manage(command: Management) {
         if (ControllerBinding.factory == null || !foreground.refresh() || session != null) return
+        stopProbe()
         queue.addLast(command)
         startNext()
     }
@@ -214,11 +243,19 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
     }
 
     private fun retireManagement() {
+        stopProbe()
         queue.clear()
         finishManagement()
     }
 
     override fun managed(source: ControllerClient, response: ControllerResponse) {
+        if (source === probe) {
+            if (foreground.refresh()) {
+                statuses = checkNotNull(response.statuses).associateBy { it.peerId }
+                stopProbe()
+            }
+            return
+        }
         if (source !== management || !foreground.refresh()) return
         val command = checkNotNull(currentCommand)
         finishManagement()
@@ -226,15 +263,26 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
             Management.ListPeers -> {
                 if (locked) model = model.copy(notice = "")
                 locked = false
-                directory = checkNotNull(response.directory)
+                val next = checkNotNull(response.directory)
+                directory = next
+                directoryRevision++
+                if (next.confirmedHosts().none { it.deviceId == homeId }) homeId = null
                 verification = null
             }
             Management.GetSignalConfig -> signalSummary = checkNotNull(response.signal)
+            is Management.ClearDisplayMemory -> {
+                preferences(command.peerId).rememberDisplay(null)
+                model = model.copy(notice = "已清除超级屏记忆。")
+            }
             else -> {
                 // Never offer a stale record while reloading after a trust change.
                 directory = null
+                statuses = emptyMap()
                 verification = response.pairing
-                if (command is Management.RevokePeer) preferences(command.peerId).rememberDisplay(null)
+                if (command is Management.RevokePeer) {
+                    homeId = null
+                    preferences(command.peerId).rememberDisplay(null)
+                }
                 verification?.let { preferences(it.peerId).rememberDisplay(null) }
                 selectedPeer = verification?.peerId
                 val message = when (command) {
@@ -263,6 +311,9 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
         if (management != null || session != null || verification?.peerId == peer ||
             directory?.pendingSas?.containsKey(peer) != false ||
             directory?.peers?.any { it.deviceId == peer && !it.revoked } != true) return
+        if (!statuses[peer].allows(mode)) return
+        stopProbe()
+        statuses = emptyMap()
         val client = client(network.pinned(networks, factory), mode)
         viewer.mask()
         session = client
@@ -414,7 +465,11 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
     }
 
     override fun failed(source: ControllerClient, code: String) {
-        if (source !== session && source !== management) return
+        if (source === probe) {
+            stopProbe()
+            statuses = emptyMap()
+            if (code != "store_locked" && code != "secret_store_unavailable" && code != "retirement_failed") return
+        } else if (source !== session && source !== management) return
         val message = when (code) {
             "store_locked" -> "请先解锁手机，再刷新设备列表。"
             "secret_store_unavailable" -> "安全存储不可用，请检查设备锁屏设置。"
@@ -453,12 +508,16 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
         if (code == "store_locked" || code == "secret_store_unavailable") {
             locked = true
             directory = null
+            statuses = emptyMap()
+            homeId = null
             verification = null
             signalSummary = null
             retireManagement()
         }
         if (code == "peer_revoked" || code == "peer_unknown" || code == "sas_unconfirmed") {
             directory = null
+            statuses = emptyMap()
+            homeId = null
             verification = null
             manage(Management.ListPeers)
         }
@@ -504,15 +563,32 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
         val editor = form
         val active = desktop
         val leave = { disconnect("已断开连接") }
-        BackHandler(enabled = model.active || editor != null) {
-            if (active == null) form = null else if (!active.back()) leave()
+        val paired = remember(directory) { directory?.confirmedHosts().orEmpty() }
+        val home = homeId?.let { id -> paired.firstOrNull { it.deviceId == id } }
+        BackHandler(enabled = model.active || editor != null || home != null) {
+            when {
+                active != null -> if (!active.back()) leave()
+                editor != null -> form = null
+                else -> homeId = null
+            }
+        }
+        // Renew within the host's 30 s status lease, only on a visible
+        // directory or device page. Refresh even when ListPeers is unchanged.
+        if (active == null && editor == null && management == null && model.foreground &&
+            model.wifi && paired.isNotEmpty()) {
+            LaunchedEffect(path?.generation, directoryRevision) {
+                while (true) {
+                    probeStatuses()
+                    delay(15_000)
+                }
+            }
         }
         MaterialTheme(colorScheme = palette) {
             BoxWithConstraints(Modifier.fillMaxSize().background(if (active == null) palette.background else Color.Black)
                 .windowInsetsPadding(WindowInsets.safeContent).imePadding()) {
                 val keyboardLimit = maxHeight * .63f
                 Column(Modifier.fillMaxSize()) {
-                    if (active == null) ActionBar()
+                    if (active == null && (home == null || editor != null)) ActionBar()
                     Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
                         // The same secure SurfaceView stays mounted across chrome and orientation changes.
                         AndroidView(factory = { viewer }, modifier = Modifier.fillMaxSize()
@@ -523,8 +599,20 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
                         } else {
                             Surface(Modifier.fillMaxSize(), color = palette.background) {
                                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-                                    if (editor == null) Devices()
-                                    else SettingsForm(editor, model.wifi, signalSummary, ::manage) { form = null }
+                                    when {
+                                        editor != null -> SettingsForm(editor, model.wifi, signalSummary, ::manage) { form = null }
+                                        home != null -> DeviceHome(
+                                            peer = home, status = statuses[home.deviceId],
+                                            prefs = remember(home.deviceId) { preferences(home.deviceId) },
+                                            model = model, available = management == null && model.foreground,
+                                            refreshing = probe != null, refresh = ::probeStatuses,
+                                            back = { homeId = null }, rename = { form = Form.Rename(home) },
+                                            revoke = { manage(Management.RevokePeer(home.deviceId)) },
+                                            forget = { manage(Management.ClearDisplayMemory(home.deviceId)) },
+                                            connect = { connect(home.deviceId, it) },
+                                        )
+                                        else -> Devices()
+                                    }
                                 }
                             }
                         }
@@ -542,7 +630,7 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
     @Composable
     private fun Devices() {
         val available = management == null && model.foreground
-        val peers = directory?.peers.orEmpty()
+        val groups = remember(directory, statuses) { directory?.deviceGroups(statuses).orEmpty() }
         val pending = directory?.pendingSas.orEmpty()
         val selected = selectedPeer?.takeIf { it in pending } ?: pending.keys.firstOrNull()
         val result = verification ?: selected?.let { Pairing(it, pending.getValue(it)) }
@@ -555,6 +643,7 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
             item {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text("我的设备", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+                    if (probe != null || management != null) RefreshSpinner()
                     TextButton(onClick = {
                         if (!locked) model = model.copy(notice = "")
                         refreshDirectory()
@@ -566,29 +655,13 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
                     else -> "${model.network} · 最高 ${model.fps} fps"
                 }
                 Text(hint, color = palette.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
-                Text("进入桌面将请求普通桌面控制权限。锁屏、登录和安全提示期间自动停止控制。",
-                    color = palette.secondary, style = MaterialTheme.typography.bodySmall)
-                directory?.let {
-                    Text("本机 ID · ${it.deviceId.take(12)}", color = palette.onSurfaceVariant,
-                        fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
-                }
-                signalSummary?.let { summary ->
-                    val description = when (summary.source) {
-                        "builtin" -> "内置默认服务器 · " + summary.url.substringAfter("://").substringBefore('/')
-                        "custom" -> "自定义 · " + summary.url + if (summary.hasToken) " · 已配置令牌" else ""
-                        else -> "未配置（可使用局域网直连配对）"
-                    }
-                    Text("信令：$description", color = palette.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
-                }
                 if (model.notice.isNotEmpty()) {
                     if (locked) {
                         Text(model.notice, Modifier.fillMaxWidth().background(palette.errorContainer, controlShape)
                             .padding(12.dp), color = palette.error)
                     } else Text(model.notice, style = MaterialTheme.typography.bodyMedium)
                 }
-                if (management != null) {
-                    Text(if (currentCommand is Management.Pair) "正在配对…" else "正在更新…", color = palette.secondary)
-                }
+                if (currentCommand is Management.Pair) Text("正在配对…", color = palette.secondary)
             }
             if (result != null) item(key = "sas") {
                 Surface(Modifier.fillMaxWidth(), shape = controlShape, color = palette.surface) {
@@ -607,6 +680,28 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
                     }
                 }
             }
+            items(pending.keys.filter { it != result?.peerId }, key = { it }) { id ->
+                TextButton(onClick = {
+                    selectedPeer = id
+                    scope.launch { list.animateScrollToItem(1) }
+                }, enabled = available) { Text("核对安全码 · ${id.take(12)}", color = palette.secondary) }
+            }
+            if (groups.isEmpty() && directory != null && result == null) item {
+                Text("暂无已配对设备", color = palette.onSurfaceVariant)
+            }
+            for (group in groups) {
+                val expanded = if (group.online) onlineExpanded else offlineExpanded
+                item(key = group.title) {
+                    DeviceSection(group, expanded) {
+                        if (group.online) onlineExpanded = !expanded else offlineExpanded = !expanded
+                    }
+                }
+                if (expanded) items(group.peers, key = { it.deviceId }) { peer ->
+                    DeviceCard(peer, statuses[peer.deviceId], available,
+                        canConnect = model.copy(peer = peer.deviceId).canConnect,
+                        open = { homeId = peer.deviceId }, connect = { connect(peer.deviceId, it) })
+                }
+            }
             item {
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Button(onClick = { form = Form.Pair }, enabled = available && !locked && model.wifi,
@@ -614,43 +709,17 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
                     OutlinedButton(onClick = { form = Form.Signal }, enabled = available && !locked,
                         shape = controlShape) { Text("信令设置", color = palette.secondary) }
                 }
-                if (peers.isEmpty() && directory != null) Text("暂无已配对设备", color = palette.onSurfaceVariant)
-            }
-            items(peers, key = { it.deviceId }) { peer ->
-                val needsCheck = peer.deviceId in pending || verification?.peerId == peer.deviceId
-                val status = when {
-                    peer.revoked -> "已撤销"
-                    needsCheck -> "待核对安全码"
-                    else -> "已配对"
+                directory?.let {
+                    Text("本机 ID · ${it.deviceId.take(12)}", color = palette.onSurfaceVariant,
+                        fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
                 }
-                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    HorizontalDivider(color = palette.onSurface.copy(alpha = 0.08f))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f).padding(top = 8.dp)) {
-                            Text(peer.label.ifBlank { "Windows 主机" }, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                style = MaterialTheme.typography.titleMedium)
-                            Text("${peer.deviceId.take(12)} · $status",
-                                color = if (peer.revoked) palette.error else palette.onSurfaceVariant,
-                                fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
-                        }
-                        if (!peer.revoked && !needsCheck) TextButton(onClick = { form = Form.Rename(peer) }, enabled = available) {
-                            Text("重命名", color = palette.secondary)
-                        }
-                        if (!peer.revoked) TextButton(onClick = { manage(Management.RevokePeer(peer.deviceId)) },
-                            enabled = available) { Text("撤销", color = palette.error) }
+                signalSummary?.let { summary ->
+                    val description = when (summary.source) {
+                        "builtin" -> "内置默认服务器"
+                        "custom" -> if (summary.hasToken) "自定义 · 已配置令牌" else "自定义"
+                        else -> "未配置（可使用局域网直连配对）"
                     }
-                    if (!peer.revoked) Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        if (needsCheck) {
-                            OutlinedButton(onClick = {
-                                selectedPeer = peer.deviceId
-                                scope.launch { list.animateScrollToItem(1) }
-                            }, enabled = available, shape = controlShape) { Text("核对安全码", color = palette.secondary) }
-                        } else {
-                            PeerActions(available && model.copy(peer = peer.deviceId).canConnect) { mode ->
-                                connect(peer.deviceId, mode)
-                            }
-                        }
-                    }
+                    Text("信令：$description", color = palette.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
                 }
             }
         }

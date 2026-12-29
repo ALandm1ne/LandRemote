@@ -230,6 +230,38 @@ class WireCodecTest {
         }
     }
 
+    @Test fun statusProbeHasAnIndependentClosedSchema() {
+        val host = "b".repeat(64)
+        val row = """{"peer_id":"$host","state":"ready","desktop_state":"ordinary-desktop",
+            "control_mode":"desktop","app_version":"0.3.6","updated_at":1798570000}"""
+        fun parse(rows: String) = WireCodec.decodeResponse("""{"ok":true,"statuses":[$rows]}""")
+        assertEquals("""{"command":"probe_peer_statuses"}""", WireCodec.probePeerStatuses())
+        assertEquals(emptyList<PeerStatus>(), parse("").statuses)
+        assertEquals(ControllerResponse(true, statuses = listOf(
+            PeerStatus(host, "ready", "ordinary-desktop", "desktop", "0.3.6", 1798570000L)
+        )), parse(row))
+        for (state in listOf("busy", "restricted", "online", "offline", "unknown")) {
+            val desktop = if (state == "restricted") "login-screen" else ""
+            val mode = if (state == "restricted") "read-only" else ""
+            val status = """{"peer_id":"$host","state":"$state","desktop_state":"$desktop",
+                "control_mode":"$mode","app_version":"","updated_at":0}"""
+            assertEquals(PeerStatus(host, state, desktop, mode), parse(status).statuses?.single())
+        }
+        for (bad in listOf(
+            "$row,$row", row.replace(host, host.uppercase()), row.replace("ready", "disabled"),
+            row.replace("ordinary-desktop", "sensitive"), row.replace("\"desktop\"", "\"sim\""),
+            row.replace("0.3.6", "192.168.1.1"), row.replace("1798570000", "-1"),
+            row.replace("1798570000", "\"1798570000\""), row.replace("1798570000", "1.5"),
+            row.replace("updated_at", "updatedAt"), row.replace("\"app_version\":\"0.3.6\",", ""),
+            row.replace("}", ""","lan_ip":"10.0.0.1"}"""), row.replace("}", ""","state":"online"}"""),
+        )) rejects { parse(bad) }
+        rejects { WireCodec.decodeResponse("""{"ok":true,"statuses":{} }""") }
+        rejects { WireCodec.decodeResponse("""{"ok":true,"statuses":[],"other":true}""") }
+        val manyHosts = (1..400).joinToString(",") { row.replace(host, it.toString(16).padStart(64, '0')) }
+        assertTrue(manyHosts.length > WireCodec.MAX_JSON)
+        assertEquals(400, parse(manyHosts).statuses?.size)
+    }
+
     @Test fun networkSnapshotAndRevocation() {
         val network = NetworkConfig(ULong.MAX_VALUE, "wlan0", listOf("10.0.0.2/24", "fd00::1/64"))
         assertEquals("""{"command":"set_network","network":null}""", WireCodec.setNetwork(null))

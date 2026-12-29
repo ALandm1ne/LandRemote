@@ -73,13 +73,15 @@ internal fun ActionBar() {
 }
 
 @Composable
-internal fun PeerActions(enabled: Boolean, connect: (SessionMode) -> Unit) {
+internal fun PeerActions(enabled: Boolean, controlEnabled: Boolean = enabled, connect: (SessionMode) -> Unit) {
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        Button(onClick = { connect(SessionMode.CONTROL_DESKTOP) }, enabled = enabled,
+        Button(onClick = { connect(SessionMode.CONTROL_DESKTOP) }, enabled = enabled && controlEnabled,
+            contentPadding = PaddingValues(horizontal = 8.dp),
             modifier = Modifier.weight(1f).heightIn(min = 48.dp), shape = RoundedCornerShape(10.dp)) {
             Text("进入桌面")
         }
         OutlinedButton(onClick = { connect(SessionMode.READ_ONLY) }, enabled = enabled,
+            contentPadding = PaddingValues(horizontal = 8.dp),
             modifier = Modifier.weight(1f).heightIn(min = 48.dp), shape = RoundedCornerShape(10.dp)) {
             Text("仅观看", color = if (enabled) colors.secondary else colors.onSurfaceVariant)
         }

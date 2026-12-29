@@ -349,9 +349,19 @@ func (s *mobileStore) savePeer(r rendezvous.PeerRecord, sas string) error {
 	} else if r.IsRevoked() {
 		delete(data.PendingSAS, r.DeviceID)
 	}
+	// A label-only edit still fences late callbacks, but does not change
+	// the confirmed pairing that owns an existing display preference.
+	rename := exists && !paired && !r.IsRevoked() && data.PendingSAS[r.DeviceID] == "" &&
+		r.Label != old.Label && r.RevokedEpoch == old.RevokedEpoch && r.PubKey == old.PubKey &&
+		r.Role == old.Role && r.LastLANIP == old.LastLANIP
 	r.RevokedEpoch = max(r.RevokedEpoch, old.RevokedEpoch+1)
 	data.Peers[r.DeviceID] = r
-	delete(data.Display, r.DeviceID)
+	if d, ok := data.Display[r.DeviceID]; ok && rename && d.PairedAt == old.PairedAt && d.RevokedEpoch == old.RevokedEpoch {
+		d.RevokedEpoch = r.RevokedEpoch
+		data.Display[r.DeviceID] = d
+	} else {
+		delete(data.Display, r.DeviceID)
+	}
 	return s.writeJSON(peerFile, data)
 }
 

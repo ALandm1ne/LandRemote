@@ -43,6 +43,8 @@ type Client struct {
 	work                sync.WaitGroup
 	managing            bool
 	activePeer          string // reserved through BYE and transport shutdown
+	statusCache         peerStatusCache
+	statusGuard         *rendezvous.ReplayGuard
 }
 
 // A Go platform adapter can wrap the native Events proxy and supply an
@@ -180,6 +182,11 @@ func (c *Client) Request(requestJSON string) string {
 			return invalid
 		}
 		return c.status()
+	case "probe_peer_statuses":
+		if len(fields) != 0 {
+			return invalid
+		}
+		return c.probePeerStatuses()
 	case "stats":
 		if len(fields) != 0 {
 			return invalid
@@ -237,7 +244,10 @@ func (c *Client) Request(requestJSON string) string {
 		if c.sink != nil || c.activePeer != "" || c.managing {
 			return busy
 		}
-		c.profile = *profile
+		if c.profile != *profile {
+			c.statusCache = peerStatusCache{}
+			c.profile = *profile
+		}
 	case "connect":
 		var peer string
 		if json.Unmarshal(fields["peer"], &peer) != nil || peer == "" {
@@ -394,6 +404,9 @@ func (c *Client) manage(cmd string, fields map[string]json.RawMessage) string {
 	c.mu.Unlock()
 	defer func() {
 		c.mu.Lock()
+		if cmd != "list_peers" && cmd != "get_signal_config" {
+			c.statusCache = peerStatusCache{}
+		}
 		c.managing = false
 		c.mu.Unlock()
 		c.work.Done()

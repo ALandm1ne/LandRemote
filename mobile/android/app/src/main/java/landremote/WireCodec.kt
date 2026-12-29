@@ -238,6 +238,26 @@ data class PeerDirectory(
     }
 }
 
+/** Advisory snapshot only. A host still needs a confirmed pairing to connect. */
+data class PeerStatus(
+    val peerId: String, val state: String, val desktopState: String = "", val controlMode: String = "",
+    val appVersion: String = "", val updatedAt: Long = 0,
+) {
+    private companion object {
+        val states = setOf("ready", "busy", "restricted", "online", "offline", "unknown")
+        val desktops = setOf("ordinary-desktop", "login-screen", "unknown", "")
+        val modes = setOf("desktop", "read-only", "")
+        val version = Regex("""v?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?""")
+    }
+
+    init {
+        require(isDeviceId(peerId) && updatedAt >= 0)
+        require(state in states && desktopState in desktops && controlMode in modes)
+        // rendezvous.AppVersion limits the quoted JSON string to 128 bytes.
+        require(appVersion.isEmpty() || appVersion.length <= 126 && appVersion.matches(version))
+    }
+}
+
 class Pairing(val peerId: String, val sas: String) {
     init {
         require(isDeviceId(peerId) && isSas(sas))
@@ -249,6 +269,7 @@ data class ControllerResponse(
     val directory: PeerDirectory? = null, val pairing: Pairing? = null, val signal: SignalSummary? = null,
     val stats: SessionNetworkStats? = null, val mediaPrefs: MediaPrefs? = null,
     val audio: AudioPrefs? = null, val display: DisplayStateSnapshot? = null,
+    val statuses: List<PeerStatus>? = null,
 )
 
 object WireCodec {
@@ -646,6 +667,8 @@ object WireCodec {
 
     fun listPeers() = json("command" to "list_peers")
 
+    fun probePeerStatuses() = json("command" to "probe_peer_statuses")
+
     fun upsertPeer(peer: PeerRecord) = json("command" to "upsert_peer", "peer" to Nested(encodePeer(peer)))
 
     fun revokePeer(peerId: String): String {
@@ -680,6 +703,14 @@ object WireCodec {
             "device_id" to deviceId, "pubkey" to pubkey, "role" to role,
             "label" to label.takeIf { it.isNotEmpty() }, "paired_at" to pairedAt, "revoked" to revoked,
             "revoked_epoch" to revokedEpoch.takeIf { it != 0uL }, "last_lan_ip" to lastLanIp.takeIf { it.isNotEmpty() },
+        )
+    }
+
+    private fun Fields.peerStatus(): PeerStatus {
+        size(6)
+        return PeerStatus(
+            text("peer_id"), text("state"), text("desktop_state"), text("control_mode"),
+            text("app_version"), number("updated_at"),
         )
     }
 
@@ -744,6 +775,13 @@ object WireCodec {
                 val pending = if (has("pending_sas")) obj("pending_sas").strings() else emptyMap()
                 ControllerResponse(true, directory = PeerDirectory(text("device_id"), records("peers").map { it.peer() }, pending))
             }
+            has("statuses") -> {
+                size(2)
+                val statuses = records("statuses").map { it.peerStatus() }
+                val ids = mutableSetOf<String>()
+                require(statuses.all { ids.add(it.peerId) })
+                ControllerResponse(true, statuses = statuses)
+            }
             has("signal") -> {
                 size(2)
                 ControllerResponse(true, signal = obj("signal").run {
@@ -793,11 +831,13 @@ private class Fields(private val entries: Map<String, Any>) {
 }
 
 private fun parse(raw: String, allowDirectory: Boolean = false): Fields {
-    // The 1 MiB peer store can grow during JSON escaping in the list reply.
+    // Both directory replies can contain a record for every host in the 1 MiB store.
     val limit = if (allowDirectory) 2 shl 20 else WireCodec.MAX_JSON
     val length = utf8Size(raw, limit)
     require(length <= limit)
-    return RecordReader(raw).read().also { require(length <= WireCodec.MAX_JSON || it.has("peers")) }
+    return RecordReader(raw).read().also {
+        require(length <= WireCodec.MAX_JSON || it.has("peers") || it.has("statuses"))
+    }
 }
 
 /** Only the pending SAS map has dynamic keys and may be empty. */
@@ -855,7 +895,7 @@ private class RecordReader(private val raw: String) {
     }
 
     private fun array(name: String, nested: Boolean): List<Any> {
-        val records = !nested && (name == "peers" || name == "modes")
+        val records = !nested && (name == "peers" || name == "statuses" || name == "modes")
         require(records || !nested && name == "dpi_options" || nested && name == "refresh_rates_hz")
         require(eat('['))
         return buildList {

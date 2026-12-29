@@ -119,7 +119,8 @@ internal class DesktopSession(
         prefs.mode == InputMode.POINTER && prefs.floating
 
     private fun fence() {
-        owner?.setLocalInput(!watch && !shortcutEditor.editing && panel != Panel.ACTIONS && panel != Panel.GUIDE, prefs.mode)
+        owner?.setLocalInput(!watch && !shortcutEditor.editing && panel != Panel.GUIDE, prefs.mode,
+            settingsDrawer = panel == Panel.ACTIONS)
         viewer.fenceLayout(overlayOnly = true)
     }
 

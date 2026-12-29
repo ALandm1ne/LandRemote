@@ -122,6 +122,13 @@ func TestMobileDisplayRememberedByConfirmedPair(t *testing.T) {
 	}
 	loopbackCheck(t, c.Close())
 	c = openStoredClient(t, dir, secrets)
+	one.Label = "Renamed host"
+	loopbackCheck(t, c.store.Upsert(one))
+	if err := c.store.saveDisplay(one, displayPreference{}); err == nil {
+		t.Fatal("stale display callback accepted after rename")
+	}
+	one, _, err := c.store.CheckAllowed(one.DeviceID)
+	loopbackCheck(t, err)
 	if _, pref, err := c.store.allowedPeer(two.DeviceID); err != nil || pref.Enabled || pref.OnConnect != nil {
 		t.Fatal("leaked preference across peers")
 	}
