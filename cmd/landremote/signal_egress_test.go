@@ -254,3 +254,94 @@ func TestNonLoopbackRequiresPolicy(t *testing.T) {
 		}
 	}
 }
+
+func TestRoutedDirectPairScope(t *testing.T) {
+	for _, tc := range []struct {
+		source, peer, public string
+		bits                 int
+	}{
+		{"10.170.1.8", "10.195.1.9", "203.0.113.14", 16},
+		{"2001:db8:1::8", "2001:db8:2::9", "2001:db8:3::14", 64},
+	} {
+		s, _ := egressFixture()
+		a := &s.Sources[0]
+		a.IP = netip.MustParseAddr(tc.source)
+		a.PrefixLen = tc.bits
+		s.AllLocalIPs[a.IP] = true
+		peer := netip.MustParseAddr(tc.peer)
+		public := netip.MustParseAddr(tc.public)
+		empty := netip.Addr{}
+		p := rendezvous.SignalProfile{}
+		cfg, err := desktopPairController(t.Context(), p, nil, desktopPairRequest{DirectAddr: netip.AddrPortFrom(peer, 1234).String()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := cfg.DialPolicy.(profileDialPolicy)
+		if _, err := d.bindings(s, empty, peer); err != nil {
+			t.Fatal("manual target", err)
+		}
+		_, host, err := approvedListenWithPolicy(s, directPairPolicy(p), ":0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := host.bindings[0]
+		if !b.AllowsPeer(peer) || !b.AllowsPeer(public) || b.AllowsPeer(a.IP) {
+			t.Fatal("temporary host scope")
+		}
+		for _, bad := range []string{"127.0.0.1", "169.254.1.2", "198.18.0.1", "100.64.0.1", "224.0.0.1", "::1", "fe80::1", "fd7a:115c:a1e0::1", "ff02::1"} {
+			if b.AllowsPeer(netip.MustParseAddr(bad)) {
+				t.Fatal("unsafe peer", bad)
+			}
+		}
+		_, persistent, err := approvedListen(s, p, ":0")
+		if err != nil || persistent.bindings[0].AllowsPeer(peer) {
+			t.Fatal("persistent listener widened", err)
+		}
+		local := netip.PrefixFrom(a.IP, tc.bits).Masked().String()
+		remote := netip.PrefixFrom(peer, tc.bits).Masked().String()
+		for _, limits := range [][]string{{local}, {remote}} {
+			p.AllowedCIDRs = limits
+			if _, err := directPairPolicy(p).bindings(s, empty, peer); !errors.Is(err, ErrEgressDenied) {
+				t.Fatal("CIDR bypass", limits, err)
+			}
+		}
+		p.AllowedCIDRs = []string{local, remote}
+		bs, err := directPairPolicy(p).bindings(s, empty, peer)
+		if err != nil || bs[0].AllowsPeer(public) {
+			t.Fatal("explicit CIDRs", err)
+		}
+		p = rendezvous.SignalProfile{AllowedInterfaces: []string{"other"}}
+		if _, err := directPairPolicy(p).bindings(s, empty, peer); !errors.Is(err, ErrEgressDenied) {
+			t.Fatal("interface bypass")
+		}
+		a.Description = "Mihomo Proxy"
+		classifySource(a)
+		if _, err := d.bindings(s, empty, peer); !errors.Is(err, ErrEgressDenied) {
+			t.Fatal("proxy fallback")
+		}
+	}
+}
+
+func TestDiscoveredPairRetainsOnLinkScope(t *testing.T) {
+	enableTestLAN(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	code, _ := rendezvous.GeneratePairCode()
+	p := rendezvous.SignalProfile{}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		advertisePair(ctx, p, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1234}, code)
+	}()
+	cfg, err := desktopPairController(ctx, p, nil, desktopPairRequest{Code: code})
+	cancel()
+	<-done
+	if err != nil || cfg.Addr != "127.0.0.1:1234" {
+		t.Fatal("discovery", cfg.Addr, err)
+	}
+	d := cfg.DialPolicy.(profileDialPolicy)
+	s, _ := egressFixture()
+	if _, err := d.bindings(s, netip.Addr{}, netip.MustParseAddr("10.195.1.9")); !errors.Is(err, ErrEgressDenied) {
+		t.Fatal("discovery accepted routed peer")
+	}
+}
