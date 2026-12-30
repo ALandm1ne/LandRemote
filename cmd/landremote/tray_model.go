@@ -91,6 +91,7 @@ type trayModel struct {
 	qtViewers             bool                                                     // desktop-bridge owns Qt; tray and standalone retain their native viewer
 	qtLaunch              *qtViewerLaunch
 	viewer                *localViewer
+	assistInbound         bool
 	pairing               bool
 	msg                   string
 	pairState             desktopPairState
@@ -132,7 +133,7 @@ func (m *trayModel) maintenanceBackend(begin bool) (controllerBackend, error) {
 	if m != nil {
 		m.mu.Lock()
 		defer m.mu.Unlock()
-		if b := m.backendLocked(); b != nil && !m.pairing && (!begin || m.maintenanceID == "") {
+		if b := m.backendLocked(); b != nil && !m.pairing && (!begin || m.maintenanceID == "" && !m.assistInbound) {
 			if begin {
 				// Reserve against pairing, restarts and new viewers before IPC.
 				// A lost reply may mean the worker already began draining.
@@ -166,6 +167,14 @@ func (m *trayModel) mergeViewerLocked(s *MaintenanceStatus, a *SessionActivitySn
 	}
 	a.ModelID, a.ModelRevision = m.ModelID, m.activityRevision
 	a.ModelAdmissionRevision = m.admissionRevision
+	if m.assistInbound {
+		// Only the assist runtime can revoke this independent local lease.
+		a.Busy, a.SessionBusy, a.CanDisconnectInbound = true, true, false
+		a.InboundState = "connected"
+		if m.external != nil {
+			a.ActiveSessions++
+		}
+	}
 	if v := m.viewer; v != nil {
 		a.SessionBusy = true
 		a.CanStopOutbound = v.cancel != nil && v.done != nil
@@ -248,7 +257,7 @@ func (m *trayModel) beginMaintenanceV2(ctx context.Context, id string, expected 
 		m.mu.Unlock()
 		return maintenanceUnavailable(errMaintenanceBusy), errMaintenanceBusy
 	}
-	if m.pairing || expected.ModelID == "" || expected.ModelID != m.ModelID ||
+	if m.pairing || m.assistInbound || expected.ModelID == "" || expected.ModelID != m.ModelID ||
 		!m.maintenance && expected.ModelRevision != m.activityRevision {
 		m.mu.Unlock()
 		return maintenanceUnavailable(errActivityChanged), errActivityChanged

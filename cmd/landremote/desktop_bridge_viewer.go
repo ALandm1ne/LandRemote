@@ -109,6 +109,7 @@ func (b *desktopBridge) bindViewerIdentity(s *workbenchSnapshot) bool {
 // The shell passes through extra descriptor keys. Only sessions advertised
 // through the bridge offer v2. Older viewers continue to send Hello v1.
 type qtViewerSession struct {
+	Ephemeral bool `json:"ephemeral,omitempty"`
 	HostUpdateControls  bool                    `json:"hostUpdateControls,omitempty"`
 	RemoteHostUpdate    *remoteHostUpdateStatus `json:"remoteHostUpdate,omitempty"`
 	UpdateGeneration    uint64                  `json:"updateGeneration,string,omitempty"`
@@ -132,6 +133,9 @@ type qtViewerSession struct {
 // descriptor shape intact, and extend that same object for a pinned launch.
 func (s qtViewerSession) MarshalJSON() ([]byte, error) {
 	type descriptor qtViewerSession
+	if s.Ephemeral {
+		return marshalAssistViewer(s)
+	}
 	if s.ServerPID == 0 {
 		return json.Marshal(descriptor(s))
 	}
@@ -292,7 +296,7 @@ func (b *desktopBridge) modelReply(snapshot bool, started *qtViewerSession, code
 	if m.viewer != nil {
 		connected := m.viewer.verified && m.viewer.reveal != nil
 		if m.viewer.qt != nil {
-			current := m.viewer.qt.snapshot()
+			current := snapshotDesktopViewer(m.viewer.qt)
 			connected = current.State == "connected"
 			if snapshot || (started != nil && started.SessionID == current.SessionID) {
 				viewerSession = &current
