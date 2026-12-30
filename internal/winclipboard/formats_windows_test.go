@@ -25,7 +25,8 @@ func TestFormatSelectionBeforeFetch(t *testing.T) {
 		{clipboardwire.KindText, []uintptr{cfDrop, cfText}, 0},
 		{clipboardwire.KindImagePNG, []uintptr{cfDrop, pngID}, 0},
 		{clipboardwire.KindFileList, []uintptr{cfText, pngID, cfDIB}, 0},
-		{clipboardwire.KindFileList, []uintptr{cfText, pngID, cfDrop}, cfDrop},
+		// Automatic file copies require both clipboard and file grants.
+		{clipboardwire.KindFileList, []uintptr{cfText, pngID, cfDrop}, 0},
 		{clipboardwire.KindText, []uintptr{pngID, cfText}, cfText},
 		{clipboardwire.KindImagePNG, []uintptr{pngID, cfDIB, cfText}, pngID},
 		{clipboardwire.KindImagePNG, []uintptr{cfDIB, cfText}, cfDIB},
@@ -34,6 +35,10 @@ func TestFormatSelectionBeforeFetch(t *testing.T) {
 		if got := n.selectFormat(func(id uintptr) bool { return slices.Contains(tc.available, id) }); got != tc.want {
 			t.Fatal(tc, got)
 		}
+	}
+	n := native{png: pngID, w: &Watcher{opts: Options{AllowedKind: func(k clipboardwire.Kind) bool { return k == clipboardwire.KindFileList || k == clipboardwire.KindText }}}}
+	if got := n.selectFormat(func(uintptr) bool { return true }); got != cfDrop {
+		t.Fatal("dual grant denied HDROP", got)
 	}
 }
 

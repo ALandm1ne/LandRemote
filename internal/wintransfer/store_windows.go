@@ -82,6 +82,10 @@ func (d directory) last() windows.Handle { return d[len(d)-1] }
 // Pin each ancestor against rename and check the opened object, then perform
 // create/rename/delete by handle. Never follow a peer-selected path at commit.
 func pin(dir string) (directory, error) {
+	return pinWithAccess(dir, windows.FILE_READ_ATTRIBUTES)
+}
+
+func pinWithAccess(dir string, access uint32) (directory, error) {
 	dir = filepath.FromSlash(dir)
 	if len(dir) < 3 || dir[1:3] != ":\\" || !((dir[0] >= 'a' && dir[0] <= 'z') || (dir[0] >= 'A' && dir[0] <= 'Z')) {
 		return nil, errors.New("destination requires local drive path")
@@ -105,7 +109,7 @@ func pin(dir string) (directory, error) {
 	var d directory
 	var parent windows.Handle
 	for _, name := range names {
-		h, e := nativeOpen(parent, name, windows.FILE_READ_ATTRIBUTES, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, windows.FILE_OPEN, windows.FILE_DIRECTORY_FILE)
+		h, e := nativeOpen(parent, name, access, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, windows.FILE_OPEN, windows.FILE_DIRECTORY_FILE)
 		if e != nil {
 			d.close()
 			return nil, &os.PathError{Op: "pin directory", Path: name, Err: e}
@@ -129,10 +133,11 @@ func CheckNoReparsePointEscape(dir string) error {
 }
 
 type temp struct {
-	user *UserContext
-	dir  directory
-	file *os.File
-	base string
+	user   *UserContext
+	dir    directory
+	file   *os.File
+	base   string
+	ticket *DiskRouteTicket // non-nil when dir belongs to the group, not this file
 
 	dispose   func(windows.Handle) error
 	closePin  func(windows.Handle) error
@@ -159,25 +164,35 @@ func (s Store) createTemp(dir string, f transfer.OfferFile) (out *temp, err erro
 		if e != nil {
 			return e
 		}
-		var random [16]byte
-		rand.Read(random[:])
-		name := ".landremote-part-" + hex.EncodeToString(random[:]) + ".tmp"
-		h, e := nativeOpen(d.last(), name, windows.FILE_GENERIC_WRITE|windows.DELETE, 0, windows.FILE_CREATE, windows.FILE_NON_DIRECTORY_FILE)
+		out, e = s.openTemp(d, dir, f)
 		if e != nil {
 			d.close()
-			return e
 		}
-		out = &temp{
-			user: s.User, dir: d, file: os.NewFile(uintptr(h), filepath.Join(dir, name)), base: f.Name,
-			dispose: markForDeletion, closePin: windows.CloseHandle, closeFile: (*os.File).Close,
-		}
-		return nil
+		return e
 	})
 	return
 }
 
+func (s Store) openTemp(d directory, dir string, f transfer.OfferFile) (*temp, error) {
+	var random [16]byte
+	rand.Read(random[:])
+	name := ".landremote-part-" + hex.EncodeToString(random[:]) + ".tmp"
+	h, e := nativeOpen(d.last(), name, windows.FILE_GENERIC_WRITE|windows.DELETE, 0, windows.FILE_CREATE, windows.FILE_NON_DIRECTORY_FILE)
+	if e != nil {
+		return nil, e
+	}
+	return &temp{
+		user: s.User, dir: d, file: os.NewFile(uintptr(h), filepath.Join(dir, name)), base: f.Name,
+		dispose: markForDeletion, closePin: windows.CloseHandle, closeFile: (*os.File).Close,
+	}, nil
+}
+
 func (t *temp) Write(p []byte) (n int, err error) {
 	err = WithUserImpersonation(t.user, func() (e error) {
+		if t.ticket != nil {
+			n, e = t.ticket.write(t, p)
+			return e
+		}
 		n, e = t.file.Write(p)
 		return e
 	})
@@ -187,6 +202,9 @@ func (t *temp) Write(p []byte) (n int, err error) {
 func (t *temp) close() error {
 	file, pins := t.file, t.dir
 	t.file, t.dir = nil, nil
+	if t.ticket != nil {
+		pins = nil
+	}
 	err := t.closeFile(file)
 	if err = errors.Join(err, pins.closeWith(t.closePin)); err != nil {
 		return errors.Join(transfer.ErrTempClose, err)
@@ -258,13 +276,18 @@ func (t *temp) Publish() (name string, err error) {
 		var moveErr error
 		var e error
 		name, e = transfer.UniqueFileName(t.base, func(n string) bool {
-			moveErr = t.rename(n)
+			if t.ticket != nil {
+				moveErr = t.ticket.publish(t, n)
+			} else {
+				moveErr = t.rename(n)
+			}
 			return errors.Is(moveErr, windows.STATUS_OBJECT_NAME_COLLISION)
 		})
 		if e != nil {
 			return e
 		}
 		if moveErr != nil {
+			name = ""
 			return moveErr
 		}
 		return t.close()

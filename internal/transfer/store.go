@@ -26,6 +26,22 @@ type FileStore interface {
 	Create(directory string, file OfferFile) (*Incoming, error)
 }
 
+// TransactionalStore is an opt-in, per-session capability. BeginReceive must
+// exclusively consume a matching reservation before the receiver sends Accepted.
+// Resolve must also reject reserved IDs used with any other target kind.
+type TransactionalStore interface {
+	BeginReceive(Offer) (ReceiveTransaction, error)
+}
+
+// ReceiveTransaction owns one pinned destination for the whole group. Abort
+// may remove partial files only, never a successful publication.
+type ReceiveTransaction interface {
+	Create(OfferFile) (*Incoming, error)
+	Validate() error
+	Finish() error
+	Abort() error
+}
+
 type Incoming struct {
 	temp          TempFile
 	size, written int64
@@ -61,6 +77,12 @@ func (f *Incoming) Commit(size int64, sum [32]byte) (string, error) {
 		return "", errors.Join(errors.New("file size or SHA-256 mismatch"), f.Abort())
 	}
 	name, e := f.temp.Publish()
+	// A backend reporting a close error after successful rename has already
+	// committed the file. Preserve the evidence and never attempt deletion.
+	if name != "" && errors.Is(e, ErrTempClose) {
+		f.closed = true
+		return name, e
+	}
 	if e != nil {
 		return "", errors.Join(e, f.Abort())
 	}

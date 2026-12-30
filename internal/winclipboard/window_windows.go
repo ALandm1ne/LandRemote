@@ -3,6 +3,7 @@
 package winclipboard
 
 import (
+	"context"
 	"errors"
 	"runtime"
 	"sync"
@@ -60,6 +61,11 @@ func windowProc(hwnd uintptr, msg uint32, w, l uintptr) uintptr {
 	if entry, ok := windowsByHandle.Load(hwnd); ok {
 		win := entry.(listenerWindow)
 		switch msg {
+		case retireFilesMessage:
+			if win.n.w.expireFiles != nil {
+				win.n.w.expireFiles()
+			}
+			return 0
 		case installFilesMessage:
 			select {
 			case install := <-win.n.w.fileInstalls:
@@ -115,9 +121,10 @@ func initClass() {
 // OLE keeps the data object in its creating apartment. Queue work on the
 // locked listener thread without ever posting Go pointers in window messages.
 const installFilesMessage = 0x8000 + 1
+const retireFilesMessage = 0x8000 + 2
 
 // Dispatch to the listener HWND so a nested OLE message loop can run the
-// job. The watcher lock serializes callers. Invalidate even a dequeued
+// job. The publication lock serializes callers. Invalidate even a dequeued
 // callback if its caller stops waiting, and free a dropped message's slot.
 func (w *Watcher) dispatchFileInstall(postInstall func() bool, stopped <-chan struct{}, timeout time.Duration, install func(func() bool)) error {
 	var abandoned atomic.Bool
@@ -149,27 +156,46 @@ func (w *Watcher) dispatchFileInstall(postInstall func() bool, stopped <-chan st
 }
 
 func (w *Watcher) initFileApartment(hwnd uintptr, stopped <-chan struct{}) func() {
-	var release func() // STA only
 	var fileOwner atomic.Uintptr
+	var release func() // STA only
+	var lease context.Context
+	retire := func() {
+		if release != nil {
+			fileOwner.Store(0)
+			old := release
+			release = nil // OleIsCurrentClipboard can re-enter this STA.
+			old()
+		}
+	}
+	w.expireFiles = func() {
+		if release != nil && lease.Err() != nil {
+			retire()
+		}
+	}
 	w.ownsFiles = func() bool {
 		h, _, _ := owner.Call()
 		return h != 0 && h == fileOwner.Load()
 	}
-	w.installFiles = func(m *DelayedFileOfferManager, id clipboardwire.Ref, expected uint32) (uint32, error) {
-		var seq uint32
-		var err error
-		postInstall := func() bool {
-			ok, _, _ := post.Call(hwnd, installFilesMessage, 0, 0)
-			return ok != 0
+	w.installFiles = func(m *DelayedFileOfferManager, id clipboardwire.Ref, expected uint32, epoch, generation uint64) (InstallResult, error) {
+		result := InstallResult{PublishEpoch: epoch, Outcome: InstallUnchanged}
+		ctx, err := m.lease(id)
+		if err != nil {
+			return result, err
 		}
-		dispatchErr := w.dispatchFileInstall(postInstall, stopped, 2*time.Second, func(abandoned func() bool) {
+		var started atomic.Bool
+		dispatchErr := w.runSTA(func(abandoned func() bool) {
+			started.Store(true)
+			if abandoned() {
+				err = ErrPaused
+				return
+			}
 			if w.ops.sequence() != expected {
 				err = ErrNoUpdate
 				return
 			}
 			var published atomic.Uintptr
 			allowed := func() bool {
-				if abandoned() || w.closing.Load() || w.paused.Load() || !w.opts.Allowed() ||
+				if abandoned() || generation != w.transition.Load() || w.closing.Load() || w.paused.Load() || !w.opts.Allowed() ||
 					!w.permit(clipboardwire.KindText) || !w.permit(clipboardwire.KindFileList) {
 					return false
 				}
@@ -181,34 +207,40 @@ func (w *Watcher) initFileApartment(hwnd uintptr, stopped <-chan struct{}) func(
 				}
 				return true
 			}
-			cleanup, h, e := setOLEFiles(m, id, allowed)
+			cleanup, h, e := publishOLE(m, id, allowed, epoch, &result)
 			if e != nil {
+				if result.Outcome != InstallUnchanged {
+					retire()
+				}
 				err = e
 				return
 			}
-			if release != nil {
-				release()
-			}
-			release = cleanup
-			seq = w.ops.sequence()
+			retire()
+			lease = ctx
+			stop := context.AfterFunc(ctx, func() { post.Call(hwnd, retireFilesMessage, 0, 0) })
+			release = func() { stop(); cleanup() }
+			seq := w.ops.sequence()
+			result.Sequence = seq
 			published.Store(h)
 			fileOwner.Store(h)
 			if h == 0 || seq == 0 || !allowed() {
 				err = ErrNoUpdate
-				cleanup()
+				retire()
 				fileOwner.Store(0)
+			} else {
+				result.Outcome = InstallPublished
 			}
 		})
 		if dispatchErr != nil {
-			return 0, dispatchErr
+			outcome := InstallUnchanged
+			if started.Load() {
+				outcome = InstallUnknown
+			}
+			return InstallResult{PublishEpoch: epoch, Outcome: outcome}, dispatchErr
 		}
-		return seq, err
+		return result, err
 	}
-	return func() {
-		if release != nil {
-			release()
-		}
-	}
+	return retire
 }
 
 func NewWatcher(o Options) (*Watcher, error) {
@@ -251,9 +283,7 @@ func NewWatcher(o Options) (*Watcher, error) {
 		}
 		n := native{h, pngID, w}
 		w.ops = n
-		if o.LazyFiles {
-			w.fileInstalls = make(chan func(), 1)
-		}
+		w.fileInstalls = make(chan func(), 1)
 		windowsByHandle.Store(h, listenerWindow{n, events})
 		defer windowsByHandle.Delete(h)
 		w.ResetBaseline()
@@ -264,6 +294,27 @@ func NewWatcher(o Options) (*Watcher, error) {
 		}
 		thread := uintptr(windows.GetCurrentThreadId())
 		stoppedSTA := make(chan struct{})
+		var installing bool // STA only, including reentrant COM message loops
+		w.runSTA = func(job func(func() bool)) error {
+			var busy bool
+			err := w.dispatchFileInstall(func() bool {
+				ok, _, _ := post.Call(h, installFilesMessage, 0, 0)
+				return ok != 0
+			}, stoppedSTA, 2*time.Second, func(abandoned func() bool) {
+				// A timed-out older installation may still be in OleSetClipboard.
+				if installing {
+					busy = true
+					return
+				}
+				installing = true
+				defer func() { installing = false }()
+				job(abandoned)
+			})
+			if err == nil && busy {
+				return clipboardwire.ErrFileBusy
+			}
+			return err
+		}
 		if o.LazyFiles {
 			defer w.initFileApartment(h, stoppedSTA)()
 		}

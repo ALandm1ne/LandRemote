@@ -208,7 +208,11 @@ func streamFileRange(ctx context.Context, req FileContentPullReq, read ReadFileR
 	if n != len(data) {
 		return io.ErrUnexpectedEOF
 	}
-	if err := send(ctx, FileContentPullResp{req, sha256.Sum256(data)}); err != nil {
+	sum := sha256.Sum256(data)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := send(ctx, FileContentPullResp{req, sum}); err != nil {
 		return err
 	}
 	for pos := 0; pos < len(data); pos += MaxChunkPayload {

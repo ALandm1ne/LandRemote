@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -22,10 +23,11 @@ const (
 type TargetKind string
 
 const (
-	Downloads TargetKind = "downloads"
-	Drop      TargetKind = "drop"
-	Explicit  TargetKind = "explicit"
-	Clipboard TargetKind = "clipboard"
+	Downloads  TargetKind = "downloads"
+	Drop       TargetKind = "drop"
+	Explicit   TargetKind = "explicit"
+	Clipboard  TargetKind = "clipboard"
+	DropTicket TargetKind = "drop_ticket_v1"
 )
 
 type OfferFile struct {
@@ -85,6 +87,12 @@ func (o Offer) Validate() error {
 	}
 	switch o.TargetKind {
 	case Downloads, Clipboard, Drop, Explicit:
+	case DropTicket:
+		// Ticket v1 is viewer to host only. Its opaque transfer ID is the
+		// entire destination. No path or stale coordinate may override it.
+		if o.TransferID&1 == 0 || o.TransferID>>63 != 0 || o.DropX != 0 || o.DropY != 0 {
+			return errors.New("invalid drop ticket")
+		}
 	default:
 		return errors.New("unknown target kind")
 	}
@@ -93,7 +101,11 @@ func (o Offer) Validate() error {
 	}
 	var total int64
 	seen := make(map[uint32]bool)
-	for _, f := range o.Files {
+	var names map[string]bool
+	if o.TargetKind == DropTicket {
+		names = make(map[string]bool, len(o.Files))
+	}
+	for i, f := range o.Files {
 		if err := ValidateFileName(f.Name); err != nil {
 			return err
 		}
@@ -102,6 +114,13 @@ func (o Offer) Validate() error {
 		}
 		seen[f.FileID] = true
 		total += f.Size
+		if o.TargetKind == DropTicket {
+			name := strings.ToUpper(f.Name)
+			if f.FileID != uint32(i+1) || names[name] || total > 1<<40 {
+				return errors.New("invalid drop file group")
+			}
+			names[name] = true
+		}
 	}
 	return nil
 }

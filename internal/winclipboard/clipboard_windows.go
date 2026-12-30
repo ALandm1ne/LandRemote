@@ -58,9 +58,13 @@ func (n native) sequence() uint32 {
 }
 
 func (n native) opened(allowed func() bool, fn func() error) (err error) {
+	return n.tryOpen(5, allowed, fn)
+}
+
+func (n native) tryOpen(attempts int, allowed func() bool, fn func() error) (err error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	for i := 0; i < 5; i++ {
+	for i := 0; i < attempts; i++ {
 		if !allowed() {
 			return ErrPaused
 		}
@@ -77,7 +81,7 @@ func (n native) opened(allowed func() bool, fn func() error) (err error) {
 			return fn()
 		}
 		err = e
-		if i < 4 {
+		if i+1 < attempts {
 			time.Sleep(10 * time.Millisecond)
 		}
 	}
@@ -178,7 +182,11 @@ func (n native) readHDROP(expected uintptr, allowed func() bool) (Content, uint3
 }
 
 func (n native) readClipboard(expected uintptr, allowed func() bool) (c Content, seq uint32, err error) {
-	err = n.opened(allowed, func() error {
+	attempts := 5
+	if expected != 0 {
+		attempts = 1
+	} // revalidation owns the single shared retry budget
+	err = n.tryOpen(attempts, allowed, func() error {
 		hwnd, _, _ := owner.Call()
 		if hwnd == n.window || expected != 0 && hwnd != expected {
 			return ErrNoUpdate

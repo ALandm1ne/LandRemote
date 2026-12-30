@@ -4,10 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"landremote/internal/clipboardwire"
+	diag "landremote/internal/interactiondiag"
 )
 
 // RenderHandler runs off the message thread. Bind the receiver to request,
@@ -36,6 +40,7 @@ type delayedOps interface {
 // thread. Window callbacks never acquire Watcher.mu, even during teardown.
 type renderer struct {
 	mu        sync.Mutex
+	epoch     uint64
 	offer     clipboardwire.Message
 	cache     map[clipboardwire.Format]Rendered
 	published map[uintptr]bool
@@ -44,7 +49,10 @@ type renderer struct {
 }
 
 func (w *Watcher) permit(k clipboardwire.Kind) bool {
-	return w.opts.AllowedKind == nil || w.opts.AllowedKind(k)
+	if w.opts.AllowedKind == nil {
+		return true
+	}
+	return w.opts.AllowedKind(k) && (k != clipboardwire.KindFileList || w.opts.AllowedKind(clipboardwire.KindText))
 }
 func (w *Watcher) permitFormat(f clipboardwire.Format) bool {
 	return (f&clipboardwire.FormatUTF8 == 0 || w.permit(clipboardwire.KindText)) &&
@@ -69,16 +77,18 @@ func (w *Watcher) destroyOffer() (unresolved bool) {
 		want += 2
 	}
 	unresolved = len(r.published) < want
+	r.epoch = 0
 	r.offer = clipboardwire.Message{}
 	r.cache = nil
 	r.published = nil
 	return
 }
 
-func (w *Watcher) activate(m clipboardwire.Message) {
+func (w *Watcher) activate(m clipboardwire.Message, epoch uint64) {
 	w.destroyOffer()
 	r := &w.render
 	r.mu.Lock()
+	r.epoch = epoch
 	r.offer = m
 	r.cache = make(map[clipboardwire.Format]Rendered, 2)
 	r.published = make(map[uintptr]bool, 3)
@@ -86,63 +96,141 @@ func (w *Watcher) activate(m clipboardwire.Message) {
 }
 
 func (w *Watcher) InstallRemoteOffer(m clipboardwire.Message) error {
+	_, err := w.InstallRemoteOfferResult(m)
+	return err
+}
+
+// RenderBinding resolves the exact activated (possibly still staged) offer
+// without relying on the transport's last committed remote pointer.
+func (w *Watcher) RenderBinding(id clipboardwire.Ref) (clipboardwire.Message, uint64, bool) {
+	r := &w.render
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.epoch == 0 || r.offer.Ref != id || w.paused.Load() || w.closing.Load() {
+		return clipboardwire.Message{}, 0, false
+	}
+	return r.offer, r.epoch, true
+}
+
+func (w *Watcher) InstallRemoteOfferResult(m clipboardwire.Message) (InstallResult, error) {
+	unchanged := InstallResult{Outcome: InstallUnchanged}
 	if m.Opcode != clipboardwire.OpOffer || m.Validate() != nil {
-		return ErrUnsupported
+		return unchanged, ErrUnsupported
 	}
 	expected := w.ops.sequence()
 	var cleanup func()
+	w.publicationMu.Lock()
 	w.mu.Lock()
 	defer func() {
 		w.mu.Unlock()
+		w.publicationMu.Unlock()
 		if cleanup != nil {
 			cleanup()
 		}
 	}()
 	if !w.gate() || !w.permitFormat(m.Format) {
-		return ErrPaused
+		return unchanged, ErrPaused
 	}
 	ops, ok := w.ops.(delayedOps)
 	if !ok || w.opts.Render == nil {
-		return ErrUnsupported
+		return unchanged, ErrUnsupported
 	}
 	if m.Origin == w.opts.originID() || w.echo.SuppressOffer(m.Ref) {
-		return nil
+		return InstallResult{Outcome: InstallSuppressed}, nil
 	}
 	if expected == 0 || w.ops.sequence() != expected {
-		return ErrNoUpdate
+		return unchanged, ErrNoUpdate
 	}
-	valid := func() bool { return w.allowed() && w.permitFormat(m.Format) }
-	var active bool
-	seq, err := ops.install(m, expected, valid, func() {
-		w.activate(m)
-		active = true
-	})
-	if err == nil && (!active || seq == 0 || w.ops.sequence() != seq) {
-		err = ErrNoUpdate
+	txn, finish := w.beginPublication(m.Ref)
+	grant := w.transition.Load()
+	valid := func() bool {
+		return w.transition.Load() == grant && !w.paused.Load() && !w.closing.Load() && w.opts.Allowed() && w.permitFormat(m.Format)
 	}
-	if err != nil || !valid() {
-		if active && w.destroyOffer() {
-			_ = ops.discard()
+	var err error
+	result := txn
+	var started atomic.Bool
+	job := func(abandoned func() bool) {
+		started.Store(true)
+		if abandoned() {
+			err = ErrPaused
+			return
+		}
+		event := diag.Event{Stage: diag.PublicationNativeStarted, Operation: m.UpdateID, GrantRev: m.Generation, PublishRev: txn.PublishEpoch}
+		event.ParentSequence = diag.Record(event)
+		allowed := func() bool { return !abandoned() && valid() }
+		active := false
+		result.Sequence, err = ops.install(m, expected, allowed, func() {
+			result.Outcome = InstallPartial
+			if allowed() {
+				w.activate(m, txn.PublishEpoch)
+				active = true
+			}
+		})
+		if err == nil && (!active || result.Sequence == 0 || w.ops.sequence() != result.Sequence) {
+			result.Outcome = InstallReplaced
+			err = ErrNoUpdate
+		}
+		if err == nil && !allowed() {
+			err = ErrPaused
 		}
 		if err != nil {
-			return err
+			var eno syscall.Errno
+			if errors.As(err, &eno) {
+				result.Win32 = uint32(eno)
+			}
+			if active {
+				w.destroyOffer()
+			}
+		} else {
+			result.Outcome = InstallPublished
+			result.OwnerCurrent = true
 		}
-		return ErrPaused
+		event.Stage, event.Win32, event.Cause = diag.PublicationNativeReturned, result.Win32, uint16(result.Outcome)
+		diag.Record(event)
+	}
+	w.mu.Unlock()
+	var dispatchErr error
+	if w.runSTA != nil {
+		dispatchErr = w.runSTA(job)
+	} else {
+		job(func() bool { return false })
+	}
+	w.mu.Lock()
+	if dispatchErr != nil {
+		// The STA can still own result and err. Never inspect either on timeout.
+		if !started.Load() {
+			finish(false)
+			return txn, dispatchErr
+		}
+		txn.Outcome = InstallUnknown
+		w.destroyOffer()
+		finish(true)
+		return txn, dispatchErr
+	}
+	finish(result.Outcome != InstallUnchanged)
+	if err != nil {
+		return result, err
+	}
+	if !valid() {
+		w.destroyOffer()
+		result.Outcome = InstallPartial
+		return result, ErrPaused
 	}
 	r := &w.render
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.offer.Ref != m.Ref {
-		return ErrNoUpdate
+	if r.offer.Ref != m.Ref || r.epoch != txn.PublishEpoch {
+		result.Outcome = InstallReplaced
+		result.OwnerCurrent = false
+		return result, ErrNoUpdate
 	}
-	w.echo.RecordOffer(m.Ref, seq)
-	w.lastSeq = seq
-	w.pending = nil
-	w.dropSnapshot()
+	w.echo.RecordOffer(m.Ref, result.Sequence)
+	w.lastSeq = result.Sequence
 	if w.opts.CommitRemoteOffer != nil {
 		cleanup = w.opts.CommitRemoteOffer(m)
 	}
-	return nil
+	diag.Record(diag.Event{Stage: diag.PublicationCommitted, Operation: m.UpdateID, GrantRev: m.Generation, PublishRev: txn.PublishEpoch})
+	return result, nil
 }
 
 func renderTimeout(f clipboardwire.Format) time.Duration {
@@ -162,6 +250,7 @@ func (w *Watcher) resolve(f clipboardwire.Format, cachedOnly bool) (clipboardwir
 	r := &w.render
 	r.mu.Lock()
 	m := r.offer
+	epoch := r.epoch
 	if m.Format&f == 0 {
 		r.mu.Unlock()
 		return zero, Rendered{}, ErrNoUpdate
@@ -224,7 +313,7 @@ wait:
 	allowed := !w.paused.Load() && !w.closing.Load() && w.opts.Allowed() && w.permitFormat(f)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.offer.Ref != m.Ref || r.next != req.RequestID {
+	if r.epoch != epoch || r.offer.Ref != m.Ref || r.next != req.RequestID {
 		return zero, Rendered{}, ErrNoUpdate
 	}
 	r.cancel = nil

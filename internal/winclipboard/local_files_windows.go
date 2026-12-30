@@ -11,6 +11,7 @@ import (
 
 	"golang.org/x/sys/windows"
 	"landremote/internal/clipboardwire"
+	diag "landremote/internal/interactiondiag"
 )
 
 // LocalFileOffer runs in the interactive endpoint, including the Medium IL
@@ -22,11 +23,25 @@ func LocalFileOffer(ctx context.Context, id clipboardwire.Ref, paths []string, a
 
 // Bind revalidation to the exact metadata used by the async file offer.
 func (c Content) LocalFileOffer(ctx context.Context, id clipboardwire.Ref, allowed func() bool) (clipboardwire.FileOffer, clipboardwire.ReadFileRange, error) {
+	group, err := c.enumerateFiles(ctx, id, allowed)
+	if err != nil {
+		return clipboardwire.FileOffer{}, nil, err
+	}
+	return group.Offer(), group.read, nil
+}
+
+func (c Content) enumerateFiles(ctx context.Context, id clipboardwire.Ref, allowed func() bool) (*localFiles, error) {
 	paths := c.LocalPaths
 	if len(paths) == 0 || len(paths) > clipboardwire.MaxFileEntries || allowed == nil {
-		return clipboardwire.FileOffer{}, nil, ErrUnsupported
+		return nil, ErrUnsupported
 	}
 	gate := func() bool { return ctx.Err() == nil && allowed() }
+	if c.identity != nil && c.identity.watcher != nil {
+		c.identity.log(diag.SourceEnumerationBegin, 0)
+		if !c.identity.EnumerationAlive() {
+			return nil, ErrPaused
+		}
+	}
 	group := localFiles{offer: clipboardwire.FileOffer{OfferID: id}, allowed: gate}
 	var roots []localFile
 	for _, path := range paths {
@@ -35,49 +50,64 @@ func (c Content) LocalFileOffer(ctx context.Context, id clipboardwire.Ref, allow
 			return group.add(parent, name, path, name)
 		})
 		if err != nil {
-			return clipboardwire.FileOffer{}, nil, err
+			return nil, err
 		}
 		roots = append(roots, group.files[index])
 	}
 	if !gate() {
-		return clipboardwire.FileOffer{}, nil, ErrPaused
+		return nil, ErrPaused
 	}
 	if err := group.offer.Validate(); err != nil {
-		return clipboardwire.FileOffer{}, nil, err
+		return nil, err
 	}
 	if identity := c.identity; identity != nil {
 		identity.mu.Lock()
-		identity.sameSource = func(allowed func() bool) bool {
-			for _, root := range roots {
-				err := withFileParent(root.path, allowed, func(parent windows.Handle, name string) error {
-					h, info, err := openClipboardFile(parent, name, 0, 0)
-					if err != nil {
-						return err
-					}
-					windows.CloseHandle(h)
-					if info != root.info {
-						return clipboardwire.ErrFileStale
-					}
-					return nil
-				})
-				if err != nil {
-					return false
-				}
-			}
-			return true
-		}
+		verify := func(allowed func() bool) error { return verifyLocalFiles(roots, allowed) }
+		identity.verifyRoots = verify
+		identity.sameSource = func(gate func() bool) bool { return verify(gate) == nil }
 		identity.mu.Unlock()
+		if identity.watcher != nil {
+			identity.log(diag.SourceIdentityBound, 0)
+			if err := identity.ValidatePublication(ctx); err != nil {
+				return nil, err
+			}
+			group.identity = identity
+		}
 	}
-	// Keep the reader's index table immutable even if the caller edits its copy.
-	o := group.offer
+	return &group, nil
+}
+
+func verifyLocalFiles(files []localFile, allowed func() bool) error {
+	for _, src := range files {
+		err := withFileParent(src.path, allowed, func(parent windows.Handle, name string) error {
+			h, info, err := openClipboardFile(parent, name, 0, 0)
+			if err != nil {
+				return err
+			}
+			windows.CloseHandle(h)
+			if info != src.info {
+				return clipboardwire.ErrFileStale
+			}
+			return nil
+		})
+		if err != nil {
+			return fileReadError(err)
+		}
+	}
+	return nil
+}
+
+func (g *localFiles) Offer() clipboardwire.FileOffer {
+	o := g.offer
 	o.Entries = slices.Clone(o.Entries)
-	return o, group.read, nil
+	return o
 }
 
 type localFiles struct {
-	allowed func() bool
-	offer   clipboardwire.FileOffer
-	files   []localFile
+	identity *fileCopyIdentity
+	allowed  func() bool
+	offer    clipboardwire.FileOffer
+	files    []localFile
 }
 
 type localFile struct {
@@ -274,7 +304,19 @@ func (g *localFiles) read(ctx context.Context, req clipboardwire.FileContentPull
 		return 0, clipboardwire.FileCancelError(clipboardwire.CodeInvalid)
 	}
 	src := g.files[req.FileIndex]
-	gate := func() bool { return ctx.Err() == nil && g.allowed() }
+	var gateErr error
+	gate := func() bool {
+		if ctx.Err() != nil {
+			return false
+		}
+		if g.identity != nil {
+			gateErr = g.identity.ValidateRead(ctx)
+			if gateErr != nil {
+				return false
+			}
+		}
+		return g.allowed()
+	}
 	err := withFileParent(src.path, gate, func(parent windows.Handle, name string) error {
 		if !gate() {
 			return ErrPaused
@@ -324,6 +366,9 @@ func (g *localFiles) read(ctx context.Context, req clipboardwire.FileContentPull
 		clear(dst)
 		if ctx.Err() != nil {
 			return 0, ctx.Err()
+		}
+		if gateErr != nil {
+			return 0, gateErr
 		}
 		return 0, fileReadError(err)
 	}

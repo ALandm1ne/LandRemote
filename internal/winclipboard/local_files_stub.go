@@ -15,3 +15,7 @@ func LocalFileOffer(context.Context, clipboardwire.Ref, []string, func() bool) (
 func (c Content) LocalFileOffer(ctx context.Context, id clipboardwire.Ref, allowed func() bool) (clipboardwire.FileOffer, clipboardwire.ReadFileRange, error) {
 	return LocalFileOffer(ctx, id, c.LocalPaths, allowed)
 }
+
+func (c Content) NewLocalFileSnapshot(context.Context, clipboardwire.Ref, func() bool) (LocalFileSnapshot, error) {
+	return nil, ErrUnsupported
+}
