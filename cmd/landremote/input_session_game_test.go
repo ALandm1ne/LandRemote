@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -13,6 +15,7 @@ import (
 	"landremote/internal/input"
 	"landremote/internal/input/inputtest"
 	"landremote/internal/inputwire"
+	"landremote/internal/rendezvous"
 	"landremote/internal/wininput"
 	"landremote/internal/winmedia"
 )
@@ -656,4 +659,145 @@ func TestGameSessionWebRTCAdapters(t *testing.T) {
 	if got := f.mouse.State(); !got.Neutral() || got.Releases != held.Releases+1 {
 		t.Fatal("escape did not release held game input")
 	}
+}
+
+// The virtual target responds only after receiving the requested button and axis.
+type loopbackGamepad struct{ sessionTestPad }
+
+func (d *loopbackGamepad) Report(s input.GamepadState) error {
+	if s.Buttons == 4096 && s.LX == -1234 {
+		d.serial, d.low, d.high = 1, 255, 3
+	}
+	return d.sessionTestPad.Report(s)
+}
+
+// Exercise the real paired offer, verified SCTP path, RTP sender and Qt sink.
+// Only signaling, capture, the local Qt client and native devices are synthetic.
+func TestPairedVideoGameQtLoopback(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	host, _ := rendezvous.NewEphemeralIdentity()
+	viewer, _ := rendezvous.NewEphemeralIdentity()
+	hs, vs := pairStores(t, host, viewer)
+	hc, vc := newTestSignal(), newTestSignal()
+	hc.out, vc.out = vc.in, hc.in
+	ep := loopEndpoint(t)
+	sample := func(context.Context) (endpoint, error) { return ep, nil }
+	caps := baselineVideoCaps()
+	var mouse sessionGameMouse
+	var pad loopbackGamepad
+	var owner atomic.Pointer[pairedHostInput]
+	h := PairedVideoHostConfig{
+		Identity: host, Store: hs, Client: hc, Source: "pattern", ControlMode: "desktop", Policy: tempPolicy(t),
+		AllowLoopback: true, NewPeer: loopbackVideoPeerFactory(), SampleEndpoint: sample, DisableAudio: true, LocalEncodeCaps: &caps,
+		Fixture:     &videoFixture{testDevice: &mouse, testRect: &input.Rect{Width: 640, Height: 480}},
+		OnHostInput: owner.Store,
+		gameFixture: func(g *hostGame) {
+			g.probe = func() wininput.GamepadStatus { return wininput.GamepadStatus{Available: true} }
+			g.open = func() (input.GamepadDevice, error) { return &pad, nil }
+		},
+		RunSource: func(ctx context.Context, _ string, _ *atomic.Bool, emit func(winmedia.Sample) error, _ winmedia.LogFunc, ctl winmedia.SourceControl) error {
+			tick := time.NewTicker(16 * time.Millisecond)
+			defer tick.Stop()
+			for stamp := uint32(0); ; stamp += 1440 {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-tick.C:
+					au := pairedTestIDR(0x33)
+					if tag, ok := ctl.Issue(); ok {
+						var err error
+						if au, err = winmedia.AttachFrameTag(au, tag); err != nil {
+							return err
+						}
+					}
+					if err := emit(winmedia.Sample{Data: au, Stamp: stamp}); err != nil {
+						return err
+					}
+				}
+			}
+		},
+	}
+	v := PairedVideoControllerConfig{
+		Identity: viewer, Store: vs, PeerID: host.DeviceID, Client: vc, Visible: true,
+		AllowLoopback: true, NewPeer: loopbackVideoPeerFactory(), SampleEndpoint: sample, DisableAudio: true,
+	}
+	p := newQtViewerPipe(nil, qtViewerSession{DeviceID: host.DeviceID})
+	p.version, p.gamingInput, p.decodeCaps = 2, true, caps
+	p.configure(&v, t.TempDir())
+	done := make(chan error, 2)
+	var workers sync.WaitGroup
+	workers.Go(func() { done <- RunPairedVideoHost(ctx, h) })
+	workers.Go(func() { done <- RunPairedVideoController(ctx, v) })
+	defer func() { cancel(); workers.Wait() }()
+
+	// Drive the Qt end of the pipe, acknowledging only AUs it actually read.
+	// Poll the physical pad while waiting for feedback, including during attach.
+	nextState := func(pollPad bool) []byte {
+		t.Helper()
+		for {
+			f, _ := p.next()
+			switch f.kind {
+			case 0:
+				select {
+				case <-p.wake:
+				case err := <-done:
+					t.Fatalf("paired session ended early: %v", err)
+				case <-ctx.Done():
+					t.Fatal("timed out waiting for Qt game state")
+				}
+			case qtVideoConfig:
+				p.in <- qtJSON(qtConfigAck, qtConfigAckMsg{ConfigID: 1, Epoch: 1, OK: true})
+			case qtVideoAU2:
+				au, err := decodeQtVideoAU2(f.data, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				p.videoSent(au.Seq, time.Now())
+				p.in <- qtJSON(qtPresent2, qtPresent2Msg{Epoch: au.Epoch, ConfigID: au.ConfigID, Seq: au.Seq,
+					ReceivedNS: au.ReceivedNS, Shown: true, Active: true, Tagged: au.Flags&1 != 0, Width: 640, Height: 480})
+				if pollPad {
+					p.in <- qtFrame{kind: qtGamingInputBatch, data: []byte(`{"type":"gamepad_state","generation":1,"connected":true,"buttons":4096,"lt":0,"rt":0,"lx":-1234,"ly":0,"rx":0,"ry":0}`)}
+				}
+			case qtGamingInputState:
+				return f.data
+			}
+		}
+	}
+	want := qtGameCapabilities{Type: "game_capabilities", Generation: 1, RelativeMouseSupported: true, GamepadAvailable: true}
+	expectCaps := func() {
+		t.Helper()
+		data := nextState(false)
+		var got qtGameCapabilities
+		if decodeQtJSON(data, &got) != nil || got != want {
+			t.Fatalf("capabilities %s, want %+v", data, want)
+		}
+	}
+	expectCaps()
+	p.in <- qtFrame{kind: qtGamingModeRequest, data: []byte(qtTestGameLock)}
+	p.in <- qtFrame{kind: qtGamingInputBatch, data: []byte(qtTestGamePad)}
+	want.RelativeMouseActive = true
+	expectCaps()
+	p.in <- qtFrame{kind: qtGamingInputBatch, data: []byte(`{"type":"relative_mouse_delta","generation":1,"dx":-123,"dy":45,"buttons":1}`)}
+	var motor qtGameRumble
+	if data := nextState(true); decodeQtJSON(data, &motor) != nil || motor.Type != "gamepad_rumble" ||
+		motor.Generation != 1 || motor.Low != 16383 || motor.High != 771 || motor.DurationMS == 0 || motor.DurationMS > 150 {
+		t.Fatalf("bad rumble: %s", data)
+	}
+	if got := mouse.State(); got.X != -123 || got.Y != 45 || !got.Buttons[1] {
+		t.Fatalf("missing game motion: %+v", got)
+	}
+
+	// The local barrier must release both devices before any Qt acknowledgement.
+	owner.Load().deny()
+	if !mouse.State().Neutral() || pad.closed != 1 || pad.neutral < 2 || pad.state != (input.GamepadState{}) {
+		t.Fatal("revocation failed to neutralize both devices")
+	}
+	if data := nextState(false); decodeQtJSON(data, &motor) != nil || motor != (qtGameRumble{Type: "gamepad_rumble", Generation: 1}) {
+		t.Fatalf("missing motor stop: %s", data)
+	}
+	want.RelativeMouseActive = false
+	expectCaps()
+	want.RelativeMouseSupported, want.GamepadAvailable = false, false
+	expectCaps()
 }

@@ -399,6 +399,17 @@ bool isSharedPreference(const QString &op) {
 bool isPreference(const QString &op) {
     return op == "set-diag-config" || op == "set-signal-config" || isSharedPreference(op) || op == "set-control" || op == "set-audio-mute" || op == "set-update-config";
 }
+bool mergeDesktopPrefs(QJsonObject &prefs, const QJsonObject &source)
+{
+    if (!media::validDesktopPrefs(prefs) || !media::mergeVideoPrefs(prefs, source)) return false;
+    // Older bridges omit HDR and reject commands that include it.
+    if (source.contains("hdr")) {
+        if (!source["hdr"].isBool()) return false;
+        prefs["hdr"] = source["hdr"];
+    }
+    return true;
+}
+
 bool validPreferences(const QJsonObject &reply) {
     if (reply.contains("audioOutputState")) {
         const auto state = reply["audioOutputState"].toObject();
@@ -1550,7 +1561,8 @@ void Bridge::setMediaPrefs(QString deviceId, QVariantMap prefs)
     auto req = values;
     req.remove("videoCodec");
     req.remove("chroma444");
-    if (!media::validDesktopPrefs(req) || !media::mergeVideoPrefs(req, values)) return;
+    req.remove("hdr");
+    if (!mergeDesktopPrefs(req, values)) return;
     req["v"] = 1;
     req["op"] = "set-media-prefs";
     req["deviceId"] = deviceId;
@@ -2035,8 +2047,16 @@ void Bridge::writeRequest(QJsonObject req)
         line = QJsonDocument(req).toJson(QJsonDocument::Compact);
         line.chop(1);
         line += ",\"transferId\":" + id + '}';
+    } else if (mediaCommand) {
+        // HDR extends desktop JSONL only. The shared viewer serializer has a fixed field list.
+        const auto hdr = req.take("hdr");
+        line = media::commandBytes(req);
+        if (hdr.isBool()) {
+            line.chop(1);
+            line += hdr.toBool() ? ",\"hdr\":true}" : ",\"hdr\":false}";
+        }
     } else {
-        line = mediaCommand ? media::commandBytes(req) : QJsonDocument(req).toJson(QJsonDocument::Compact);
+        line = QJsonDocument(req).toJson(QJsonDocument::Compact);
     }
     line += '\n';
     req = {};
@@ -2633,7 +2653,7 @@ bool Bridge::applyReply(const QJsonObject &reply, bool committing, const QVarian
         for (auto key : {"clipboardSync", "fileTransfer", "canSendFiles", "canFileManager", "firewallBlocked", "superScreenOnConnect"})
             if (item.contains(key) && !item.value(key).isBool()) return false;
         auto prefs = item.contains("mediaPrefs") ? item["mediaPrefs"].toObject() : media::defaults();
-        if (!media::validDesktopPrefs(prefs) || !media::mergeVideoPrefs(prefs, item)) return false;
+        if (!mergeDesktopPrefs(prefs, item)) return false;
         QVariantMap row{{"firewallBlocked", item["firewallBlocked"].toBool()}, {"superScreenOnConnect",item.value("superScreenOnConnect").toBool()}, {"mediaPrefs", prefs.toVariantMap()}, {"clipboardSync", item.value("clipboardSync").toBool(true)},
             {"fileTransfer", item.value("fileTransfer").toBool(true)}, {"canSendFiles", item.value("canSendFiles").toBool(false)},
             {"canFileManager", item.value("canFileManager").toBool(false)}, {"deviceId", id},

@@ -279,7 +279,7 @@ ColumnLayout {
                 Accessible.name: qsTr("10-bit HDR 透传")
                 Accessible.description: enabled ? hdrCaption.text : hdrHint.text
                 // Older bridges reject the entire edit if it includes an unknown key.
-                enabled: typeof editor.prefs.hdr === "boolean"
+                enabled: editor.experimentalFeatures && typeof editor.prefs.hdr === "boolean"
                 checked: !!editor.prefs.hdr
                 onToggled: editor.edited({hdr: checked})
             }

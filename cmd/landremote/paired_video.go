@@ -117,6 +117,7 @@ type pairedHostInput struct {
 	observedSource time.Time
 	dev            input.Device
 	memory         *inputtest.Memory
+	gameFrames     gameHistory
 	policy         pairPolicy
 	log            winmedia.LogFunc
 	observed       func(byte, error)
@@ -305,11 +306,23 @@ func (p *pairedViewerInput) Attach(vi *viewerInput, fail func(error)) {
 
 func (p *pairedViewerInput) Detach(vi *viewerInput) {
 	p.mu.Lock()
-	if vi == nil || p.active == vi {
+	if vi == nil {
+		vi = p.active
+	}
+	if p.active == vi {
 		p.active = nil
 		p.fail = nil
 	}
 	p.mu.Unlock()
+	if vi != nil {
+		vi.mu.Lock()
+		if vi.game != nil {
+			vi.game.disable()
+			vi.game = nil
+		}
+		vi.gameChannel = false
+		vi.mu.Unlock()
+	}
 }
 
 func (p *pairedViewerInput) handleErr(vi *viewerInput, err error) {
@@ -619,6 +632,7 @@ type PairedVideoHostConfig struct {
 	Policy            pairPolicy
 	LiveDevice        func() input.Device
 	Fixture           *videoFixture
+	gameFixture       func(*hostGame) // synthetic pad backend for loopback only
 	AllowLoopback     bool
 	Redact            bool
 	ExitOnPeerClose   bool
@@ -1442,6 +1456,17 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 						return hostIn.issue()
 					}
 				}
+				if mode == "desktop" && !hostIn.scope.OrdinaryOnly {
+					issue := ctl.Issue
+					ctl.Issue = func() (winmedia.FrameTag, bool) {
+						at := time.Now()
+						tag, ok := issue()
+						if ok && hostIn.gameFrames.tracking.Load() {
+							hostIn.gameFrames.issued(tag, at)
+						}
+						return tag, ok
+					}
+				}
 			}
 			if d := cfg.Resident; d != nil {
 				ctl.HostControlsAvailable = d.hostControlsAvailable
@@ -1503,15 +1528,27 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 			sendCtx, stopSender := context.WithCancel(sCtx)
 			go func() {
 				defer close(senderDone)
-				write := (*videoTrack).write
-				if managed {
-					write = func(track *videoTrack, sample winmedia.Sample) error {
-						if cfg.desktopState() != hostOrdinaryDesktop {
-							cancel()
-							return errRevoked
-						}
-						return track.write(sample)
+				write := func(track *videoTrack, sample winmedia.Sample) error {
+					// Enqueue may silently drop a frame. Only a successful RTP
+					// write can make its original capture time usable for a proof.
+					var tag winmedia.FrameTag
+					var tagged bool
+					if hostIn != nil && hostIn.gameFrames.tracking.Load() {
+						var err error
+						_, tag, tagged, err = winmedia.ExtractFrameTagForCodec(format.Codec, sample.Data)
+						tagged = tagged && err == nil
 					}
+					if managed && cfg.desktopState() != hostOrdinaryDesktop {
+						cancel()
+						return errRevoked
+					}
+					if err := track.write(sample); err != nil {
+						return err
+					}
+					if tagged {
+						hostIn.gameFrames.sent(tag)
+					}
+					return nil
 				}
 				sender.run(sendCtx, write, logLine)
 			}()
@@ -2628,6 +2665,8 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 				}
 				var inputBound atomic.Bool
 				var epochIH *input.Host
+				var game atomic.Pointer[hostGame]
+				bound := func() bool { return epCtx.Err() == nil && inputBound.Load() && mediaAuthorized(localEP) }
 				var generation *mobileGeneration
 				inputOpenCh := make(chan *webrtc.DataChannel, 1)
 				epFail := make(chan error, 1)
@@ -2727,7 +2766,13 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 							return
 						}
 						d.OnMessage(func(m webrtc.DataChannelMessage) {
-							err := hostIn.dispatch(epochIH, inputBound.Load() && mediaAuthorized(localEP), m)
+							verified := bound()
+							var err error
+							if g := game.Load(); g != nil {
+								err = g.dispatch(verified, m)
+							} else {
+								err = hostIn.dispatch(epochIH, verified, m)
+							}
 							if err != nil && mobileScope.OrdinaryOnly {
 								inputBound.Store(false)
 								failEp(err)
@@ -2939,7 +2984,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 							return
 						}
 						if mobileScope.OrdinaryOnly {
-							generation = hostIn.newMobileGeneration(epCtx, cfg, s.epoch, d.Send, func() bool { return epCtx.Err() == nil && s.inputBound.Load() && mediaAuthorized(lEP) })
+							generation = hostIn.newMobileGeneration(epCtx, cfg, s.epoch, d.Send, bound)
 							if generation == nil {
 								reject("mobile_quarantined")
 								return
@@ -2950,7 +2995,17 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 						if !mediaAuthorized(lEP) {
 							return
 						}
+						if mode == "desktop" {
+							g := hostIn.bindGame(s.epoch, s.inputHost, &hostIn.gameFrames, d, bound)
+							if g != nil && cfg.Fixture != nil && cfg.gameFixture != nil {
+								cfg.gameFixture(g)
+							}
+							game.Store(g)
+						}
 						s.inputBound.Store(true)
+						if g := game.Load(); g != nil {
+							epochWorkers.Go(func() { g.run(epCtx, bound) })
+						}
 						ipEnv, err := rendezvous.SignEnvelope(cfg.Identity, s.peerID, rendezvous.KindInputPath, s.sessionID, s.epoch, 0, makePathPayload(ownPath), cfg.Now())
 						if err != nil || cfg.Client.SendRelay(s.peerID, ipEnv) != nil {
 							s.inputBound.Store(false)
@@ -4124,7 +4179,9 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 		}
 		pc.OnDataChannel(func(d *webrtc.DataChannel) { _ = d.Close() })
 		if controlMode != "" {
-			d, err := pc.CreateDataChannel(inputwire.Label, nil)
+			// Only opt in through DCEP. No game records are sent until the
+			// verified host advertises support on this same ordered channel.
+			d, err := createInputChannel(pc, controlMode == "desktop")
 			if err != nil {
 				epCancel()
 				closePeer()

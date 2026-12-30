@@ -663,7 +663,7 @@ int main(int argc, char **argv)
     int volume = scenario == "media" ? 37 : 100;
     bool experimental = false;
     bool hud = scenario != "media";
-    QJsonObject formatPrefs;
+    QJsonObject formatPrefs{{"hdr",false}};
     QJsonObject media{{"bitrateMbps",14},{"fpsCap",30},{"encoderMode","software"},
                       {"audioBitrateKbps",96},{"audioJitterMode","low"}};
     int count = 0, attempts = 0;
@@ -867,7 +867,7 @@ int main(int argc, char **argv)
         if (scenario == "bad-canAttemptViewer") row["canAttemptViewer"] = "false";
         if (scenario == "media") {
             if (op == "set-media-prefs") {
-                for (auto key : {"videoCodec","chroma444"})
+                for (auto key : {"videoCodec","chroma444","hdr"})
                     if (req.contains(key)) formatPrefs[key] = req.value(key);
                 for (auto it = media.begin(); it != media.end(); ++it)
                     if (req.contains(it.key())) it.value() = req.value(it.key());
