@@ -4,15 +4,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
-	"fmt"
 	"io"
-	"os"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"landremote/internal/clipboardwire"
+	diag "landremote/internal/interactiondiag"
 	"landremote/internal/winclipboard"
 )
 
@@ -22,6 +21,20 @@ type delayedWatcher interface {
 	sessionWatcher
 	InstallRemoteOffer(clipboardwire.Message) error
 	SnapshotSender(clipboardwire.Message) (*clipboardwire.ChunkSender, error)
+}
+
+// The native watcher serializes both kinds of publication on one STA. Its
+// render binding becomes visible at activation, before installation returns.
+type publicationWatcher interface {
+	FileSequence() uint32
+	InstallRemoteOfferResult(clipboardwire.Message) (winclipboard.InstallResult, error)
+	InstallRemoteFilesResult(*winclipboard.DelayedFileOfferManager, clipboardwire.Ref, uint32) (winclipboard.InstallResult, error)
+	RenderBinding(clipboardwire.Ref) (clipboardwire.Message, uint64, bool)
+}
+
+type clipboardPublication struct {
+	offer    clipboardwire.Message
+	sequence uint32
 }
 
 // The authenticated Windows agent-start record supplies this value. The
@@ -54,6 +67,11 @@ type delayedClipboard struct {
 	incoming, outgoing *clipRequest
 	workers            sync.WaitGroup
 	files              *delayedFiles
+	native             publicationWatcher
+	publications       chan clipboardPublication
+	origin             [16]byte
+	seen               clipboardwire.OfferWatermark // ordered receiver only
+	revision           uint64                       // guarded by mu
 }
 
 func openEndpoint(parent context.Context, watch clipboardWatch, opts winclipboard.Options, v2 bool, send clipboardSend) (sessionWatcher, error) {
@@ -61,7 +79,11 @@ func openEndpoint(parent context.Context, watch clipboardWatch, opts winclipboar
 		return watch(opts)
 	}
 	ctx, stop := context.WithCancel(parent)
-	d := &delayedClipboard{ctx: ctx, stop: stop, send: send}
+	if opts.OriginID == ([16]byte{}) {
+		sum := sha256.Sum256([]byte(opts.Origin))
+		opts.OriginID = [16]byte(sum[:16])
+	}
+	d := &delayedClipboard{ctx: ctx, stop: stop, send: send, origin: opts.OriginID}
 	if agent, _ := parent.Value(agentLazyFilesKey{}).(bool); agent {
 		opts.LazyFiles = true
 	}
@@ -105,6 +127,10 @@ func openEndpoint(parent context.Context, watch clipboardWatch, opts winclipboar
 		}
 		d.workers.Go(d.files.publish)
 	}
+	if d.native, ok = w.(publicationWatcher); ok {
+		d.publications = make(chan clipboardPublication, 1)
+		d.workers.Go(d.publish)
+	}
 	return d, nil
 }
 
@@ -133,8 +159,22 @@ func (d *delayedClipboard) Close() error {
 func (d *delayedClipboard) commit(m clipboardwire.Message, remote bool) func() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if remote && d.files != nil {
+		// The watcher calls this only after native ownership is confirmed.
+		// A failed OpenClipboard or a suppressed echo leaves files untouched.
+		d.files.retireActive()
+	}
+	return d.commitLocked(m, remote)
+}
+
+func (d *delayedClipboard) commitLocked(m clipboardwire.Message, remote bool) func() {
+	d.revision++
 	in, out := d.incoming, d.outgoing
 	d.incoming, d.outgoing = nil, nil
+	if remote && in != nil && in.request.Ref == m.Ref {
+		// A synchronous WM_RENDERFORMAT can already be using this binding.
+		d.incoming, in = in, nil
+	}
 	d.local, d.remote = clipboardwire.Message{}, clipboardwire.Message{}
 	// Close may have won the race with an in-progress install.
 	if d.ctx.Err() == nil {
@@ -163,12 +203,110 @@ func (d *delayedClipboard) clearOffers() {
 	}
 }
 
-func (d *delayedClipboard) control(m clipboardwire.Message) error {
+// Only the ordered reader enqueues. Coalesce pending installations so a
+// nested OLE paste never blocks the reader needed for its range responses.
+func (d *delayedClipboard) enqueue(p clipboardPublication) error {
+	if d.native == nil {
+		return d.install(p) // synchronous watcher without native publication
+	}
+	select {
+	case <-d.publications:
+	default:
+	}
+	select {
+	case d.publications <- p:
+		return nil
+	case <-d.ctx.Done():
+		return d.ctx.Err()
+	}
+}
+
+func (d *delayedClipboard) publish() {
+	for {
+		select {
+		case <-d.ctx.Done():
+			return
+		case p := <-d.publications:
+			_ = d.install(p)
+		}
+	}
+}
+
+func (d *delayedClipboard) install(p clipboardPublication) error {
+	d.mu.Lock()
+	before := d.revision
+	d.mu.Unlock()
+	m := p.offer
+	files := m.Opcode == clipboardwire.OpFileOffer
+	f := d.files
+	result := winclipboard.InstallResult{Outcome: winclipboard.InstallUnchanged}
+	var err error
+	switch {
+	case d.ctx.Err() != nil || files && !f.allowed():
+		err = winclipboard.ErrPaused
+	case d.native == nil:
+		err = d.delayedWatcher.(fileWatcher).InstallRemoteFiles(f.manager, m.Ref, p.sequence)
+		if err == nil {
+			result.Outcome = winclipboard.InstallPublished
+		}
+	case p.sequence == 0 || p.sequence != d.native.FileSequence():
+		err = winclipboard.ErrNoUpdate
+	case files:
+		result, err = d.native.InstallRemoteFilesResult(f.manager, m.Ref, p.sequence)
+	default:
+		result, err = d.native.InstallRemoteOfferResult(m)
+	}
+	if files && err == nil && result.Outcome == winclipboard.InstallPublished {
+		// Bind the manager swap and the text/PNG retirement to one revision.
+		// Never clear a local copy that won the race after the STA returned.
+		d.mu.Lock()
+		f.mu.Lock()
+		var cleanup func()
+		if d.revision != before || !f.allowed() {
+			err = winclipboard.ErrNoUpdate
+		} else if err = f.manager.CommitRemote(m.Ref); err == nil {
+			f.cancelLocalLocked()
+			f.published, f.candidate = m.Ref, clipboardwire.Ref{}
+			cleanup = d.commitLocked(clipboardwire.Message{}, false)
+		}
+		f.mu.Unlock()
+		d.mu.Unlock()
+		if cleanup != nil {
+			cleanup()
+		}
+	}
+	if result.Outcome == winclipboard.InstallPublished && err == nil {
+		return nil // text and PNG commit in the watcher's callback
+	}
+	if files {
+		f.manager.RevokeRemote(m.Ref)
+	}
+	if result.Outcome != winclipboard.InstallUnchanged && result.Outcome != winclipboard.InstallSuppressed {
+		// Partial or uncertain ownership must not restore a prior grant.
+		d.mu.Lock()
+		var cleanup func()
+		if d.revision == before {
+			if f != nil {
+				f.retireActive()
+			}
+			cleanup = d.commitLocked(clipboardwire.Message{}, false)
+		}
+		d.mu.Unlock()
+		if cleanup != nil {
+			cleanup()
+		}
+	}
+	diag.Record(diag.Event{Stage: diag.PublicationReconciled, GrantRev: m.Generation, Operation: m.UpdateID,
+		PublishRev: result.PublishEpoch, HRESULT: result.HRESULT, Win32: result.Win32, Cause: uint16(result.Outcome)})
+	return err
+}
+
+func (d *delayedClipboard) control(ctx context.Context, m clipboardwire.Message) error {
 	b, err := clipboardwire.EncodeV2(m)
 	if err != nil {
 		return err
 	}
-	return d.send(d.ctx, b)
+	return d.send(ctx, b)
 }
 func (d *delayedClipboard) offer(m clipboardwire.Message) {
 	d.mu.Lock()
@@ -177,11 +315,11 @@ func (d *delayedClipboard) offer(m clipboardwire.Message) {
 	if !current {
 		return
 	}
-	_ = d.control(m)
+	_ = d.control(d.ctx, m)
 }
 func (d *delayedClipboard) reject(m clipboardwire.Message, op clipboardwire.Opcode, code clipboardwire.Code) {
 	m.Opcode, m.Code = op, code
-	_ = d.control(m)
+	_ = d.control(d.ctx, m)
 }
 func renderLimit(f clipboardwire.Format) time.Duration {
 	if f == clipboardwire.FormatUTF8 {
@@ -196,8 +334,19 @@ func (d *delayedClipboard) render(parent context.Context, m clipboardwire.Messag
 	unlink := context.AfterFunc(d.ctx, cancel)
 	defer unlink()
 	r := &clipRequest{request: m, cancel: cancel, done: ctx.Done(), frames: make(chan clipboardwire.Message, 16)}
+	var offer clipboardwire.Message
+	var epoch uint64
+	if d.native != nil {
+		var ok bool
+		offer, epoch, ok = d.native.RenderBinding(m.Ref)
+		if !ok || epoch == 0 {
+			return winclipboard.Rendered{}, winclipboard.ErrNoUpdate
+		}
+	}
 	d.mu.Lock()
-	offer := d.remote
+	if d.native == nil {
+		offer = d.remote
+	}
 	expected := offer.TextLen
 	if m.Format == clipboardwire.FormatPNG {
 		expected = offer.PNGLen
@@ -215,7 +364,7 @@ func (d *delayedClipboard) render(parent context.Context, m clipboardwire.Messag
 		}
 		d.mu.Unlock()
 	}()
-	if err := d.control(m); err != nil {
+	if err := d.control(ctx, m); err != nil {
 		return winclipboard.Rendered{}, err
 	}
 	data, sum, ack, err := clipboardwire.ReceiveStream(ctx, m, n, r.frames)
@@ -232,7 +381,13 @@ func (d *delayedClipboard) render(parent context.Context, m clipboardwire.Messag
 	if err = ctx.Err(); err != nil {
 		return winclipboard.Rendered{}, err
 	}
-	if err = d.control(ack); err != nil {
+	if d.native != nil {
+		if _, current, ok := d.native.RenderBinding(m.Ref); !ok || current != epoch {
+			d.reject(m, clipboardwire.OpCancel, clipboardwire.CodeStale)
+			return winclipboard.Rendered{}, winclipboard.ErrNoUpdate
+		}
+	}
+	if err = d.control(ctx, ack); err != nil {
 		return winclipboard.Rendered{}, err
 	}
 	return winclipboard.Rendered{Data: data, SHA256: sum}, nil
@@ -265,14 +420,23 @@ func (d *delayedClipboard) Push(b []byte) (*clipboardwire.Item, error) {
 		return nil, err
 	}
 	if m.Opcode == clipboardwire.OpOffer {
+		if m.Origin == d.origin {
+			return nil, nil
+		}
+		if d.native != nil {
+			if err := d.seen.Advance(m.Ref); err != nil {
+				return nil, winclipboard.ErrNoUpdate
+			}
+			if d.files != nil {
+				d.files.discardCandidate()
+			}
+			return nil, d.enqueue(clipboardPublication{m, d.native.FileSequence()})
+		}
 		d.mu.Lock()
 		old := d.remote
 		d.mu.Unlock()
 		if m.Origin == old.Origin && m.Generation == old.Generation && m.UpdateID <= old.UpdateID {
 			return nil, winclipboard.ErrNoUpdate
-		}
-		if d.files != nil {
-			d.files.revoke()
 		}
 		// OpenClipboard may fail while the old delayed formats still belong
 		// to us. Keep their render request and reference until native success.
@@ -283,6 +447,7 @@ func (d *delayedClipboard) Push(b []byte) (*clipboardwire.Item, error) {
 		r := d.incoming
 		d.mu.Unlock()
 		if r.matches(m) {
+			m.Data = slices.Clone(m.Data) // DecodeV2 borrows the reader's buffer.
 			// Backpressure the ordered reader instead of losing a valid chunk
 			// when the render goroutine is descheduled. Hold no lock here.
 			select {
@@ -298,7 +463,7 @@ func (d *delayedClipboard) Push(b []byte) (*clipboardwire.Item, error) {
 	d.mu.Lock()
 	switch m.Opcode {
 	case clipboardwire.OpRequest:
-		if d.local.Ref != m.Ref || d.local.Format&m.Format == 0 {
+		if d.ctx.Err() != nil || d.local.Ref != m.Ref || d.local.Format&m.Format == 0 {
 			reject = clipboardwire.CodeStale
 		} else if d.outgoing != nil {
 			reject = clipboardwire.CodeBusy
@@ -357,7 +522,7 @@ func (d *delayedClipboard) stream(ctx context.Context, r *clipRequest) {
 	}
 	left := int(sender.Begin().Total)
 	r.sent.Store(left == 0)
-	if d.control(sender.Begin()) != nil {
+	if d.control(ctx, sender.Begin()) != nil {
 		return
 	}
 	buf := make([]byte, clipboardwire.MaxWireMessageBytes)
@@ -409,14 +574,13 @@ type delayedFiles struct {
 	manager    *winclipboard.DelayedFileOfferManager
 	client     clipboardwire.FileClient
 	jobs       chan fileCopyJob
-	reported   atomic.Uint32
 
 	// Only metadata and lease swaps run under mu. Never hold it across
 	// filesystem, listener, pipe or data channel waits.
-	mu        sync.Mutex
-	cancel    context.CancelFunc
-	assembler clipboardwire.FileOfferAssembler
-	sequence  uint32
+	mu                   sync.Mutex
+	cancel               context.CancelFunc
+	published, candidate clipboardwire.Ref
+	sequence             uint32
 }
 
 func newDelayedFiles(ctx context.Context, o winclipboard.Options, send clipboardSend) *delayedFiles {
@@ -439,12 +603,36 @@ func newDelayedFiles(ctx context.Context, o winclipboard.Options, send clipboard
 	return f
 }
 
-func (f *delayedFiles) revokeLocked() {
+func (f *delayedFiles) cancelLocalLocked() {
 	if f.cancel != nil {
 		f.cancel()
 		f.cancel = nil
 	}
-	f.assembler.Reset()
+}
+
+func (f *delayedFiles) retireActive() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cancelLocalLocked()
+	if f.published != (clipboardwire.Ref{}) {
+		f.manager.RevokeRemote(f.published)
+		f.published = clipboardwire.Ref{}
+	}
+}
+
+func (f *delayedFiles) discardCandidate() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.candidate != (clipboardwire.Ref{}) {
+		f.manager.RevokeRemote(f.candidate)
+		f.candidate = clipboardwire.Ref{}
+	}
+	f.sequence = 0
+}
+
+func (f *delayedFiles) revokeLocked() {
+	f.cancelLocalLocked()
+	f.published, f.candidate = clipboardwire.Ref{}, clipboardwire.Ref{}
 	f.sequence = 0
 	f.manager.Revoke()
 }
@@ -469,7 +657,7 @@ func (f *delayedFiles) copy(c winclipboard.Content) {
 	if c.Item.Kind != clipboardwire.KindFileList || !f.allowed() {
 		return
 	}
-	ctx, cancel := context.WithCancel(f.ctx)
+	ctx, cancel := context.WithTimeout(f.ctx, clipboardwire.MaxFileOfferTTL)
 	f.cancel = cancel
 	select {
 	case <-f.jobs:
@@ -492,24 +680,33 @@ func (f *delayedFiles) publish() {
 }
 
 func (f *delayedFiles) announce(job fileCopyJob) {
-	current := func() bool { return f.allowed() && (job.content.FileCurrent == nil || job.content.FileCurrent()) }
-	offer, read, err := job.content.LocalFileOffer(job.ctx, job.id, current)
-	if err != nil || !current() {
+	// Enumeration only needs a live grant. The snapshot binds the HDROP
+	// identity and performs bounded revalidation before and after each read.
+	snapshot, err := job.content.NewLocalFileSnapshot(job.ctx, job.id, f.allowed)
+	if err != nil {
 		return
 	}
+	context.AfterFunc(job.ctx, func() { _ = snapshot.Close() })
+	current := func() bool {
+		return job.ctx.Err() == nil && f.allowed() && (job.content.FileCurrent == nil || job.content.FileCurrent())
+	}
+	if !current() {
+		return
+	}
+	offer := snapshot.Offer()
 	// Serialize with receiveOffer. OfferLocal checks the job context, so
 	// metadata from a superseded worker cannot replace the new offer.
 	f.mu.Lock()
-	frames, err := f.manager.OfferLocal(job.ctx, offer, clipboardwire.MaxFileOfferTTL, read)
+	frames, err := f.manager.OfferLocal(job.ctx, offer, clipboardwire.MaxFileOfferTTL, snapshot.ReadRange)
 	f.mu.Unlock()
 	if err != nil {
 		return
 	}
 	for _, frame := range frames {
-		if job.ctx.Err() != nil || !current() || f.send(job.ctx, frame) != nil {
+		if !current() || f.send(job.ctx, frame) != nil {
 			f.mu.Lock()
 			if job.ctx.Err() == nil {
-				f.revokeLocked()
+				f.cancelLocalLocked()
 			}
 			f.mu.Unlock()
 			return
@@ -517,16 +714,10 @@ func (f *delayedFiles) announce(job fileCopyJob) {
 	}
 }
 
-// One diagnostic per direction and code per watcher. Do not print paths,
-// raw errors, peer identifiers, or clipboard contents.
-func (f *delayedFiles) reportCancel(c clipboardwire.FileContentPullCancel, incoming bool) {
-	bit := uint32(1) << c.Code
-	if incoming {
-		bit <<= 8
-	}
-	if f.reported.Or(bit)&bit == 0 {
-		fmt.Fprintf(os.Stderr, "clipboard file cancel incoming=%t code=%d fileIndex=%d offset=%d\n", incoming, c.Code, c.FileIndex, c.Offset)
-	}
+func recordFileCancel(c clipboardwire.FileContentPullCancel) {
+	diag.Record(diag.Event{Stage: diag.StreamRangeCancel, Operation: c.OfferID.UpdateID,
+		GrantRev: c.OfferID.Generation, RequestID: c.RequestID, FileIndex: c.FileIndex,
+		Offset: uint64(c.Offset), Expected: c.Length, Cause: uint16(c.Code)})
 }
 
 func (f *delayedFiles) sendFrame(ctx context.Context, m clipboardwire.FileFrame) error {
@@ -541,7 +732,7 @@ func (f *delayedFiles) sendFrame(ctx context.Context, m clipboardwire.FileFrame)
 		return err
 	}
 	if c, ok := m.(clipboardwire.FileContentPullCancel); ok {
-		f.reportCancel(c, false)
+		recordFileCancel(c)
 	}
 	return f.send(ctx, b)
 }
@@ -559,21 +750,16 @@ func (d *delayedClipboard) pushFile(b []byte) error {
 		if err != nil || offer == nil {
 			return err
 		}
-		if err := w.InstallRemoteFiles(f.manager, offer.OfferID, seq); err != nil {
-			f.manager.RevokeRemote(offer.OfferID)
+		return d.enqueue(clipboardPublication{clipboardwire.Message{Opcode: clipboardwire.OpFileOffer, Ref: offer.OfferID}, seq})
+	}
+	if clipboardwire.Opcode(b[1]) == clipboardwire.OpFileRevoke {
+		// Whole-group revocation is independent of lazy file negotiation.
+		// The manager rejects it unless both endpoints explicitly opted in.
+		v, err := clipboardwire.DecodeFileRevoke(b)
+		if err != nil {
 			return err
 		}
-		f.mu.Lock()
-		err = f.manager.CommitRemote(offer.OfferID)
-		if err == nil && f.cancel != nil {
-			f.cancel()
-			f.cancel = nil
-		}
-		f.mu.Unlock()
-		if err == nil {
-			d.clearOffers()
-		}
-		return err
+		return f.manager.ApplyFileRevoke(v)
 	}
 	frame, err := clipboardwire.DecodeFileFrame(b)
 	if err != nil {
@@ -587,7 +773,7 @@ func (d *delayedClipboard) pushFile(b []byte) error {
 		}
 		return nil
 	case clipboardwire.FileContentPullCancel:
-		f.reportCancel(v, true)
+		recordFileCancel(v)
 		if f.manager.CancelSend(v) {
 			return nil
 		}
@@ -598,23 +784,28 @@ func (d *delayedClipboard) pushFile(b []byte) error {
 func (f *delayedFiles) receiveOffer(b []byte, seq uint32) (*clipboardwire.FileOffer, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if clipboardwire.StartsFileOffer(b) {
-		f.assembler.Reset()
-		f.sequence = seq
-	}
-	if seq == 0 || seq != f.sequence {
-		f.assembler.Reset()
+	if len(b) >= clipboardwire.HeaderSize && [16]byte(b[4:20]) == f.origin {
 		return nil, winclipboard.ErrNoUpdate
 	}
-	o, err := f.assembler.Push(b)
-	if err != nil || o == nil {
+	// PushRemoteOffer advances the watermark on the first valid fragment.
+	// It cancels an older candidate, never the lease being pasted.
+	o, err := f.manager.PushRemoteOffer(f.ctx, b, clipboardwire.MaxFileOfferTTL, &f.client, nil)
+	if err != nil {
 		return nil, err
 	}
-	if o.OfferID.Origin == f.origin || !f.allowed() {
-		return nil, winclipboard.ErrPaused
+	if clipboardwire.StartsFileOffer(b) {
+		f.sequence = seq
+		f.candidate = clipboardwire.Ref{}
 	}
-	if err := f.manager.StageRemote(f.ctx, *o, clipboardwire.MaxFileOfferTTL, &f.client, nil); err != nil {
-		return nil, err
+	if seq == 0 || seq != f.sequence {
+		f.sequence = 0
+		if o != nil {
+			f.manager.RevokeRemote(o.OfferID)
+		}
+		return nil, winclipboard.ErrNoUpdate
+	}
+	if o != nil {
+		f.candidate = o.OfferID
 	}
 	return o, nil
 }

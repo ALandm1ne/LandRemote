@@ -12,16 +12,23 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
+	"weak"
 
 	"github.com/pion/webrtc/v4"
 	"golang.org/x/sys/windows"
+	"landremote/internal/clipboardwire"
+	"landremote/internal/displayobserve"
+	"landremote/internal/dropwire"
+	"landremote/internal/interactiondiag"
 	"landremote/internal/transfer"
+	"landremote/internal/windrop"
 	"landremote/internal/wintransfer"
 )
 
@@ -167,6 +174,8 @@ type fileManagerChannel interface {
 }
 
 type pairedTransferV2 struct {
+	dropHost       *pairedDropHost
+	dropViewer     *pairedDropViewer
 	receiving      atomic.Bool
 	epoch          *sharingEpoch
 	dc             fileManagerChannel
@@ -199,6 +208,14 @@ type pairedTransferV2 struct {
 
 func startTransferV2(s *sharingEpoch, d *webrtc.DataChannel) fileManagerSession {
 	v := newPairedTransferV2(s, d)
+	// Controller channels are constructed in order before the SDP offer.
+	// Never replace a sender once a peer can be sending it replies.
+	if s.controller && s.fileDC != nil && s.fileDC.ReadyState() == webrtc.DataChannelStateConnecting {
+		v.dropViewer = &pairedDropViewer{v: v}
+		s.sender = transfer.NewSender(&dropTransport{fileTransport: fileTransport{s.fileDC, s}, viewer: v.dropViewer})
+	} else if !s.controller && s.localGeometry != nil && s.backend.native {
+		v.dropHost = newPairedDropHost(v)
+	}
 	d.OnMessage(v.onMessage)
 	for _, work := range []func(){v.watchGrant, v.runDirectories, v.runReceiver, v.runTasks} {
 		s.workers.Go(work)
@@ -265,6 +282,9 @@ func fileManagerPulse(c chan struct{}) {
 }
 
 func (v *pairedTransferV2) watchGrant() {
+	if v.dropHost != nil {
+		defer v.dropHost.close()
+	}
 	tick := time.NewTicker(fileManagerGrantInterval)
 	defer tick.Stop()
 	var published *bool
@@ -374,6 +394,12 @@ func (v *pairedTransferV2) onMessage(m webrtc.DataChannelMessage) {
 		v.onControl(m.Data)
 		return
 	}
+	// Drop preflight has its own bounded v1 envelope. Resumable manager
+	// packets start with version 2. No file bytes travel on this extension.
+	if v.dropHost != nil && len(m.Data) > 0 && m.Data[0] == dropwire.Version {
+		v.dropHost.onMessage(m.Data)
+		return
+	}
 	k, id, err := transfer.InspectV2(m.Data)
 	if err != nil {
 		return
@@ -450,6 +476,18 @@ func (v *pairedTransferV2) onControl(b []byte) {
 		return
 	}
 	switch c.Op {
+	case "drop_cap_v1":
+		if v.dropHost != nil && c.TransferID == 0 && !c.Cancel {
+			v.dropHost.enabled.Store(true)
+		}
+	case "drop_cancel_v1":
+		if v.dropHost != nil {
+			v.dropHost.cancel(c.TransferID)
+		}
+	case "drop_prepared_v1":
+		if v.dropViewer != nil {
+			v.dropViewer.prepared(c)
+		}
 	case "prepare_cap_v1":
 		if !v.epoch.controller && v.epoch.grant().Files && v.prepareEnabled.CompareAndSwap(false, true) {
 			if v.control(fileManagerControl{Op: "prepare_ack_v1"}) != nil {
@@ -486,6 +524,9 @@ func (v *pairedTransferV2) onControl(b []byte) {
 		if v.epoch.controller {
 			// Capability ops contain no new keys so strict legacy decoders
 			// can ignore them. Never wait for an ACK to start a pull.
+			if c.Available && v.dropViewer != nil {
+				_ = v.control(fileManagerControl{Op: "drop_cap_v1"})
+			}
 			if c.Available && v.dc != nil && v.prepareSent.CompareAndSwap(false, true) {
 				if v.control(fileManagerControl{Op: "prepare_cap_v1"}) != nil {
 					v.prepareSent.Store(false)
@@ -1800,4 +1841,528 @@ func (v *pairedTransferV2) clearTasks() {
 	}
 	clear(v.tasks[len(keep):])
 	v.tasks = keep
+}
+
+// Viewer file drops enter via the existing transfer-v1 sender. Keep the
+// immutable sample selected by mapPoint until that sender assigns its ID.
+// The capture callback constructs three-field dropGeometry values. Associate
+// the received pointer with its viewer for as long as mapPoint can see it.
+// Retiring a sample during a viewer callback must never turn it into legacy
+// geometry. Neither the viewer nor old samples are kept alive by this index.
+var dropViewers sync.Map // weak.Pointer[dropGeometry] -> weak.Pointer[pairedDropViewer]
+
+type viewerDropPoint struct {
+	message dropGeometryMessage
+	x, y    int32
+	grant   sharingGrant
+}
+
+type pairedDropViewer struct {
+	v      *pairedTransferV2
+	mu     sync.Mutex
+	remote *dropGeometryMessage
+	point  *viewerDropPoint
+	waitID uint64
+	wait   chan bool
+}
+
+func receiveDropRevision(s *sharingEpoch, m *dropGeometryMessage) bool {
+	v, ok := s.fileManager().(*pairedTransferV2)
+	if !ok || v.dropViewer == nil {
+		return false
+	}
+	d := v.dropViewer
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	prev := d.remote
+	if m.Epoch == 0 || m.Serial == 0 || m.GeometryRevision == 0 {
+		return prev != nil // no silent downgrade during a live connection
+	}
+	if v.ctx.Err() != nil || (m.dropGeometry != (dropGeometry{}) && m.geometry().Validate() != nil) {
+		return true
+	}
+	if prev != nil {
+		if m.Epoch != prev.Epoch || m.Serial <= prev.Serial || m.GeometryRevision < prev.GeometryRevision ||
+			m.GeometryRevision == prev.GeometryRevision && m.dropGeometry != prev.dropGeometry {
+			return true
+		}
+	}
+	d.remote = m
+	key := weak.Make(&m.dropGeometry)
+	dropViewers.Store(key, weak.Make(d))
+	runtime.AddCleanup(m, func(key weak.Pointer[dropGeometry]) { dropViewers.Delete(key) }, key)
+	s.remoteGeometry.Store(&m.dropGeometry)
+	return true
+}
+
+func bindDropPoint(g *dropGeometry, x, y int32) (int32, int32, bool) {
+	value, ok := dropViewers.Load(weak.Make(g))
+	if !ok {
+		return 0, 0, false
+	}
+	d := value.(weak.Pointer[pairedDropViewer]).Value()
+	if d == nil {
+		return x, y, true
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	s := d.v.epoch
+	if s.sending.Load() == nil {
+		d.point = nil
+		if d.remote != nil && &d.remote.dropGeometry == g && d.v.ctx.Err() == nil {
+			d.point = &viewerDropPoint{*d.remote, x, y, s.grant()}
+		}
+	}
+	// Keep HasDropPoint true even for a stale sample or black bar. It
+	// must fail preflight, never turn into an unpositioned Downloads send.
+	return x, y, true
+}
+
+func (d *pairedDropViewer) prepared(c fileManagerControl) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if c.TransferID == d.waitID && d.wait != nil {
+		select {
+		case d.wait <- !c.Cancel:
+		default:
+		}
+	}
+}
+
+func dropMetadata(id clipboardwire.Ref, files []transfer.OfferFile) clipboardwire.FileOffer {
+	m := clipboardwire.FileOffer{OfferID: id, Entries: make([]clipboardwire.FileDescriptorEntry, len(files))}
+	for i, f := range files {
+		m.Entries[i] = clipboardwire.FileDescriptorEntry{Name: f.Name, Size: f.Size}
+	}
+	return m
+}
+
+// dropTransport adapts only outgoing offer pages. The ordinary sender still
+// owns the ID, file handles, cancellation, credit window and SHA-256 checks.
+// Wait for the v2 receipt before sending a ticket on the other ordered stream.
+type dropTransport struct {
+	fileTransport
+	viewer *pairedDropViewer
+	offer  []byte
+	dropID uint64
+}
+
+func (t *dropTransport) Send(b []byte) error {
+	kind, id, err := transfer.Inspect(b)
+	if err != nil {
+		return err
+	}
+	d := t.viewer
+	if kind == transfer.Cancelled && t.dropID == id {
+		_ = d.v.control(fileManagerControl{Op: "drop_cancel_v1", TransferID: id})
+	}
+	if kind != transfer.OfferPage {
+		return t.fileTransport.Send(b)
+	}
+	d.mu.Lock()
+	enhanced := d.remote != nil
+	d.mu.Unlock()
+	if len(t.offer) == 0 && (!enhanced || len(b) >= 18 && binary.BigEndian.Uint32(b[14:]) != 0) {
+		return t.fileTransport.Send(b)
+	}
+
+	// Offer pages are produced locally by transfer.Sender. Reassemble the
+	// bounded metadata only, never file data. Preserve non-drop offers.
+	if len(b) < 19 {
+		return transfer.ErrInvalidRequest
+	}
+	total, off := binary.BigEndian.Uint32(b[10:]), binary.BigEndian.Uint32(b[14:])
+	if off == 0 {
+		t.offer = nil
+	}
+	if total > 512<<10 || int(off) != len(t.offer) || len(b)-18 > int(total)-len(t.offer) {
+		return transfer.ErrInvalidRequest
+	}
+	t.offer = append(t.offer, b[18:]...)
+	if len(t.offer) < int(total) {
+		return nil
+	}
+	body := t.offer
+	t.offer = nil
+	var o transfer.Offer
+	if json.Unmarshal(body, &o) != nil || o.TransferID != id || o.Validate() != nil {
+		return transfer.ErrInvalidRequest
+	}
+	if o.TargetKind == transfer.Drop && o.HasDropPoint {
+		t.dropID = id
+		if err := d.prepare(o); err != nil {
+			return err
+		}
+		o.TargetKind, o.HasDropPoint, o.DropX, o.DropY = transfer.DropTicket, false, 0, 0
+		body, err = json.Marshal(o)
+		if err != nil {
+			return err
+		}
+	}
+	for pos := 0; pos < len(body); pos += transfer.ChunkPayloadSize {
+		end := min(len(body), pos+transfer.ChunkPayloadSize)
+		page := make([]byte, 18+end-pos)
+		copy(page, b[:10])
+		binary.BigEndian.PutUint32(page[10:], uint32(len(body)))
+		binary.BigEndian.PutUint32(page[14:], uint32(pos))
+		copy(page[18:], body[pos:end])
+		if err := t.fileTransport.Send(page); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (d *pairedDropViewer) prepare(o transfer.Offer) error {
+	w := d.v.epoch.sending.Load()
+	d.mu.Lock()
+	pt, current := d.point, d.remote
+	d.point = nil
+	d.mu.Unlock()
+	if pt == nil || current == nil || pt.message.GeometryRevision != current.GeometryRevision ||
+		pt.x != o.DropX || pt.y != o.DropY || w == nil || w.id != o.TransferID || !pt.grant.sameFiles(w.grant) ||
+		!w.grant.sameFiles(d.v.epoch.grant()) || !d.v.ready() {
+		return wintransfer.ErrStaleDropGeometry
+	}
+	m := pt.message
+	p := dropwire.Prepare{
+		SourceGrant: w.grant.fileRevision + 1, TargetGrant: m.GeometryRevision,
+		SourceID: m.GeometryRevision, GeometryRevision: m.GeometryRevision, CaptureSerial: m.Serial,
+		TransferID: o.TransferID, X: pt.x, Y: pt.y, AllowedRoutes: dropwire.RouteDirectory | dropwire.RouteVirtualOLE,
+		AllowedEffects: dropwire.EffectCopy,
+	}
+	if err := m.geometry().ValidatePoint(p.Identity(m.Epoch), p.X, p.Y); err != nil {
+		return err
+	}
+	ref := clipboardwire.Ref{UpdateID: o.TransferID, Generation: p.SourceGrant}
+	rand.Read(ref.Origin[:])
+	if err := p.BindOffer(dropMetadata(ref, o.Files)); err != nil {
+		return err
+	}
+	packet, err := dropwire.Encode(m.Epoch, o.TransferID, o.TransferID, p)
+	if err != nil {
+		return err
+	}
+	reply := make(chan bool, 1)
+	d.mu.Lock()
+	d.waitID, d.wait = o.TransferID, reply
+	d.mu.Unlock()
+	defer func() { d.mu.Lock(); d.wait = nil; d.mu.Unlock() }()
+	if err := d.v.dc.Send(packet); err != nil {
+		return err
+	}
+	select {
+	case ok := <-reply:
+		if ok && w.grant.sameFiles(d.v.epoch.grant()) {
+			return nil
+		}
+		return wintransfer.ErrDropTicket
+	case <-w.ctx.Done():
+		return w.ctx.Err()
+	case <-d.v.ctx.Done():
+		return d.v.ctx.Err()
+	case <-time.After(dropwire.MaxFrameAge):
+		return context.DeadlineExceeded
+	}
+}
+
+// The ticket store shares the interactive token and ID namespace of the
+// ordinary receiver. It stays installed until that receiver has stopped,
+// including when only the optional file-manager channel disconnects.
+type dropRoutes struct {
+	primary func(dropGeometry) (displayobserve.TopologyPath, bool)
+	observe func(wintransfer.DirectoryGrant) error
+	resolve func(dropwire.Prepare, bool) (*wintransfer.FrameDropTarget, error)
+	recheck func(*wintransfer.FrameDropTarget) error
+	claim   func(*wintransfer.FrameDropTarget, wintransfer.DirectoryGrant, clipboardwire.FileOffer, transfer.Offer) (transfer.ReceiveTransaction, error)
+	ready   func() bool
+	driver  windrop.Driver
+}
+
+type pairedDropHost struct {
+	v       *pairedTransferV2
+	pub     *dropPublisher
+	enabled atomic.Bool
+	routes  atomic.Pointer[dropRoutes]
+	active  atomic.Pointer[preparedDrop]
+}
+
+type preparedDrop struct {
+	ctx       context.Context
+	cancel    context.CancelFunc
+	grant     sharingGrant
+	binding   wintransfer.DirectoryGrant
+	claimable atomic.Bool // true only between ObservePrepare and the first ticket
+}
+
+func newPairedDropHost(v *pairedTransferV2) *pairedDropHost {
+	return &pairedDropHost{v: v, pub: newDropPublisher()}
+}
+
+func primaryDropMonitor(g dropGeometry) (displayobserve.TopologyPath, bool) {
+	topology, err := displayobserve.CaptureTopology()
+	if err != nil {
+		return displayobserve.TopologyPath{}, false
+	}
+	var primary displayobserve.TopologyPath
+	for _, path := range topology.Paths {
+		if !path.IsPrimary {
+			continue
+		}
+		if primary.IsPrimary || path.DPIPercent == 0 || path.Mode.Desktop.Width != uint32(g.Width) ||
+			path.Mode.Desktop.Height != uint32(g.Height) || path.Mode.Rotation != 1 {
+			return displayobserve.TopologyPath{}, false
+		}
+		primary = path
+	}
+	return primary, primary.IsPrimary
+}
+
+// After negotiation, a peer cannot bypass revision validation by sending
+// physical coordinates directly. Unpositioned file sends remain supported.
+type pairedTicketStore struct{ *wintransfer.TicketStore }
+
+func (s pairedTicketStore) Resolve(o transfer.Offer) (string, error) {
+	if o.TargetKind == transfer.Drop && o.HasDropPoint {
+		return "", wintransfer.ErrStaleDropGeometry
+	}
+	return s.TicketStore.Resolve(o)
+}
+
+// Install once from the geometry publisher, outside the channel callback.
+func (h *pairedDropHost) install() bool {
+	if h.routes.Load() != nil {
+		return true
+	}
+	s := h.v.epoch
+	store, _, err := s.storage()
+	base, ok := store.(wintransfer.Store)
+	if err != nil || !ok || base.User == nil {
+		return false
+	}
+	tickets := wintransfer.NewTicketStore(base.User, h.pub.epoch, h.authorize)
+	r := &dropRoutes{
+		primary: primaryDropMonitor, observe: tickets.ObservePrepare,
+		resolve: func(p dropwire.Prepare, ready bool) (*wintransfer.FrameDropTarget, error) {
+			return windrop.Resolve(base.User, h.pub.history, h.pub.epoch, p, ready, true)
+		},
+		recheck: (*wintransfer.FrameDropTarget).Revalidate,
+		ready:   nativeOLEReady, driver: windrop.NewDriver(),
+		claim: func(target *wintransfer.FrameDropTarget, g wintransfer.DirectoryGrant, m clipboardwire.FileOffer, o transfer.Offer) (transfer.ReceiveTransaction, error) {
+			p := g.Prepare
+			commit := dropwire.Commit{SourceGrant: p.SourceGrant, TargetGrant: p.TargetGrant, TransferID: p.TransferID, Route: dropwire.RouteDirectory, Effect: dropwire.EffectCopy}
+			ticket, err := tickets.Reserve(target, g, m, commit)
+			if err != nil {
+				return nil, err
+			}
+			tx, err := tickets.BeginReceive(o)
+			if err != nil {
+				return nil, errors.Join(err, ticket.Abort())
+			}
+			return tx, nil
+		},
+	}
+	s.storageMu.Lock()
+	defer s.storageMu.Unlock()
+	closeUser := s.closeStore
+	s.store = pairedTicketStore{tickets}
+	s.closeStore = func() error { return errors.Join(tickets.Close(), r.driver.Close(), closeUser()) }
+	h.routes.Store(r)
+	return true
+}
+
+func (h *pairedDropHost) display(grant sharingGrant, g dropGeometry) dropDisplay {
+	if !grant.Files || grant.desktop == 0 || h.v.ctx.Err() != nil || g.Width <= 0 || g.Height <= 0 || g.Video.Width <= 0 || g.Video.Height <= 0 {
+		return dropDisplay{}
+	}
+	primary, ok := h.routes.Load().primary(g)
+	if !ok || !grant.sameFiles(h.v.epoch.grant()) {
+		return dropDisplay{}
+	}
+	return dropDisplay{g, grant.desktop, grant.fileRevision, primary}
+}
+
+func publishDropRevision(s *sharingEpoch, d *webrtc.DataChannel, grant sharingGrant, g dropGeometry) bool {
+	v, ok := s.fileManager().(*pairedTransferV2)
+	if !ok || v.dropHost == nil || !v.dropHost.enabled.Load() {
+		return false
+	}
+	h := v.dropHost
+	if h.routes.Load() == nil && (!grant.Files || !v.ready() || !h.install()) {
+		return false
+	}
+	h.pub.publish(h.display(grant, g), d.SendText)
+	return true
+}
+
+func (h *pairedDropHost) close() {
+	if op := h.active.Load(); op != nil {
+		op.cancel()
+	}
+}
+
+func (h *pairedDropHost) authorize(g wintransfer.DirectoryGrant) bool {
+	op := h.active.Load()
+	return op != nil && op.binding == g && op.ctx.Err() == nil &&
+		h.v.epoch.cancelReceive.Load() != g.Prepare.TransferID &&
+		op.grant.sameFiles(h.v.epoch.grant()) && h.pub.history.Current(g.Prepare.Identity(g.Epoch))
+}
+
+func (h *pairedDropHost) onMessage(packet []byte) {
+	header, body, err := dropwire.Decode(packet)
+	p, ok := body.(dropwire.Prepare)
+	if err != nil || !ok || header.Epoch != h.pub.epoch || header.Operation != p.TransferID || header.Sequence != p.TransferID {
+		return
+	}
+	err = h.prepare(p)
+	if err != nil {
+		interactiondiag.Record(interactiondiag.Event{Stage: interactiondiag.GeometryFrameRejected, Operation: p.TransferID, GeometryRev: p.GeometryRevision})
+	}
+	if h.v.control(fileManagerControl{Op: "drop_prepared_v1", TransferID: p.TransferID, Cancel: err != nil}) != nil && err == nil {
+		h.cancel(p.TransferID)
+	}
+}
+
+func (h *pairedDropHost) cancel(id uint64) {
+	if op := h.active.Load(); op != nil && op.binding.Operation == id {
+		op.cancel()
+	}
+}
+
+// The ordered v2 reader reserves the ID, without any window or disk access.
+// The subsequent v1 ticket is the sender's commitment to the exact file group.
+func (h *pairedDropHost) prepare(p dropwire.Prepare) error {
+	r := h.routes.Load()
+	grant := h.v.epoch.grant()
+	if !h.enabled.Load() || r == nil || !grant.Files || h.v.ctx.Err() != nil || p.TargetGrant != p.GeometryRevision ||
+		p.AllowedRoutes&dropwire.RouteDirectory == 0 || p.OfferRef.UpdateID != p.TransferID || p.OfferRef.Generation != p.SourceGrant {
+		return wintransfer.ErrDropTicket
+	}
+	if _, _, err := h.pub.history.MapPoint(p.Identity(h.pub.epoch), p.X, p.Y); err != nil {
+		return err
+	}
+	prev := h.active.Load()
+	if prev != nil && (prev.binding.Operation >= p.TransferID || prev.ctx.Err() == nil && !prev.claimable.CompareAndSwap(true, false)) {
+		return wintransfer.ErrDropTicket
+	}
+	ctx, cancel := context.WithTimeout(h.v.ctx, clipboardwire.MaxFileOfferTTL)
+	g := wintransfer.DirectoryGrant{Epoch: h.pub.epoch, Operation: p.TransferID, PolicyRevision: grant.fileRevision + 1, Prepare: p}
+	op := &preparedDrop{ctx: ctx, cancel: cancel, grant: grant, binding: g}
+	if !h.active.CompareAndSwap(prev, op) {
+		cancel()
+		return wintransfer.ErrDropTicket
+	}
+	if prev != nil {
+		prev.cancel()
+	}
+	if err := r.observe(g); err != nil {
+		cancel()
+		return err
+	}
+	op.claimable.Store(true)
+	return nil
+}
+
+// BeginReceive is the opt-in transactional hook of the existing v1 receiver.
+// An unnegotiated ticket must never fall through to the ordinary file store.
+func (s *sharingEpoch) BeginReceive(o transfer.Offer) (transfer.ReceiveTransaction, error) {
+	v, ok := s.fileManager().(*pairedTransferV2)
+	if !ok || v.dropHost == nil || s.controller || o.TargetKind != transfer.DropTicket || o.Validate() != nil {
+		return nil, wintransfer.ErrDropTicket
+	}
+	return v.dropHost.receive(o)
+}
+
+func (h *pairedDropHost) receive(o transfer.Offer) (transfer.ReceiveTransaction, error) {
+	op := h.active.Load()
+	if op == nil || op.binding.Operation != o.TransferID || !op.claimable.CompareAndSwap(true, false) {
+		return nil, wintransfer.ErrDropTicket
+	}
+	tx, err := h.route(op, o)
+	if err != nil {
+		op.cancel()
+		return nil, err
+	}
+	return &dropTransaction{tx, op.cancel}, nil
+}
+
+type dropTransaction struct {
+	transfer.ReceiveTransaction
+	cancel context.CancelFunc
+}
+
+func (t *dropTransaction) Finish() error {
+	defer t.cancel()
+	return t.ReceiveTransaction.Finish()
+}
+func (t *dropTransaction) Abort() error {
+	defer t.cancel()
+	return t.ReceiveTransaction.Abort()
+}
+
+func (h *pairedDropHost) route(op *preparedDrop, o transfer.Offer) (transfer.ReceiveTransaction, error) {
+	g := op.binding
+	p := g.Prepare
+	r := h.routes.Load()
+	metadata := dropMetadata(p.OfferRef, o.Files)
+	current := func() bool { return h.authorize(g) }
+	check := func() error {
+		if !current() {
+			return wintransfer.ErrDropTicket
+		}
+		s := h.v.epoch
+		return h.pub.validate(h.display(s.grant(), s.localGeometry()), p)
+	}
+	if err := p.ValidateOffer(metadata); err != nil {
+		return nil, err
+	}
+	if err := check(); err != nil {
+		return nil, err
+	}
+	ready := p.TotalBytes <= maxVirtualDropBytes && p.AllowedRoutes&dropwire.RouteVirtualOLE != 0 && r.ready()
+	target, err := r.resolve(p, ready)
+	if err != nil {
+		return nil, err
+	}
+	defer target.Close()
+	if err := r.recheck(target); err != nil {
+		return nil, err
+	}
+	if err := check(); err != nil {
+		return nil, err
+	}
+	switch target.Route {
+	case wintransfer.DropTargetOLEWindow:
+		if !ready {
+			return nil, wintransfer.ErrNoDropRoute
+		}
+		tx, err := beginVirtualDrop(op.ctx, r.driver, g, metadata, target, current, check)
+		if !errors.Is(err, errOLEPreflightUnavailable) {
+			return tx, err
+		}
+		// Only an unavailable Prepare can reach this branch. Recheck the
+		// original application; never follow a changed hit to another path.
+		if err := r.recheck(target); err != nil {
+			return nil, err
+		}
+		fallback, err := r.resolve(p, false)
+		if err != nil {
+			return nil, err
+		}
+		defer fallback.Close()
+		if fallback.Route != wintransfer.DropTargetFallbackDownloads || fallback.Hit != target.Hit || fallback.Root != target.Root {
+			return nil, wintransfer.ErrNoDropRoute
+		}
+		if err := r.recheck(target); err != nil {
+			return nil, err
+		}
+		if err := check(); err != nil {
+			return nil, err
+		}
+		target = fallback
+	case wintransfer.DropTargetDirectory, wintransfer.DropTargetFallbackDownloads:
+	default:
+		return nil, wintransfer.ErrNoDropRoute
+	}
+	return r.claim(target, g, metadata, o)
 }

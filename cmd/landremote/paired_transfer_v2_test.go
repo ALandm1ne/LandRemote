@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -22,8 +23,13 @@ import (
 	"github.com/pion/webrtc/v4"
 	"golang.org/x/sys/windows"
 	"landremote/internal/clipboardwire"
+	"landremote/internal/displayobserve"
+	"landremote/internal/dropwire"
+	"landremote/internal/input"
 	"landremote/internal/rendezvous"
 	"landremote/internal/transfer"
+	"landremote/internal/windrop"
+	"landremote/internal/wintransfer"
 )
 
 // The first input read lies strictly between preview and confirmation.
@@ -283,6 +289,10 @@ func newFileManagerTestPair(t *testing.T) *fileManagerTestPair {
 }
 
 func newFileManagerPairAt(t *testing.T, home string) *fileManagerTestPair {
+	return newFileManagerPairWithGeometry(t, home, nil)
+}
+
+func newFileManagerPairWithGeometry(t *testing.T, home string, geometry func() dropGeometry) *fileManagerTestPair {
 	t.Helper()
 	p := &fileManagerTestPair{hostRoot: home, localRoot: t.TempDir(),
 		entered: make(chan struct{}, 1), release: make(chan struct{}, 1), closed: make(chan struct{}, 1)}
@@ -335,6 +345,10 @@ func newFileManagerPairAt(t *testing.T, home string) *fileManagerTestPair {
 		ph.Close()
 	})
 	p.host.filesV2, p.controller.filesV2 = true, true
+	if geometry != nil {
+		p.host.localGeometry = geometry
+		p.host.backend.native = true
+	}
 	p.host.activate()
 	p.controller.activate()
 	ph.OnDataChannel(func(d *webrtc.DataChannel) {
@@ -1182,5 +1196,293 @@ func TestDownloadPreparationDeadline(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+// Only the shell, target application and pinned directory are simulated.
+// Both ordered WebRTC channels, the viewer queue, sender, receiver, geometry
+// history, grant checks, metadata binding and virtual stream are live.
+type sessionDiskDrop struct {
+	store *loopFileStore
+}
+
+func (d sessionDiskDrop) Validate() error { return nil }
+func (d sessionDiskDrop) Create(f transfer.OfferFile) (*transfer.Incoming, error) {
+	return d.store.Create(d.store.dir, f)
+}
+func (d sessionDiskDrop) Finish() error { return nil }
+func (d sessionDiskDrop) Abort() error  { return nil }
+
+func TestPairedTransferDropRoutes(t *testing.T) {
+	const (
+		directory = wintransfer.DropTargetDirectory
+		downloads = wintransfer.DropTargetFallbackDownloads
+	)
+	for _, tc := range []struct {
+		name                                     string
+		target                                   wintransfer.TargetDisposition
+		unavailable, busy, reject, stale, secure bool
+		multipage, staleAtBegin                  bool
+		disk                                     wintransfer.DropTargetClassification
+		begin                                    uint32
+	}{
+		{name: "Explorer", target: wintransfer.TargetDirectory, disk: directory},
+		{name: "OLE", target: wintransfer.TargetOLECandidate, begin: 1},
+		{name: "OLE_multipage", target: wintransfer.TargetOLECandidate, begin: 1, multipage: true},
+		{name: "OLE_rejected_no_disk_retry", target: wintransfer.TargetOLECandidate, begin: 1, reject: true},
+		{name: "OLE_unavailable", target: wintransfer.TargetOLECandidate, unavailable: true, disk: downloads},
+		{name: "OLE_prepare_busy", target: wintransfer.TargetOLECandidate, busy: true, disk: downloads},
+		{name: "unregistered", target: wintransfer.TargetNoCompatibleApplication, disk: downloads},
+		{name: "DPI_changed_during_lookup", target: wintransfer.TargetDirectory, stale: true},
+		{name: "DPI_changed_during_OLE_prepare", target: wintransfer.TargetOLECandidate, staleAtBegin: true},
+		{name: "desktop_revoked_during_lookup", target: wintransfer.TargetOLECandidate, secure: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			video := dropGeometry{input.Rect{X: 4, Y: 8, Width: 640, Height: 360}, 1920, 1080}
+			pair := newFileManagerPairWithGeometry(t, t.TempDir(), func() dropGeometry { return video })
+			host := pair.host.fileManager().(*pairedTransferV2).dropHost
+			viewer := pair.controller.fileManager().(*pairedTransferV2).dropViewer
+			if host == nil || viewer == nil {
+				t.Fatal("missing paired drop handlers")
+			}
+			driver := new(oleTestDriver)
+			if tc.busy {
+				driver.prepare = func(windrop.PrepareRequest) error { return windrop.ErrBusy }
+			}
+			if tc.reject {
+				driver.begin = func(context.Context, windrop.PrepareRequest) (windrop.Result, error) {
+					return windrop.Result{State: dropwire.StateRejected, Route: dropwire.RouteVirtualOLE, EvidenceFlags: dropwire.EvidenceEnteredOLE}, nil
+				}
+			}
+			var dpi atomic.Uint32
+			dpi.Store(100)
+			if tc.staleAtBegin {
+				driver.prepare = func(windrop.PrepareRequest) error {
+					dpi.Store(150)
+					return nil
+				}
+			}
+			var lookups, claims atomic.Uint32
+			tickets := wintransfer.NewTicketStore(nil, host.pub.epoch, host.authorize)
+			defer tickets.Close()
+			dest := &loopFileStore{dir: pair.hostRoot}
+			host.routes.Store(&dropRoutes{
+				driver: driver, ready: func() bool { return !tc.unavailable },
+				primary: func(dropGeometry) (displayobserve.TopologyPath, bool) {
+					return displayobserve.TopologyPath{IsPrimary: true, DPIPercent: dpi.Load()}, true
+				},
+				observe: tickets.ObservePrepare,
+				recheck: func(*wintransfer.FrameDropTarget) error { return nil },
+				resolve: func(p dropwire.Prepare, ready bool) (*wintransfer.FrameDropTarget, error) {
+					lookups.Add(1)
+					x, y, err := host.pub.history.MapPoint(p.Identity(host.pub.epoch), p.X, p.Y)
+					if err != nil || x != 1919 || y != 1079 {
+						t.Errorf("resolved point=(%d,%d) err=%v", x, y, err)
+						return nil, wintransfer.ErrStaleDropGeometry
+					}
+					if tc.stale {
+						dpi.Store(150)
+					}
+					if tc.secure {
+						pair.grant.Store(0)
+					}
+					target := &wintransfer.FrameDropTarget{Hit: 1, Root: 2, X: x, Y: y}
+					target.Window, target.ProcessID = 3, 4
+					target.Route, err = wintransfer.PlanFrameDrop(tc.target, ready, true)
+					return target, err
+				},
+				claim: func(target *wintransfer.FrameDropTarget, g wintransfer.DirectoryGrant, m clipboardwire.FileOffer, o transfer.Offer) (transfer.ReceiveTransaction, error) {
+					claims.Add(1)
+					want, err := wintransfer.TicketOffer(g.Prepare, m)
+					if err != nil || target.Route != tc.disk || o.TransferID != want.TransferID || o.TargetKind != transfer.DropTicket || o.HasDropPoint || o.DestDir != "" ||
+						len(o.Files) != 1 || o.Files[0] != want.Files[0] {
+						t.Errorf("unexpected disk claim for route %s: %+v (%v)", target.Route, o, err)
+						return nil, wintransfer.ErrDropTicket
+					}
+					return sessionDiskDrop{dest}, nil
+				},
+			})
+			sharingWait(t, "versioned geometry", func() bool {
+				viewer.mu.Lock()
+				defer viewer.mu.Unlock()
+				return viewer.remote != nil && viewer.remote.dropGeometry == video
+			})
+			src := filepath.Join(pair.localRoot, "item.bin")
+			payload := bytes.Repeat([]byte("ticket-data"), 85000)
+			if err := os.WriteFile(src, payload, 0600); err != nil {
+				t.Fatal(err)
+			}
+			paths := []string{src}
+			if tc.multipage {
+				// Force several v1 offer pages with short UTF-16 names. The
+				// app reads the last file before asking for the first.
+				for i := range 80 {
+					path := filepath.Join(pair.localRoot, fmt.Sprintf("%02d-%s", i, strings.Repeat("文", 65)))
+					if err := os.WriteFile(path, []byte{byte(i)}, 0600); err != nil {
+						t.Fatal(err)
+					}
+					paths = append(paths, path)
+				}
+			}
+			pair.controller.viewerFiles(paths, true, 643, 367)
+			want := "complete"
+			if tc.reject || tc.stale || tc.staleAtBegin || tc.secure {
+				want = "failed"
+			}
+			sharingWait(t, "terminal drop result", func() bool {
+				p := pair.controller.status()
+				return p != nil && !p.Active && pair.controller.sending.Load() == nil
+			})
+			if p := pair.controller.status(); p.State != want || lookups.Load() == 0 || driver.started.Load() != tc.begin {
+				t.Fatalf("result=%+v want=%s lookups=%d Begin=%d", p, want, lookups.Load(), driver.started.Load())
+			}
+			if driver.request.Load() != nil && driver.request.Load().Current() {
+				t.Fatal("virtual source survived teardown")
+			}
+			if tc.multipage && len(driver.request.Load().Offer.Entries) != len(paths) {
+				t.Fatal("lost file metadata across offer pages")
+			}
+			files, err := os.ReadDir(pair.hostRoot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.disk == "" {
+				if claims.Load() != 0 || len(files) != 0 {
+					t.Fatal("unexpected disk delivery")
+				}
+			} else {
+				got, err := os.ReadFile(filepath.Join(pair.hostRoot, "item.bin"))
+				if err != nil || !bytes.Equal(got, payload) || claims.Load() != 1 || len(files) != 1 {
+					t.Fatalf("disk transaction failed, claims=%d files=%d err=%v", claims.Load(), len(files), err)
+				}
+			}
+			op := host.active.Load()
+			if op == nil || host.prepare(op.binding.Prepare) == nil {
+				t.Fatal("drop prepare replay succeeded")
+			}
+		})
+	}
+}
+
+func TestPairedTransferDropTicketAdmission(t *testing.T) {
+	s := newSharingEpoch(t.Context(), nativeSharing(), preferencesFor(t.TempDir(), strings.Repeat("a", 64)),
+		func() uint64 { return 1 }, false, true, false)
+	s.active.Store(true)
+	defer s.close()
+	v := &pairedTransferV2{epoch: s, ctx: s.ctx, stop: s.stop}
+	h := newPairedDropHost(v)
+	s.transferV2, v.dropHost = v, h
+	d := dropDisplay{dropGeometry: dropGeometry{input.Rect{Width: 800, Height: 600}, 800, 600}, desktop: 1}
+	var sample dropGeometryMessage
+	h.pub.publish(d, func(b string) error { return json.Unmarshal([]byte(b), &sample) })
+	p := dropwire.Prepare{TransferID: 3, SourceGrant: 1, TargetGrant: sample.GeometryRevision,
+		SourceID: sample.GeometryRevision, GeometryRevision: sample.GeometryRevision, CaptureSerial: sample.Serial,
+		AllowedRoutes: dropwire.RouteDirectory | dropwire.RouteVirtualOLE, AllowedEffects: dropwire.EffectCopy}
+	o := transfer.Offer{TargetKind: transfer.DropTicket, TransferID: 3,
+		Files: []transfer.OfferFile{{FileID: 1, Name: "report.txt", Size: 7}}}
+	if err := p.BindOffer(dropMetadata(clipboardwire.Ref{Origin: [16]byte{9}, UpdateID: 3, Generation: 1}, o.Files)); err != nil {
+		t.Fatal(err)
+	}
+	tickets := wintransfer.NewTicketStore(nil, h.pub.epoch, h.authorize)
+	defer tickets.Close()
+	h.routes.Store(&dropRoutes{observe: func(g wintransfer.DirectoryGrant) error {
+		// The other SCTP channel can submit its ticket before ObservePrepare
+		// returns. It must not be able to consume or cancel this reservation.
+		if tx, err := s.BeginReceive(o); tx != nil || !errors.Is(err, wintransfer.ErrDropTicket) {
+			t.Fatal("ticket claimed before the reservation", err)
+		}
+		return tickets.ObservePrepare(g)
+	}})
+	if err := h.prepare(p); !errors.Is(err, wintransfer.ErrDropTicket) {
+		t.Fatal("accepted a ticket before negotiation", err)
+	}
+	v.onControl([]byte(`{"op":"drop_cap_v1"}`))
+	if err := h.prepare(p); err != nil {
+		t.Fatal(err)
+	}
+	g := h.active.Load().binding
+	if !h.authorize(g) {
+		t.Fatal("valid reservation unavailable")
+	}
+	legacy := transfer.Offer{TransferID: 5, TargetKind: transfer.Drop, HasDropPoint: true}
+	if _, err := (pairedTicketStore{tickets}).Resolve(legacy); !errors.Is(err, wintransfer.ErrStaleDropGeometry) {
+		t.Fatal("physical coordinates bypassed ticket validation", err)
+	}
+	if _, err := tickets.Resolve(transfer.Offer{TransferID: 3, TargetKind: transfer.Downloads}); !errors.Is(err, wintransfer.ErrDropTicket) {
+		t.Fatal("reserved ID reused for Downloads", err)
+	}
+	o.Files[0].Size++
+	if tx, err := s.BeginReceive(o); tx != nil || !errors.Is(err, dropwire.ErrInvalidFrame) || h.authorize(g) {
+		t.Fatal("metadata substitution did not revoke the reservation", err)
+	}
+	o.Files[0].Size--
+	if _, err := s.BeginReceive(o); !errors.Is(err, wintransfer.ErrDropTicket) {
+		t.Fatal("ticket replay accepted", err)
+	}
+}
+
+func TestDropGeometryRetiredSample(t *testing.T) {
+	s := &sharingEpoch{controller: true}
+	v := &pairedTransferV2{epoch: s, ctx: t.Context()}
+	v.dropViewer = &pairedDropViewer{v: v}
+	s.transferV2 = v
+	s.receiveGeometry([]byte(`{"epoch":7,"geometryRevision":1,"serial":1}`))
+	retired := s.remoteGeometry.Load()
+	s.receiveGeometry([]byte(`{"epoch":7,"geometryRevision":2,"serial":2}`))
+	if retired == nil || s.remoteGeometry.Load() == retired {
+		t.Fatal("versioned invalidation was lost")
+	}
+	if _, _, point := retired.mapPoint(1, 2); !point || v.dropViewer.point != nil {
+		t.Fatal("retired point could become an unpositioned file send")
+	}
+	current := s.remoteGeometry.Load()
+	s.receiveGeometry([]byte(`{"width":100,"height":100}`))
+	if s.remoteGeometry.Load() != current {
+		t.Fatal("unversioned geometry replaced a negotiated sample")
+	}
+}
+
+func TestDropGeometryRevision(t *testing.T) {
+	p := newDropPublisher()
+	d := dropDisplay{dropGeometry: dropGeometry{input.Rect{X: 10, Y: 20, Width: 300, Height: 200}, 600, 400}, desktop: 7}
+	var m dropGeometryMessage
+	send := func(b string) error { return json.Unmarshal([]byte(b), &m) }
+	p.publish(d, send)
+	original := m
+	req := dropwire.Prepare{SourceID: m.GeometryRevision, GeometryRevision: m.GeometryRevision, CaptureSerial: m.Serial, X: 10, Y: 20}
+	if m.GeometryRevision == 0 || p.validate(d, req) != nil {
+		t.Fatal("current revision rejected")
+	}
+	for _, bad := range []dropwire.Prepare{
+		{SourceID: req.SourceID, GeometryRevision: 0, CaptureSerial: req.CaptureSerial, X: 10, Y: 20},
+		{SourceID: req.SourceID, GeometryRevision: req.GeometryRevision, CaptureSerial: req.CaptureSerial + 1, X: 10, Y: 20},
+		{SourceID: req.SourceID, GeometryRevision: req.GeometryRevision, CaptureSerial: req.CaptureSerial, X: 9, Y: 20},
+	} {
+		if p.validate(d, bad) == nil {
+			t.Fatalf("accepted invalid geometry %+v", bad)
+		}
+	}
+	changed := d
+	changed.Width = 900
+	p.publish(changed, func(string) error { return io.ErrClosedPipe })
+	if p.history.Current(req.Identity(m.Epoch)) {
+		t.Fatal("old revision survived failed geometry send")
+	}
+	p.publish(changed, send)
+	if m.GeometryRevision <= original.GeometryRevision || !errors.Is(p.validate(d, req), wintransfer.ErrStaleDropGeometry) {
+		t.Fatal("resolution change did not invalidate old point")
+	}
+	if !p.history.Current(dropwire.CaptureIdentity{SessionEpoch: m.Epoch, SourceID: m.GeometryRevision,
+		GeometryRevision: m.GeometryRevision, CaptureSerial: m.Serial}) {
+		t.Fatal("delayed validation retired a newer revision")
+	}
+	p.publish(d, send)
+	if p.validate(d, req) == nil {
+		t.Fatal("A-B-A replay accepted")
+	}
+	req.GeometryRevision, req.SourceID, req.CaptureSerial = m.GeometryRevision, m.GeometryRevision, m.Serial
+	p.publish(dropDisplay{}, send)
+	if m.dropGeometry != (dropGeometry{}) || p.history.Current(req.Identity(m.Epoch)) {
+		t.Fatal("secure desktop retained geometry")
 	}
 }

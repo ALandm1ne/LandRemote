@@ -17,6 +17,7 @@ import (
 
 	"github.com/pion/webrtc/v4"
 	"landremote/internal/clipboardwire"
+	diag "landremote/internal/interactiondiag"
 	"landremote/internal/rendezvous"
 	"landremote/internal/winclipboard"
 )
@@ -815,5 +816,216 @@ func TestLazyFilePublicationRollback(t *testing.T) {
 	}
 	if _, err := f.manager.Descriptor(offer.OfferID); err == nil {
 		t.Fatal("late commit resurrected a revoked offer")
+	}
+}
+
+// Only the native calls are simulated. Publication, the file lease, range
+// protocol and staged text render all run through the paired endpoint.
+type publicationClipboard struct {
+	*loopClipboard
+	installText func(clipboardwire.Message) (winclipboard.InstallResult, error)
+	binding     atomic.Pointer[clipboardwire.Message]
+}
+
+func (w *publicationClipboard) InstallRemoteOfferResult(m clipboardwire.Message) (winclipboard.InstallResult, error) {
+	return w.installText(m)
+}
+
+func (w *publicationClipboard) InstallRemoteFilesResult(manager *winclipboard.DelayedFileOfferManager, id clipboardwire.Ref, seq uint32) (winclipboard.InstallResult, error) {
+	if err := w.InstallRemoteFiles(manager, id, seq); err != nil {
+		return winclipboard.InstallResult{Outcome: winclipboard.InstallUnchanged}, err
+	}
+	return winclipboard.InstallResult{Outcome: winclipboard.InstallPublished, OwnerCurrent: true, Sequence: w.FileSequence(), PublishEpoch: id.UpdateID}, nil
+}
+
+func (w *publicationClipboard) RenderBinding(id clipboardwire.Ref) (clipboardwire.Message, uint64, bool) {
+	if m := w.binding.Load(); m != nil && m.Ref == id {
+		return *m, id.UpdateID, true
+	}
+	return clipboardwire.Message{}, 0, false
+}
+
+func TestClipboardLeaseRevalidationDuringPublication(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	b, c, _ := loopSharing(t)
+	c.installed = make(chan clipboardwire.Message, 1)
+	native := &publicationClipboard{loopClipboard: c}
+	entered, release := make(chan struct{}), make(chan struct{})
+	rendered := make(chan winclipboard.Rendered, 1)
+	native.installText = func(m clipboardwire.Message) (winclipboard.InstallResult, error) {
+		result := winclipboard.InstallResult{PublishEpoch: m.UpdateID, Outcome: winclipboard.InstallUnchanged}
+		if m.UpdateID == 2 {
+			close(entered)
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			return result, clipboardwire.ErrFileBusy
+		}
+		// Emulate WM_RENDERFORMAT before the STA returns to commit.
+		native.binding.Store(&m)
+		out, err := c.renderer()(ctx, requestFor(m), m.TextLen)
+		if err != nil {
+			return result, err
+		}
+		rendered <- out
+		if err = c.InstallRemoteOffer(m); err != nil {
+			return result, err
+		}
+		result.Outcome, result.OwnerCurrent, result.Sequence = winclipboard.InstallPublished, true, c.FileSequence()
+		return result, nil
+	}
+	watch := func(o winclipboard.Options) (sessionWatcher, error) {
+		_, err := b.watch(o)
+		return native, err
+	}
+	sent := make(chan []byte, 8)
+	opts := winclipboard.Options{Origin: "local", Generation: 1, LazyFiles: true,
+		Allowed: func() bool { return ctx.Err() == nil }, AllowedKind: func(clipboardwire.Kind) bool { return true }}
+	w, err := openEndpoint(ctx, watch, opts, true, func(_ context.Context, raw []byte) error {
+		sent <- bytes.Clone(raw)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { cancel(); _ = w.Close() }()
+	push := func(raw []byte, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Push(raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	data := []byte("file")
+	id := clipboardwire.Ref{Origin: [16]byte{27}, Generation: diag.NewTrace(), UpdateID: 1}
+	frames, err := clipboardwire.EncodeFileOffer(clipboardwire.FileOffer{OfferID: id,
+		Entries: []clipboardwire.FileDescriptorEntry{{Name: "old.txt", Size: int64(len(data))}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	push(frames[0], nil)
+	v := simAwait(t, ctx, c.virtual)
+	f := w.(*delayedClipboard).files
+	sharingWait(t, "native file publication", func() bool {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return f.published == id
+	})
+	stream, err := v.manager.Open(ctx, id, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	revoke, _ := clipboardwire.EncodeFileRevoke(clipboardwire.FileRevoke{OfferID: id, Reason: clipboardwire.RevokeReplaced})
+	if _, err := w.Push(revoke); !errors.Is(err, winclipboard.ErrUnsupported) {
+		t.Fatal("unnegotiated group revocation", err)
+	}
+	text := clipboardwire.Message{Ref: id, Opcode: clipboardwire.OpOffer, Format: clipboardwire.FormatUTF8, TextLen: 3}
+	text.UpdateID++
+	push(clipboardwire.EncodeV2(text))
+	simAwait(t, ctx, entered)
+	// A busy range and a contended native install must both be recoverable.
+	// The ordered reader must remain available throughout the contention.
+	result := make(chan error, 1)
+	got := make([]byte, len(data))
+	for attempt := range 2 {
+		go func() { _, e := stream.Read(got); result <- e }()
+		frame, err := clipboardwire.DecodeFileFrame(simAwait(t, ctx, sent))
+		if err != nil || frame.Request().OfferID != id {
+			t.Fatal("lost active stream", err)
+		}
+		req := frame.Request()
+		if attempt == 0 {
+			busy, err := clipboardwire.EncodeFileFrame(clipboardwire.FileContentPullCancel{FileContentPullReq: req, Code: clipboardwire.CodeBusy})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := w.Push(busy); !errors.Is(err, clipboardwire.ErrFileBusy) {
+				t.Fatal("reader lost the busy response", err)
+			}
+			if err := simAwait(t, ctx, result); !errors.Is(err, clipboardwire.ErrFileBusy) {
+				t.Fatal("transient range failure", err)
+			}
+			close(release)
+			sharingWait(t, "publication reconciliation", func() bool {
+				for _, e := range diag.Default.Snapshot().Events {
+					if e.Stage == diag.PublicationReconciled && e.GrantRev == id.Generation && e.Operation == text.UpdateID && e.Cause == uint16(winclipboard.InstallUnchanged) {
+						return true
+					}
+				}
+				return false
+			})
+			continue
+		}
+		push(clipboardwire.EncodeFileFrame(clipboardwire.FileContentPullResp{FileContentPullReq: req, SHA256: sha256.Sum256(data)}))
+		push(clipboardwire.EncodeFileFrame(clipboardwire.FileContentPullChunk{FileContentPullReq: req, Data: data}))
+		if err := simAwait(t, ctx, result); err != nil || !bytes.Equal(got, data) {
+			t.Fatal("same lease did not resume", err)
+		}
+	}
+	text.UpdateID++
+	push(clipboardwire.EncodeV2(text))
+	req, err := clipboardwire.DecodeV2(simAwait(t, ctx, sent))
+	if err != nil || req.Ref != text.Ref || req.Opcode != clipboardwire.OpRequest || req.Format != text.Format {
+		t.Fatal("missing staged render request", err)
+	}
+	sender, err := clipboardwire.NewChunkSender(req, []byte("new"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	push(clipboardwire.EncodeV2(sender.Begin()))
+	push(sender.NextChunk(nil))
+	if ack, err := clipboardwire.DecodeV2(simAwait(t, ctx, sent)); err != nil || ack.Opcode != clipboardwire.OpComplete || ack.Ref != text.Ref {
+		t.Fatal("invalid staged ACK", err)
+	}
+	if string(simAwait(t, ctx, rendered).Data) != "new" || simAwait(t, ctx, c.installed).Ref != text.Ref {
+		t.Fatal("staged render mismatch")
+	}
+	if _, err := stream.ReadAt(got, 0); err == nil {
+		t.Fatal("cached stream survived confirmed replacement")
+	}
+}
+
+func TestClipboardFileFirstFragmentPinsSequenceAndWatermark(t *testing.T) {
+	ctx := t.Context()
+	f := newDelayedFiles(ctx, winclipboard.Options{Origin: "local", Generation: 1,
+		Allowed: func() bool { return true }, AllowedKind: func(clipboardwire.Kind) bool { return true }}, nil)
+	defer f.disable()
+	o := clipboardwire.FileOffer{OfferID: clipboardwire.Ref{Origin: [16]byte{7}, Generation: 1, UpdateID: 1}}
+	for i := range 100 {
+		o.Entries = append(o.Entries, clipboardwire.FileDescriptorEntry{Name: strings.Repeat("x", 150) + string(rune('一'+i))})
+	}
+	frames, err := clipboardwire.EncodeFileOffer(o)
+	if err != nil || len(frames) != 2 {
+		t.Fatal("invalid fragmented offer", err)
+	}
+	if got, err := f.receiveOffer(frames[0], 10); err != nil || got != nil {
+		t.Fatal("premature stage", err)
+	}
+	if _, err := f.receiveOffer(frames[1], 11); !errors.Is(err, winclipboard.ErrNoUpdate) {
+		t.Fatal("sequence change allowed a stale publication", err)
+	}
+	if _, err := f.manager.Descriptor(o.OfferID); !errors.Is(err, clipboardwire.ErrFileStale) {
+		t.Fatal("sequence change retained a staged lease", err)
+	}
+	if _, err := f.receiveOffer(frames[0], 11); !errors.Is(err, clipboardwire.ErrFileStale) {
+		t.Fatal("a late fragment reset the watermark", err)
+	}
+	o.OfferID.UpdateID++
+	frames, err = clipboardwire.EncodeFileOffer(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range frames {
+		if _, err := f.receiveOffer(b, 11); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := f.manager.Descriptor(o.OfferID); err != nil {
+		t.Fatal("next valid copy failed", err)
 	}
 }

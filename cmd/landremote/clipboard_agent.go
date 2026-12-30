@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"landremote/internal/clipboardwire"
+	diag "landremote/internal/interactiondiag"
 	"landremote/internal/winclipboard"
 )
 
@@ -98,23 +99,52 @@ type agentStream interface {
 }
 type agentPipe struct {
 	agentStream
-	mu sync.Mutex
+	trace  uint64
+	once   sync.Once
+	writer chan struct{}
 }
 
 func (p *agentPipe) write(kind byte, data []byte) error {
+	return p.writeContext(context.Background(), kind, data, nil)
+}
+
+// Charge time spent waiting for the writer to the same request budget.
+// The caller owns data until this synchronous write returns.
+func (p *agentPipe) writeContext(ctx context.Context, kind byte, data []byte, allowed func() bool) error {
 	if !validAgentSize(kind, len(data)) {
 		return errAgent
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	var h [5]byte
-	h[0] = kind
-	binary.LittleEndian.PutUint32(h[1:], uint32(len(data)))
+	start := time.Now()
 	timeout := 2 * time.Second
 	if kind == agentFrame {
 		timeout = clipboardwire.FileRequestTimeout
 	}
-	if p.SetWriteDeadline(time.Now().Add(timeout)) != nil {
+	ctx, cancel := context.WithDeadline(ctx, start.Add(timeout))
+	defer cancel()
+	event := diag.Event{Trace: p.trace, Stage: diag.PipeEnqueue, Expected: uint32(len(data))}
+	event.ParentSequence = diag.Record(event)
+	p.once.Do(func() { p.writer = make(chan struct{}, 1) })
+	select {
+	case p.writer <- struct{}{}:
+		defer func() { <-p.writer }()
+	case <-ctx.Done():
+		event.Stage = diag.PipeExpired
+		diag.Record(event)
+		return ctx.Err()
+	}
+	event.QueueMS = uint32(time.Since(start).Milliseconds())
+	if ctx.Err() != nil || allowed != nil && !allowed() {
+		event.Stage = diag.PipeExpired
+		diag.Record(event)
+		return winclipboard.ErrPaused
+	}
+	var h [5]byte
+	h[0] = kind
+	binary.LittleEndian.PutUint32(h[1:], uint32(len(data)))
+	deadline, _ := ctx.Deadline()
+	if p.SetWriteDeadline(deadline) != nil {
+		event.Stage = diag.PipeWriteFailed
+		diag.Record(event)
 		return errAgent
 	}
 	for _, b := range [][]byte{h[:], data} {
@@ -122,6 +152,8 @@ func (p *agentPipe) write(kind byte, data []byte) error {
 			continue
 		}
 		if n, err := p.Write(b); err != nil || n != len(b) {
+			event.Stage = diag.PipeWriteFailed
+			diag.Record(event)
 			_ = p.Close()
 			return errAgent
 		}
@@ -159,7 +191,7 @@ type agentFileList struct {
 	Paths []string
 }
 
-func (p *agentPipe) files(kind byte, i clipboardwire.Item, paths []string) error {
+func (p *agentPipe) files(ctx context.Context, kind byte, i clipboardwire.Item, paths []string, allowed func() bool) error {
 	if i.Kind != clipboardwire.KindFileList || len(paths) != len(i.Files) {
 		return errAgent
 	}
@@ -167,7 +199,7 @@ func (p *agentPipe) files(kind byte, i clipboardwire.Item, paths []string) error
 	if err != nil {
 		return errAgent
 	}
-	return p.write(kind, b)
+	return p.writeContext(ctx, kind, b, allowed)
 }
 func parseAgentFiles(b []byte) (agentFileList, error) {
 	var f agentFileList
@@ -182,11 +214,12 @@ func parseAgentFiles(b []byte) (agentFileList, error) {
 
 type agentProxy struct {
 	*agentPipe
-	ctx      context.Context
-	done     chan struct{}
-	waitExit func() error
-	exitErr  error                     // published by closing done
-	assembly clipboardwire.Reassembler // v1 file announcements only
+	ctx       context.Context
+	done      chan struct{}
+	waitExit  func() error
+	lazyFiles bool
+	exitErr   error                     // published by closing done
+	assembly  clipboardwire.Reassembler // v1 file announcements only
 }
 
 func (a *agentProxy) Done() <-chan struct{} { return a.done }
@@ -205,7 +238,11 @@ func (a *agentProxy) Close() error {
 	return errors.Join(err, a.exitErr)
 }
 func (a *agentProxy) Push(b []byte) (*clipboardwire.Item, error) {
-	if err := a.write(agentFrame, b); err != nil {
+	if len(b) < 2 || clipboardwire.IsFileFrame(b) && !a.lazyFiles ||
+		a.lazyFiles && b[0] == 1 && clipboardwire.Kind(b[1]) == clipboardwire.KindFileList {
+		return nil, errAgent
+	}
+	if err := a.writeContext(a.ctx, agentFrame, b, nil); err != nil {
 		return nil, err
 	}
 	if b[0] == 1 && clipboardwire.Kind(b[1]) == clipboardwire.KindFileList {
@@ -214,30 +251,44 @@ func (a *agentProxy) Push(b []byte) (*clipboardwire.Item, error) {
 	return nil, nil
 }
 func (a *agentProxy) WriteStaged(i clipboardwire.Item, paths []string) error {
-	return a.files(agentStage, i, paths)
+	if a.lazyFiles || a.ctx.Err() != nil {
+		return errAgent
+	}
+	return a.files(a.ctx, agentStage, i, paths, nil)
 }
 func (a *agentProxy) receive(o winclipboard.Options, v2 bool, send clipboardSend) {
+	stop := context.AfterFunc(a.ctx, func() { _ = a.agentPipe.Close() })
+	defer stop()
 	// The reader is the sole owner of the process handle, including on
 	// unexpected EOF. Concurrent Close callers all wait for the same exit.
 	defer func() {
+		diag.Record(diag.Event{Trace: a.trace, Stage: diag.PipeDisconnected, GrantRev: o.Generation})
 		_ = a.agentPipe.Close()
 		if a.waitExit != nil {
 			a.exitErr = recordClipboardAgentExit(a.ctx, a.waitExit())
+			stage := diag.AgentExitConfirmed
+			if a.exitErr != nil {
+				stage = diag.AgentExitUnknown
+			}
+			diag.Record(diag.Event{Trace: a.trace, Stage: stage, GrantRev: o.Generation})
 		}
 		close(a.done)
 	}()
 	for a.ctx.Err() == nil {
 		m, err := readAgentMessage(a)
-		if err != nil {
+		if err != nil || a.ctx.Err() != nil || o.Allowed != nil && !o.Allowed() {
 			return
 		}
 		switch m.Kind {
 		case agentFrame:
 			k := clipboardFrameKind(m.Data, v2)
-			if k == 0 || k == clipboardwire.KindFileList || !o.AllowedKind(k) || send(a.ctx, m.Data) != nil {
+			if k == 0 || k == clipboardwire.KindFileList || k == kindLazyFile && !a.lazyFiles || !o.AllowedKind(k) || send(a.ctx, m.Data) != nil {
 				return
 			}
 		case agentFiles:
+			if a.lazyFiles || !o.AllowedKind(clipboardwire.KindText) {
+				return
+			}
 			f, err := parseAgentFiles(m.Data)
 			if err != nil || !o.AllowedKind(clipboardwire.KindFileList) {
 				return
@@ -256,13 +307,28 @@ func serveClipboardAgent(parent context.Context, p *agentPipe, c agentConfig, wa
 	defer cancel()
 	interrupt := context.AfterFunc(ctx, func() { _ = p.Close() })
 	defer interrupt()
-	allowed := func() bool { return ctx.Err() == nil && desktop() }
+	// A grant cannot survive a secure desktop transition, even if the
+	// desktop switches back before the parent observes the change.
+	allowed := func() bool {
+		if ctx.Err() != nil {
+			return false
+		}
+		if !desktop() {
+			cancel()
+			return false
+		}
+		return true
+	}
+	if !allowed() {
+		return errAgent
+	}
+	lazy, _ := parent.Value(agentLazyFilesKey{}).(bool)
 	grant := sharingGrant{peerFeatures: peerFeatures{c.Clipboard, c.Files}}
 	send := func(call context.Context, b []byte) error {
 		if call.Err() != nil || !allowed() {
 			return winclipboard.ErrPaused
 		}
-		return p.write(agentFrame, b)
+		return p.writeContext(call, agentFrame, b, allowed)
 	}
 	o := winclipboard.Options{Origin: c.Origin, Generation: c.Generation, Allowed: allowed, AllowedKind: grant.permits}
 	o.OnChange = func(v winclipboard.Content) {
@@ -270,7 +336,9 @@ func serveClipboardAgent(parent context.Context, p *agentPipe, c agentConfig, wa
 			return
 		}
 		if v.Item.Kind == clipboardwire.KindFileList {
-			_ = p.files(agentFiles, v.Item, v.LocalPaths)
+			if !lazy && c.Clipboard && c.Files {
+				_ = p.files(ctx, agentFiles, v.Item, v.LocalPaths, allowed)
+			}
 			return
 		}
 		if !c.V2 {
@@ -293,6 +361,7 @@ func serveClipboardAgent(parent context.Context, p *agentPipe, c agentConfig, wa
 	if p.write(agentReady, nil) != nil {
 		return errAgent
 	}
+	diag.Record(diag.Event{Trace: p.trace, Stage: diag.AgentStarted, GrantRev: c.Generation})
 	for {
 		m, err := readAgentMessage(p)
 		if err != nil {
@@ -302,15 +371,19 @@ func serveClipboardAgent(parent context.Context, p *agentPipe, c agentConfig, wa
 		case agentShutdown:
 			return nil
 		case agentFrame:
-			if !grant.permits(clipboardFrameKind(m.Data, c.V2)) {
+			k := clipboardFrameKind(m.Data, c.V2)
+			if !grant.permits(k) || k == kindLazyFile && !lazy || k == clipboardwire.KindFileList && (lazy || !c.Clipboard) {
 				return errAgent
 			}
 			if allowed() {
 				_, _ = w.Push(m.Data)
 			}
 		case agentStage:
+			if lazy || !c.Clipboard || !c.Files {
+				return errAgent
+			}
 			f, err := parseAgentFiles(m.Data)
-			if err != nil || !c.Files {
+			if err != nil {
 				return errAgent
 			}
 			if allowed() {
