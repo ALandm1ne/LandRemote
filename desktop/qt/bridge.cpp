@@ -1,4 +1,5 @@
 #include "bridge.h"
+#include "assist_invite.h"
 #include "viewer_shortcuts.h"
 #include "media_prefs.h"
 #include "remote_viewer_controller.h"
@@ -14,6 +15,7 @@
 #include <algorithm>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QMimeData>
 #include <QProcessEnvironment>
 #include <QRegularExpression>
 #include <QSet>
@@ -111,6 +113,12 @@ bool isFileManagerRequest(const QString &op) {
 
 bool pairCommand(const QString &op) {
     return op == "start-pair" || op == "cancel-pair" || op == "reset-pair" || op == "confirm-pair";
+}
+
+bool isAssistCommand(const QString &op) {
+    return op == "assist-set-enabled" || op == "assist-refresh-code" || op == "assist-set-refresh-policy"
+        || op == "assist-connect" || op == "assist-disconnect-outbound" || op == "assist-set-inbound-control"
+        || op == "assist-disconnect-inbound" || op == "assist-remove-recent" || op == "assist-clear-recent";
 }
 
 bool peerManageCommand(const QString &op) {
@@ -308,6 +316,72 @@ bool oneOf(const QJsonValue &value, std::initializer_list<const char *> names) {
     return value.isString() && std::any_of(names.begin(), names.end(),
         [&value](const char *name) { return value == name; });
 }
+
+bool validAssistRefreshPolicy(const QJsonValue &value) {
+    return oneOf(value, {"after_session", "hourly", "every_12h", "every_24h", "off"});
+}
+
+bool validAssistState(const QJsonObject &obj) {
+    static const QRegularExpression id("^[0-9]{9}\\z"), code("^[A-HJ-NP-Z2-9]{8}\\z");
+    for (const auto key : {"available", "allowIncoming", "inboundActive", "inboundCanRevoke", "inboundCanDisconnect"})
+        if (!obj[key].isBool()) return false;
+    for (const auto key : {"reason", "hostError", "outboundError"})
+        if (!obj[key].isString() || obj[key].toString().size() > 256) return false;
+    for (const auto key : {"deviceId", "outboundTargetId"})
+        if (!obj[key].isString() || (obj[key] != "" && !id.match(obj[key].toString()).hasMatch())) return false;
+    if (!obj["formattedDeviceId"].isString() || obj["formattedDeviceId"].toString().size() > 16
+        || !obj["code"].isString() || (obj["code"] != "" && !code.match(obj["code"].toString()).hasMatch())
+        || !validAssistRefreshPolicy(obj["refreshPolicy"])
+        || !oneOf(obj["hostPhase"], {"disabled", "publishing", "ready", "connecting", "active", "error"})
+        || !oneOf(obj["inboundControlPolicy"], {"allowed", "read-only"})
+        || !oneOf(obj["outboundPhase"], {"idle", "connecting", "connected", "failed"})
+        || !obj["recentIds"].isArray() || obj["recentIds"].toArray().size() > 10) return false;
+    for (const auto &value : obj["recentIds"].toArray())
+        if (!value.isString() || !id.match(value.toString()).hasMatch()) return false;
+    return true;
+}
+
+QVariantMap assistSnapshot(const QJsonObject &obj = {}) {
+    return {{"available", obj["available"].toBool()}, {"reason", obj["reason"].toString()},
+            {"allowIncoming", obj["allowIncoming"].toBool()}, {"deviceId", obj["deviceId"].toString()},
+            {"formattedDeviceId", obj["formattedDeviceId"].toString()}, {"code", obj["code"].toString()},
+            {"refreshPolicy", obj["refreshPolicy"].toString("after_session")},
+            {"hostPhase", obj["hostPhase"].toString("disabled")}, {"hostError", obj["hostError"].toString()},
+            {"inboundActive", obj["inboundActive"].toBool()},
+            {"inboundControlPolicy", obj["inboundControlPolicy"].toString("allowed")},
+            {"inboundCanRevoke", obj["inboundCanRevoke"].toBool()},
+            {"inboundCanDisconnect", obj["inboundCanDisconnect"].toBool()},
+            {"outboundPhase", obj["outboundPhase"].toString("idle")},
+            {"outboundTargetId", obj["outboundTargetId"].toString()}, {"outboundError", obj["outboundError"].toString()},
+            {"recentIds", stringsOnly(obj["recentIds"]).toVariantList()}};
+}
+
+QVariantMap assistViewerDescriptor(const QJsonObject &descriptor) {
+    auto session = scalars(descriptor, {"sessionId", "deviceId", "deviceName", "state", "readOnly", "ephemeral",
+        "pipeName", "token", "serverPid", "audioOutputControls", "clipboardControls", "hostUpdateControls"});
+    if (descriptor.contains("pipeVersions")) {
+        QJsonArray versions;
+        for (const auto &v : descriptor["pipeVersions"].toArray())
+            if (v == 1 || v == 2) versions.append(v);
+        session["pipeVersions"] = versions;
+    }
+    // Never turn a malformed enhanced descriptor into an unverified legacy pipe.
+    if (descriptor.contains("serverPid") && !descriptor["serverPid"].isDouble()) return {};
+    if (descriptor.contains("capabilities")) {
+        if (!descriptor["capabilities"].isObject()) return {};
+        const auto caps = descriptor["capabilities"].toObject();
+        for (const auto &value : caps)
+            if (!value.isBool()) return {};
+        session["capabilities"] = caps;
+    }
+    if (descriptor.contains("viewportState")) {
+        const auto state = descriptor["viewportState"].toObject();
+        if (!viewer::validViewportState(state)) return {};
+        session["viewportState"] = state;
+    }
+    return session.toVariantMap();
+}
+
 bool isSharedPreference(const QString &op) {
     return op == "set-viewer-shortcuts" || op == "viewport.update" || op == "set-audio-output" || op == "set-theme-mode" || op == "set-close-mode" || op == "set-audio-volume"
         || op == "set-experimental-features" || op == "set-hud-visible" || op == "set-host-clipboard-allowed";
@@ -509,7 +583,7 @@ bool commitsUpdate(const QJsonObject &reply, const QString &op) {
 }
 
 Bridge::Bridge(QObject *parent, int requestTimeoutMs, int shutdownTimeoutMs)
-    : QObject(parent), updateInfo(updateSnapshot({}, version)), timeout(requestTimeoutMs)
+    : QObject(parent), updateInfo(updateSnapshot({}, version)), assistInfo(assistSnapshot()), timeout(requestTimeoutMs)
 {
     shortcuts_ = viewer::defaultShortcuts();
     RemoteViewerController::registerTypes();
@@ -1037,6 +1111,89 @@ void Bridge::unpairDevice(const QString &deviceId) {
 }
 void Bridge::clearAllPeers() { action(request("clear-all-peers")); }
 void Bridge::resetLocalIdentity() { action(request("reset-local-identity")); }
+
+void Bridge::setAssistState(const QJsonObject &state) {
+    auto next = assistSnapshot(state);
+    if (assistInfo == next) return;
+    assistInfo = std::move(next);
+    emit assistStateChanged();
+}
+
+void Bridge::setAssistEnabled(bool enabled) {
+    auto req = request("assist-set-enabled");
+    req["enabled"] = enabled;
+    action(req);
+}
+void Bridge::refreshAssistCode() { action(request("assist-refresh-code")); }
+void Bridge::setAssistRefreshPolicy(const QString &policy) {
+    if (!validAssistRefreshPolicy(policy)) return;
+    auto req = request("assist-set-refresh-policy");
+    req["policy"] = policy;
+    action(req);
+}
+void Bridge::startAssistConnect(const QString &targetId, const QString &code, bool readOnly) {
+    const auto id = AssistInvite::normalizeId(targetId);
+    const auto normalized = AssistInvite::normalizeCode(code);
+    if (id.isEmpty() || normalized.isEmpty()) return;
+    auto req = request("assist-connect");
+    req["targetId"] = id;
+    req["code"] = normalized;
+    req["readOnly"] = readOnly;
+    action(std::move(req));
+}
+void Bridge::disconnectAssistOutbound() {
+    if (ephemeralViewer_) stopViewer();
+    else action(request("assist-disconnect-outbound"));
+}
+void Bridge::setAssistInboundControl(const QString &mode) {
+    if (mode != "read-only") return;
+    auto req = request("assist-set-inbound-control");
+    req["mode"] = mode;
+    action(req);
+}
+void Bridge::disconnectAssistInbound() { action(request("assist-disconnect-inbound")); }
+void Bridge::removeAssistRecent(const QString &targetId) {
+    const auto id = AssistInvite::normalizeId(targetId);
+    if (id.isEmpty()) return;
+    auto req = request("assist-remove-recent");
+    req["targetId"] = id;
+    action(req);
+}
+void Bridge::clearAssistRecent() { action(request("assist-clear-recent")); }
+
+bool Bridge::copyAssistInvite() {
+    const auto id = assistInfo.value("deviceId").toString();
+    const auto code = assistInfo.value("code").toString();
+    const auto text = AssistInvite::formatInvite(id, code);
+    auto *clipboard = QGuiApplication::clipboard();
+    if (text.isEmpty() || !clipboard) return false;
+    clipboard->setText(text);
+    lastSelfCopiedInvite_ = text;
+    lastSelfCopiedId_ = id;
+    lastSelfCopiedCode_ = code;
+    lastAppliedInvite_.clear();
+    return true;
+}
+
+QVariantMap Bridge::inspectAssistClipboard() { return readAssistClipboard(false); }
+QVariantMap Bridge::takeNewAssistInvite() { return readAssistClipboard(true); }
+QVariantMap Bridge::readAssistClipboard(bool newOnly) {
+    const auto *clipboard = QGuiApplication::clipboard();
+    const auto *mime = clipboard ? clipboard->mimeData() : nullptr;
+    const auto text = mime && mime->hasText() ? mime->text() : QString{};
+    // Remember only an applied invitation. A manual edit must survive focus
+    // changes, even if the user explicitly cleared both fields.
+    if (text != lastAppliedInvite_) lastAppliedInvite_.clear();
+    else if (newOnly) return {{"matched", false}};
+    const auto parsed = AssistInvite::parseInvite(text);
+    const auto ownId = assistInfo.value("deviceId").toString();
+    if (!parsed.matched || text == lastSelfCopiedInvite_ || (!ownId.isEmpty() && parsed.deviceId == ownId))
+        return {{"matched", false}};
+    if (newOnly) lastAppliedInvite_ = text;
+    return {{"matched", true}, {"deviceId", parsed.deviceId},
+            {"formattedDeviceId", parsed.formattedDeviceId}, {"code", parsed.code}};
+}
+
 void Bridge::disconnectSession() { action(request("disconnect")); }
 void Bridge::startDevice(const QString &id, bool readOnly) {
     auto req = request("start");
@@ -1469,6 +1626,7 @@ bool Bridge::allowed(const QJsonObject &req) const
 {
     const QString op = req.value("op").toString();
     const bool blocked = recoveryRequired() || upgradeRequired() || serviceStatus() == "maintenance";
+    if (isAssistCommand(op)) return controllerAvailable() && !blocked;
     if (op == "request_host_update")
         return controllerAvailable() && !blocked && stopId.isEmpty() && !viewerId.isEmpty()
             && remoteUpdateInfo.value("eligible").toBool() && !remoteOffer.isEmpty()
@@ -1587,10 +1745,15 @@ void Bridge::dispatchNext()
         QJsonObject next;
         bool requireInbound = false;
         if (!stopId.isEmpty() && stopId == viewerId) {
+            const auto stop = request(ephemeralViewer_ ? "assist-disconnect-outbound" : "stop-viewer");
+            if (ephemeralViewer_ && !allowed(stop)) {
+                stopId.clear();
+                continue;
+            }
             const auto op = queued.value("op").toString();
             if (!isPreference(op) && !signalCommand(op) && !diagCommand(op) && !maintenanceCommand(op) && op != "manage-service")
                 rejectUpdate(std::exchange(queued, {}), "cancelled");
-            writeRequest(request("stop-viewer"));
+            writeRequest(stop);
             return;
         }
         if (!automationSlot.isEmpty()) next = std::exchange(automationSlot, {});
@@ -1663,7 +1826,8 @@ void Bridge::writeRequest(QJsonObject req)
         return;
     }
     const auto sent = child.write(line);
-    if (diagCommand(pending) || signalCommand(pending) || pairCommand(pending) || pending == "set-update-config") line.fill(0);
+    if (diagCommand(pending) || signalCommand(pending) || pairCommand(pending)
+        || pending == "assist-connect" || pending == "set-update-config") line.fill(0);
     if (sent != line.size()) { fail(tr("无法向本地服务发送请求。")); return; }
     deadline.start((pending == "manage-service" || pending == "repair-firewall") ? 90000 : pending == "snapshot" ? std::min(timeout, 8000) : timeout);
     if (pending != "snapshot" && pending != "signal-probe-status") emit changed();
@@ -1703,6 +1867,7 @@ void Bridge::readReply()
     const bool offer = !schemaOffered && pending == "snapshot" && nextUpdate.value("updateSchema") == 4;
     if (lf != buffer.size() - 1 || !doc.isObject() || reply["v"] != 1 || !reply["ok"].isBool()
         || !reply["code"].isString() || nextUpdate.isEmpty() || (offer && !validPolicy(reply))
+        || (reply.contains("assist") && !validAssistState(reply["assist"].toObject()))
         || (!metadata && nextUpdate.value("updateNegotiated").toBool() != schemaOffered)) {
         fail(tr("本地服务协议不兼容。请检查前后端版本。")); return;
     }
@@ -1779,8 +1944,14 @@ void Bridge::readReply()
             return;
         }
     }
-    if (recycle == Recycle::Starting && finished == "snapshot") {
-        recycle = Recycle::None;
+    const bool restarted = recycle == Recycle::Starting && finished == "snapshot";
+    if (restarted) recycle = Recycle::None;
+    // Full snapshots replace assistance state. Metadata-only acknowledgements
+    // do not observe inbound sharing and must not hide the safety controls.
+    if (!controllerAvailable()) setAssistState();
+    else if (finished == "snapshot" || isAssistCommand(finished) || reply.contains("assist") || reply.contains("devices"))
+        setAssistState(reply["assist"].toObject());
+    if (restarted) {
         emit changed();
         emit bridgeRestarted();
     }
@@ -2072,6 +2243,8 @@ bool Bridge::applyReply(const QJsonObject &reply, bool committing, const QVarian
     if (replaceFileManager) fileManagerInfo = nextFileManager;
     if (!fresh) {
         transferInfo.clear();
+        ephemeralViewer_ = false;
+        setAssistState();
         if (!viewerId.isEmpty() && !committing) { viewerId.clear(); stopId.clear(); setViewerUpdate({}); emit viewerSessionEnded(); }
         if (!rows.isEmpty()) { rows.clear(); emit devicesChanged(); }
     }
@@ -2125,24 +2298,39 @@ bool Bridge::applyReply(const QJsonObject &reply, bool committing, const QVarian
         || policy != nextPolicy || hostText != host || disconnectAllowed != can || statusText != message;
     const auto descriptor = reply.value("viewerSession").toObject();
     const auto id = descriptor.value("sessionId").toString();
+    const auto deviceId = descriptor["deviceId"].toString();
+    const bool ephemeral = descriptor["ephemeral"].toBool();
+    static const QRegularExpression assistId("^assist:[0-9]{9}\\z");
+    // An assist ID is never a paired device, even when a malformed snapshot
+    // lists it in both places. Check the capabilities again on every snapshot.
+    if (descriptor.contains("ephemeral") && !descriptor["ephemeral"].isBool()) return false;
+    if (ephemeral) {
+        if (!assistId.match(deviceId).hasMatch()) return false;
+        for (const auto key : {"hostUpdateControls", "clipboardControls"})
+            if (descriptor.contains(key) && descriptor[key] != false) return false;
+    } else if (deviceId.startsWith("assist:")) return false;
     // A peer preferences warning can accompany an already reserved viewer.
-    const bool reserved = !id.isEmpty() && ids.contains(descriptor["deviceId"].toString())
+    const bool reserved = !id.isEmpty() && (ephemeral || ids.contains(deviceId))
         && descriptor["pipeName"].toString().startsWith(QStringLiteral("\\\\.\\pipe\\landremote-qt-viewer-"))
         && descriptor["token"].toString().size() == 64;
-    if (pending == "stop-viewer") stopId.clear();
-    const bool syncViewer = pending == "snapshot" || pending == "stop-viewer" || peerManageCommand(pending);
+    if ((ephemeral && !reserved) || (!id.isEmpty() && id == viewerId && ephemeral != ephemeralViewer_)) return false;
+    const bool stoppingViewer = pending == "stop-viewer" || (ephemeralViewer_ && pending == "assist-disconnect-outbound");
+    if (stoppingViewer) stopId.clear();
+    const bool syncViewer = pending == "snapshot" || stoppingViewer || peerManageCommand(pending);
     const bool warningWithState = reply["code"] == "setting-failed" && (reserved || (syncViewer && descriptor.isEmpty()));
     // The shell owns the final viewer teardown. Do not start or synchronously
     // close a viewer while consuming the committed snapshot.
-    if (!committing && fresh && (syncViewer || pending == "start") && (ok || warningWithState)) {
+    if (!committing && fresh && (syncViewer || pending == "start" || pending == "assist-connect") && (ok || warningWithState)) {
         if (id != viewerId) {
+            if (!id.isEmpty() && !reserved) return false;
+            auto session = ephemeral ? assistViewerDescriptor(descriptor) : descriptor.toVariantMap();
+            if (ephemeral && session.isEmpty()) return false;
             if (!viewerId.isEmpty()) emit viewerSessionEnded();
             stopId.clear();
             viewerId = id;
+            ephemeralViewer_ = ephemeral;
             setViewerUpdate({});
             if (!id.isEmpty()) {
-                if (!reserved) return false;
-                auto session = descriptor.toVariantMap();
                 session["_viewerBridge"] = QVariant::fromValue(static_cast<QObject *>(this));
                 session["_workbenchHwnd"] = qulonglong(workbenchHwnd_);
                 emit viewerSessionStarted(session);
@@ -2175,6 +2363,8 @@ void Bridge::fail(const QString &message)
     const bool managing = serviceBusy();
     recycle = Recycle::None;
     failed = true; valid = false;
+    ephemeralViewer_ = false;
+    setAssistState();
     diagUploading = false;
     configSecret.clear();
     if (!viewerId.isEmpty()) { viewerId.clear(); setViewerUpdate({}); emit viewerSessionEnded(); }
@@ -2200,6 +2390,7 @@ void Bridge::fail(const QString &message)
 void Bridge::recycleBridge()
 {
     recycle = Recycle::Closing;
+    setAssistState();
     poll.stop();
     probePoll.stop();
     deadline.stop();
@@ -2255,6 +2446,7 @@ void Bridge::shutdown()
     if (installRequest(pending)) rejectUpdate(std::exchange(activeUpdate, {}), "cancelled");
     flushUpdateControls();
     stopping = true;
+    setAssistState();
     flushing = false;
     deadline.stop();
     resetUpdateSession("cancelled");

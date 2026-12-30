@@ -105,6 +105,13 @@ ApplicationWindow {
         }
     }
     onVisibleChanged: if (!visible) clearUpdateIntent()
+    onActiveChanged: if (active && workspace.showingAssistance) checkAssistClipboard()
+
+    function checkAssistClipboard() {
+        if (!workspace.assistanceItem) return
+        const invite = bridge.takeNewAssistInvite()
+        if (invite.matched) workspace.assistanceItem.applyInvite(invite)
+    }
 
     function clearUpdateIntent() {
         installAfterDownload = false
@@ -207,7 +214,7 @@ ApplicationWindow {
             viewerShortcuts: root.bridge.viewerShortcuts
             trayAvailable: root.shell.trayAvailable
             globalOutputId: root.bridge.audioOutputDeviceId
-            fileManagerAvailable: !!root.bridge.fileManager.available
+            fileManagerAvailable: !descriptor.ephemeral && !!root.bridge.fileManager.available
                 && root.bridge.fileManager.deviceId === descriptor.deviceId
             onFileManagerRequested: {
                 if (root.visibility === Window.Minimized) root.showNormal()
@@ -666,6 +673,21 @@ ApplicationWindow {
             : root.viewer.canControl ? "control" : root.viewer.descriptor.readOnly ? "readOnly" : ""
         actionsEnabled: root.bridge.controllerAvailable && !root.bridge.busy && !root.accessBlocked
         assistanceEnabled: !root.managed && !root.accessBlocked
+        onAssistanceOpened: root.checkAssistClipboard()
+        assistanceContent: Views.AssistWorkspace {
+            id: assistance
+            assistState: root.bridge.assistState
+            busy: !workspace.actionsEnabled
+            gutter: workspace.gutter
+            onEnabledRequested: enabled => root.bridge.setAssistEnabled(enabled)
+            onRefreshRequested: root.bridge.refreshAssistCode()
+            onRefreshPolicyRequested: policy => root.bridge.setAssistRefreshPolicy(policy)
+            onCopyInviteRequested: if (root.bridge.copyAssistInvite()) assistance.showCopied()
+            onConnectRequested: (targetId, code, readOnly) => root.bridge.startAssistConnect(targetId, code, readOnly)
+            onDisconnectRequested: root.bridge.disconnectAssistOutbound()
+            onRemoveRecentRequested: targetId => root.bridge.removeAssistRecent(targetId)
+            onClearRecentRequested: root.bridge.clearAssistRecent()
+        }
         updateAvailable: root.hasUpdate
         managedContent: root.managed ? managedState : null
         canvasFooter: statusFooter
@@ -765,6 +787,47 @@ ApplicationWindow {
                         enabled: !root.bridge.busy; onClicked: root.bridge.cancelTransfer()
                     }
                 }
+                Rectangle {
+                    id: assistSharing
+                    readonly property var stateInfo: root.bridge.assistState
+                    visible: !root.bridge.canDisconnect && stateInfo.inboundActive
+                    Layout.fillWidth: true
+                    implicitHeight: assistActions.implicitHeight + 14
+                    color: Views.Theme.warningBg
+                    Rectangle { width: parent.width; height: 1; color: Views.Theme.warningBorder }
+                    RowLayout {
+                        id: assistActions
+                        anchors.verticalCenter: parent.verticalCenter
+                        x: Views.Theme.spaceLG
+                        width: parent.width - 2 * x
+                        spacing: Views.Theme.spaceSM
+                        UtilityIcon {
+                            implicitWidth: 18; implicitHeight: 18
+                            glyph: "shield"; ink: Views.Theme.warning
+                        }
+                        Views.PlainLabel {
+                            objectName: "assistInboundStatus"
+                            Layout.fillWidth: true
+                            text: assistSharing.stateInfo.inboundControlPolicy === "read-only"
+                                ? qsTr("临时远程协助中 · 仅观看") : qsTr("临时远程协助中 · 允许键鼠")
+                            color: Views.Theme.warningText
+                            font.pixelSize: Views.Theme.compact; font.weight: Font.DemiBold
+                        }
+                        Views.ViewButton {
+                            objectName: "assistRevokeInbound"
+                            visible: assistSharing.stateInfo.inboundCanRevoke
+                            enabled: workspace.actionsEnabled
+                            text: qsTr("撤销键鼠")
+                            onClicked: root.bridge.setAssistInboundControl("read-only")
+                        }
+                        Views.ViewButton {
+                            objectName: "assistEndInbound"
+                            enabled: workspace.actionsEnabled && assistSharing.stateInfo.inboundCanDisconnect
+                            text: qsTr("停止共享"); role: "destructive"
+                            onClicked: root.bridge.disconnectAssistInbound()
+                        }
+                    }
+                }
                 Views.InboundBanner {
                     Layout.fillWidth: true
                     sharing: root.bridge.canDisconnect
@@ -830,7 +893,7 @@ ApplicationWindow {
                             horizontalAlignment: Text.AlignRight
                             readonly property string rawText: root.bridge.busy ? qsTr("正在处理请求…")
                                 : root.managed ? "" : root.bridge.message
-                                    || (root.bridge.canDisconnect ? "" : root.bridge.inboundStatus)
+                                    || (root.bridge.canDisconnect || assistSharing.visible ? "" : root.bridge.inboundStatus)
                             text: rawText.replace(/\r?\n/g, " · ")
                             maximumLineCount: 1
                             elide: Text.ElideRight

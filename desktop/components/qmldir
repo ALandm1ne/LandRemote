@@ -3,6 +3,7 @@ singleton TransferFormat 1.0 TransferFormat.qml
 KleinComboBox 1.0 KleinComboBox.qml
 KleinToolTip 1.0 KleinToolTip.qml
 KleinDisclosure 1.0 KleinDisclosure.qml
+AssistWorkspace 1.0 AssistWorkspace.qml
 AudioOutputSelector 1.0 AudioOutputSelector.qml
 ControlCenterContent 1.0 ControlCenterContent.qml
 DeviceWorkspace 1.0 DeviceWorkspace.qml
