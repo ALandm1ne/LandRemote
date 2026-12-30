@@ -24,6 +24,7 @@ type Action struct {
 }
 type SendInputDevice struct {
 	submit    func([]Action) error
+	game      gameSender
 	readLocks func() (input.LockKeys, error)
 	detach    func() bool
 	initial   input.LockKeys
@@ -106,6 +107,9 @@ func (d *SendInputDevice) release(actions []Action) {
 }
 
 func (d *SendInputDevice) finishRelease() error {
+	if d.game.held || d.game.quarantined {
+		return input.ErrDevice
+	}
 	if err := d.send(d.pendingRelease); err != nil {
 		return err
 	}
@@ -148,6 +152,9 @@ func (d *SendInputDevice) Apply(e input.Event) error {
 	}
 }
 func (d *SendInputDevice) ApplyAtomicMoveAndButtonDown(pos input.Event, button uint16) error {
+	if d.game.held || d.game.quarantined {
+		return input.ErrDevice
+	}
 	if pos.Kind != input.Absolute || pos.X < 0 || pos.X > 65535 || pos.Y < 0 || pos.Y > 65535 || button < 1 || button > 5 || d.buttons[button] || len(d.pendingRelease) > 0 {
 		return input.ErrEvent
 	}
@@ -155,6 +162,9 @@ func (d *SendInputDevice) ApplyAtomicMoveAndButtonDown(pos input.Event, button u
 	return d.send([]Action{{Flags: move | absolute, X: pos.X, Y: pos.Y}, buttonAction(button, true)})
 }
 func (d *SendInputDevice) ApplyButtonUp(button uint16) error {
+	if d.game.held || d.game.quarantined {
+		return input.ErrDevice
+	}
 	if button < 1 || button > 5 {
 		return input.ErrEvent
 	}
@@ -162,6 +172,9 @@ func (d *SendInputDevice) ApplyButtonUp(button uint16) error {
 }
 
 func (d *SendInputDevice) ReleaseAll() {
+	if d.game.quarantined {
+		return
+	}
 	var a []Action
 	for i, b := range d.buttons {
 		if b {
@@ -174,9 +187,23 @@ func (d *SendInputDevice) ReleaseAll() {
 			a = append(a, v)
 		}
 	}
+	if d.game.held {
+		// Never retry a game Up through pendingRelease. A subsequent grant
+		// might be for another desktop, logon or input owner.
+		for len(a) > 0 {
+			n := min(len(a), len(d.game.actions))
+			if !d.game.submit(a[:n], func() bool { return true }, nil) {
+				d.game.quarantined = true
+				return
+			}
+			a = a[n:]
+		}
+		d.game.held = false
+	} else {
+		d.release(a)
+	}
 	clear(d.buttons[:])
 	clear(d.keys[:])
-	d.release(a)
 	if d.detach != nil {
 		d.detach()
 	}
@@ -228,7 +255,7 @@ func (d *SendInputDevice) RestoreLockKeys() error {
 		return nil
 	}
 	var err error
-	if len(d.pendingRelease) != 0 {
+	if len(d.pendingRelease) != 0 || d.game.held || d.game.quarantined {
 		err = input.ErrDevice
 	} else {
 		err = d.syncLockKeys(d.initial)

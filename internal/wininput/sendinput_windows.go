@@ -32,9 +32,14 @@ type nativeInput struct {
 
 func nativeRecords(actions []Action) []nativeInput {
 	records := make([]nativeInput, len(actions))
+	fillNativeRecords(records, actions)
+	return records
+}
+
+func fillNativeRecords(records []nativeInput, actions []Action) {
 	for i, a := range actions {
 		r := &records[i]
-		r.Type = a.Type
+		*r = nativeInput{Type: a.Type}
 		if a.Type == keyboard {
 			k := (*keyboardInput)(unsafe.Pointer(&r.Union))
 			k.VK, k.Scan, k.Flags = a.VK, a.Scan, a.Flags
@@ -42,7 +47,6 @@ func nativeRecords(actions []Action) []nativeInput {
 			r.Union = mouseInput{X: a.X, Y: a.Y, Data: a.Data, Flags: a.Flags}
 		}
 	}
-	return records
 }
 
 // Only the host's explicit interactive desktop-control path constructs this
@@ -69,6 +73,7 @@ func newOrdinaryDevice(ordinary func() bool) *SendInputDevice {
 
 type desktopSendInputOps struct {
 	submit               func([]nativeInput) uintptr
+	gameOwner            func() bool
 	keyState             func(uintptr) uintptr
 	currentThreadDesktop func() uintptr
 	inputDesktopActive   func(uintptr) bool
@@ -102,7 +107,15 @@ func newDesktopSendInput(authorizedDesktop func() hostaccess.Desktop, allowLogin
 	procGetThreadDesktop := user32.NewProc("GetThreadDesktop")
 	procSetThreadDesktop := user32.NewProc("SetThreadDesktop")
 	session, sessionErr := processSessionID()
+	var logon string
+	if authorizedDesktop != nil {
+		logon = LogonSessionInstance()
+	}
 	return desktopSendInput(DesktopKind, authorizedDesktop, allowLogin, desktopSendInputOps{
+		gameOwner: func() bool {
+			// Resolve the procedure before the Host's final commit gate.
+			return logon != "" && LogonSessionInstance() == logon && procSendInput.Find() == nil
+		},
 		submit: func(in []nativeInput) uintptr {
 			sent, _, _ := procSendInput.Call(uintptr(len(in)), uintptr(unsafe.Pointer(&in[0])), unsafe.Sizeof(in[0]))
 			runtime.KeepAlive(in)
@@ -327,10 +340,10 @@ func desktopSendInput(
 		allowLogin = func() bool { return authorizedDesktop() == hostaccess.LoginScreen }
 	}
 	worker := winlogonWorker{ops: ops, kind: desktopKind, allowed: allowLogin, idle: 2 * time.Second}
-	run := func(fn func() bool) bool {
+	run := func(game bool, fn func() bool) bool {
 		kind := target()
 		if kind == hostaccess.LoginScreen {
-			return worker.call(fn)
+			return !game && worker.call(fn)
 		}
 		if !worker.call(nil) || kind != hostaccess.UserDesktop {
 			return false
@@ -342,20 +355,39 @@ func desktopSendInput(
 		}
 		desk := ops.currentThreadDesktop()
 		active := func() bool {
-			return ops.inputDesktopActive(desk) && (authorizedDesktop == nil || authorizedDesktop() == hostaccess.UserDesktop)
+			return (!game || ops.gameOwner()) && ops.inputDesktopActive(desk) && (authorizedDesktop == nil || authorizedDesktop() == hostaccess.UserDesktop)
 		}
 		return active() && fn() && active()
 	}
 	d := NewSendInputWithSubmit(func(actions []Action) error {
 		in := nativeRecords(actions)
-		if len(in) != 0 && !run(func() bool { return ops.submit(in) == uintptr(len(in)) }) {
+		if len(in) != 0 && !run(false, func() bool { return ops.submit(in) == uintptr(len(in)) }) {
 			return input.ErrDevice
 		}
 		return nil
 	})
+	if authorizedDesktop != nil && ops.gameOwner != nil {
+		var records [3]nativeInput
+		d.game.submit = func(actions []Action, claim func() bool, down *bool) bool {
+			in := records[:len(actions)]
+			fillNativeRecords(in, actions)
+			return run(true, func() bool {
+				if !claim() {
+					return false
+				}
+				// The prefix may be unknown on a short write, panic or loss
+				// of authorization while inside USER. Track possible Downs
+				// only after the claim, before entering the native API.
+				if down != nil {
+					*down, d.game.held = true, true
+				}
+				return len(in) == 0 || ops.submit(in) == uintptr(len(in))
+			})
+		}
+	}
 	d.readLocks = func() (input.LockKeys, error) {
 		var bits input.LockKeys
-		if !run(func() bool {
+		if !run(false, func() bool {
 			for i, vk := range [...]uintptr{0x14, 0x90, 0x91} {
 				bits |= input.LockKeys(ops.keyState(vk)&1) << i
 			}
