@@ -24,7 +24,9 @@
 #include <QJsonDocument>
 #include <QMimeData>
 #include <QImageReader>
+#include <QJSValue>
 #include <QLabel>
+#include <QPointer>
 #include <QVariantAnimation>
 #include <QQmlApplicationEngine>
 #include <QQmlComponent>
@@ -372,6 +374,10 @@ struct Workbench {
     bool visible(const char *name) const {
         const auto *obj = window->findChild<QObject *>(name);
         return obj && obj->property("visible").toBool();
+    }
+    QQuickWindow *viewerWindow(const QString &deviceId) const {
+        const auto windows = window->property("viewerWindows").value<QJSValue>();
+        return qobject_cast<QQuickWindow *>(windows.property(deviceId).toQObject());
     }
 };
 
@@ -1043,13 +1049,158 @@ private slots:
         QCOMPARE(int(ClipboardState),26);
     }
 
+private:
+    void multiViewerLifecycle(const QByteArray &scenario) {
+        const QString a(64, '1'), b(64, '2');
+        const auto prefix = "landremote-qt-viewer-" + QString::fromLatin1(scenario) + "-";
+        QLocalServer serverA, serverB;
+        QVERIFY(serverA.listen(prefix + a));
+        QVERIFY(serverB.listen(prefix + b));
+        Workbench ui(scenario);
+        auto *w = ui.window;
+        auto &bridge = ui.bridge;
+        QVERIFY(w);
+        QSignalSpy starts(&bridge, &Bridge::viewerSessionStarted);
+        QSignalSpy stops(&bridge, &Bridge::viewerSessionEndedFor);
+        QSignalSpy last(&bridge, &Bridge::viewerSessionEnded);
+        QTRY_VERIFY(bridge.available() && !bridge.busy());
+        QCOMPARE(bridge.devices().size(), 2);
+        const auto focused = [&](const QString &expected) {
+            int owners = 0;
+            for (const auto &value : bridge.viewerSessions()) {
+                const auto row = value.toMap();
+                const bool active = row["deviceId"].toString() == expected;
+                if (row["focused"].toBool() != active || row["audioActive"].toBool() != active) return false;
+                owners += active;
+            }
+            return owners == (expected.isEmpty() ? 0 : 1);
+        };
+        w->setProperty("selectedId", a);
+        QVERIFY(click(w, "deviceAction"));
+        QTRY_VERIFY(serverA.hasPendingConnections());
+        ViewerWire wireA{serverA.nextPendingConnection()};
+        QTRY_COMPARE(wireA.count(viewer::Hello), 1);
+        wireA.send(viewer::SessionState, sessionState(false));
+        QPointer<QQuickWindow> first = ui.viewerWindow(a);
+        QVERIFY(first && first->isVisible());
+        QTRY_VERIFY(first->property("canControl").toBool() && focused(a) && !bridge.busy());
+        QCOMPARE(bridge.devices().at(1).toMap()["phase"].toString(), "ready");
+        w->setProperty("selectedId", b);
+        QVERIFY(click(w, "readOnlyAction"));
+        QTRY_VERIFY(serverB.hasPendingConnections());
+        ViewerWire wireB{serverB.nextPendingConnection()};
+        QTRY_COMPARE(wireB.count(viewer::Hello), 1);
+        wireB.send(viewer::SessionState, sessionState(true));
+        QPointer<QQuickWindow> second = ui.viewerWindow(b);
+        QVERIFY(second && first && second != first && second->isVisible() && first->isVisible());
+        QTRY_VERIFY(second->isActive() && focused(b) && !bridge.busy());
+        QCOMPARE(starts.size(), 2);
+        QCOMPARE(bridge.viewerSessions().size(), 2);
+        for (const auto &row : bridge.viewerSessions()) QVERIFY(!row.toMap().contains("token"));
+        const auto firstSession = starts.at(0).first().toMap()["sessionId"].toString();
+        const auto secondSession = starts.at(1).first().toMap()["sessionId"].toString();
+        QVERIFY(!firstSession.isEmpty() && !secondSession.isEmpty() && firstSession != secondSession);
+        QVERIFY(stops.isEmpty() && last.isEmpty());
+
+        auto *list = w->findChild<QQuickItem *>("deviceList");
+        QVERIFY(list);
+        const auto rowItem = [&](const QString &name) {
+            return visibleItem(list, [&](QQuickItem *item) { return item->objectName() == name; });
+        };
+        const auto badge = [&](const QString &id) {
+            const auto *item = rowItem("viewerStatus." + id);
+            return item ? item->property("text").toString() : QString{};
+        };
+        QTRY_COMPARE(badge(a), "控制中");
+        QTRY_COMPARE(badge(b), "只读观察");
+        QVERIFY(rowItem("revealViewer." + a) && rowItem("revealViewer." + b));
+        auto reconnecting = sessionState(false);
+        reconnecting["phase"] = "reconnecting";
+        wireA.send(viewer::SessionState, reconnecting);
+        QTRY_COMPARE(badge(a), "重连中");
+        QCOMPARE(badge(b), "只读观察");
+        wireA.send(viewer::SessionState, sessionState(false));
+        QTRY_COMPARE(badge(a), "控制中");
+        saveFixtureImage(w, "viewer-multi-workbench.png");
+
+        // Leaving the viewer set revokes both, even while the workbench
+        // selection still points at a live session.
+        w->requestActivate();
+        QTRY_VERIFY(w->isActive() && focused({}) && !bridge.busy());
+        w->setProperty("selectedId", a);
+        QVERIFY(click(w, "deviceAction"));
+        QTRY_VERIFY(first->isActive() && focused(a) && !bridge.busy());
+        const auto reveals = ui.fixture.requests("reveal");
+        QCOMPARE(reveals.size(), 1);
+        QCOMPARE(reveals.first()["deviceId"].toString(), a);
+        QCOMPARE(ui.fixture.requests("start").size(), 2);
+        second->requestActivate();
+        QTRY_VERIFY(second->isActive() && focused(b) && !bridge.busy());
+        const auto focus = ui.fixture.requests("set-focused-viewer");
+        QVERIFY(!focus.isEmpty());
+        QCOMPARE(focus.last()["deviceId"].toString(), b);
+        QCOMPARE(focus.last()["sessionId"].toString(), secondSession);
+
+        auto *exit = ui.shell.findChild<QAction *>("trayExitViewerFullscreen");
+        auto *controllerA = first->findChild<RemoteViewerController *>();
+        auto *controllerB = second->findChild<RemoteViewerController *>();
+        QVERIFY(exit && controllerA && controllerB && controllerA != controllerB);
+        controllerA->toggleFullscreen();
+        controllerB->toggleFullscreen();
+        QTRY_VERIFY(first->visibility() == QWindow::FullScreen && second->visibility() == QWindow::FullScreen);
+        QTRY_VERIFY(exit->isVisible());
+        exit->trigger();
+        QTRY_COMPARE(first->visibility(), QWindow::Windowed);
+        QTRY_COMPARE(second->visibility(), QWindow::Windowed);
+        QTRY_VERIFY(!exit->isVisible() && !bridge.busy());
+
+        bridge.setAudioMuted(true);
+        QTRY_VERIFY(bridge.audioMuted() && !bridge.busy());
+        QCOMPARE(bridge.viewerSessions().size(), 2); // ACK without membership.
+        QCOMPARE(ui.viewerWindow(a), first.data());
+        QCOMPARE(ui.viewerWindow(b), second.data());
+        first->close();
+        QTRY_COMPARE(stops.size(), 1);
+        QCOMPARE(stops.first().first().toString(), a);
+        QTRY_VERIFY(!first && !ui.viewerWindow(a));
+        QVERIFY(last.isEmpty() && bridge.hasActiveViewer() && bridge.canDisconnect());
+        QVERIFY(second && second->isVisible() && ui.viewerWindow(b) == second);
+        QCOMPARE(bridge.viewerSessions().size(), 1);
+        QCOMPARE(bridge.viewerSessions().first().toMap()["sessionId"].toString(), secondSession);
+        const auto requests = ui.fixture.requests("stop-viewer");
+        QCOMPARE(requests.size(), 1);
+        QCOMPARE(requests.first()["deviceId"].toString(), a);
+        QCOMPARE(requests.first()["sessionId"].toString(), firstSession);
+        QCOMPARE(wireB.count(viewer::CloseSession), 0);
+        reconnecting["readOnly"] = true;
+        reconnecting["controlAuthorized"] = false;
+        wireB.send(viewer::SessionState, reconnecting);
+        QTRY_COMPARE(badge(b), "重连中");
+        wireB.send(viewer::SessionState, sessionState(true));
+        QTRY_COMPARE(badge(b), "只读观察");
+
+        bridge.stopViewerFor(b);
+        QTRY_COMPARE(last.size(), 1);
+        QCOMPARE(stops.size(), 2);
+        QCOMPARE(stops.last().first().toString(), b);
+        QTRY_VERIFY(!second && !ui.viewerWindow(b));
+        QVERIFY(bridge.viewerSessions().isEmpty() && !bridge.hasActiveViewer());
+        QCOMPARE(starts.size(), 2);
+        QCOMPARE(ui.fixture.requests("stop-viewer").size(), 2);
+        QVERIFY(bridge.canDisconnect() && w->isVisible());
+        bridge.shutdown();
+        QTRY_COMPARE(ui.stopped.size(), 1);
+    }
+private slots:
     void viewerLifecycle_data() {
         QTest::addColumn<QByteArray>("scenario");
         QTest::newRow("normal") << QByteArray("viewer");
         QTest::newRow("other-peer-settings") << QByteArray("viewer-warning");
+        QTest::newRow("multi-host") << QByteArray("multi-viewer-") + QUuid::createUuid().toByteArray(QUuid::Id128);
     }
     void viewerLifecycle() {
         QFETCH(QByteArray, scenario);
+        if (scenario.startsWith("multi-viewer-")) return multiViewerLifecycle(scenario);
         Fixture f(scenario);
         Bridge b;
         QSignalSpy started(&b,&Bridge::viewerSessionStarted), ended(&b,&Bridge::viewerSessionEnded);
@@ -5205,15 +5356,26 @@ private slots:
         QTest::newRow("ask") << QByteArray("wait-for-eof");
         QTest::newRow("hide") << QByteArray("empty");
         QTest::newRow("viewer") << QByteArray("viewer");
+        QTest::newRow("multi-host") << QByteArray("multi-viewer-") + QUuid::createUuid().toByteArray(QUuid::Id128);
     }
     void systemShutdown() {
         QFETCH(QByteArray, scenario);
+        const QString a(64, '1'), b(64, '2');
         Workbench ui(scenario);
         QVERIFY(ui.window);
         QTRY_VERIFY(ui.bridge.preferencesAvailable());
         if (scenario == "viewer") {
             ui.bridge.startDevice("synthetic-id", true);
             QTRY_VERIFY(ui.window->property("viewer").value<QQuickWindow *>());
+        } else if (scenario.startsWith("multi-viewer-")) {
+            // Two different starts can arrive before the first descriptor.
+            // A duplicate start for the same peer must not allocate a third.
+            ui.bridge.startDevice(a, true);
+            ui.bridge.startDevice(b, true);
+            ui.bridge.startDevice(a, true);
+            QTRY_VERIFY(ui.viewerWindow(a) && ui.viewerWindow(b) && !ui.bridge.busy());
+            QCOMPARE(ui.bridge.viewerSessions().size(), 2);
+            QCOMPARE(ui.fixture.requests("start").size(), 2);
         }
         QSignalSpy changed(&ui.shell, &Shell::systemShuttingDownChanged);
         QSignalSpy closing(&ui.shell, &Shell::shuttingDown);
@@ -5223,6 +5385,7 @@ private slots:
         QVERIFY(!ui.window->isVisible() && !ui.window->handle());
         QVERIFY(!ui.visible("closeConfirmDialog"));
         QVERIFY(!ui.window->property("viewer").value<QQuickWindow *>());
+        QVERIFY(!ui.viewerWindow(a) && !ui.viewerWindow(b));
         QCOMPARE(ui.stopped.count(), 1); // Must finish before returning, without a QTRY event loop.
         QVERIFY(ui.fixture.trace().endsWith("closed\n"));
         ui.shell.exitForSystemShutdown();

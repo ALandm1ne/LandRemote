@@ -6,12 +6,18 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/netip"
 	"os"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"landremote/internal/clipboardwire"
 	"landremote/internal/rendezvous"
+	"landremote/internal/transfer"
+	"landremote/internal/winclipboard"
 	"landremote/internal/winmedia"
 )
 
@@ -62,7 +68,7 @@ func (m *trayModel) backendLocked() controllerBackend {
 
 func initTrayModel(ctx context.Context, o residentOptions, id *rendezvous.Identity, external controllerBackend) *trayModel {
 	ctx, cancel := context.WithCancel(ctx)
-	return &trayModel{ModelID: operationID(), ctx: ctx, cancel: cancel, o: o, id: id, external: external}
+	return &trayModel{ModelID: operationID(), ctx: ctx, cancel: cancel, o: o, id: id, external: external, viewers: make(map[string]*viewerHandle)}
 }
 
 // Only snapshots cross onto the Win32 thread. Native capture, WSS I/O and
@@ -90,14 +96,19 @@ type trayModel struct {
 	runController         func(context.Context, PairedVideoControllerConfig) error // optional alternate media backend; fixed at construction
 	qtViewers             bool                                                     // desktop-bridge owns Qt; tray and standalone retain their native viewer
 	qtLaunch              *qtViewerLaunch
-	viewer                *localViewer
-	assistInbound         bool
-	pairing               bool
-	msg                   string
-	pairState             desktopPairState
-	pairCancel            context.CancelFunc
-	expires               time.Time
-	workers               sync.WaitGroup
+	viewers               map[string]*viewerHandle
+	focusedViewerID       string
+	// The existing assist, pairing, worker and native-tray APIs still use this
+	// projection as an occupancy check. Never use it to resolve a device ID.
+	viewer        *localViewer
+	signals       *workbenchSignals
+	assistInbound bool
+	pairing       bool
+	msg           string
+	pairState     desktopPairState
+	pairCancel    context.CancelFunc
+	expires       time.Time
+	workers       sync.WaitGroup
 }
 
 // Wake functions may only signal a buffered channel. Register the signal on a
@@ -175,19 +186,32 @@ func (m *trayModel) mergeViewerLocked(s *MaintenanceStatus, a *SessionActivitySn
 			a.ActiveSessions++
 		}
 	}
-	if v := m.viewer; v != nil {
+	viewers := m.outboundLocked()
+	if n := len(viewers); n != 0 {
 		a.SessionBusy = true
-		a.CanStopOutbound = v.cancel != nil && v.done != nil
-		a.SuperScreenActive = a.SuperScreenActive || v.superScreenActive
-		a.OutboundState = "connecting"
-		if v.reconnecting {
-			a.OutboundState = "reconnecting"
-		} else if v.verified {
-			a.OutboundState = "connected"
+		// A foreign outbound activity with no local handle cannot be
+		// included in the workbench's automatic stop confirmation.
+		a.CanStopOutbound = a.OutboundState == "" || m.external == nil || a.CanStopOutbound
+		a.OutboundState = "connected"
+		for _, v := range viewers {
+			a.CanStopOutbound = a.CanStopOutbound && v.cancel != nil && v.done != nil
+			a.SuperScreenActive = a.SuperScreenActive || v.superScreenActive
+			if v.reconnecting {
+				a.OutboundState = "reconnecting"
+			} else if !v.verified && a.OutboundState != "reconnecting" {
+				a.OutboundState = "connecting"
+			}
 		}
-		// The service does not count the workbench process's lease.
+		// Local resident observations already include acquired leases.
+		// Count reservations as busy even while the first lease is pending.
 		if m.external != nil {
-			a.ActiveSessions++
+			a.ActiveSessions += n
+		} else {
+			occupied := n
+			if a.Busy {
+				occupied++
+			}
+			a.ActiveSessions = max(a.ActiveSessions, occupied)
 		}
 	}
 	if s.State == "drained" && a.SessionBusy {
@@ -265,7 +289,7 @@ func (m *trayModel) beginMaintenanceV2(ctx context.Context, id string, expected 
 	b := m.backendLocked()
 	if b == nil {
 		defer m.mu.Unlock()
-		if m.startFailed || m.viewer != nil || localSessions.Load() != 0 || expected.WorkerID != "" {
+		if m.startFailed || m.hasOutboundLocked() || localSessions.Load() != 0 || expected.WorkerID != "" {
 			return maintenanceUnavailable(errActivityChanged), errActivityChanged
 		}
 		m.maintenance, m.maintenanceID = true, id
@@ -298,8 +322,10 @@ func (m *trayModel) beginMaintenanceV2(ctx context.Context, id string, expected 
 		if m.admissionRevision != expected.ModelAdmissionRevision {
 			return maintenanceUnavailable(errActivityChanged), errActivityChanged
 		}
-		if v := m.viewer; v != nil && v.cancel != nil {
-			v.cancel()
+		if viewers := m.blockOutboundLocked(); len(viewers) != 0 {
+			m.mu.Unlock()
+			cancelViewers(viewers)
+			m.mu.Lock()
 			if s.State == "drained" {
 				s.State, s.LeaseReleased = "draining", false
 			}
@@ -368,13 +394,14 @@ func (m *trayModel) BeginMaintenance(reason string) (MaintenanceStatus, error) {
 	s, err := b.beginMaintenance()
 	if err == nil {
 		m.mu.Lock()
-		if v := m.viewer; v != nil && v.cancel != nil {
-			v.cancel()
+		viewers := m.blockOutboundLocked()
+		m.mu.Unlock()
+		if len(viewers) != 0 {
+			cancelViewers(viewers)
 			if s.State == "drained" {
 				s.State, s.LeaseReleased = "draining", false
 			}
 		}
-		m.mu.Unlock()
 	}
 	return s, err
 }
@@ -406,25 +433,50 @@ func (m *trayModel) AbortMaintenance() MaintenanceStatus {
 
 // done is published only after the routing and byte-0 leases are released.
 func (m *trayModel) StopOutbound(ctx context.Context) error {
+	return m.stopViewers(ctx, "", "")
+}
+
+func cancelViewers(viewers []*localViewer) {
+	for _, v := range viewers {
+		if v.cancel != nil {
+			v.stopOnce.Do(v.cancel)
+		}
+	}
+}
+
+func (m *trayModel) stopViewers(ctx context.Context, peer, session string) error {
 	if m == nil {
 		return errMaintenanceOwner
 	}
 	m.mu.Lock()
-	v := m.viewer
+	viewers := m.outboundLocked()
+	if peer != "" {
+		v := m.viewerForLocked(peer)
+		if v == nil || !v.matches(session) {
+			m.mu.Unlock()
+			return nil
+		}
+		viewers = []*localViewer{v}
+	}
+	for _, v := range viewers {
+		if v.cancel == nil || v.done == nil {
+			m.mu.Unlock()
+			return errMaintenanceOwner
+		}
+	}
+	for _, v := range viewers {
+		m.blockViewerLocked(v)
+	}
 	m.mu.Unlock()
-	if v == nil {
-		return nil
+	cancelViewers(viewers)
+	for _, v := range viewers {
+		select {
+		case <-v.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
-	if v.cancel == nil || v.done == nil {
-		return errMaintenanceOwner
-	}
-	v.cancel()
-	select {
-	case <-v.done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	return nil
 }
 
 func newTrayModel(ctx context.Context, o residentOptions) (*trayModel, error) {
@@ -433,6 +485,7 @@ func newTrayModel(ctx context.Context, o residentOptions) (*trayModel, error) {
 		return nil, e
 	}
 	m := initTrayModel(ctx, o, id, nil)
+	m.qtViewers = o.disableInboundHost
 	m.start()
 	return m, nil
 }
@@ -457,7 +510,11 @@ func (m *trayModel) start() {
 		}
 		return
 	}
-	m.r, e = startResident(m.ctx, m.o, cfg)
+	if m.qtViewers && m.o.disableInboundHost {
+		m.r, m.signals, e = startWorkbenchResident(m.ctx, m.o, cfg)
+	} else {
+		m.r, e = startResident(m.ctx, m.o, cfg)
+	}
 	m.bindActivityWakeLocked()
 	if e != nil {
 		m.startFailed = true
@@ -466,6 +523,138 @@ func (m *trayModel) start() {
 			m.msg = e.Error()
 		}
 	}
+}
+
+// The controller-only resident has no inbound media loop. Keep one reader
+// for presence, group sync and coordinator validation. The remaining relay
+// stream can then be demultiplexed by peer and the route's current signed SID.
+// Worker/host processes retain their own exclusive admission protocol.
+type workbenchSignals struct {
+	root   *SignalRouter
+	routes map[string]*viewerRoute // protected by root.mu
+}
+
+func (s *workbenchSignals) open(ctx context.Context, peer string, cancel context.CancelFunc) (signalTransport, func(), error) {
+	root := s.root
+	// Preserve the existing Hello/Offer admission checks, replay guard,
+	// coordinator lookup and SID changes independently on each route.
+	router := newSignalRouter(ctx, root.client)
+	router.dir = root.dir
+	v, release, err := router.openViewer(ctx, peer)
+	if err != nil {
+		return nil, nil, err
+	}
+	v.overflow = cancel
+	root.mu.Lock()
+	if root.maintenance || root.pairingActive || ctx.Err() != nil || s.routes[peer] != nil || len(s.routes) >= maxConcurrentViewers {
+		root.mu.Unlock()
+		release()
+		return nil, nil, errUpdateMaintenanceActive
+	}
+	s.routes[peer] = v
+	root.activityChangedLocked(true)
+	root.mu.Unlock()
+	return v, sync.OnceFunc(func() {
+		release()
+		root.mu.Lock()
+		if s.routes[peer] == v {
+			delete(s.routes, peer)
+			root.activityChangedLocked(false)
+		}
+		root.mu.Unlock()
+	}), nil
+}
+
+func (s *workbenchSignals) dispatch(msg rendezvous.RelayMessage) {
+	s.root.mu.Lock()
+	v := s.routes[msg.From]
+	s.root.mu.Unlock()
+	if v == nil || v.router.destination(msg) != v.signalRoute {
+		return
+	}
+	select {
+	case v.in <- msg:
+	case <-v.ctx.Done():
+	default:
+		v.overflow()
+	}
+}
+
+func (s *workbenchSignals) run(ctx context.Context, d *HostDaemon) {
+	defer close(d.done)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case msg := <-s.root.host.in:
+			s.dispatch(msg)
+		case <-s.root.host.events:
+		case <-d.policyChanged:
+			if d.startRecovery(true) {
+				d.completeMaintenance(DisplayCleanupResult{}, nil, d.finishRecovery())
+			}
+		}
+	}
+}
+
+func startWorkbenchResident(parent context.Context, o residentOptions, cfg runtimeSignal) (*residentRun, *workbenchSignals, error) {
+	if err := requireMedia(); err != nil {
+		return nil, nil, err
+	}
+	store := openPeerStore(o.dir)
+	c, err := cfg.startRoutes(context.Background(), store, false, lanDiscoveryEnabled)
+	if err != nil {
+		return nil, nil, err
+	}
+	ctx, cancel := context.WithCancel(parent)
+	router := newSignalRouter(ctx, c)
+	router.dir = o.dir
+	signals := &workbenchSignals{root: router, routes: make(map[string]*viewerRoute)}
+	d := newHostDaemon(cfg.Identity, store, router.host)
+	d.status.InboundFirewallOK = localFirewall.cached().inboundOK()
+	d.probeDesktop, d.hostControlsAvailable = residentDesktopState, o.hostControlsAvailable
+	tracker := newPeerStatusTracker(cfg.Identity, store, router.status)
+	out, closeLog := openHostDiagLog(hostDiagPath(o.hostLog))
+	r := &residentRun{
+		dir: o.dir, reloadCh: make(chan struct{}), repairFirewall: repairWorkerFirewall,
+		disableInboundHost: true, WorkerID: operationID(),
+		host: d, tracker: tracker, router: router, client: c, ctx: ctx, cancel: cancel,
+		trackerErr: make(chan error, 1), closeLog: closeLog, diag: out,
+	}
+	diag := endpointDiagnostics{out: out, redact: o.redact || out != nil}
+	probe := profileSampler(c, "", residentEndpoint, netip.Addr{})
+	sample := func(ctx context.Context) (endpoint, error) {
+		ep, err := probe(ctx)
+		diag.record(time.Now(), ep, err)
+		return ep, err
+	}
+	ep, _ := sample(ctx)
+	d.lanIP = statusIP(ep)
+	w := newEndpointWatcher(sample, 0, 0)
+	w.onWithdraw, w.onAvailable = w.withdraw, c.EndpointAvailable
+	d.changes = w.Changes()
+	if standaloneDomain() {
+		router.group = newGroupSync(o.dir, cfg.Identity, c, func() {
+			d.revalidateInbound(ctx)
+			tracker.Refresh()
+			d.notifyPolicy()
+		})
+		if router.group != nil {
+			r.workers.Go(func() { router.group.run(ctx) })
+		}
+	}
+	r.workers.Go(func() { router.Run(ctx) })
+	r.workers.Go(func() { signals.run(ctx, d) })
+	r.workers.Go(func() { w.Run(ctx, ep, ipNotifications(ctx)) })
+	r.workers.Go(func() {
+		if err := tracker.Run(ctx); err != nil {
+			r.trackerErr <- err
+			cancel()
+			<-d.done
+			c.Close()
+		}
+	})
+	return r, signals, nil
 }
 
 func (m *trayModel) tracker() *PeerStatusTracker {
@@ -480,10 +669,9 @@ func (m *trayModel) tracker() *PeerStatusTracker {
 func (m *trayModel) close() {
 	m.cancel()
 	m.mu.Lock()
-	if m.viewer != nil && m.viewer.cancel != nil {
-		m.viewer.cancel()
-	}
+	viewers := m.blockOutboundLocked()
 	m.mu.Unlock()
+	cancelViewers(viewers)
 	m.workers.Wait()
 	m.mu.Lock()
 	r := m.r
@@ -621,7 +809,7 @@ func (m *trayModel) refresh() {
 	if m.external != nil || m.maintenance {
 		return
 	}
-	if m.r != nil && m.r.stopped() && !m.pairing && m.viewer == nil {
+	if m.r != nil && m.r.stopped() && !m.pairing && !m.hasOutboundLocked() {
 		m.r.close()
 		m.r = nil
 	}
@@ -636,6 +824,12 @@ func (m *trayModel) refresh() {
 // localViewer is one reservation, not a remote Busy bit. Its callbacks are
 // owned by this process and survive a transport reconnect, not a new viewer.
 type localViewer struct {
+	stopOnce          sync.Once
+	closing           bool
+	focusManaged      bool
+	clipboardFocused  atomic.Bool
+	muted             atomic.Bool
+	signals           *workbenchSignals
 	output            audioOutputState
 	outputSeq         uint64
 	playback          *audioControl
@@ -659,6 +853,195 @@ type localViewer struct {
 	done              chan struct{}
 }
 
+const maxConcurrentViewers = 4
+
+// One handle owns the whole lifetime, including pending admission and cleanup.
+type viewerHandle = localViewer
+
+func (m *trayModel) hasOutboundLocked() bool {
+	return len(m.viewers) != 0 || m.viewer != nil
+}
+
+func (m *trayModel) viewerLimitLocked() int {
+	if !m.qtViewers || m.r != nil && m.r.router != nil && m.signals == nil {
+		return 1
+	}
+	if _, managed := m.external.(managedViewerBackend); managed {
+		return 1
+	}
+	// Worker v1 has one exclusive open-viewer route and no set negotiation.
+	if w, ok := m.external.(*workbenchBackend); ok && w.dial != nil {
+		return 1
+	}
+	return maxConcurrentViewers
+}
+
+func (m *trayModel) viewerForLocked(peer string) *localViewer {
+	if len(m.viewers) == 0 && m.viewer != nil && m.viewer.peer == peer {
+		return m.viewer // assist and legacy callers
+	}
+	return m.viewers[peer]
+}
+
+func (m *trayModel) ownsLocked(v *localViewer) bool {
+	return v != nil && m.viewerForLocked(v.peer) == v
+}
+
+func (m *trayModel) outboundLocked() []*localViewer {
+	if len(m.viewers) == 0 && m.viewer != nil {
+		return []*localViewer{m.viewer}
+	}
+	views := make([]*localViewer, 0, len(m.viewers))
+	for _, v := range m.viewers {
+		views = append(views, v)
+	}
+	slices.SortFunc(views, func(a, b *localViewer) int { return strings.Compare(a.peer, b.peer) })
+	return views
+}
+
+func (v *localViewer) matches(session string) bool {
+	return session == "" || v.qt != nil && v.qt.session.SessionID == session
+}
+
+func (m *trayModel) removeViewerLocked(v *localViewer) {
+	if !m.ownsLocked(v) {
+		return
+	}
+	m.blockViewerLocked(v)
+	delete(m.viewers, v.peer)
+	if m.viewer == v {
+		m.viewer = nil
+		for _, next := range m.outboundLocked() {
+			m.viewer = next
+			break
+		}
+	}
+	m.activityChangedLocked(false)
+}
+
+func (m *trayModel) blockViewerLocked(v *localViewer) {
+	if v.closing {
+		return
+	}
+	v.closing = true
+	if m.focusedViewerID == v.peer {
+		m.focusedViewerID = ""
+	}
+	v.setClipboardFocus(false)
+	if v.focusManaged && v.playback != nil {
+		v.playback.setVolume(0)
+	}
+}
+
+func (m *trayModel) blockOutboundLocked() []*localViewer {
+	viewers := m.outboundLocked()
+	for _, v := range viewers {
+		m.blockViewerLocked(v)
+	}
+	return viewers
+}
+
+// Focus is an additional zero-gain barrier. It never overwrites the user's
+// per-window mute choice. A pipe unmute cannot make a background stream audible.
+func (m *trayModel) volumeLocked(v *localViewer) int {
+	if v.focusManaged && (m.focusedViewerID != v.peer || v.closing || m.audioMuted.Load()) {
+		return 0
+	}
+	return v.ui.AudioVolume
+}
+
+func (m *trayModel) focusViewer(peer, session string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	next := m.viewerForLocked(peer)
+	if peer != "" && (next == nil || next.closing || !next.matches(session)) {
+		return false
+	}
+	if peer == m.focusedViewerID {
+		return true
+	}
+	if old := m.viewerForLocked(m.focusedViewerID); old != nil {
+		old.setClipboardFocus(false)
+		if old.focusManaged && old.playback != nil {
+			old.playback.setVolume(0)
+		}
+	}
+	m.focusedViewerID = peer
+	if next != nil {
+		m.viewer = next
+		if next.focusManaged && next.playback != nil {
+			next.playback.setVolume(m.volumeLocked(next))
+		}
+		next.setClipboardFocus(true)
+	}
+	return true
+}
+
+func (v *localViewer) setClipboardFocus(focused bool) {
+	if !v.focusManaged {
+		return
+	}
+	allowed := focused && !v.readOnly && !v.reconnecting && !v.closing
+	v.clipboardFocused.Store(allowed)
+	if s := v.sharing; s != nil {
+		// A new pointer invalidates even queued work across A -> B -> A.
+		// sameFiles deliberately excludes this clipboard-only policy.
+		s.hostPolicy.Store(&allowed)
+		s.applied.Store(nil)
+		pulse(s.policyChanged)
+	}
+}
+
+// Legacy peers can offer clipboard files over the independent file channel.
+// Refuse them before staging any bytes, without blocking explicit downloads.
+type viewerFileStore struct{ transfer.FileStore }
+
+func (s viewerFileStore) Resolve(o transfer.Offer) (string, error) {
+	if o.TargetKind == transfer.Clipboard {
+		return "", errSharingUnavailable
+	}
+	return s.FileStore.Resolve(o)
+}
+
+func (v *localViewer) sharingBackend(ctx context.Context) *sharingBackend {
+	b := nativeSharing()
+	if !v.focusManaged {
+		return b
+	}
+	storage := b.storage
+	b.storage = func() (transfer.FileStore, func(func() error) error, func() error, error) {
+		store, asUser, closeStore, err := storage()
+		if err != nil {
+			return nil, asUser, closeStore, err
+		}
+		return viewerFileStore{store}, asUser, closeStore, nil
+	}
+	b.watch = func(o winclipboard.Options) (sessionWatcher, error) {
+		// openEndpoint has already installed the v2 callbacks. Preserve the
+		// native station/token checks without constructing a second endpoint.
+		return nativeClipboard(ctx, v.clipboardOptions(o), false, func(context.Context, []byte) error { return winclipboard.ErrPaused })
+	}
+	return b
+}
+
+// A delayed notification from the previous desktop must never export its
+// text to the new host. Only the focused v2 watcher may import text.
+func (v *localViewer) clipboardOptions(o winclipboard.Options) winclipboard.Options {
+	allowed, kind := o.Allowed, o.AllowedKind
+	v2 := o.OnOffer != nil
+	o.Allowed = func() bool {
+		return v2 && v.clipboardFocused.Load() && allowed()
+	}
+	o.AllowedKind = func(k clipboardwire.Kind) bool {
+		return k == clipboardwire.KindText && o.Allowed() && kind(k)
+	}
+	o.OnChange = nil
+	o.LazyFiles = false
+	o.OnOffer = nil
+	o.CommitLocalOffer = nil
+	return o
+}
+
 func (m *trayModel) view(peer, rate string) string {
 	code, _ := m.viewSession(peer, rate, false, false)
 	return code
@@ -666,7 +1049,12 @@ func (m *trayModel) view(peer, rate string) string {
 
 func (m *trayModel) viewSession(peer, rate string, readOnly, qt bool) (string, *qtViewerSession) {
 	m.scheduleOutputRefresh(false)
-	defer m.mediaTurn()()
+	endMedia := m.mediaTurn()
+	defer func() {
+		if endMedia != nil {
+			endMedia()
+		}
+	}()
 	media, prefsErr := loadPeerMediaConfig(m.o.dir, peer)
 	var ui controllerUIConfig
 	if prefsErr == nil {
@@ -686,13 +1074,28 @@ func (m *trayModel) viewSession(peer, rate string, readOnly, qt bool) (string, *
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.ctx != nil && m.ctx.Err() != nil {
+		return "viewer-unavailable", nil
+	}
 	if m.maintenance {
 		m.msg = errUpdateMaintenanceActive.Error()
 		return "viewer-unavailable", nil
 	}
-	if m.viewer != nil || m.pairing {
+	if m.pairing || m.viewerForLocked(peer) != nil || m.viewer != nil && len(m.viewers) == 0 {
 		m.msg = "已有查看器或配对正在进行"
 		return "viewer-busy", nil
+	}
+	limit := m.viewerLimitLocked()
+	if !qt {
+		limit = 1
+	}
+	if len(m.viewers) >= limit {
+		if limit == 1 {
+			m.msg = "已有查看器正在运行"
+			return "viewer-busy", nil
+		}
+		m.msg = "已打开 4 个远程窗口，请先关闭一个"
+		return "viewer-limit", nil
 	}
 	r := m.backendLocked()
 	var state *workbenchSnapshot
@@ -706,7 +1109,8 @@ func (m *trayModel) viewSession(peer, rate string, readOnly, qt bool) (string, *
 	managed, isManaged := r.(managedViewerBackend)
 	for _, p := range state.Peers {
 		if p.ID == peer && (peerPhase(p) == "ready" || isManaged && !p.PresenceKnown) {
-			v := &localViewer{peer: peer, readOnly: readOnly, done: make(chan struct{}), media: media, ui: ui}
+			v := &localViewer{peer: peer, readOnly: readOnly, done: make(chan struct{}), media: media, ui: ui,
+				focusManaged: limit > 1, signals: m.signals}
 			if prefsErr != nil {
 				m.msg = prefsErr.Error()
 				return "setting-failed", nil
@@ -723,12 +1127,20 @@ func (m *trayModel) viewSession(peer, rate string, readOnly, qt bool) (string, *
 			// and shutdown. Neither backend may block the model mutex.
 			ctx, cancel := context.WithCancel(r.viewerContext())
 			v.cancel = cancel
-			m.viewer = v
+			if m.viewers == nil {
+				m.viewers = make(map[string]*viewerHandle)
+			}
+			m.viewers[peer] = v
+			if m.viewer == nil {
+				m.viewer = v
+			}
 			m.activityChangedLocked(true)
-			round, maintenance := m.activityRevision, m.maintenanceGeneration
+			identity, maintenance := m.id, m.maintenanceGeneration
 			m.workers.Add(1)
 			defer m.workers.Done()
 			m.mu.Unlock()
+			endMedia()
+			endMedia = nil
 			var release func()
 			var err error
 			if isManaged {
@@ -736,6 +1148,9 @@ func (m *trayModel) viewSession(peer, rate string, readOnly, qt bool) (string, *
 			} else {
 				release, err = acquireSessionLease(m.o.dir)
 			}
+			// Pick up settings edited while the lease was pending. Never
+			// serialize another viewer's reservation behind the lease.
+			endMedia = m.mediaTurn()
 			m.mu.Lock()
 			rollback := func() {
 				cancel()
@@ -744,13 +1159,10 @@ func (m *trayModel) viewSession(peer, rate string, readOnly, qt bool) (string, *
 					release()
 				}
 				m.mu.Lock()
-				if m.viewer == v {
-					m.viewer = nil
-					m.activityChangedLocked(false)
-				}
+				m.removeViewerLocked(v)
 				close(v.done)
 			}
-			if err != nil || release == nil || m.viewer != v || m.backendLocked() != r || m.activityRevision != round ||
+			if err != nil || release == nil || !m.ownsLocked(v) || v.closing || m.backendLocked() != r || m.id != identity ||
 				m.maintenanceGeneration != maintenance || m.maintenance || m.pairing || m.ctx.Err() != nil || ctx.Err() != nil {
 				rollback()
 				m.msg = "无法锁定会话状态，请稍后重试"
@@ -759,7 +1171,12 @@ func (m *trayModel) viewSession(peer, rate string, readOnly, qt bool) (string, *
 				}
 				return "viewer-unavailable", nil
 			}
-			v.playback = m.audioLocked()
+			if v.focusManaged {
+				v.playback = newAudioControl(&v.muted)
+				v.playback.setVolume(m.volumeLocked(v))
+			} else {
+				v.playback = m.audioLocked()
+			}
 			var descriptor *qtViewerSession
 			if qt {
 				var err error
@@ -834,11 +1251,16 @@ func (m *trayModel) runViewer(ctx context.Context, r controllerBackend, v *local
 	onConnected := func(_ uint64, _ videoPath, mode string) {
 		handshake.Stop()
 		m.mu.Lock()
+		if !m.ownsLocked(v) || v.closing {
+			m.mu.Unlock()
+			return
+		}
 		if !v.verified || v.reconnecting {
 			m.activityChangedLocked(true)
 		}
 		v.verified = true
 		v.reconnecting = false
+		v.setClipboardFocus(m.focusedViewerID == v.peer && mode != "")
 		if mode == "" {
 			m.msg = "查看器已连接（仅观看）"
 		} else {
@@ -848,7 +1270,19 @@ func (m *trayModel) runViewer(ctx context.Context, r controllerBackend, v *local
 	}
 	onInput := func(p *pairedViewerInput) { m.mu.Lock(); v.input = p; m.mu.Unlock() }
 	onWindow := func(reveal winmedia.RevealViewer) { m.mu.Lock(); v.reveal = reveal; m.mu.Unlock() }
-	route, release, err := r.openSignal(ctx, v.peer, v.cancel)
+	onDisplay := func(state displayWireState) {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.ownsLocked(v) && v.superScreenActive != state.SuperScreenActive {
+			v.superScreenActive = state.SuperScreenActive
+			m.activityChangedLocked(false)
+		}
+	}
+	open := r.openSignal
+	if v.signals != nil {
+		open = v.signals.open
+	}
+	route, release, err := open(ctx, v.peer, v.cancel)
 	if err == nil {
 		m.mu.Lock()
 		b := v.media.BitrateMbps * winmedia.Mbps
@@ -875,7 +1309,15 @@ func (m *trayModel) runViewer(ctx context.Context, r controllerBackend, v *local
 				OnOutputState: func(seq uint64, s audioOutputState) { m.observeOutput(v, seq, s) },
 				BindMedia:     func(live *viewerMediaControls) { m.bindMedia(v, live) },
 				ReadOnly:      v.readOnly, DisplayConfig: displayCfg,
-				Sharing: nativeSharing(), OnSharing: func(s *sharingEpoch) { m.mu.Lock(); v.sharing = s; m.mu.Unlock() }, AudioMuted: &m.audioMuted,
+				Sharing: v.sharingBackend(ctx), AudioMuted: v.playback.mirror,
+				OnSharing: func(s *sharingEpoch) {
+					m.mu.Lock()
+					defer m.mu.Unlock()
+					if m.ownsLocked(v) {
+						v.sharing = s
+						v.setClipboardFocus(s != nil && m.focusedViewerID == v.peer)
+					}
+				},
 				Identity: id, Client: route, PeerID: v.peer, Bitrate: b,
 				Visible: true, CaptureKeyboard: true, OnConnected: onConnected, OnViewerWindow: onWindow, OnViewerInput: onInput,
 				OnTearDown: func(reason string) {
@@ -885,31 +1327,27 @@ func (m *trayModel) runViewer(ctx context.Context, r controllerBackend, v *local
 						return
 					}
 					m.mu.Lock()
+					if !m.ownsLocked(v) || v.closing {
+						m.mu.Unlock()
+						return
+					}
 					v.reconnecting = v.verified && ctx.Err() == nil
+					v.setClipboardFocus(false)
 					if v.reconnecting {
 						m.activityChangedLocked(true)
 					}
 					m.mu.Unlock()
 				},
-				OnDisplayState: func(state displayWireState) {
-					m.mu.Lock()
-					if v.superScreenActive != state.SuperScreenActive {
-						m.activityChangedLocked(false)
-					}
-					v.superScreenActive = state.SuperScreenActive
-					m.mu.Unlock()
-				},
+				OnDisplayState: onDisplay,
 				OnDisplayResult: func(result displayWireResult) {
 					if result.State != nil {
-						m.mu.Lock()
-						if v.superScreenActive != result.State.SuperScreenActive {
-							m.activityChangedLocked(false)
-						}
-						v.superScreenActive = result.State.SuperScreenActive
-						m.mu.Unlock()
+						onDisplay(*result.State)
 					}
 				},
 				SampleEndpoint: residentEndpoint, OSNotify: r.networkChanges(), Redact: m.o.redact, Out: viewerOut,
+			}
+			if v.signals != nil && coordinatorFor(route) == nil {
+				cfg.OSNotify = ipNotifications(ctx)
 			}
 			if backend, managed := r.(managedViewerBackend); managed {
 				signal, ok := route.(*managedSignalRoute)
@@ -957,7 +1395,7 @@ func (m *trayModel) finishViewer(v *localViewer, releaseLease func(), err error)
 	}
 	if v.audioDone != nil {
 		m.mu.Lock()
-		if m.viewer == v {
+		if m.ownsLocked(v) {
 			m.msg = "正在等待播放设备清理完成"
 		}
 		m.mu.Unlock()
@@ -968,16 +1406,15 @@ func (m *trayModel) finishViewer(v *localViewer, releaseLease func(), err error)
 	releaseLease()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.viewer == v {
+	if m.ownsLocked(v) {
 		m.msg = viewerEndMessage(err, v.verified)
+		if v.playback != nil {
+			v.playback.closed()
+		}
 		if m.playback == v.playback {
-			if v.playback != nil {
-				v.playback.closed()
-			}
 			m.playback = nil
 		}
-		m.viewer = nil
-		m.activityChangedLocked(false)
+		m.removeViewerLocked(v)
 	}
 	close(v.done)
 }
@@ -1039,7 +1476,7 @@ func (m *trayModel) mediaTurn() func() {
 func (m *trayModel) bindMedia(v *localViewer, live *viewerMediaControls) {
 	defer m.mediaTurn()()
 	m.mu.Lock()
-	if m.viewer != v {
+	if !m.ownsLocked(v) {
 		m.mu.Unlock()
 		return
 	}
@@ -1048,19 +1485,24 @@ func (m *trayModel) bindMedia(v *localViewer, live *viewerMediaControls) {
 		m.mu.Unlock()
 		return
 	}
-	media, volume := v.effectiveMedia(), v.ui.AudioVolume
+	media, volume := v.effectiveMedia(), m.volumeLocked(v)
+	if v.focusManaged {
+		v.playback.setVolume(volume)
+	}
 	send := v.prepareOutput(m.outputs.snapshot())
 	m.mu.Unlock()
 	live.setMedia(media)
-	live.setVolume(volume)
+	if !v.focusManaged {
+		live.setVolume(volume)
+	}
 	send()
 }
 
 func (m *trayModel) setMediaPrefs(id string, c peerMediaConfig, outputPresent bool) error {
 	defer m.mediaTurn()()
 	m.mu.Lock()
-	v := m.viewer
-	targetsOutput := outputPresent && v != nil && v.peer == id
+	v := m.viewerForLocked(id)
+	targetsOutput := outputPresent && v != nil
 	m.mu.Unlock()
 	if targetsOutput && v.playback != nil {
 		v.playback.suspendOutput()
@@ -1078,7 +1520,7 @@ func (m *trayModel) setMediaPrefs(id string, c peerMediaConfig, outputPresent bo
 		return err
 	}
 	m.mu.Lock()
-	if v == nil || m.viewer != v || v.peer != id {
+	if v == nil || !m.ownsLocked(v) || v.peer != id {
 		m.mu.Unlock()
 		return nil
 	}
@@ -1128,11 +1570,14 @@ func (m *trayModel) updateUI(edit func(*controllerUIConfig)) error {
 func (m *trayModel) editUI(edit func(*controllerUIConfig), change audioPreferenceEdit) error {
 	defer m.mediaTurn()()
 	m.mu.Lock()
-	v := m.viewer
-	targetsOutput := change == editingOutput && v != nil && v.media.AudioOutputDeviceID == nil
-	m.mu.Unlock()
-	if v != nil && v.playback != nil {
-		if targetsOutput {
+	viewers := m.outboundLocked()
+	// Publish reductions in the same critical section as focus changes.
+	// A stale gain observed before blur must never unmute a background pipe.
+	for _, v := range viewers {
+		if v.playback == nil {
+			continue
+		}
+		if change == editingOutput && v.media.AudioOutputDeviceID == nil {
 			v.playback.suspendOutput()
 		}
 		if change == editingVolume {
@@ -1143,22 +1588,31 @@ func (m *trayModel) editUI(edit func(*controllerUIConfig), change audioPreferenc
 			}
 		}
 	}
+	m.mu.Unlock()
 	ui, err := updateControllerUI(m.o.dir, edit)
-	if err != nil {
-		if targetsOutput {
+	for _, v := range viewers {
+		if err == nil {
+			m.applyViewerUI(v, ui, change)
+		} else if change == editingOutput && v.media.AudioOutputDeviceID == nil {
 			m.outputSaveFailed(v, 0)
 		}
-		return err
 	}
+	return err
+}
+
+func (m *trayModel) applyViewerUI(v *localViewer, ui controllerUIConfig, change audioPreferenceEdit) {
 	m.mu.Lock()
-	if v == nil || m.viewer != v {
+	if !m.ownsLocked(v) || v.closing {
 		m.mu.Unlock()
-		return nil
+		return
 	}
 	gateChanged := v.ui.ExperimentalFeatures != ui.ExperimentalFeatures
 	changed := change == editingOutput || ui.AudioOutputDeviceID != v.ui.AudioOutputDeviceID
 	volumeChanged := change == editingVolume || ui.AudioVolume != v.ui.AudioVolume
 	v.ui = ui
+	if volumeChanged && v.focusManaged && v.playback != nil {
+		v.playback.setVolume(m.volumeLocked(v))
+	}
 	var send func()
 	if changed && v.media.AudioOutputDeviceID == nil {
 		send = v.prepareOutput(m.outputs.snapshot())
@@ -1169,7 +1623,7 @@ func (m *trayModel) editUI(edit func(*controllerUIConfig), change audioPreferenc
 		send()
 	}
 	if live != nil {
-		if volumeChanged {
+		if volumeChanged && !v.focusManaged {
 			live.setVolume(ui.AudioVolume)
 		}
 		if gateChanged {
@@ -1177,7 +1631,6 @@ func (m *trayModel) editUI(edit func(*controllerUIConfig), change audioPreferenc
 		}
 	}
 	v.publishMedia()
-	return nil
 }
 
 // Only a media writer changes v.media or v.ui. The pipe lock protects its
@@ -1200,20 +1653,21 @@ func (m *trayModel) scheduleOutputRefresh(force bool) {
 		// The catalog is global. Project the current viewer and its current
 		// intent at completion, never a selection captured before enumeration.
 		m.mu.Lock()
-		v := m.viewer
-		if v == nil {
-			m.mu.Unlock()
-			return
+		list := m.outputs.snapshot()
+		var notices []func()
+		for _, v := range m.outboundLocked() {
+			notices = append(notices, v.outputNotice(list))
 		}
-		notify := v.outputNotice(m.outputs.snapshot())
 		m.mu.Unlock()
-		notify()
+		for _, notify := range notices {
+			notify()
+		}
 	})
 }
 
 func (m *trayModel) observeOutput(v *localViewer, seq uint64, s audioOutputState) {
 	m.mu.Lock()
-	if m.viewer != v || v.outputSeq != seq || v.output.RequestedID != s.RequestedID {
+	if !m.ownsLocked(v) || v.outputSeq != seq || v.output.RequestedID != s.RequestedID {
 		m.mu.Unlock()
 		return
 	}
@@ -1235,7 +1689,7 @@ func (m *trayModel) setViewerOutput(v *localViewer, id *string, requestID uint64
 	// is also safe inside the prefs writer lease, including at rename time.
 	m.mu.Lock()
 	last := v.latestRequest.Load()
-	if m.viewer != v || requestID <= last || !v.latestRequest.CompareAndSwap(last, requestID) {
+	if !m.ownsLocked(v) || requestID <= last || !v.latestRequest.CompareAndSwap(last, requestID) {
 		m.mu.Unlock()
 		return context.Canceled
 	}
@@ -1259,7 +1713,7 @@ func (m *trayModel) setViewerOutput(v *localViewer, id *string, requestID uint64
 		return err
 	}
 	m.mu.Lock()
-	if m.viewer != v || !current() {
+	if !m.ownsLocked(v) || !current() {
 		m.mu.Unlock()
 		return context.Canceled
 	}
@@ -1275,7 +1729,7 @@ func (m *trayModel) setViewerOutput(v *localViewer, id *string, requestID uint64
 // callback so it cannot report an audible endpoint until a successful retry.
 func (m *trayModel) outputSaveFailed(v *localViewer, requestID uint64) bool {
 	m.mu.Lock()
-	if m.viewer != v || requestID != 0 && v.latestRequest.Load() != requestID {
+	if !m.ownsLocked(v) || requestID != 0 && v.latestRequest.Load() != requestID {
 		m.mu.Unlock()
 		return false
 	}

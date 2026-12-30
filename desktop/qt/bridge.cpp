@@ -227,7 +227,8 @@ bool maintenanceCommand(const QString &op) {
 }
 
 bool backgroundRequest(const QString &op) {
-    return op == "get-cache-info" || op == "snapshot" || op == "list-audio-outputs" || op == "signal-probe-status";
+    return op == "get-cache-info" || op == "snapshot" || op == "list-audio-outputs" || op == "signal-probe-status"
+        || op == "set-focused-viewer";
 }
 
 // Rebuild every nested object. Never forward a QVariant subtree from an
@@ -664,9 +665,11 @@ void Bridge::open(const QString &stateDir, quintptr hostWindow)
 std::shared_ptr<void> Bridge::viewerServer(const QVariantMap &descriptor) const
 {
     const auto pid = QJsonValue::fromVariant(descriptor.value("serverPid")).toInteger(-1);
+    const auto it = viewers.constFind(descriptor.value("sessionId").toString());
     if (!childProcess_ || child.state() != QProcess::Running || child.processId() != pid ||
         GetProcessId(childProcess_.get()) != pid || WaitForSingleObject(childProcess_.get(), 0) != WAIT_TIMEOUT ||
-        viewerId.isEmpty() || viewerId != descriptor.value("sessionId").toString()) return {};
+        it == viewers.cend() || it->device != descriptor.value("deviceId").toString() ||
+        it->pipe != descriptor.value("pipeName").toString()) return {};
     return childProcess_;
 }
 
@@ -697,7 +700,8 @@ void Bridge::setViewportPrefs(const QString &expectedRevision, const QVariantMap
 
 bool Bridge::busy() const {
     const bool backgroundProbe = pending == "probe-update-sources" && !activeUpdate.value("manual").toBool();
-    return recycle != Recycle::None || !queued.isEmpty() || !automationSlot.isEmpty() || !cancelSlot.isEmpty() || checkPending
+    return recycle != Recycle::None || !queued.isEmpty() || !viewerStarts.isEmpty() || !viewerStops.isEmpty()
+        || !automationSlot.isEmpty() || !cancelSlot.isEmpty() || checkPending
         || probeSlot.value("manual").toBool() || (!pending.isEmpty() && !backgroundRequest(pending) && !backgroundProbe);
 }
 bool Bridge::refreshing() const { return pending == "refresh" || queued.value("op").toString() == "refresh"; }
@@ -1067,7 +1071,7 @@ QString Bridge::submitUpdate(QJsonObject req) {
     const auto id = newUpdateId();
     req.insert("requestId", id);
     const auto op = req.value("op").toString();
-    if (flushing || !validUpdateRequest(req) || (installRequest(op) && !stopId.isEmpty())) {
+    if (flushing || !validUpdateRequest(req) || (installRequest(op) && (!viewerStops.isEmpty() || pending == "stop-viewer"))) {
         rejectUpdate(req, "rejected");
         return {};
     }
@@ -1238,7 +1242,7 @@ void Bridge::startAssistConnect(const QString &targetId, const QString &code, bo
     action(std::move(req));
 }
 void Bridge::disconnectAssistOutbound() {
-    if (ephemeralViewer_) stopViewer();
+    if (viewers.value(primaryViewer).ephemeral) stopViewer();
     else action(request("assist-disconnect-outbound"));
 }
 void Bridge::setAssistInboundControl(const QString &mode) {
@@ -1295,9 +1299,19 @@ void Bridge::startDevice(const QString &id, bool readOnly) {
     auto req = request("start");
     req.insert("deviceId", id);
     if (readOnly) req.insert("readOnly", true);
+    // Consecutive clicks on different rows can arrive before the first
+    // descriptor. Keep JSONL serial and revalidate each start on dispatch.
+    if (supportsViewerSet && !managedMode() && (pending == "start" || queued.value("op") == "start" || !viewerStarts.isEmpty())) {
+        if (flushing || !allowed(req) || pendingDevice == id || queued.value("deviceId") == id || viewerStarts.size() >= 4) return;
+        for (const auto &start : std::as_const(viewerStarts))
+            if (start["deviceId"] == id) return;
+        viewerStarts.enqueue(req);
+        emit changed();
+        return;
+    }
     action(req);
 }
-void Bridge::setViewerUpdate(const QJsonObject &descriptor)
+void Bridge::readViewerUpdate(ViewerEntry &entry, const QJsonObject &descriptor)
 {
     const auto raw = descriptor["remoteHostUpdate"].toObject();
     const auto serial = descriptor["updateGeneration"].toString();
@@ -1305,7 +1319,7 @@ void Bridge::setViewerUpdate(const QJsonObject &descriptor)
     const auto offer = descriptor["updateOfferId"].toString();
     QVariantMap status;
     QString nextOffer;
-    if (!viewerId.isEmpty() && descriptor["sessionId"] == viewerId && descriptor["hostUpdateControls"] == true
+    if (!entry.ephemeral && descriptor["hostUpdateControls"] == true
         && oneOf(raw["state"], {"", "available", "requesting", "updating", "reconnecting", "failed"})
         && raw["eligible"].isBool() && raw["securityCritical"].isBool()
         && raw["hostVersion"].isString() && raw["targetVersion"].isString() && raw["message"].isString()) {
@@ -1319,41 +1333,79 @@ void Bridge::setViewerUpdate(const QJsonObject &descriptor)
                   {"securityCritical", raw["securityCritical"].toBool()},
                   {"state", raw["state"].toString()}, {"message", raw["message"].toString().left(256)}};
     }
-    if (status == remoteUpdateInfo && nextOffer == remoteOffer && generation == remoteGeneration) return;
-    remoteOffer = nextOffer;
-    remoteGeneration = generation;
-    remoteUpdateInfo = status;
-    emit remoteHostUpdateChanged();
-    emit viewerUpdateChanged(viewerId, generation, status);
+    entry.offer = nextOffer;
+    entry.generation = generation;
+    entry.update = status;
 }
 
 bool Bridge::requestRemoteHostUpdate()
 {
-    return requestViewerUpdate(viewerId, remoteGeneration);
+    return requestViewerUpdate(primaryViewer, viewers.value(primaryViewer).generation);
 }
 
 bool Bridge::requestViewerUpdate(const QString &session, qint64 generation)
 {
-    if (session != viewerId || generation != remoteGeneration || busy() || flushing) return false;
+    const auto it = viewers.constFind(session);
+    if (it == viewers.cend() || generation != it->generation || busy() || flushing) return false;
     auto req = request("request_host_update");
     req["sessionId"] = session;
     req["generation"] = QString::number(generation);
-    req["offerId"] = remoteOffer;
-    req["targetVersion"] = remoteUpdateInfo.value("targetVersion").toString();
+    req["offerId"] = it->offer;
+    req["targetVersion"] = it->update.value("targetVersion").toString();
     if (!allowed(req)) return false;
     action(req);
     return true;
 }
 
-void Bridge::stopViewer() {
-    if (!controllerAvailable() || viewerId.isEmpty()) return;
-    stopId = viewerId;
+bool Bridge::hasActiveViewer() const {
+    return !viewers.isEmpty() || !viewerStarts.isEmpty() || !viewerStops.isEmpty()
+        || pending == "start" || pending == "assist-connect" || pending == "stop-viewer"
+        || pending == "assist-disconnect-outbound" || queued.value("op") == "start" || queued.value("op") == "assist-connect";
+}
+
+QString Bridge::sessionForDevice(const QString &device) const {
+    for (auto it = viewers.cbegin(); it != viewers.cend(); ++it)
+        if (it->device == device) return it.key();
+    return {};
+}
+
+void Bridge::enqueueStop(const QString &session) {
+    if (!controllerAvailable() || session.isEmpty() || viewerStops.contains(session)
+        || (pending == "stop-viewer" && pendingSession == session)) return;
+    viewerStops.enqueue(session);
+    if (viewerFocus == session) viewerFocus.reset();
     if (installRequest(pending)) rejectUpdate(std::exchange(activeUpdate, {}), "cancelled");
     if (installRequest(queued.value("op").toString())) rejectUpdate(std::exchange(queued, {}), "cancelled");
+}
+
+void Bridge::stopViewer() {
+    viewerStarts.clear();
+    if (queued.value("op") == "start") queued = {};
+    for (const auto &session : viewers.keys()) enqueueStop(session);
     dispatchNext();
 }
+
+void Bridge::stopViewerFor(const QString &deviceId) {
+    enqueueStop(sessionForDevice(deviceId));
+    dispatchNext();
+}
+
+void Bridge::setFocusedViewer(const QString &deviceId) {
+    if (!supportsViewerSet || managedMode() || !controllerAvailable() || flushing || viewers.isEmpty()
+        || viewers.value(primaryViewer).ephemeral) return;
+    const auto session = sessionForDevice(deviceId);
+    if ((!deviceId.isEmpty() && session.isEmpty()) || viewerStops.contains(session)) return;
+    // Empty means no viewer owns the foreground. Keep only the latest intent
+    // while a snapshot, setting or another focus change is in flight.
+    viewerFocus = session;
+    dispatchNext();
+}
+
 void Bridge::revealDevice(const QString &id) {
-    auto req = request("reveal"); req.insert("deviceId", id); action(req);
+    auto req = request("reveal");
+    req.insert("deviceId", id);
+    if (supportsViewerSet) req.insert("sessionId", sessionForDevice(id));
+    action(req);
 }
 void Bridge::setAudioMuted(bool value) {
     auto req = request("set-audio-mute");
@@ -1580,9 +1632,18 @@ void Bridge::sendFiles(const QString &id, const QStringList &paths, const QStrin
     if (QJsonDocument(req).toJson(QJsonDocument::Compact).size() >= 65536) {
         statusText = tr("所选文件路径过长，请分批发送。"); emit changed(); return;
     }
+    if (supportsViewerSet) req.insert("sessionId", sessionForDevice(id));
     action(req);
 }
-void Bridge::cancelTransfer() { action(request("cancel-transfer")); }
+void Bridge::cancelTransfer() {
+    auto req = request("cancel-transfer");
+    if (supportsViewerSet) {
+        const auto device = transferInfo.value("deviceId").toString();
+        req.insert("deviceId", device);
+        req.insert("sessionId", sessionForDevice(device));
+    }
+    action(req);
+}
 
 void Bridge::listLocalDir(const QString &path) {
     auto req = fileManagerRequest("list-local");
@@ -1653,14 +1714,36 @@ void Bridge::clearFileManagerTasks(const QString &deviceId) {
     fileManagerAction(fileManagerRequest("clear-tasks", deviceId));
 }
 
+bool Bridge::selectFileManager(const QString &deviceId) {
+    if (fileManagerOpen || deviceId.isEmpty()) return false;
+    if (!supportsViewerSet)
+        return fileManagerInfo.value("available").toBool() && fileManagerInfo.value("deviceId") == deviceId;
+    const auto session = sessionForDevice(deviceId);
+    if (session.isEmpty()) return false;
+    for (const auto &row : std::as_const(rows)) {
+        const auto device = row.toMap();
+        if (device.value("deviceId") != deviceId || !device.value("canFileManager").toBool()) continue;
+        fileManagerSession = session;
+        if (fileManagerInfo.value("deviceId") != deviceId || !fileManagerInfo.value("available").toBool()) {
+            fileManagerInfo = {{"deviceId", deviceId}, {"available", true}, {"tasks", QVariantList{}}};
+            emit changed();
+        }
+        return true;
+    }
+    return false;
+}
+
 void Bridge::setFileManagerOpen(bool open) {
     if (fileManagerOpen == open) return;
     fileManagerOpen = open;
+    if (!open) fileManagerSession.clear();
     updatePollInterval();
 }
 
 void Bridge::fileManagerAction(QJsonObject req) {
     const auto op = req["op"].toString();
+    if (supportsViewerSet && req.contains("deviceId"))
+        req.insert("sessionId", sessionForDevice(req.value("deviceId").toString()));
     if (!allowed(req)) {
         emit fileManagerOpFinished(op, false, tr("文件管理当前不可用。"));
         return;
@@ -1685,6 +1768,8 @@ void Bridge::publishFileManagerResult(const QJsonObject &reply, const QString &f
     const auto result = reply["fileManagerResult"].toObject();
     const auto op = result.isEmpty() ? finished : result["op"].toString();
     if (!isFileManagerRequest(op) || (result.isEmpty() && reply["code"] == "file-manager-pending")) return;
+    const auto device = result["deviceId"].toString();
+    if (!fileManagerSession.isEmpty() && !device.isEmpty() && sessionForDevice(device) != fileManagerSession) return;
     const auto status = result.isEmpty() ? reply : result;
     const bool ok = status["ok"].toBool();
     if (ok && reply.contains("fileManagerDir"))
@@ -1723,12 +1808,14 @@ bool Bridge::allowed(const QJsonObject &req) const
     const QString op = req.value("op").toString();
     const bool blocked = recoveryRequired() || upgradeRequired() || serviceStatus() == "maintenance";
     if (isAssistCommand(op)) return controllerAvailable() && !blocked;
-    if (op == "request_host_update")
-        return controllerAvailable() && !blocked && stopId.isEmpty() && !viewerId.isEmpty()
-            && remoteUpdateInfo.value("eligible").toBool() && !remoteOffer.isEmpty()
-            && req["sessionId"] == viewerId && req["offerId"] == remoteOffer
-            && req["generation"] == QString::number(remoteGeneration)
-            && req["targetVersion"] == remoteUpdateInfo.value("targetVersion").toString();
+    if (op == "request_host_update") {
+        const auto session = req["sessionId"].toString();
+        const auto it = viewers.constFind(session);
+        return controllerAvailable() && !blocked && it != viewers.cend() && !viewerStops.contains(session)
+            && it->update.value("eligible").toBool() && !it->offer.isEmpty()
+            && req["offerId"] == it->offer && req["generation"] == QString::number(it->generation)
+            && req["targetVersion"] == it->update.value("targetVersion").toString();
+    }
     if (op == "request-operator")
         return managedMode() && controllerAvailable() && !blocked && !approvalPending() && !pairInfo.value("canPairServer").toBool();
     if (op == "confirm-pair")
@@ -1757,6 +1844,12 @@ bool Bridge::allowed(const QJsonObject &req) const
     if (op == "reset-local-identity") return canResetIdentity();
     if (maintenanceCommand(op) || diagCommand(op) || signalCommand(op) || op == "manage-service" || op == "list-audio-outputs" || isUpdateRequest(op)) return updateEnabled();
     if (op == "file-manager-list-local") return updateEnabled();
+    if (supportsViewerSet && (isFileManagerRequest(op) || op == "send-files" || op == "cancel-transfer")) {
+        const auto session = req["sessionId"].toString();
+        if (session.isEmpty() || sessionForDevice(req["deviceId"].toString()) != session || viewerStops.contains(session))
+            return false;
+        if (isFileManagerRequest(op) && !fileManagerSession.isEmpty() && session != fileManagerSession) return false;
+    }
     if (isFileManagerRequest(op)) {
         const auto id = req["deviceId"].toString();
         return controllerAvailable() && !id.isEmpty() && fileManagerInfo.value("available").toBool()
@@ -1792,7 +1885,12 @@ bool Bridge::allowed(const QJsonObject &req) const
         const auto value = req.value("mode").toString();
         return value == "muted" || value == "unmuted";
     }
-    if (op == "cancel-transfer") return transferInfo.value("active").toBool();
+    if (op == "cancel-transfer") return transferInfo.value("active").toBool()
+        && (!supportsViewerSet || req["deviceId"].toString() == transferInfo.value("deviceId").toString());
+    if (op == "reveal" && supportsViewerSet) {
+        const auto session = req["sessionId"].toString();
+        return !session.isEmpty() && !viewerStops.contains(session) && sessionForDevice(req["deviceId"].toString()) == session;
+    }
     if (op == "refresh") return true;
     const QString phase = op == "start" ? "ready" : "connected";
     for (const QVariant &row : rows) {
@@ -1831,11 +1929,11 @@ void Bridge::action(QJsonObject req, bool requireInbound)
         else if (groupCommand(op)) emit groupActionFinished(op, false, tr("工作台正忙，请稍后重试。"));
         return;
     }
-    if (grantForeground && viewerId.isEmpty() && req.value("op") == "reveal"
+    if (grantForeground && viewers.isEmpty() && req.value("op") == "reveal"
         && QGuiApplication::applicationState() == Qt::ApplicationActive
         && child.state() == QProcess::Running && child.processId() > 0)
         grantForeground(child.processId()); // local click, never a poll
-    if (!pending.isEmpty() || !automationSlot.isEmpty() || !cancelSlot.isEmpty() || !stopId.isEmpty()) {
+    if (!pending.isEmpty() || !automationSlot.isEmpty() || !cancelSlot.isEmpty() || !viewerStops.isEmpty() || viewerFocus) {
         queued = std::move(req); // one local intent; revalidate after the outstanding snapshot
         queuedRequiresInbound = requireInbound;
         dispatchNext();
@@ -1848,17 +1946,28 @@ void Bridge::dispatchNext()
     while (updateEnabled() && pending.isEmpty()) {
         QJsonObject next;
         bool requireInbound = false;
-        if (!stopId.isEmpty() && stopId == viewerId) {
-            const auto stop = request(ephemeralViewer_ ? "assist-disconnect-outbound" : "stop-viewer");
-            if (ephemeralViewer_ && !allowed(stop)) {
-                stopId.clear();
-                continue;
+        if (!viewerStops.isEmpty()) {
+            const auto session = viewerStops.dequeue();
+            const auto it = viewers.constFind(session);
+            if (it == viewers.cend()) continue;
+            auto stop = request(it->ephemeral ? "assist-disconnect-outbound" : "stop-viewer");
+            if (it->ephemeral && !allowed(stop)) continue;
+            if (supportsViewerSet && !it->ephemeral) {
+                stop["deviceId"] = it->device;
+                stop["sessionId"] = session;
             }
-            const auto op = queued.value("op").toString();
-            if (!isPreference(op) && !signalCommand(op) && !diagCommand(op) && !maintenanceCommand(op)
-                && !groupCommand(op) && !peerManageCommand(op) && op != "manage-service")
+            if (isUpdateRequest(queued.value("op").toString()) && !isPreference(queued.value("op").toString()))
                 rejectUpdate(std::exchange(queued, {}), "cancelled");
             writeRequest(stop);
+            return;
+        }
+        if (viewerFocus && !flushing) {
+            const auto session = *std::exchange(viewerFocus, std::nullopt);
+            if (!controllerAvailable() || viewers.isEmpty() || (!session.isEmpty() && !viewers.contains(session))) continue;
+            auto focus = request("set-focused-viewer");
+            focus["deviceId"] = session.isEmpty() ? QStringLiteral("") : viewers.value(session).device;
+            if (!session.isEmpty()) focus["sessionId"] = session;
+            writeRequest(focus);
             return;
         }
         if (!automationSlot.isEmpty()) next = std::exchange(automationSlot, {});
@@ -1867,7 +1976,8 @@ void Bridge::dispatchNext()
         else if (!queued.isEmpty()) {
             next = std::exchange(queued, {});
             requireInbound = queuedRequiresInbound;
-        } else if (!deferredClose.isEmpty()) next = std::exchange(deferredClose, {});
+        } else if (!viewerStarts.isEmpty()) next = viewerStarts.dequeue();
+        else if (!deferredClose.isEmpty()) next = std::exchange(deferredClose, {});
         else if (std::exchange(checkPending, false)) {
             if (updateInfo.value("checkingInBackground").toBool()) { emit changed(); continue; }
             next = request("check-update");
@@ -1893,6 +2003,12 @@ void Bridge::dispatchNext()
 void Bridge::writeRequest(QJsonObject req)
 {
     pending = req.value("op").toString();
+    pendingSession = req.value("sessionId").toString();
+    pendingDevice = req.value("deviceId").toString();
+    // File operations are still v1 device-scoped on the wire. Their captured
+    // session ID only fences a queued intent against a close and reopen.
+    if (isFileManagerRequest(pending) || pending == "send-files" || pending == "cancel-transfer")
+        req.remove("sessionId");
     if (pending == "prepare-update" || pending == "apply-update") permitId.clear();
     if (pending == "snapshot" && schemaOffered) {
         req["updateSchema"] = 4;
@@ -1978,7 +2094,7 @@ void Bridge::readReply()
         || (!metadata && nextUpdate.value("updateNegotiated").toBool() != schemaOffered)) {
         fail(tr("本地服务协议不兼容。请检查前后端版本。")); return;
     }
-    if (groupCommand(pending)) buffer.fill(0);
+    if (groupCommand(pending) || reply.contains("viewerSession") || reply.contains("viewerSessions")) buffer.fill(0);
     buffer.clear();
     if (offer) {
         // Publish a single coherent initial snapshot after the backend acknowledges V4.
@@ -2195,8 +2311,11 @@ bool Bridge::applyAppInfo(const QJsonObject &reply, const QVariantMap &nextUpdat
 
 void Bridge::updatePollInterval() {
     const auto state = updateInfo.value("state").toString();
-    const auto remote = remoteUpdateInfo.value("state").toString();
-    const bool activeUpdate = remote == "requesting" || remote == "updating" || remote == "reconnecting"
+    const bool remoteUpdate = std::any_of(viewers.cbegin(), viewers.cend(), [](const ViewerEntry &entry) {
+        const auto remote = entry.update.value("state").toString();
+        return remote == "requesting" || remote == "updating" || remote == "reconnecting";
+    });
+    const bool activeUpdate = remoteUpdate
         || state == "checking" || state == "downloading" || state == "authorizing"
         || state == "draining" || state == "launching" || state == "applying"
         || updateInfo.value("automationPending").toBool() || updateInfo.value("checkingInBackground").toBool()
@@ -2212,15 +2331,130 @@ void Bridge::updatePollInterval() {
     if (poll.interval() != interval) poll.setInterval(interval);
 }
 
+void Bridge::clearViewers()
+{
+    const auto previous = std::exchange(viewers, {});
+    viewerRows.clear();
+    viewerStarts.clear();
+    viewerStops.clear();
+    viewerFocus.reset();
+    primaryViewer.clear();
+    supportsViewerSet = false;
+    fileManagerSession.clear();
+    if (previous.isEmpty()) return;
+    for (const auto &entry : previous) emit viewerSessionEndedFor(entry.device);
+    emit viewerSessionsChanged();
+    emit remoteHostUpdateChanged();
+    emit viewerSessionEnded();
+}
+
+bool Bridge::syncViewers(const QJsonObject &reply, const QSet<QString> &devices)
+{
+    // An omitted list is common on preference/operation ACKs. Only a complete
+    // list (including []) can retire members once the bridge supports it.
+    const auto legacy = reply["viewerSession"].toObject();
+    const bool assist = legacy["ephemeral"] == true || viewers.value(primaryViewer).ephemeral;
+    const bool full = reply["viewerSessions"].isArray();
+    if (reply.contains("viewerSessions") && !full && !reply["viewerSessions"].isNull()) return false;
+    auto descriptors = reply["viewerSessions"].toArray();
+    if (!full) {
+        if (supportsViewerSet && !assist && pending != "assist-connect") return true;
+        if (pending != "snapshot" && pending != "start" && pending != "stop-viewer"
+            && pending != "assist-connect" && pending != "assist-disconnect-outbound"
+            && !peerManageCommand(pending)) return true;
+        if (legacy.isEmpty() && (pending == "start" || pending == "assist-connect")) return true;
+        if (!legacy.isEmpty()) descriptors.append(legacy);
+    }
+    if (descriptors.size() > 4 || (managedMode() && descriptors.size() > 1)) return false;
+
+    QHash<QString, ViewerEntry> next;
+    QVariantList summaries;
+    QList<QVariantMap> starts;
+    QSet<QString> seenDevices, seenPipes;
+    QString focused;
+    static const QRegularExpression assistId("^assist:[0-9]{9}\\z");
+    for (const auto &item : descriptors) {
+        const auto descriptor = item.toObject();
+        const auto id = descriptor["sessionId"].toString();
+        ViewerEntry entry;
+        entry.device = descriptor["deviceId"].toString();
+        entry.pipe = descriptor["pipeName"].toString();
+        entry.ephemeral = descriptor["ephemeral"].toBool();
+        if (id.isEmpty() || next.contains(id) || entry.device.isEmpty() || seenDevices.contains(entry.device)
+            || !entry.pipe.startsWith(QStringLiteral("\\\\.\\pipe\\landremote-qt-viewer-"))
+            || seenPipes.contains(entry.pipe)) return false;
+        seenDevices.insert(entry.device);
+        seenPipes.insert(entry.pipe);
+        for (const auto key : {"ephemeral", "readOnly", "focused", "audioActive"})
+            if (descriptor.contains(key) && !descriptor[key].isBool()) return false;
+        if (entry.ephemeral) {
+            if (descriptors.size() != 1 || !assistId.match(entry.device).hasMatch()) return false;
+            for (const auto key : {"hostUpdateControls", "clipboardControls"})
+                if (descriptor.contains(key) && descriptor[key] != false) return false;
+        } else if (entry.device.startsWith("assist:")) return false;
+        if (descriptor["focused"].toBool()) {
+            if (!focused.isEmpty()) return false;
+            focused = id;
+        }
+        const auto current = viewers.constFind(id);
+        if (current == viewers.cend()) {
+            if ((!entry.ephemeral && !devices.contains(entry.device)) || descriptor["token"].toString().size() != 64)
+                return false;
+            auto session = entry.ephemeral ? assistViewerDescriptor(descriptor) : descriptor.toVariantMap();
+            if (session.isEmpty()) return false;
+            session["_viewerBridge"] = QVariant::fromValue(static_cast<QObject *>(this));
+            session["_workbenchHwnd"] = qulonglong(workbenchHwnd_);
+            starts.append(session);
+        } else if (current->device != entry.device || current->pipe != entry.pipe || current->ephemeral != entry.ephemeral) {
+            return false;
+        }
+        readViewerUpdate(entry, descriptor);
+        next.insert(id, entry);
+        summaries.append(scalars(descriptor, {"deviceId", "sessionId", "state", "readOnly",
+                                             "ephemeral", "focused", "audioActive"}).toVariantMap());
+    }
+
+    // Register the complete set before emitting any creation signals. The
+    // window's synchronous pipe setup must be able to validate its own entry.
+    const auto oldUpdate = remoteHostUpdate();
+    const auto previous = std::exchange(viewers, next);
+    supportsViewerSet |= full;
+    primaryViewer = focused.isEmpty() ? legacy["sessionId"].toString() : focused;
+    if (!viewers.contains(primaryViewer)) primaryViewer = viewers.size() == 1 ? viewers.constBegin().key() : QString{};
+    const bool changedRows = summaries != viewerRows;
+    viewerRows = std::move(summaries);
+    for (auto it = previous.cbegin(); it != previous.cend(); ++it) {
+        if (viewers.contains(it.key())) continue;
+        viewerStops.removeAll(it.key());
+        if (viewerFocus == it.key()) viewerFocus.reset();
+        emit viewerSessionEndedFor(it->device);
+    }
+    if (!previous.isEmpty() && viewers.isEmpty()) emit viewerSessionEnded();
+    for (const auto &session : std::as_const(starts)) {
+        if (stopping || failed) return true;
+        emit viewerSessionStarted(session);
+    }
+    for (auto it = next.cbegin(); it != next.cend(); ++it) {
+        const auto old = previous.value(it.key());
+        if (old.generation != it->generation || old.update != it->update || old.offer != it->offer)
+            emit viewerUpdateChanged(it.key(), it->generation, it->update);
+    }
+    if (changedRows) emit viewerSessionsChanged();
+    if (oldUpdate != remoteHostUpdate()) emit remoteHostUpdateChanged();
+    return true;
+}
+
 bool Bridge::applyReply(const QJsonObject &reply, bool committing, const QVariantMap &nextUpdate)
 {
     if (pending == "request_host_update") {
-        remoteOffer.clear();
-        remoteUpdateInfo["eligible"] = false;
-        remoteUpdateInfo["state"] = reply["ok"].toBool() ? "requesting" : "failed";
-        remoteUpdateInfo["message"] = reply["message"].toString().left(256);
-        emit remoteHostUpdateChanged();
-        emit viewerUpdateChanged(viewerId, remoteGeneration, remoteUpdateInfo);
+        auto it = viewers.find(pendingSession);
+        if (it == viewers.end()) return true;
+        it->offer.clear();
+        it->update["eligible"] = false;
+        it->update["state"] = reply["ok"].toBool() ? "requesting" : "failed";
+        it->update["message"] = reply["message"].toString().left(256);
+        emit viewerUpdateChanged(pendingSession, it->generation, it->update);
+        if (pendingSession == primaryViewer) emit remoteHostUpdateChanged();
         updatePollInterval();
         return true;
     }
@@ -2321,7 +2555,6 @@ bool Bridge::applyReply(const QJsonObject &reply, bool committing, const QVarian
             if (!reply["audioMuted"].isBool()) return false;
             muted = reply["audioMuted"].toBool();
         }
-        if (pending == "stop-viewer") stopId.clear();
         statusText = reply["message"].toString();
         if (reply["ok"] == false && statusText.isEmpty()) statusText = tr("系统服务未接受请求。");
         updatePollInterval();
@@ -2357,14 +2590,26 @@ bool Bridge::applyReply(const QJsonObject &reply, bool committing, const QVarian
     valid = fresh;
     const auto manager = reply.value("fileManager");
     const bool replaceFileManager = !fresh || manager.isObject() || pending == "snapshot" || pending == "stop-viewer";
-    const auto nextFileManager = fresh ? manager.toObject().toVariantMap() : QVariantMap{};
+    auto nextFileManager = fresh ? manager.toObject().toVariantMap() : QVariantMap{};
+    // Opening the dialog pins its target. A focus change must not replace the
+    // queue with another host's tasks before the first explicit listing.
+    if (fresh && !fileManagerSession.isEmpty()) {
+        const auto device = viewers.value(fileManagerSession).device;
+        if (device.isEmpty()) nextFileManager.clear();
+        else if (nextFileManager.value("deviceId") != device) {
+            nextFileManager.clear();
+            for (const auto &row : reply["devices"].toArray()) {
+                const auto item = row.toObject();
+                if (item["deviceId"] == device && item["canFileManager"] == true) nextFileManager = fileManagerInfo;
+            }
+        }
+    }
     const bool fileManagerChanged = replaceFileManager && fileManagerInfo != nextFileManager;
     if (replaceFileManager) fileManagerInfo = nextFileManager;
     if (!fresh) {
         transferInfo.clear();
-        ephemeralViewer_ = false;
         setAssistState();
-        if (!viewerId.isEmpty() && !committing) { viewerId.clear(); stopId.clear(); setViewerUpdate({}); emit viewerSessionEnded(); }
+        if (!committing && (!supportsViewerSet || conflict || reply["code"] == "identity-changed")) clearViewers();
         if (!rows.isEmpty()) { rows.clear(); emit devicesChanged(); }
     }
     if (!show && !manage && !fresh) {
@@ -2416,48 +2661,10 @@ bool Bridge::applyReply(const QJsonObject &reply, bool committing, const QVarian
     const QVariantMap nextTransfer = progress.toObject().toVariantMap();
     const bool notify = capabilityChange || fileManagerChanged || transferInfo != nextTransfer || muted != nextMuted
         || policy != nextPolicy || hostText != host || disconnectAllowed != can || statusText != message;
-    const auto descriptor = reply.value("viewerSession").toObject();
-    const auto id = descriptor.value("sessionId").toString();
-    const auto deviceId = descriptor["deviceId"].toString();
-    const bool ephemeral = descriptor["ephemeral"].toBool();
-    static const QRegularExpression assistId("^assist:[0-9]{9}\\z");
-    // An assist ID is never a paired device, even when a malformed snapshot
-    // lists it in both places. Check the capabilities again on every snapshot.
-    if (descriptor.contains("ephemeral") && !descriptor["ephemeral"].isBool()) return false;
-    if (ephemeral) {
-        if (!assistId.match(deviceId).hasMatch()) return false;
-        for (const auto key : {"hostUpdateControls", "clipboardControls"})
-            if (descriptor.contains(key) && descriptor[key] != false) return false;
-    } else if (deviceId.startsWith("assist:")) return false;
-    // A peer preferences warning can accompany an already reserved viewer.
-    const bool reserved = !id.isEmpty() && (ephemeral || ids.contains(deviceId))
-        && descriptor["pipeName"].toString().startsWith(QStringLiteral("\\\\.\\pipe\\landremote-qt-viewer-"))
-        && descriptor["token"].toString().size() == 64;
-    if ((ephemeral && !reserved) || (!id.isEmpty() && id == viewerId && ephemeral != ephemeralViewer_)) return false;
-    const bool stoppingViewer = pending == "stop-viewer" || (ephemeralViewer_ && pending == "assist-disconnect-outbound");
-    if (stoppingViewer) stopId.clear();
-    const bool syncViewer = pending == "snapshot" || stoppingViewer || peerManageCommand(pending);
-    const bool warningWithState = reply["code"] == "setting-failed" && (reserved || (syncViewer && descriptor.isEmpty()));
-    // The shell owns the final viewer teardown. Do not start or synchronously
-    // close a viewer while consuming the committed snapshot.
-    if (!committing && fresh && (syncViewer || pending == "start" || pending == "assist-connect") && (ok || warningWithState)) {
-        if (id != viewerId) {
-            if (!id.isEmpty() && !reserved) return false;
-            auto session = ephemeral ? assistViewerDescriptor(descriptor) : descriptor.toVariantMap();
-            if (ephemeral && session.isEmpty()) return false;
-            if (!viewerId.isEmpty()) emit viewerSessionEnded();
-            stopId.clear();
-            viewerId = id;
-            ephemeralViewer_ = ephemeral;
-            setViewerUpdate({});
-            if (!id.isEmpty()) {
-                session["_viewerBridge"] = QVariant::fromValue(static_cast<QObject *>(this));
-                session["_workbenchHwnd"] = qulonglong(workbenchHwnd_);
-                emit viewerSessionStarted(session);
-            }
-        }
-        setViewerUpdate(descriptor);
-    }
+    // Failed observations and metadata-only replies never prove that a
+    // viewer ended. During handoff the shell owns final teardown.
+    if (!committing && fresh && (ok || reply["code"] == "setting-failed")
+        && !syncViewers(reply, ids)) return false;
     transferInfo = nextTransfer;
     muted = nextMuted; policy = nextPolicy; hostText = host; disconnectAllowed = can; statusText = message;
     if (next != rows) { rows = std::move(next); emit devicesChanged(); }
@@ -2484,11 +2691,10 @@ void Bridge::fail(const QString &message)
     recycle = Recycle::None;
     failed = true; valid = false;
     setHostAccess();
-    ephemeralViewer_ = false;
     setAssistState();
     diagUploading = false;
     configSecret.clear();
-    if (!viewerId.isEmpty()) { viewerId.clear(); setViewerUpdate({}); emit viewerSessionEnded(); }
+    clearViewers();
     const auto op = queued.isEmpty() ? pending : queued.value("op").toString();
     const bool closeWaiting = !deferredClose.isEmpty() && op != "set-close-mode";
     resetUpdateSession("rejected");
@@ -2512,6 +2718,7 @@ void Bridge::fail(const QString &message)
 void Bridge::recycleBridge()
 {
     recycle = Recycle::Closing;
+    clearViewers();
     setHostAccess();
     setAssistState();
     poll.stop();
@@ -2569,15 +2776,16 @@ void Bridge::shutdown()
     if (installRequest(pending)) rejectUpdate(std::exchange(activeUpdate, {}), "cancelled");
     flushUpdateControls();
     stopping = true;
+    clearViewers();
     setAssistState();
     flushing = false;
     deadline.stop();
     resetUpdateSession("cancelled");
     configSecret.clear();
     if (deferredClose.isEmpty() && queued.value("op") == "set-close-mode") deferredClose = queued;
-    // A background size read can finish ahead of quit on the serial pipe.
-    // It has no user intent to commit or cancel during shutdown.
-    const bool canSendQuit = pending.isEmpty() || pending == "get-cache-info";
+    // A size read or focus notification can finish ahead of quit on the
+    // serial pipe. Neither needs interactive confirmation during shutdown.
+    const bool canSendQuit = pending.isEmpty() || pending == "get-cache-info" || pending == "set-focused-viewer";
     pending.clear();
     queued = {};
     fileManagerInfo.clear();

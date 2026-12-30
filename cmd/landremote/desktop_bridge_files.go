@@ -223,14 +223,17 @@ func parseFileManagerRequest(line []byte, op string) (desktopRequest, bool) {
 	return q, true
 }
 
-func (b *desktopBridge) fileManagerViewer() (string, *sharingEpoch, bool) {
+func (b *desktopBridge) fileManagerViewer(id string) (string, *sharingEpoch, bool) {
 	if b.model == nil {
 		return "", nil, false
 	}
 	b.model.mu.Lock()
 	defer b.model.mu.Unlock()
-	v := b.model.viewer
-	if v == nil || !v.verified || v.readOnly || v.sharing == nil {
+	v := b.model.viewerForLocked(id)
+	if id == "" {
+		v = b.model.viewer
+	}
+	if v == nil || v.closing || !v.verified || v.readOnly || v.sharing == nil {
 		return "", nil, false
 	}
 	connected := !v.reconnecting
@@ -242,7 +245,11 @@ func (b *desktopBridge) fileManagerViewer() (string, *sharingEpoch, bool) {
 
 func (b *desktopBridge) fileManagerSnapshot() *desktopFileManagerStatus {
 	r := &desktopFileManagerStatus{Tasks: []fileManagerTask{}}
-	peer, s, connected := b.fileManagerViewer()
+	peer, s, connected := b.fileManagerViewer(b.fileManagerPeer)
+	if s == nil && b.fileManagerPeer != "" {
+		b.fileManagerPeer = ""
+		peer, s, connected = b.fileManagerViewer("")
+	}
 	if s != nil {
 		r.DeviceID = peer
 		r.Available = connected && s.fileManagerReady()
@@ -255,7 +262,7 @@ func (b *desktopBridge) fileManagerSnapshot() *desktopFileManagerStatus {
 
 func (b *desktopBridge) handleFileManager(ctx context.Context, q desktopRequest) desktopReply {
 	f := q.FileManager
-	peer, session, connected := b.fileManagerViewer()
+	peer, session, connected := b.fileManagerViewer(q.DeviceID)
 	code, message := "ok", ""
 	var err error
 	switch {
@@ -264,6 +271,7 @@ func (b *desktopBridge) handleFileManager(ctx context.Context, q desktopRequest)
 	case !connected || peer != q.DeviceID || !session.fileManagerReady():
 		code, message = "file-manager-unavailable", "文件管理不可用，请检查连接和文件权限"
 	default:
+		b.fileManagerPeer = peer
 		switch q.Op {
 		case "file-manager-list-remote", "file-manager-mkdir", "file-manager-rename", "file-manager-delete":
 			code, message = b.startFileManagerJob(ctx, session, q)
@@ -315,12 +323,18 @@ func (b *desktopBridge) startFileManagerJob(parent context.Context, session *sha
 		ctx: ctx, cancel: cancel, session: session, finished: make(chan struct{}),
 		result: fileManagerResult{Op: q.Op, DeviceID: q.DeviceID},
 	}
-	side := 0
-	if session != nil {
-		side = 1
+	previous := b.fileManagerTail[0]
+	if session == nil {
+		b.fileManagerTail[0] = job.finished
+	} else {
+		// Separate chains by sharing epoch, including across reconnects.
+		previous = nil
+		for _, queued := range b.fileManagerJobs {
+			if queued.session == session {
+				previous = queued.finished
+			}
+		}
 	}
-	previous := b.fileManagerTail[side]
-	b.fileManagerTail[side] = job.finished
 	b.fileManagerJobs = append(b.fileManagerJobs, job)
 	go job.run(previous, q)
 	return fileManagerPending, "正在处理文件操作…"
@@ -379,7 +393,7 @@ func (b *desktopBridge) takeFileManagerResult(reply *desktopReply) {
 			}
 			result := job.result
 			var listing *fileManagerDirListing
-			peer, session, connected := b.fileManagerViewer()
+			peer, session, connected := b.fileManagerViewer(result.DeviceID)
 			if job.session != nil && (!connected || job.session != session || result.DeviceID != peer || !session.fileManagerReady()) {
 				result = fileManagerResult{Op: result.Op, DeviceID: result.DeviceID, Message: "文件管理连接已断开"}
 			} else {

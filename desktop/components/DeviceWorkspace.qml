@@ -11,6 +11,8 @@ Pane {
     property string selectedId: ""
     property string viewerDeviceId: ""
     property string viewerMode: ""
+    property var activeViewerIds: []
+    property var viewerModes: ({})
     property Component sidebarFooter: null
     property Component canvasFooter: null
     property Component managedContent: null
@@ -59,7 +61,9 @@ Pane {
     readonly property int selectedIndex: selectedId && devices
         ? devices.findIndex(row => row && row.deviceId === selectedId) : -1
     readonly property var device: selectedIndex >= 0 ? devices[selectedIndex] : null
-    readonly property string phase: device && device.phase ? device.phase : "unknown"
+    readonly property string phase: device ? phaseFor(device) : "unknown"
+    readonly property bool viewerLimitReached: phase === "waiting"
+        && (Array.isArray(activeViewerIds) ? activeViewerIds.length : Object.keys(activeViewerIds).length) >= 4
     readonly property var prefs: device && device.mediaPrefs ? device.mediaPrefs : ({})
     readonly property bool horizontalList: availableWidth < 720
     readonly property int gutter: pane.width < 400 ? 14 : pane.width < 720 ? 24 : 28
@@ -78,31 +82,43 @@ Pane {
         if (!selectedId) Qt.callLater(ensureSelection)
     }
 
+    function hasViewer(id) {
+        return !!id && (id === viewerDeviceId || (Array.isArray(activeViewerIds)
+            ? activeViewerIds.includes(id) : !!activeViewerIds[id]))
+    }
+    function phaseFor(row) {
+        if (modeFor(row) === "closing") return "closing"
+        return hasViewer(row.deviceId) ? "connected" : row.phase || "unknown"
+    }
+    function modeFor(row) {
+        return viewerModes[row.deviceId] || (row.deviceId === viewerDeviceId ? viewerMode : "")
+    }
     function phaseName(row) {
-        switch (row.phase) {
+        switch (phaseFor(row)) {
         case "offline": return qsTr("离线")
         case "waiting": return qsTr("等待就绪")
         case "blocked": return qsTr("连接受阻")
         case "failed": case "error": return qsTr("连接失败")
         case "connecting": return qsTr("正在连接")
+        case "closing": return qsTr("正在关闭")
         case "reconnecting": return qsTr("重连中")
         case "ready": return qsTr("在线就绪")
         case "connected":
-            if (row.deviceId === viewerDeviceId) {
-                if (viewerMode === "reconnecting") return qsTr("重连中")
-                if (viewerMode === "control") return qsTr("控制中")
-                if (viewerMode === "readOnly") return qsTr("只读观察")
+            switch (modeFor(row)) {
+            case "reconnecting": return qsTr("重连中")
+            case "control": return qsTr("控制中")
+            case "readOnly": return qsTr("只读观察")
             }
             return qsTr("已连接")
         default: return qsTr("状态未知")
         }
     }
     function phaseTone(row) {
-        if (row.phase === "failed" || row.phase === "error") return "danger"
-        if (row.phase === "blocked" || row.phase === "reconnecting"
-            || (row.phase === "connected" && row.deviceId === viewerDeviceId && viewerMode === "reconnecting"))
+        const state = phaseFor(row)
+        if (state === "failed" || state === "error") return "danger"
+        if (state === "blocked" || state === "reconnecting" || (state === "connected" && modeFor(row) === "reconnecting"))
             return "warning"
-        return row.phase === "ready" || row.phase === "connected" ? "online" : "neutral"
+        return state === "ready" || state === "connected" ? "online" : "neutral"
     }
     function resolution(w, h) {
         return Number.isSafeInteger(w) && w > 0 && Number.isSafeInteger(h) && h > 0
@@ -466,7 +482,8 @@ Pane {
                     required property var modelData
                     width: page.horizontalList ? list.stripWidth : list.width
                     height: list.deviceRowHeight
-                    padding: 0; leftPadding: 14; rightPadding: 10
+                    padding: 0; leftPadding: 14
+                    rightPadding: 10 + (reveal.visible && !page.horizontalList ? reveal.width : 0)
                     selected: !page.showingAssistance && !page.showingHostGroup && modelData.deviceId === page.selectedId
                     enabled: !!modelData.deviceId
                     text: modelData.name || qsTr("未命名设备")
@@ -478,14 +495,40 @@ Pane {
                         PlainLabel {
                             Layout.fillWidth: true; Layout.minimumWidth: 0
                             Layout.alignment: Qt.AlignBottom
+                            Layout.rightMargin: reveal.visible && page.horizontalList ? reveal.width : 0
                             text: row.text; font.weight: Font.DemiBold
                         }
                         StatusBadge {
+                            objectName: "viewerStatus." + row.modelData.deviceId
                             Layout.alignment: Qt.AlignTop
                             selected: row.selected
                             text: page.phaseName(row.modelData)
                             tone: page.phaseTone(row.modelData)
                         }
+                    }
+                    ViewButton {
+                        id: reveal
+                        objectName: "revealViewer." + row.modelData.deviceId
+                        visible: page.hasViewer(row.modelData.deviceId) && page.modeFor(row.modelData) !== "closing"
+                        anchors.right: parent.right; anchors.rightMargin: Theme.spacingXs
+                        y: page.horizontalList ? 0 : (parent.height - height) / 2
+                        width: Theme.compactControlHeight
+                        height: page.horizontalList ? Theme.compactControlHeight - Theme.spacingXs : width
+                        horizontalPadding: 0
+                        role: "quiet"
+                        text: qsTr("切换到远控窗口")
+                        Accessible.name: text + "，" + row.text
+                        ToolTip.text: text
+                        ToolTip.visible: hovered || visualFocus
+                        ToolTip.delay: 500
+                        contentItem: Item {
+                            Icons.UtilityIcon {
+                                anchors.centerIn: parent
+                                width: 18; height: 18
+                                glyph: "restore"; ink: reveal.foreground
+                            }
+                        }
+                        onClicked: page.revealViewerRequested(row.modelData.deviceId)
                     }
                     onClicked: {
                         page.showingAssistance = false
@@ -732,7 +775,10 @@ Pane {
                                 visible: !!page.device
                                 variant: "primary"
                                 enabled: visible && (page.phase === "ready" || page.phase === "connected")
-                                text: page.phase === "ready" ? qsTr("进入桌面") : page.phase === "connected" ? qsTr("显示窗口")
+                                text: page.phase === "ready" ? qsTr("进入桌面") : page.phase === "closing" ? qsTr("正在关闭")
+                                    : page.hasViewer(page.selectedId) ? qsTr("切换到远控窗口")
+                                    : page.phase === "connected" ? qsTr("显示窗口")
+                                    : page.viewerLimitReached ? qsTr("窗口已满")
                                     : page.phase === "waiting" ? qsTr("等待设备就绪") : page.phase === "offline" ? qsTr("设备离线")
                                     : page.phase === "connecting" ? qsTr("正在连接") : page.phase === "reconnecting" ? qsTr("重连中") : qsTr("暂不可用")
                                 onClicked: {
@@ -765,6 +811,15 @@ Pane {
                                 onClicked: page.fileManagerRequested()
                             }
                         }
+                    }
+                    PlainLabel {
+                        visible: page.viewerLimitReached
+                        Layout.fillWidth: true
+                        Layout.bottomMargin: Theme.spaceSM
+                        font.pixelSize: Theme.caption
+                        wrapMode: Text.Wrap
+                        color: Theme.secondary
+                        text: qsTr("已打开 4 个远程窗口，请先关闭一个。")
                     }
                     PlainLabel {
                         objectName: "peerFirewallWarning"
