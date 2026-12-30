@@ -17,10 +17,13 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/pion/interceptor/pkg/twcc"
+	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v4"
 	"landremote/internal/input"
 	"landremote/internal/input/inputtest"
 	"landremote/internal/inputwire"
+	"landremote/internal/netadapt"
 	"landremote/internal/rendezvous"
 	"landremote/internal/winaudio"
 	"landremote/internal/wininput"
@@ -1797,8 +1800,268 @@ func TestVideoV2ControlRequiresFrameProof(t *testing.T) {
 	}
 }
 
+func TestPairedVideoAdaptiveFeedback(t *testing.T) {
+	const audioSSRC = 99
+	start := time.Unix(100, 0)
+	now := start
+	ctrl := &autoBitrateController{now: func() time.Time { return now }}
+	ctrl.ResetEpoch(now, testVideoSSRC)
+	mode := winmedia.ActiveMediaStatus{Width: 1920, Height: 1080, EffectiveFPS: 60, MaxFPSForRes: 120}
+	if nominalMediaStatus(mode, 90, 60).EffectiveFPS != 60 || nominalMediaStatus(mode, 60, 90).EffectiveFPS != 60 ||
+		nominalMediaStatus(winmedia.ActiveMediaStatus{EffectiveFPS: 60}, 0, 0).EffectiveFPS != 60 {
+		t.Fatal("incorrect nominal FPS limit")
+	}
+	ctrl.OnMediaStatus(nominalMediaStatus(mode, 60, 120))
+	tr := new(videoTrack)
+	rec := twcc.NewRecorder(7)
+	d := rtcpDemux{ssrc: audioSSRC, direction: rtcpAudioFeedback, epoch: 1, feedback: make(chan rtcp.Packet, 8)}
+	// Deliver every second transport sequence with growing delay. Pion may
+	// address the entire report to the audio SSRC, even for video packets.
+	for batch := range 14 {
+		for i := range 100 {
+			index := batch*100 + i
+			seq := uint16(index)
+			ctrl.OnPacketSent(seq, 1000, start.Add(time.Duration(index)*5*time.Millisecond))
+			if i%2 == 0 {
+				rec.Record(audioSSRC, seq, 64_000+int64(index)*6_000)
+			}
+		}
+		now = start.Add(time.Duration(batch+1) * 600 * time.Millisecond)
+		raw, err := rtcp.Marshal(rec.BuildFeedbackPacket())
+		if err != nil || d.Dispatch(raw, 1) != nil || len(d.feedback) == 0 {
+			t.Fatalf("missing audio TWCC report for batch %d: %v", batch, err)
+		}
+		for len(d.feedback) > 0 {
+			cc := (<-d.feedback).(*rtcp.TransportLayerCC)
+			ctrl.onHostFeedback(t.Context(), tr, testVideoSSRC, d.direction, cc)
+			if cc.MediaSSRC != audioSSRC {
+				t.Fatal("mutated feedback SSRC")
+			}
+		}
+		before := ctrl.Telemetry()
+		if !before.TWCCActive || tr.targetBps.Load() != before.TargetVideoBps {
+			t.Fatalf("batch %d pacing target %d, telemetry %+v", batch, tr.targetBps.Load(), before)
+		}
+		if cap := ctrl.AdaptiveFPSCap(); cap > 0 {
+			mode.EffectiveFPS = int(cap)
+			mode.BitrateBps = ctrl.EncoderCap()
+			ctrl.OnMediaStatus(nominalMediaStatus(mode, 60, 120))
+			base := ctrl.Controller.OnRTCP(now, nil).BaseBps
+			if base != winmedia.TargetBitrate(1920, 1080, 60) || ctrl.Telemetry() != before {
+				t.Fatalf("applied FPS reset nominal curve or feedback: base=%d, %+v", base, ctrl.Telemetry())
+			}
+		}
+	}
+	state := ctrl.Telemetry().State
+	if state != netadapt.StateAdaptivePause || ctrl.EncoderCap() != netadapt.MinAdaptiveBitrateBps || mode.EffectiveFPS != 15 {
+		t.Fatalf("did not pause at the positive floor: %+v", ctrl.Telemetry())
+	}
+	var gate videoPauseGate
+	var force atomic.Bool
+	delta, key := []byte{0x32, 1, 0x30}, av1TestKey(4)
+	if !gate.drop(state, "av1", delta, &force) || force.Load() || gate.drop(state, "av1", key, &force) || !gate.drop(state, "av1", delta, &force) {
+		t.Fatal("pause must admit only independent pictures")
+	}
+	now = now.Add(6 * time.Second)
+	rr := cleanVideoRR(100)
+	stopped, cancel := context.WithCancel(t.Context())
+	cancel()
+	ctrl.onHostFeedback(stopped, tr, testVideoSSRC, rtcpToHost, rr)
+	ctrl.onHostFeedback(t.Context(), tr, testVideoSSRC, rtcpAudioFeedback, rr)
+	if ctrl.Telemetry().State != state {
+		t.Fatal("canceled or audio receiver report resumed video")
+	}
+	ctrl.onHostFeedback(t.Context(), tr, testVideoSSRC, rtcpToHost, rr)
+	state = ctrl.Telemetry().State
+	if state != netadapt.StateAdaptiveSend || !gate.drop(state, "av1", delta, &force) || !force.Swap(false) ||
+		!gate.drop(state, "av1", delta, &force) || force.Load() || gate.drop(state, "av1", key, &force) || gate.drop(state, "av1", delta, &force) {
+		t.Fatal("resume must request one key and wait for it before sending deltas")
+	}
+}
+
+func TestAV1Negotiation(t *testing.T) {
+	caps := baselineVideoCaps()
+	caps.Codecs["av1"] = rendezvous.VideoCodecCaps{NV12: true, FrameProof: true}
+	offer := rendezvous.BuildControllerVideoOffer(caps, "auto", false, true)
+	ready := selectVideo(&offer, caps, true, "session")
+	if ready == nil || ready.Format.Codec != "av1" || !ready.Format.FrameProof || validateVideoReady(&offer, ready, true) != nil {
+		t.Fatalf("AV1 negotiation: %+v", ready)
+	}
+	const sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=video 9 UDP/TLS/RTP/SAVPF 100\r\n" +
+		"a=rtpmap:100 AV1/90000\r\na=rtcp-fb:100 nack\r\na=rtcp-fb:100 nack pli\r\na=recvonly\r\n"
+	payload := rendezvous.SDPPayload{SDP: sdp, VideoV2: (*rendezvous.VideoSDPV2)(ready)}
+	if err := verifyVideoSDP(ready, payload, "recvonly"); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{
+		strings.Replace(sdp, "AV1", "H265", 1), strings.ReplaceAll(sdp, "100", "98"),
+		sdp + "a=fmtp:100 profile=1\r\n", strings.Replace(sdp, " nack pli", " nack", 1),
+	} {
+		payload.SDP = bad
+		if verifyVideoSDP(ready, payload, "recvonly") == nil {
+			t.Fatalf("accepted SDP %q", bad)
+		}
+	}
+	for _, change := range []func(*rendezvous.VideoFormat){
+		func(f *rendezvous.VideoFormat) { f.Framing = rendezvous.FramingAnnexB },
+		func(f *rendezvous.VideoFormat) { f.BitDepth = 10 },
+		func(f *rendezvous.VideoFormat) { f.Profile = "high" },
+		func(f *rendezvous.VideoFormat) { f.Chroma = rendezvous.Chroma444 },
+		func(f *rendezvous.VideoFormat) { f.ColorSpace = rendezvous.ColorSpaceHDR10 },
+	} {
+		f := ready.Format
+		change(&f)
+		if liveVideoFormat(f) {
+			t.Fatalf("unsupported AV1 format %+v", f)
+		}
+	}
+	mobile := videoCapsForHello(caps, rendezvous.VideoHello{DesktopScope: rendezvous.DesktopScopeOrdinaryOnly, FrameGeometryV1: true})
+	if !caps.Codecs["av1"].NV12 || mobile.Codecs["av1"].NV12 {
+		t.Fatal("mobile guard leaked across sessions")
+	}
+	for _, pair := range [][2]rendezvous.VideoEndpointCaps{
+		{caps, mobile}, {caps, baselineVideoCaps()}, {baselineVideoCaps(), caps},
+		{caps, (&PairedVideoHostConfig{LocalEncodeCaps: &caps, EncoderMode: "software"}).encodeCaps()},
+	} {
+		hello := rendezvous.BuildControllerVideoOffer(pair[0], "av1", false, true)
+		got := selectVideo(&hello, pair[1], true, "session")
+		if got == nil || got.Format != rendezvous.BaselineH264VideoFormat() || validateVideoReady(&hello, got, true) != nil {
+			t.Fatalf("missing H.264 fallback: %+v", got)
+		}
+	}
+}
+
+func TestPairedVideoAV1RuntimeFallback(t *testing.T) {
+	for _, failure := range []string{"encoder open", "presentation stall"} {
+		t.Run(failure, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+			defer cancel()
+			host, _ := rendezvous.NewEphemeralIdentity()
+			viewer, _ := rendezvous.NewEphemeralIdentity()
+			hs, vs := pairStores(t, host, viewer)
+			hc := &workbenchTestSignal{testSignal: newTestSignal()}
+			vc := &workbenchTestSignal{testSignal: newTestSignal()}
+			hc.send = func(_ string, e rendezvous.Envelope) error {
+				vc.in <- rendezvous.RelayMessage{From: e.From, Envelope: e}
+				return nil
+			}
+			var pinned rendezvous.Envelope
+			vc.send = func(_ string, e rendezvous.Envelope) error {
+				if e.Kind == rendezvous.KindHello {
+					if pinned.SessionID == "" {
+						pinned = e
+					} else if e.Epoch != 2 || e.Attempt != videoBaselineAttempt || e.SessionID != pinned.SessionID || string(e.Payload) != string(pinned.Payload) {
+						t.Error("fallback changed the signed offer or session")
+					}
+				}
+				hc.in <- rendezvous.RelayMessage{From: e.From, Envelope: e}
+				return nil
+			}
+			ep := loopEndpoint(t)
+			sample := func(context.Context) (endpoint, error) { return ep, nil }
+			caps := baselineVideoCaps()
+			caps.Codecs["av1"] = rendezvous.VideoCodecCaps{NV12: true, FrameProof: true}
+			var observer atomic.Pointer[twccSendObserver]
+			var verified atomic.Uint64
+			h := PairedVideoHostConfig{
+				Identity: host, Store: hs, Client: hc, Policy: tempPolicy(t), Source: "pattern",
+				SampleEndpoint: sample, AllowLoopback: true, DisableAudio: true, LocalEncodeCaps: &caps, ReconnectGrace: 8 * time.Second,
+				NewPeer: func(ep endpoint, opts ...func(*webrtc.API)) (*webrtc.PeerConnection, func(), error) {
+					pc, closePeer, err := loopbackVideoPeerFactory()(ep, opts...)
+					if err == nil {
+						if prior := observer.Load(); prior != nil && prior.onSent.Load() != nil {
+							t.Error("previous epoch still observes sends")
+						}
+						value, ok := twccSendObservers.Load(pc.ID())
+						if !ok || value.(*twccSendObserver).onSent.Load() != nil {
+							t.Error("unexpected observer before verification")
+						} else {
+							observer.Store(value.(*twccSendObserver))
+						}
+					}
+					return pc, closePeer, err
+				},
+				OnVerified: func(epoch uint64, _ string, _ videoPath) {
+					if o := observer.Load(); o == nil || o.onSent.Load() == nil {
+						t.Errorf("missing TWCC observer for epoch %d", epoch)
+					}
+					verified.Store(epoch)
+				},
+				RunSource: func(ctx context.Context, _ string, _ *atomic.Bool, emit func(winmedia.Sample) error, _ winmedia.LogFunc, ctl winmedia.SourceControl) error {
+					au := pairedTestIDR(0x55)
+					if ctl.VideoCodec == "av1" {
+						if failure == "encoder open" {
+							return errors.New("AV1 encoder unavailable")
+						}
+						au = av1TestKey(32)
+						ctl.OnMediaStatus(winmedia.ActiveMediaStatus{Width: 640, Height: 360, EffectiveFPS: 30, MaxFPSForRes: 60})
+					}
+					tick := time.NewTicker(40 * time.Millisecond)
+					defer tick.Stop()
+					for stamp := uint32(1); ; stamp += 3600 {
+						select {
+						case <-ctx.Done():
+							return ctx.Err()
+						case <-tick.C:
+							if err := emit(winmedia.Sample{Data: au, Stamp: stamp}); err != nil {
+								return err
+							}
+						}
+					}
+				},
+			}
+			var applied, received atomic.Bool
+			var negotiated atomic.Pointer[rendezvous.VideoFormat]
+			v := PairedVideoControllerConfig{
+				Identity: viewer, Store: vs, PeerID: host.DeviceID, Client: vc, AllowLoopback: true, ReadOnly: true, DisableAudio: true,
+				NewPeer: loopbackVideoPeerFactory(), SampleEndpoint: sample, LocalDecodeCaps: &caps, VideoCodec: "av1",
+				OnNegotiatedFormat: func(epoch uint64, f rendezvous.VideoFormat) {
+					if epoch == 1 && f.Codec != "av1" || epoch == 2 && f != rendezvous.BaselineH264VideoFormat() || epoch > 2 {
+						t.Errorf("unexpected format for epoch %d: %+v", epoch, f)
+					}
+					negotiated.Store(&f)
+				},
+				onApplied: func(s winmedia.ActiveMediaStatus) {
+					if s.Codec == "av1" && s.H264Level == 0 && s.EffectiveFPS == 30 && s.MaxFPSForRes == 60 {
+						applied.Store(true)
+					}
+				},
+				presentationStalled: func(epoch uint64, _ time.Time) bool {
+					return epoch == 1 && applied.Load() && received.Load()
+				},
+				RunSink: func(ctx context.Context, _ bool, q <-chan winmedia.Sample, _ winmedia.SinkControl, _ winmedia.LogFunc) error {
+					for {
+						select {
+						case <-ctx.Done():
+							return ctx.Err()
+						case s := <-q:
+							if f := negotiated.Load(); f != nil && usableKeyFrame(f.Codec, s.Data) {
+								if f.Codec == "h264" {
+									return winmedia.ErrWindowClosed
+								}
+								received.Store(true)
+							}
+						}
+					}
+				},
+			}
+			hostDone := make(chan error, 1)
+			go func() { hostDone <- RunPairedVideoHost(ctx, h) }()
+			err := RunPairedVideoController(ctx, v)
+			expired := ctx.Err()
+			cancel()
+			if hostErr := <-hostDone; hostErr != nil || err != nil || expired != nil || verified.Load() != 2 {
+				t.Fatalf("host=%v viewer=%v timeout=%v verified=%d applied=%v received=%v", hostErr, err, expired, verified.Load(), applied.Load(), received.Load())
+			}
+			if o := observer.Load(); o == nil || o.onSent.Load() != nil {
+				t.Fatal("TWCC observer retained after host shutdown")
+			}
+		})
+	}
+}
+
 func TestPairedVideoV2SignedLoopback(t *testing.T) {
-	for _, scenario := range []string{"legacy", "HEVC control", "offer digest", "answer selection", "answer codec"} {
+	for _, scenario := range []string{"legacy", "HEVC control", "AV1 control", "offer digest", "answer selection", "answer codec"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
 			defer cancel()
@@ -1808,7 +2071,7 @@ func TestPairedVideoV2SignedLoopback(t *testing.T) {
 			hc := &workbenchTestSignal{testSignal: newTestSignal()}
 			vc := &workbenchTestSignal{testSignal: newTestSignal()}
 			legacy := scenario == "legacy"
-			tamper := !legacy && scenario != "HEVC control"
+			tamper := !legacy && scenario != "HEVC control" && scenario != "AV1 control"
 			// Re-sign altered payloads as the paired endpoint: envelope integrity
 			// alone must not authorize a different media format.
 			var changed atomic.Bool
@@ -1875,6 +2138,11 @@ func TestPairedVideoV2SignedLoopback(t *testing.T) {
 			ep := loopEndpoint(t)
 			sample := func(context.Context) (endpoint, error) { return ep, nil }
 			caps := hevcTestCaps(true)
+			codec, profile, chroma := "hevc", "main_444", rendezvous.Chroma444
+			if scenario == "AV1 control" {
+				caps.Codecs["av1"] = rendezvous.VideoCodecCaps{NV12: true, FrameProof: true}
+				codec, profile, chroma = "av1", "main", rendezvous.Chroma420
+			}
 			policy := tempPolicy(t)
 			received := make(chan error, 1)
 			fixture := &videoFixture{testRect: &input.Rect{Width: 960, Height: 720}, testDevice: new(inputtest.Memory),
@@ -1894,7 +2162,7 @@ func TestPairedVideoV2SignedLoopback(t *testing.T) {
 					NewPeer: loopbackVideoPeerFactory(), SampleEndpoint: sample, AllowLoopback: true, DisableAudio: true, LocalEncodeCaps: &caps,
 					RunSource: func(ctx context.Context, _ string, _ *atomic.Bool, emit func(winmedia.Sample) error, _ winmedia.LogFunc, ctl winmedia.SourceControl) error {
 						want := selectedVideoFormat(selection.Load())
-						if ctl.VideoCodec != want.Codec || ctl.Chroma444 != (want.Chroma == rendezvous.Chroma444) || (ctl.MaxH264Level != 0) != legacy || ctl.OnCaptureDamage == nil {
+						if ctl.VideoCodec != want.Codec || ctl.Chroma444 != (want.Chroma == rendezvous.Chroma444) || (ctl.MaxH264Level != 0) != legacy || ctl.OnCaptureDamage == nil || ctl.AutoFPSCap == nil {
 							t.Error("source format mismatch")
 						}
 						tick := time.NewTicker(50 * time.Millisecond)
@@ -1912,8 +2180,10 @@ func TestPairedVideoV2SignedLoopback(t *testing.T) {
 								au := hevcTestKey(19, 3*videoMTU)
 								if legacy {
 									au = pairedTestIDR(0x33)
+								} else if codec == "av1" {
+									au = av1TestKey(3 * videoMTU)
 								}
-								// The first HEVC AU is independent but belongs to a stale transport.
+								// The first v2 AU is independent but belongs to a stale transport.
 								if !legacy && stamp == 0 {
 									tag.Epoch -= 1 << 32
 								}
@@ -1933,10 +2203,10 @@ func TestPairedVideoV2SignedLoopback(t *testing.T) {
 			go func() {
 				viewerDone <- RunPairedVideoController(ctx, PairedVideoControllerConfig{
 					Identity: viewer, Store: vs, PeerID: host.DeviceID, Client: vc, AllowLoopback: true, DisableAudio: true,
-					NewPeer: loopbackVideoPeerFactory(), SampleEndpoint: sample, LocalDecodeCaps: &caps, VideoCodec: "hevc", Chroma444: true,
+					NewPeer: loopbackVideoPeerFactory(), SampleEndpoint: sample, LocalDecodeCaps: &caps, VideoCodec: codec, Chroma444: true,
 					Fixture: &videoFixture{shown: func([]byte, bool, winmedia.FrameTag, bool) bool { return true }},
 					OnNegotiatedFormat: func(epoch uint64, f rendezvous.VideoFormat) {
-						if epoch != 1 || f != selectedVideoFormat(selection.Load()) || !f.FrameProof || (!legacy && (f.Codec != "hevc" || f.Profile != "main_444" || f.Chroma != rendezvous.Chroma444)) {
+						if epoch != 1 || f != selectedVideoFormat(selection.Load()) || !f.FrameProof || (!legacy && (f.Codec != codec || f.Profile != profile || f.Chroma != chroma)) {
 							t.Errorf("wrong epoch %d format %+v", epoch, f)
 						}
 						negotiated.Store(&f)

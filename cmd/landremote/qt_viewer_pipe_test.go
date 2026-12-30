@@ -1731,6 +1731,14 @@ func qtHEVC444() rendezvous.VideoFormat {
 	return rendezvous.BuildControllerVideoOffer(hevcTestCaps(true), "hevc", true, true).Formats[0]
 }
 
+// NVENC Main 640x360 sequence header and a synthetic key frame OBU.
+func av1TestKey(size int) []byte {
+	tu := []byte{0x0a, 0x0e, 0, 0, 0, 0x46, 0x62, 0x7f, 0xb3, 0x80, 0x43, 0x32, 2, 2, 2, 8, 0x32}
+	tu = binary.AppendUvarint(tu, uint64(size))
+	tu = append(tu, 0x10)
+	return append(tu, bytes.Repeat([]byte{0x55}, size-1)...)
+}
+
 func TestViewerPipeViewportGolden(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("..", "..", "testdata", "viewer-pipe-v2-viewport-golden.json"))
 	if err != nil {
@@ -2016,7 +2024,27 @@ func TestViewerPipeV2HelloValidation(t *testing.T) {
 	}
 }
 
+type qtSessionVideo struct {
+	codec, chroma, active, label string
+	id                           byte
+	key, delta                   []byte
+}
+
 func TestViewerPipeV2Session(t *testing.T) {
+	testViewerPipeV2Session(t, qtSessionVideo{
+		codec: "hevc", chroma: "4:4:4", active: "hevc", label: "HEVC 4:4:4", id: 2,
+		key: hevcTestKey(19, 32), delta: []byte{0, 0, 1, 2, 1, 1},
+	})
+}
+
+func TestQtViewerPipeV2AV1Session(t *testing.T) {
+	testViewerPipeV2Session(t, qtSessionVideo{
+		codec: "av1", chroma: "4:2:0", active: "AV1", label: "AV1", id: 3,
+		key: av1TestKey(32), delta: []byte{0x32, 1, 0x30},
+	})
+}
+
+func testViewerPipeV2Session(t *testing.T, video qtSessionVideo) {
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
 	id := strings.Repeat("ab", 32)
@@ -2027,7 +2055,7 @@ func TestViewerPipeV2Session(t *testing.T) {
 	session := p.snapshot()
 	dir := t.TempDir()
 	media := defaultPeerMediaConfig()
-	media.VideoCodec, media.Chroma444 = "hevc", true
+	media.VideoCodec, media.Chroma444 = video.codec, video.chroma == rendezvous.Chroma444
 	if err := savePeerMediaConfig(dir, id, media); err != nil {
 		t.Fatal(err)
 	}
@@ -2074,7 +2102,7 @@ func TestViewerPipeV2Session(t *testing.T) {
 		}
 	}
 	send(qtHello, qtHelloMsg{Version: 2, Token: session.Token, DecodeCaps: &qtDecodeCapsMsg{
-		Codecs:   map[string]qtCodecFormatCaps{"h264": {NV12: true}, "hevc": {NV12: true, YUV444: true}, "av1": {P010: true}},
+		Codecs:   map[string]qtCodecFormatCaps{"h264": {NV12: true}, "hevc": {NV12: true, YUV444: true}, "av1": {NV12: true, P010: true}},
 		MaxWidth: 1920, MaxHeight: 1080, MaxFPS: 60}})
 	if f := read(); f.kind != qtSessionState {
 		t.Fatal("first reply", f.kind)
@@ -2085,7 +2113,10 @@ func TestViewerPipeV2Session(t *testing.T) {
 	var cfg PairedVideoControllerConfig
 	p.configure(&cfg, dir)
 	caps := cfg.decodeCaps()
-	if caps.MaxWidth != 1920 || caps.MaxHeight != 1080 || caps.MaxFPS != 60 || !caps.Codecs["h264"].FrameProof || !caps.Codecs["hevc"].FrameProof || !caps.Codecs["hevc"].YUV444 || caps.Codecs["av1"].FrameProof || !caps.Codecs["av1"].P010 || cfg.VideoCodec != "hevc" || !cfg.Chroma444 {
+	if caps.MaxWidth != 1920 || caps.MaxHeight != 1080 || caps.MaxFPS != 60 ||
+		!caps.Codecs["h264"].FrameProof || !caps.Codecs["hevc"].FrameProof || !caps.Codecs["hevc"].YUV444 ||
+		!caps.Codecs["av1"].FrameProof || !caps.Codecs["av1"].NV12 || !caps.Codecs["av1"].P010 ||
+		cfg.VideoCodec != video.codec || cfg.Chroma444 != media.Chroma444 {
 		t.Fatalf("controller offer %+v", caps)
 	}
 	const epoch = 42
@@ -2094,14 +2125,22 @@ func TestViewerPipeV2Session(t *testing.T) {
 	p.seq = seq - 1
 	p.mu.Unlock()
 	format := rendezvous.BuildControllerVideoOffer(caps, cfg.VideoCodec, cfg.Chroma444, true).Formats[0]
+	if format.Codec != video.codec || format.Chroma != video.chroma || !format.FrameProof {
+		t.Fatalf("unexpected control offer %+v", format)
+	}
 	cfg.OnNegotiatedFormat(epoch, format)
 	cfg.OnConnected(epoch, videoPath{}, "desktop")
 	config := until(qtVideoConfig)
-	if !bytes.Equal(config.data, qtJSON(qtVideoConfig, qtConfigFor(1, epoch, format)).data) {
+	want := qtConfigFor(1, epoch, format)
+	if video.codec == "av1" && (want.Codec != "av1" || want.Framing != "obu-size" || want.Profile != "main" || want.Tier != "main" || want.BitDepth != 8) {
+		t.Fatalf("AV1 decoder config %+v", want)
+	}
+	if !bytes.Equal(config.data, qtJSON(qtVideoConfig, want).data) {
 		t.Fatal(string(config.data))
 	}
 	state := until(qtMsgMediaState)
-	if !bytes.Contains(state.data, []byte(`"activeChroma":"4:4:4"`)) {
+	if !bytes.Contains(state.data, []byte(`"activeChroma":"`+video.chroma+`"`)) ||
+		!bytes.Contains(state.data, []byte(`"videoCodec":"`+video.codec+`"`)) {
 		t.Fatal(string(state.data))
 	}
 	samples := make(chan winmedia.Sample, 4)
@@ -2124,8 +2163,7 @@ func TestViewerPipeV2Session(t *testing.T) {
 	go func() { end <- cfg.RunSink(ctx, true, samples, ctl, nil) }()
 	defer func() { cancel(); <-end }()
 	tag := winmedia.FrameTag{Epoch: epoch<<32 | 3, Serial: 9, Proof: [16]byte{42}}
-	au := hevcTestKey(19, 32)
-	tagged, err := winmedia.AttachFrameTagForCodec("hevc", au, tag)
+	tagged, err := winmedia.AttachFrameTagForCodec(video.codec, video.key, tag)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2134,10 +2172,10 @@ func TestViewerPipeV2Session(t *testing.T) {
 	send(qtConfigAck, qtConfigAckMsg{1, epoch - 1, false, "unsupported"})
 	send(qtConfigAck, qtConfigAckMsg{1, epoch, true, ""})
 	simAwait(t, ctx, keys)
-	samples <- winmedia.Sample{Data: []byte{0, 0, 1, 2, 1, 1}, Stamp: 10}
+	samples <- winmedia.Sample{Data: video.delta, Stamp: 10}
 	samples <- winmedia.Sample{Data: tagged, Stamp: 11}
 	frame, err := decodeQtVideoAU2(until(qtVideoAU2).data, format.MaxAU)
-	if err != nil || frame.Seq != seq || frame.Epoch != epoch || frame.ConfigID != 1 || frame.RTPTimestamp90k != 11 || frame.Codec != 2 || frame.Flags != 3 || !bytes.Equal(frame.AU, au) {
+	if err != nil || frame.Seq != seq || frame.Epoch != epoch || frame.ConfigID != 1 || frame.RTPTimestamp90k != 11 || frame.Codec != video.id || frame.Flags != 3 || !bytes.Equal(frame.AU, video.key) {
 		t.Fatalf("wrong AU %+v %v", frame, err)
 	}
 	receipt := qtPresent2Msg{true, true, true, 1280, 720, frame.Seq, 0, frame.ReceivedNS, epoch, 1}
@@ -2163,7 +2201,7 @@ func TestViewerPipeV2Session(t *testing.T) {
 	cfg.onApplied(winmedia.ActiveMediaStatus{H264Level: 52})
 	cfg.OnVideoMetrics(4096, 1, 2.5)
 	telemetry := until(qtTelemetry)
-	if !bytes.Contains(telemetry.data, []byte(`"codec":"HEVC 4:4:4"`)) || !bytes.Contains(telemetry.data, []byte(`"h264Level":0`)) {
+	if !bytes.Contains(telemetry.data, []byte(`"codec":"`+video.label+`"`)) || !bytes.Contains(telemetry.data, []byte(`"h264Level":0`)) {
 		t.Fatal(string(telemetry.data))
 	}
 	stats := until(qtPathStats)
@@ -2176,7 +2214,7 @@ func TestViewerPipeV2Session(t *testing.T) {
 		Chroma bool   `json:"chroma444"`
 	}{projectMedia(media), "h264", false})
 	state = until(qtMsgMediaState)
-	if !bytes.Contains(state.data, []byte(`"videoCodec":"h264"`)) || !bytes.Contains(state.data, []byte(`"activeCodec":"hevc"`)) {
+	if !bytes.Contains(state.data, []byte(`"videoCodec":"h264"`)) || !bytes.Contains(state.data, []byte(`"activeCodec":"`+video.active+`"`)) {
 		t.Fatal(string(state.data))
 	}
 	if got, err := loadPeerMediaConfig(dir, id); err != nil || got.VideoCodec != "h264" || got.Chroma444 {
@@ -2268,6 +2306,14 @@ func TestViewerPipeV2Fallback(t *testing.T) {
 }
 
 func TestViewerPipeV2SignedFallback(t *testing.T) {
+	testViewerPipeV2SignedFallback(t, "hevc", hevcTestKey(19, 64))
+}
+
+func TestQtViewerPipeV2AV1SignedFallback(t *testing.T) {
+	testViewerPipeV2SignedFallback(t, "av1", av1TestKey(64))
+}
+
+func testViewerPipeV2SignedFallback(t *testing.T, codec string, key []byte) {
 	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
 	defer cancel()
 	host, _ := rendezvous.NewEphemeralIdentity()
@@ -2300,10 +2346,15 @@ func TestViewerPipeV2SignedFallback(t *testing.T) {
 	ep := loopEndpoint(t)
 	sample := func(context.Context) (endpoint, error) { return ep, nil }
 	caps := hevcTestCaps(true)
+	caps.Codecs["av1"] = rendezvous.VideoCodecCaps{NV12: true, FrameProof: true}
 	p := newQtViewerPipe(nil, qtViewerSession{DeviceID: host.DeviceID, ReadOnly: true})
 	p.version, p.decodeCaps = 2, caps
 	p.media.experimentalFeatures = true
-	p.media.videoCodec, p.media.chroma444 = "hevc", true
+	p.media.videoCodec, p.media.chroma444 = codec, codec == "hevc"
+	format := rendezvous.BuildControllerVideoOffer(caps, codec, p.media.chroma444, false).Formats[0]
+	if format.Codec != codec {
+		t.Fatalf("unexpected offer %+v", format)
+	}
 	hostDone, viewerDone := make(chan error, 1), make(chan error, 1)
 	cfg := PairedVideoControllerConfig{Identity: viewer, Store: vs, PeerID: host.DeviceID, Client: vc, AllowLoopback: true, DisableAudio: true, NewPeer: loopbackVideoPeerFactory(), SampleEndpoint: sample}
 	p.configure(&cfg, t.TempDir())
@@ -2313,8 +2364,8 @@ func TestViewerPipeV2SignedFallback(t *testing.T) {
 			Identity: host, Store: hs, Client: hc, Policy: policy, Source: "pattern", NewPeer: loopbackVideoPeerFactory(), SampleEndpoint: sample, AllowLoopback: true, DisableAudio: true, LocalEncodeCaps: &caps, ReconnectGrace: 8 * time.Second,
 			RunSource: func(ctx context.Context, _ string, _ *atomic.Bool, emit func(winmedia.Sample) error, _ winmedia.LogFunc, ctl winmedia.SourceControl) error {
 				au := pairedTestIDR(0x55)
-				if ctl.VideoCodec == "hevc" {
-					au = hevcTestKey(19, 64)
+				if ctl.VideoCodec == codec {
+					au = key
 				}
 				tick := time.NewTicker(40 * time.Millisecond)
 				defer tick.Stop()
@@ -2333,7 +2384,7 @@ func TestViewerPipeV2SignedFallback(t *testing.T) {
 	}()
 	go func() { viewerDone <- RunPairedVideoController(ctx, cfg) }()
 	defer func() { cancel(); <-hostDone }()
-	for _, want := range []qtVideoConfigMsg{qtConfigFor(1, 1, qtHEVC444()), qtConfigFor(2, 2, rendezvous.BaselineH264VideoFormat())} {
+	for _, want := range []qtVideoConfigMsg{qtConfigFor(1, 1, format), qtConfigFor(2, 2, rendezvous.BaselineH264VideoFormat())} {
 		for {
 			f, _ := p.next()
 			if f.kind == qtVideoConfig {
@@ -2361,6 +2412,9 @@ func TestViewerPipeV2SignedFallback(t *testing.T) {
 	}
 	if err := simAwait(t, ctx, viewerDone); err == nil || !strings.Contains(err.Error(), "decoder rejected h264") || hellos.Load() != 2 {
 		t.Fatalf("terminal baseline failure: %v, hellos %d", err, hellos.Load())
+	}
+	if p.media.videoCodec != codec {
+		t.Fatalf("fallback replaced %q preference with %q", codec, p.media.videoCodec)
 	}
 }
 

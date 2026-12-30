@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/netip"
 	"path/filepath"
 	"strings"
@@ -25,6 +26,7 @@ import (
 	"landremote/internal/input/inputtest"
 	"landremote/internal/inputwire"
 	"landremote/internal/media"
+	"landremote/internal/netadapt"
 	"landremote/internal/rendezvous"
 	"landremote/internal/transfer"
 	"landremote/internal/winaudio"
@@ -460,6 +462,8 @@ func readVideoMapped(
 	codec := "h264"
 	if strings.EqualFold(track.Codec().MimeType, webrtc.MimeTypeH265) {
 		codec = "hevc"
+	} else if strings.EqualFold(track.Codec().MimeType, webrtc.MimeTypeAV1) {
+		codec = rendezvous.VideoCodecAV1
 	}
 	return readEpochVideo(ctx, pli, peerID, track, q, stats, mapper, lastRTPNano, firstSampleAt, decoderNeedsKey, rendezvous.VideoFormat{Codec: codec}, 0)
 }
@@ -628,13 +632,81 @@ type sourceFormatKey struct {
 	level                  int
 }
 
+// The bandwidth controller needs the source curve before its own FPS limit.
+// Reporting the applied rate here would reset TWCC every time the ladder moves.
+func nominalMediaStatus(s winmedia.ActiveMediaStatus, userFPS, maxFPS uint32) winmedia.ActiveMediaStatus {
+	if s.MaxFPSForRes > 0 {
+		s.EffectiveFPS = s.MaxFPSForRes
+	}
+	if userFPS != 0 {
+		s.EffectiveFPS = min(s.EffectiveFPS, int(userFPS))
+	}
+	if maxFPS != 0 {
+		s.EffectiveFPS = min(s.EffectiveFPS, int(maxFPS))
+	}
+	return s
+}
+
+// LRMS v1 has a single non-H.264 layout. Reuse its checks for AV1's
+// unused level byte without reporting a different codec to the viewer.
+func readEpochMediaStatus(pkt rtcp.Packet, ssrc uint32, last *uint32, f rendezvous.VideoFormat) (winmedia.ActiveMediaStatus, bool) {
+	codec := f.Codec
+	if f.Codec == rendezvous.VideoCodecAV1 {
+		f.Codec = rendezvous.VideoCodecHEVC
+	}
+	s, ok := readAppliedForFormat(pkt, ssrc, last, f)
+	if ok {
+		s.Codec = codec
+	}
+	return s, ok
+}
+
+func (c *autoBitrateController) onHostFeedback(ctx context.Context, tr *videoTrack, videoSSRC uint32, direction rtcpDirection, pkt rtcp.Packet) {
+	if ctx.Err() != nil {
+		return
+	}
+	if direction == rtcpAudioFeedback {
+		// The demux has verified the audio SSRC. Pion reports one transport
+		// sequence space under either SSRC, but the estimator is video-scoped.
+		cc, ok := pkt.(*rtcp.TransportLayerCC)
+		if !ok {
+			return
+		}
+		feedback := *cc
+		feedback.MediaSSRC = videoSSRC
+		pkt = &feedback
+	}
+	c.OnRTCP(c.now(), pkt)
+	tr.setTargetBitrate(c.TargetBitrateBps())
+}
+
+// A skipped reference breaks the prediction chain. Ask for one restart on
+// resume, without generating a stream of forced keys during a pause.
+type videoPauseGate struct{ gap, requested bool }
+
+func (g *videoPauseGate) drop(state netadapt.State, codec string, data []byte, forceKey *atomic.Bool) bool {
+	if state != netadapt.StateAdaptivePause && !g.gap {
+		return false
+	}
+	if usableKeyFrame(codec, data) {
+		*g = videoPauseGate{}
+		return false
+	}
+	g.gap = true
+	if state != netadapt.StateAdaptivePause && !g.requested {
+		g.requested = true
+		forceKey.Store(true)
+	}
+	return true
+}
+
 func baselineVideoCaps() rendezvous.VideoEndpointCaps {
 	return rendezvous.VideoEndpointCaps{Codecs: map[string]rendezvous.VideoCodecCaps{
 		"h264": {NV12: true, FrameProof: true},
 	}}
 }
 
-// Only modes with both an encoder/decoder path and an Annex B proof
+// Only modes with both an encoder/decoder path and a frame proof
 // implementation are live. In particular P010 does not imply 8-bit 4:4:4.
 func localVideoCaps(encode bool) rendezvous.VideoEndpointCaps {
 	caps := baselineVideoCaps()
@@ -642,14 +714,27 @@ func localVideoCaps(encode bool) rendezvous.VideoEndpointCaps {
 	if err != nil {
 		return caps
 	}
-	var modes winmedia.CodecFormats
+	var formats map[string]winmedia.CodecFormats
 	if encode {
-		modes = hw.EncodeFormats()["hevc"]
+		formats = hw.EncodeFormats()
 	} else {
-		modes = hw.DecodeFormats()["hevc"]
+		formats = hw.DecodeFormats()
 	}
-	if modes.NV12 || modes.YUV444 {
+	if modes := formats["hevc"]; modes.NV12 || modes.YUV444 {
 		caps.Codecs["hevc"] = rendezvous.VideoCodecCaps{NV12: modes.NV12, YUV444: modes.YUV444, FrameProof: true}
+	}
+	if formats[rendezvous.VideoCodecAV1].NV12 {
+		caps.Codecs[rendezvous.VideoCodecAV1] = rendezvous.VideoCodecCaps{NV12: true, FrameProof: true}
+	}
+	return caps
+}
+
+// Mobile frame geometry currently travels only in Annex B SEI. Keep the
+// cached probe intact for subsequent desktop sessions.
+func videoCapsForHello(caps rendezvous.VideoEndpointCaps, hello rendezvous.VideoHello) rendezvous.VideoEndpointCaps {
+	if hello.HasMobileFields() {
+		caps.Codecs = maps.Clone(caps.Codecs)
+		delete(caps.Codecs, rendezvous.VideoCodecAV1)
 	}
 	return caps
 }
@@ -672,7 +757,7 @@ func (cfg *PairedVideoControllerConfig) decodeCaps() rendezvous.VideoEndpointCap
 	if cfg.LocalDecodeCaps != nil {
 		return *cfg.LocalDecodeCaps
 	}
-	// Neither the built-in H.264 sink nor Viewer Pipe v1 can accept HEVC.
+	// The built-in sink and Viewer Pipe v1 only accept H.264.
 	if cfg.Fixture != nil || cfg.RunSink == nil || cfg.OnNegotiatedFormat == nil {
 		return baselineVideoCaps()
 	}
@@ -716,17 +801,30 @@ func validateVideoReady(hello *rendezvous.VideoHelloV2, ready *rendezvous.VideoR
 func liveVideoFormat(f rendezvous.VideoFormat) bool {
 	// H.264 v2 always advertises High 5.2. The H.264-only legacy
 	// exchange can also constrain the encoder to 5.1 through SDP.
-	if f.Codec == "h264" && f.Level != winmedia.MaxH264Level {
+	if f.BitDepth != 8 || f.ColorSpace != rendezvous.ColorSpaceSDR {
 		return false
 	}
-	return f.BitDepth == 8 && f.ColorSpace == rendezvous.ColorSpaceSDR &&
-		(f.Codec == "hevc" || f.Codec == "h264" && f.Chroma == rendezvous.Chroma420)
+	switch f.Codec {
+	case rendezvous.VideoCodecAV1:
+		return f.Profile == "main" && f.Chroma == rendezvous.Chroma420 && f.Framing == rendezvous.FramingOBUSize
+	case rendezvous.VideoCodecH264:
+		return f.Level == winmedia.MaxH264Level && f.Chroma == rendezvous.Chroma420
+	case rendezvous.VideoCodecHEVC:
+		return true
+	}
+	return false
 }
 
 // The workbench pins the original Hello payload for the entire session.
 // A signed Hello at the next epoch with this attempt requests only its
 // baseline entry. Ready must preserve every non-video grant.
 const videoBaselineAttempt = 0x48323634 // "H264", distinct from ordinary retry counts
+
+// A video-only SRTCP BYE retires the failed source without terminating the
+// signed session. The viewer must still complete the pinned Hello/Ready retry.
+const av1EncoderFailed = "av1_encoder_failed"
+
+var errSourceFormat = errors.New("video: source exceeds negotiated format")
 
 func selectVideo(hello *rendezvous.VideoHelloV2, caps rendezvous.VideoEndpointCaps, control bool, id string) *rendezvous.VideoReadyV2 {
 	format, v2 := rendezvous.NegotiateVideoFormat(hello, caps, control)
@@ -854,11 +952,21 @@ type activeVideoHostEpoch struct {
 	inputBound      *atomic.Bool
 	videoPathCh     chan rendezvous.PathPayload
 	inputPathCh     chan rendezvous.PathPayload
+	encoderFailed   chan struct{}
 	done            chan struct{}
 	tearOnce        sync.Once
 	onTearDown      func(reason string)
 	hostInput       *pairedHostInput
 	activeTrack     *atomic.Pointer[videoTrack]
+}
+
+func (e *activeVideoHostEpoch) releaseInput() {
+	if e.inputBound != nil {
+		e.inputBound.Store(false)
+	}
+	if e.hostInput != nil && e.inputHost != nil {
+		e.hostInput.endEpoch(e.inputHost)
+	}
 }
 
 func (e *activeVideoHostEpoch) TearDown(reason string) {
@@ -868,12 +976,7 @@ func (e *activeVideoHostEpoch) TearDown(reason string) {
 		}
 		e.cancel()
 		e.peerVersion = ""
-		if e.inputBound != nil {
-			e.inputBound.Store(false)
-		}
-		if e.hostInput != nil && e.inputHost != nil {
-			e.hostInput.endEpoch(e.inputHost)
-		}
+		e.releaseInput()
 		if e.activeTrack != nil && e.track != nil {
 			e.activeTrack.CompareAndSwap(e.track, nil)
 		}
@@ -1180,22 +1283,28 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					return
 				}
 				s.Codec, s.Chroma = format.Codec, format.Chroma
-				if format.Codec == "hevc" {
+				if format.Codec != "h264" {
 					s.H264Level = 0
 				}
-				autoCtrl.OnMediaStatus(s)
+				autoCtrl.OnMediaStatus(nominalMediaStatus(s, fpsCap.Load(), format.MaxFPS))
 				if tr := activeTrack.Load(); tr != nil {
 					tr.setFPS(s.EffectiveFPS)
+					tr.setTargetBitrate(autoCtrl.TargetBitrateBps())
 				}
 				reporter.update(s)
 			}
 			ctl.Bitrate = target.Load
 			ctl.AutoBitrateCap = autoCtrl.EncoderCap
+			ctl.AutoFPSCap = autoCtrl.AdaptiveFPSCap
 			ctl.FPSCap, ctl.EncoderMode = &fpsCap, &encoderMode
 			sender := asyncVideoSender{active: &activeTrack, forceKey: &forceKey, wake: make(chan struct{}, 1)}
+			var pause videoPauseGate
 			enqueue := func(sample winmedia.Sample) error {
 				if invalidStatus.Load() || (format.MaxAU != 0 && len(sample.Data) > int(format.MaxAU)) {
-					return errors.New("video: source exceeds negotiated format")
+					return errSourceFormat
+				}
+				if pause.drop(autoCtrl.Telemetry().State, format.Codec, sample.Data, &forceKey) {
+					return nil
 				}
 				return sender.enqueue(sample)
 			}
@@ -1673,6 +1782,15 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 				continue
 			}
 			reason := sourceByeReason(se.err)
+			if reason == byeSourceFailed && !errors.Is(se.err, winmedia.ErrCaptureLost) && !errors.Is(se.err, errRevoked) &&
+				!errors.Is(se.err, winmedia.ErrSelectionRequired) && !errors.Is(se.err, errSourceFormat) &&
+				activeEp != nil && activeEp.encoderFailed != nil && activeTrack.Load() == activeEp.track {
+				logLine("AV1 source failed, requesting H.264 fallback")
+				activeEp.releaseInput()
+				close(activeEp.encoderFailed)
+				stopSource()
+				continue
+			}
 			if reason != rendezvous.ByeLocalClose {
 				logf("video source terminated (%s)", reason)
 			}
@@ -1868,7 +1986,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					ready.VideoV2 = previous.ready.VideoV2
 					baseline, digest = previous.baseline, previous.helloDigest
 				} else if hp.VideoV2 != nil {
-					caps := encodeCaps()
+					caps := videoCapsForHello(encodeCaps(), hp)
 					ready.VideoV2 = selectVideo(hp.VideoV2, caps, mode != "", env.SessionID)
 					if ready.VideoV2 != nil && ready.VideoV2.Format.Codec != "h264" && caps.Codecs["h264"].NV12 {
 						caps.Codecs = map[string]rendezvous.VideoCodecCaps{"h264": caps.Codecs["h264"]}
@@ -2363,6 +2481,9 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					activeTrack: &activeTrack,
 				}
 
+				if format.Codec == rendezvous.VideoCodecAV1 && hello.baseline != nil {
+					epSess.encoderFailed = make(chan struct{})
+				}
 				activeEp = epSess
 				epochDone = epSess.done
 				if sessionID == "" {
@@ -2569,6 +2690,9 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					target.Store(0)
 					autoCtrl.SetManual(false)
 					autoCtrl.ResetEpoch(cfg.Now(), videoSSRC)
+					setTWCCSendObserver(pc.ID(), autoCtrl.OnPacketSent)
+					defer setTWCCSendObserver(pc.ID(), nil)
+					s.track.setTargetBitrate(autoCtrl.TargetBitrateBps())
 					fpsCap.Store(limitVideoFPS(0, format.MaxFPS))
 					encoderMode.Store(hostMode)
 					audioBitrateBps.Store(audio.DefaultBitrate)
@@ -2604,7 +2728,9 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 							if enc := audioTx.GetParameters().Encodings; len(enc) != 0 {
 								d.ssrc = uint32(enc[0].SSRC)
 							}
-							d.read(epCtx, audioTx, epochWorkers, nil)
+							d.read(epCtx, audioTx, epochWorkers, func(pkt rtcp.Packet) {
+								autoCtrl.onHostFeedback(epCtx, s.track, videoSSRC, d.direction, pkt)
+							})
 						}()
 					}
 					select {
@@ -2640,9 +2766,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 								autoCtrl.SetManual(target.Load() != 0)
 							}
 							applyEpochMediaPacket(pkt, &mediaSeq, &fpsCap, &encoderMode, &audioBitrateBps, format, hostMode)
-							if epCtx.Err() == nil {
-								autoCtrl.OnRTCP(cfg.Now(), pkt)
-							}
+							autoCtrl.onHostFeedback(epCtx, s.track, videoSSRC, d.direction, pkt)
 						})
 					}()
 
@@ -2650,6 +2774,17 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					select {
 					case <-epCtx.Done():
 					case endErr = <-epFail:
+					case <-s.encoderFailed:
+						// Repeat across packet loss, including encoder-open failures
+						// before the first RTP packet. A new Offer cancels this epoch.
+						bye := &rtcp.Goodbye{Sources: []uint32{videoSSRC}, Reason: av1EncoderFailed}
+						for range 3 {
+							if pc.WriteRTCP([]rtcp.Packet{bye}) != nil || !sleepContext(epCtx, time.Second) {
+								break
+							}
+						}
+						s.TearDown("format_rejected")
+						return
 					}
 					if endErr != nil && ctx.Err() == nil && epCtx.Err() == nil {
 						logf("host video epoch=%d link lost (keeping capture alive; waiting for reconnect)", s.epoch)
@@ -4123,13 +4258,17 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 		}
 		epWorkers.Add(1)
 		go func() { defer epWorkers.Done(); pref.feedback(epCtx, pc, rx) }()
+		var sourceBye chan rtcp.Packet
+		if format.Codec == rendezvous.VideoCodecAV1 {
+			sourceBye = make(chan rtcp.Packet, 1)
+		}
 		epWorkers.Add(1)
 		go func() {
 			defer epWorkers.Done()
 			var last uint32
-			d := rtcpDemux{ssrc: uint32(videoTrack.SSRC()), epoch: epoch, direction: rtcpToViewer}
+			d := rtcpDemux{ssrc: uint32(videoTrack.SSRC()), epoch: epoch, direction: rtcpToViewer, bye: sourceBye}
 			d.read(epCtx, rx, &epWorkers, func(pkt rtcp.Packet) {
-				if s, ok := readAppliedForFormat(pkt, d.ssrc, &last, format); ok {
+				if s, ok := readEpochMediaStatus(pkt, d.ssrc, &last, format); ok {
 					tsMapper.mu.Lock()
 					tsMapper.activeFPS = s.EffectiveFPS
 					tsMapper.mu.Unlock()
@@ -4174,7 +4313,7 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 			if cfg.onApplied != nil {
 				cfg.onApplied(winmedia.ActiveMediaStatus{})
 			}
-			if cfg.discardQueuedVideoOnReconnect || cfg.OnNegotiatedFormat != nil || format.Codec == "hevc" {
+			if cfg.discardQueuedVideoOnReconnect || cfg.OnNegotiatedFormat != nil || format.Codec != "h264" {
 				// The next epoch starts at an IDR; queued samples still
 				// belong to the previous decoder state.
 				for len(q) > 0 {
@@ -4245,6 +4384,7 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 		// Steady state: WSS drops/reconnects do NOT tear down live UDP video or input.
 		statsTick := time.NewTicker(5 * time.Second)
 		rtpWatchTick := time.NewTicker(500 * time.Millisecond)
+	steady:
 		for {
 			select {
 			case <-sinkDone:
@@ -4260,38 +4400,15 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 				tearDownEpoch("local_close")
 				return nil
 
-				// Only the verified epoch's local decoder can request this
-			// one-shot retry. Transport and verification failures stay separate.
 			case rejected := <-cfg.formatRejected:
-				if rejected != epoch {
-					continue
+				if rejected == epoch {
+					break steady
 				}
-				statsTick.Stop()
-				rtpWatchTick.Stop()
-				tearDownEpoch("format_rejected")
-				if updates.pending.Load() != nil {
-					goto nextEpoch
+
+			case pkt := <-sourceBye:
+				if bye, ok := pkt.(*rtcp.Goodbye); ok && len(bye.Sources) == 1 && bye.Reason == av1EncoderFailed {
+					break steady
 				}
-				if forceBaseline || format.Codec == "h264" {
-					sendBye(byeRenderError)
-					return errors.New("video: baseline decoder rejected")
-				}
-				retryCtx, stop := context.WithTimeout(dialCtx, 2*cfg.OfferTimeout)
-				ready, err := negotiateVideo(retryCtx, &cfg, rec, guard, watcher.Changes(), sessionID, originalHello, epoch+1)
-				stop()
-				if err != nil {
-					sendBye(byeRenderError)
-					return fmt.Errorf("video: baseline negotiation: %w", err)
-				}
-				next := ready.VideoV2
-				if !ready.SameBaselineSessionScope(originalReady) || next == nil || next.Format.Codec != "h264" || next.Format.Chroma != rendezvous.Chroma420 {
-					sendBye(byeRenderError)
-					return errors.New("video: invalid baseline renegotiation")
-				}
-				originalReady.AppVersion = ready.AppVersion
-				selection = next
-				forceBaseline = true
-				goto nextEpoch
 
 			case <-watcher.Changes():
 				statsTick.Stop()
@@ -4375,6 +4492,9 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 				now, resumeBy := time.Now(), displayClient.resumeBy.Load()
 				reason := recovery.check(now, cfg.VideoRxTimeout, resumeBy, decoderNeedsKey.Load(), pli)
 				if reason == "" && now.UnixNano() >= resumeBy && cfg.presentationStalled != nil && cfg.presentationStalled(epoch, now) {
+					if format.Codec == rendezvous.VideoCodecAV1 {
+						break steady
+					}
 					reason = "presentation_timeout"
 				}
 				if reason != "" {
@@ -4420,6 +4540,32 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 					return end.cause()
 				}
 			}
+		}
+		// Only codec failures on a verified epoch take this one-shot retry.
+		// Transport failures keep the selection and reconnect normally.
+		statsTick.Stop()
+		rtpWatchTick.Stop()
+		tearDownEpoch("format_rejected")
+		if updates.pending.Load() == nil {
+			if forceBaseline || format.Codec == "h264" {
+				sendBye(byeRenderError)
+				return errors.New("video: baseline decoder rejected")
+			}
+			retryCtx, stop := context.WithTimeout(dialCtx, 2*cfg.OfferTimeout)
+			ready, err := negotiateVideo(retryCtx, &cfg, rec, guard, watcher.Changes(), sessionID, originalHello, epoch+1)
+			stop()
+			if err != nil {
+				sendBye(byeRenderError)
+				return fmt.Errorf("video: baseline negotiation: %w", err)
+			}
+			next := ready.VideoV2
+			if !ready.SameBaselineSessionScope(originalReady) || next == nil || next.Format.Codec != "h264" || next.Format.Chroma != rendezvous.Chroma420 {
+				sendBye(byeRenderError)
+				return errors.New("video: invalid baseline renegotiation")
+			}
+			originalReady.AppVersion = ready.AppVersion
+			selection = next
+			forceBaseline = true
 		}
 	nextEpoch:
 		if plan := updates.pending.Load(); plan != nil {

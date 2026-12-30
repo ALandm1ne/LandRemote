@@ -1628,13 +1628,211 @@ func TestH265MaxAU(t *testing.T) {
 	}
 }
 
+func TestAV1RTPRoundTrip(t *testing.T) {
+	if _, err := newVideoAPIOptionsForCodec("av1"); err != nil {
+		t.Fatal(err)
+	}
+	tr, err := newVideoTrackForCodec("av1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := videoFrameAssembler{codec: tr.codec}
+	tag := winmedia.FrameTag{Epoch: 1<<32 | 3, Serial: 22, Proof: [16]byte{1, 0, 0, 1, 2, 3}}
+	for _, size := range []int{1, 5 * videoMTU} {
+		key := av1TestKey(size)
+		tagged, err := winmedia.AttachFrameTagForCodec("av1", key, tag)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Pion removes temporal delimiters, padding, and OBU size fields.
+		// Sequence header, T.35, and frame share the first packet (W=3).
+		tu := append([]byte{0x12, 0}, tagged...)
+		packets := tr.packets.Packetize(append(tu, 0x7a, 1, 0), 1500)
+		if len(packets) == 0 || packets[0].Payload[0]&0x38 != 0x38 || packets[0].Payload[2] != 0x08 {
+			t.Fatal("expected a new AV1 sequence with no in-band OBU size")
+		}
+		if size == 1 {
+			if len(packets) != 1 {
+				t.Fatal("small TU did not fit one packet")
+			}
+		} else {
+			if len(packets) < 4 || packets[0].Payload[0]&0x40 == 0 || packets[1].Payload[0]&0xc0 != 0xc0 {
+				t.Fatal("missing AV1 fragmentation flags")
+			}
+			packets[1], packets[2] = packets[2], packets[1] // repaired before the marker
+		}
+		for i, p := range packets {
+			if len(p.Payload) > videoMTU-12 || p.Marker != (i == len(packets)-1) {
+				t.Fatal("MTU or marker")
+			}
+			a.Push(p)
+			if !p.Marker && a.Pop() != nil {
+				t.Fatal("released partial AV1 frame")
+			}
+		}
+		got := a.Pop()
+		if got == nil || got.PrevDroppedPackets != 0 || got.PacketTimestamp != packets[0].Timestamp ||
+			!bytes.Equal(got.Data, tagged) || !usableKeyFrame("av1", got.Data) {
+			t.Fatalf("incorrect AV1 TU for frame size %d", size)
+		}
+		clean, proof, ok, err := winmedia.ExtractFrameTagForCodec("av1", got.Data)
+		if err != nil || !ok || proof != tag || !bytes.Equal(clean, key) {
+			t.Fatal("AV1 receipt changed", err)
+		}
+	}
+}
+
+func TestAV1RTPNVENC(t *testing.T) {
+	hw, err := winmedia.ProbeHardwareCapabilities()
+	if err != nil || !strings.Contains(hw.Codecs[winmedia.CodecAV1].BackendName, "NVENC") || !hw.EncodeFormats()["av1"].NV12 {
+		t.Skip("AV1 NVENC unavailable")
+	}
+	tr, err := newVideoTrackForCodec("av1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var fps atomic.Uint32
+	fps.Store(60)
+	tag := winmedia.FrameTag{Epoch: 1<<32 | 1, Proof: [16]byte{7}}
+	ctl := winmedia.SourceControl{
+		VideoCodec: "av1", FPSCap: &fps,
+		AutoBitrateCap: func() uint32 { return 600_000 },
+		Issue: func() (winmedia.FrameTag, bool) {
+			tag.Serial++
+			return tag, true
+		},
+	}
+	a := videoFrameAssembler{codec: "av1"}
+	frames := 0
+	err = winmedia.SourceWithControl(ctx, "pattern", new(atomic.Bool), func(s winmedia.Sample) error {
+		if err := tr.writePackets(s, func(p *rtp.Packet) error {
+			a.Push(p)
+			return nil
+		}); err != nil {
+			return err
+		}
+		got := a.Pop()
+		if got == nil || got.PrevDroppedPackets != 0 || len(got.Data) == 0 {
+			t.Fatalf("NVENC frame %d lost in RTP", frames)
+		}
+		clean, proof, ok, err := winmedia.ExtractFrameTagForCodec("av1", got.Data)
+		key := usableKeyFrame("av1", clean)
+		if err != nil || !ok || proof != tag || key != usableKeyFrame("av1", s.Data) || frames == 0 && !key {
+			t.Fatalf("NVENC frame %d changed key or proof: %v", frames, err)
+		}
+		frames++
+		if frames == 4 {
+			return context.Canceled
+		}
+		return nil
+	}, func(line string) { t.Log(line) }, ctl)
+	if !errors.Is(err, context.Canceled) || frames != 4 {
+		t.Fatalf("NVENC emitted %d frames: %v", frames, err)
+	}
+}
+
+func TestAV1RTPMalformedFragments(t *testing.T) {
+	a := videoFrameAssembler{codec: "av1"}
+	if a.partitionHead(nil) || a.partitionHead([]byte{0x10}) || a.partitionHead([]byte{0x90, 1}) {
+		t.Fatal("short payload or continuation accepted as a head")
+	}
+	// W=0 with two explicit lengths, followed by a fragmented extension
+	// header crossing the sequence wrap. The result is a valid delta.
+	a.Push(videoPacket(65535, 1, false, 0x40, 2, 0x28, 1, 1, 0x34))
+	a.Push(videoPacket(0, 1, true, 0x90, 0x20, 0x30))
+	if got := a.Pop(); got == nil || !bytes.Equal(got.Data, []byte{0x2a, 1, 1, 0x36, 0x20, 1, 0x30}) {
+		t.Fatal("lost length-prefixed or extended OBU")
+	}
+	for i, parts := range [][][]byte{
+		{nil}, {{0x10}}, {{0x90, 0x30, 0x30}}, {{0x50, 0x30, 0x30}}, // short, orphan, unfinished
+		{{0x50, 0x30}, {0x10, 0x30, 0x30}}, // missing Z
+		{{0x10, 0x28, 1}, {0x90, 0x30}},    // missing Y
+		{{0x50, 0x30}, {0x98, 0x30}},       // N and Z
+		{{0x18, 0x30, 0x30}},               // N on a delta
+		{{0x11, 0x30, 0x30}},               // reserved bit
+		{{0x20, 2, 0x30, 0x30}},            // missing Wth element
+		{{0, 0, 2, 0x30, 0x30}}, {{0, 3, 0x30, 0x30}}, {{0, 0xff}},
+		{{0x10, 0x32, 1, 0x30, 0x30}},                              // in-band size disagrees with RTP
+		{{0x10, 0x34}}, {{0x10, 0x31, 0x30}}, {{0x10, 0x30, 0x10}}, // short extension, bad OBU, bare key
+	} {
+		for j, p := range parts {
+			a.Push(videoPacket(a.next+uint16(j), uint32(i+2), j == len(parts)-1, p...))
+		}
+		if got := a.Pop(); got == nil || len(got.Data) != 0 || got.PrevDroppedPackets == 0 {
+			t.Fatalf("accepted damaged AV1 payloads %x", parts)
+		}
+	}
+}
+
+func TestAV1RTPStartupLoss(t *testing.T) {
+	tr, err := newVideoTrackForCodec("av1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	packets := tr.packets.Packetize(av1TestKey(3*videoMTU), 18000)
+	delta := []byte{0x32, 1, 0x30}
+	next := tr.packets.Packetize(delta, 1500)[0]
+	for _, missing := range []int{0, 1} {
+		a := videoFrameAssembler{codec: "av1"}
+		for i, p := range packets {
+			if i != missing {
+				a.Push(p)
+			}
+		}
+		if a.Pop() != nil {
+			t.Fatal("released incomplete frame during NACK window")
+		}
+		a.Push(next) // beyond the repair window
+		if got := a.Pop(); got == nil || got.PrevDroppedPackets == 0 || !bytes.Equal(got.Data, delta) {
+			t.Fatalf("missing fragment %d did not discard the entire keyframe", missing)
+		}
+	}
+}
+
+func TestAV1RTPMaxAU(t *testing.T) {
+	tr, err := newVideoTrackForCodec("av1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, size := range []int{winmedia.MaxAU, winmedia.MaxAU + 1} {
+		// One frame header byte and four bytes of LEB128 payload size.
+		tu := binary.AppendUvarint([]byte{0x32}, uint64(size-5))
+		tu = append(tu, bytes.Repeat([]byte{0x30}, size-5)...)
+		a := videoFrameAssembler{codec: "av1"}
+		for _, p := range tr.packets.Packetize(tu, 1500) {
+			a.Push(p)
+		}
+		got := a.Pop()
+		if got == nil || len(a.packets) != 0 {
+			t.Fatal("TU not consumed")
+		}
+		if size == winmedia.MaxAU {
+			if !bytes.Equal(got.Data, tu) {
+				t.Fatal("rejected maximum TU")
+			}
+		} else if len(got.Data) != 0 || got.PrevDroppedPackets == 0 {
+			t.Fatal("restoring OBU size exceeded MaxAU")
+		}
+	}
+}
+
+func TestAV1LiveRTPFrameProofAndLoss(t *testing.T) {
+	testLiveRTPFrameProofAndLoss(t, "av1", webrtc.MimeTypeAV1, 100, av1TestKey(4*videoMTU), []byte{0x32, 1, 0x30}, 2)
+}
+
 func TestHEVCLiveRTPFrameProofAndLoss(t *testing.T) {
+	testLiveRTPFrameProofAndLoss(t, "hevc", webrtc.MimeTypeH265, 98, hevcTestKey(19, 4*videoMTU), []byte{0, 0, 0, 1, 2, 1, 0xaa}, 6)
+}
+
+func testLiveRTPFrameProofAndLoss(t *testing.T, codec, mime string, pt webrtc.PayloadType, key, delta []byte, missing int) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	tr, _, rx, incoming := connectTestVideoForCodec(t, ctx, loopbackVideoPeerFactory(), "hevc")
-	key := hevcTestKey(19, 4*videoMTU)
+	tr, _, rx, incoming := connectTestVideoForCodec(t, ctx, loopbackVideoPeerFactory(), codec)
 	tag := winmedia.FrameTag{Epoch: 1<<32 | 1, Serial: 3, Proof: [16]byte{42}}
-	data, err := winmedia.AttachFrameTagForCodec("hevc", key, tag)
+	data, err := winmedia.AttachFrameTagForCodec(codec, key, tag)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1654,7 +1852,7 @@ func TestHEVCLiveRTPFrameProofAndLoss(t *testing.T) {
 	}
 	send(data, 0, 0)
 	remote := simAwait(t, ctx, incoming)
-	if !strings.EqualFold(remote.Codec().MimeType, webrtc.MimeTypeH265) || remote.PayloadType() != 98 || recoveryForPeer(rx.ID()) == nil {
+	if !strings.EqualFold(remote.Codec().MimeType, mime) || remote.PayloadType() != pt || recoveryForPeer(rx.ID()) == nil {
 		t.Fatal("wrong track or no recovery interceptor")
 	}
 	q := make(chan winmedia.Sample, 4)
@@ -1666,14 +1864,14 @@ func TestHEVCLiveRTPFrameProofAndLoss(t *testing.T) {
 	check := func() {
 		t.Helper()
 		sample := simAwait(t, ctx, q)
-		clean, proof, ok, err := winmedia.ExtractFrameTagForCodec("hevc", sample.Data)
+		clean, proof, ok, err := winmedia.ExtractFrameTagForCodec(codec, sample.Data)
 		if err != nil || !ok || proof != tag || !bytes.Equal(clean, key) {
-			t.Fatal("missing exact HEVC receipt", err)
+			t.Fatal("missing exact frame receipt", err)
 		}
 	}
 	check()
-	send(key, 1500, 6)
-	send([]byte{0, 0, 0, 1, 2, 1, 0xaa}, 18000, 0)
+	send(key, 1500, missing)
+	send(delta, 18000, 0)
 	send(data, 19500, 0)
 	check()
 	if stats.discardedRTPPackets.Load() == 0 || stats.skippedAUs.Load() == 0 {

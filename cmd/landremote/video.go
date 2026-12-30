@@ -16,6 +16,7 @@ import (
 	"github.com/pion/webrtc/v4"
 	"github.com/pion/webrtc/v4/pkg/media"
 	"landremote/internal/audio"
+	av1stream "landremote/internal/av1"
 	"landremote/internal/input"
 	"landremote/internal/netadapt"
 	"landremote/internal/rendezvous"
@@ -59,12 +60,16 @@ var h264 = webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 9
 
 var hevc = webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH265, ClockRate: 90000, RTCPFeedback: []webrtc.RTCPFeedback{{Type: "nack"}, {Type: "nack", Parameter: "pli"}}}
 
+var av1 = webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeAV1, ClockRate: 90000, RTCPFeedback: []webrtc.RTCPFeedback{{Type: "nack"}, {Type: "nack", Parameter: "pli"}}}
+
 func videoRTPCodec(codec string) (webrtc.RTPCodecParameters, error) {
 	switch codec {
 	case "h264":
 		return webrtc.RTPCodecParameters{RTPCodecCapability: h264, PayloadType: 96}, nil
 	case "hevc":
 		return webrtc.RTPCodecParameters{RTPCodecCapability: hevc, PayloadType: 98}, nil
+	case "av1":
+		return webrtc.RTPCodecParameters{RTPCodecCapability: av1, PayloadType: 100}, nil
 	default:
 		return webrtc.RTPCodecParameters{}, fmt.Errorf("unsupported RTP video codec %q", codec)
 	}
@@ -168,7 +173,7 @@ func newVideoAPIOptions() ([]func(*webrtc.API), error) {
 	return newVideoAPIOptionsForCodec("h264")
 }
 
-// Register only the epoch's codec. In particular a legacy SDP never includes HEVC.
+// Register only the epoch's codec. A legacy SDP remains H.264-only.
 func newVideoAPIOptionsForCodec(codec string) ([]func(*webrtc.API), error) {
 	params, err := videoRTPCodec(codec)
 	if err != nil {
@@ -559,10 +564,13 @@ func newVideoTrackForCodec(codec string) (*videoTrack, error) {
 		return nil, err
 	}
 	var payloader rtp.Payloader = &codecs.H264Payloader{}
-	if codec == "hevc" {
+	switch codec {
+	case "hevc":
 		// Pion splits 3/4-byte Annex B prefixes. Bypass its parameter-set
 		// cache so the exact NAL order and AU boundary survive packetization.
 		payloader = &codecs.H265Payloader{SkipAggregation: true}
+	case "av1":
+		payloader = &codecs.AV1Payloader{}
 	}
 	track, err := webrtc.NewTrackLocalStaticRTP(params.RTPCodecCapability, "screen", "landremote")
 	if err != nil {
@@ -682,7 +690,10 @@ func (a *videoFrameAssembler) consume(end uint16) {
 }
 
 func (a *videoFrameAssembler) partitionHead(payload []byte) bool {
-	if a.codec == "hevc" {
+	switch a.codec {
+	case "av1":
+		return len(payload) >= 2 && (&codecs.AV1Depacketizer{}).IsPartitionHead(payload)
+	case "hevc":
 		return (&codecs.H265Depacketizer{}).IsPartitionHead(payload)
 	}
 	return (&codecs.H264Packet{}).IsPartitionHead(payload)
@@ -764,8 +775,97 @@ func (a *videoFrameAssembler) depacketizeHEVC() []byte {
 	return data
 }
 
+// RTP normally omits the OBU size. Restore it only once the whole OBU
+// (including any split extension header) has arrived. An in-band size must
+// agree with the RTP boundary, or a damaged OBU could swallow the next one.
+func sizeAV1OBU(data []byte, start int) []byte {
+	header := 1 + int(data[start]>>2&1)
+	body := start + header
+	if body > len(data) {
+		return nil
+	}
+	if data[start]&2 != 0 {
+		size, n := binary.Uvarint(data[body:])
+		if n <= 0 || n > 8 || size != uint64(len(data)-body-n) {
+			return nil
+		}
+		return data
+	}
+	var size [binary.MaxVarintLen32]byte
+	n := binary.PutUvarint(size[:], uint64(len(data)-body))
+	if n > winmedia.MaxAU-len(data) {
+		return nil
+	}
+	data[start] |= 2
+	return slices.Insert(data, body, size[:n]...)
+}
+
+// Pion tolerates missing fragments by dropping partial OBUs. A frame receipt
+// must cover the complete picture, so reject the entire TU on any gap instead.
+func (a *videoFrameAssembler) depacketizeAV1() []byte {
+	var data []byte
+	var fragmented bool
+	start := 0
+	for seq := a.first; seq != a.scan+1; seq++ {
+		packet := a.packets[seq]
+		if packet == nil || len(packet.Payload) < 2 {
+			return nil
+		}
+		p := packet.Payload
+		// Z must match the preceding Y. N can only start a new sequence.
+		if p[0]&7 != 0 || (p[0]&0x80 != 0) != fragmented || (p[0]&8 != 0 && seq != a.first) {
+			return nil
+		}
+		w := int(p[0] >> 4 & 3)
+		rest := p[1:]
+		for i := 1; len(rest) != 0; i++ {
+			// W=0 prefixes every element. Otherwise the Wth consumes the rest.
+			size := len(rest)
+			if i != w {
+				length, n := binary.Uvarint(rest)
+				if n <= 0 || n > 8 || length == 0 || length > uint64(len(rest)-n) {
+					return nil
+				}
+				rest = rest[n:]
+				size = int(length)
+			}
+			if size > winmedia.MaxAU-len(data) {
+				return nil
+			}
+			data = append(data, rest[:size]...)
+			rest = rest[size:]
+			if len(rest) == 0 {
+				if w != 0 && i != w {
+					return nil
+				}
+				fragmented = p[0]&0x40 != 0
+				if fragmented {
+					break
+				}
+			}
+			data = sizeAV1OBU(data, start)
+			if data == nil {
+				return nil
+			}
+			start = len(data)
+		}
+	}
+	if fragmented {
+		return nil
+	}
+	// N announces a new coded sequence. A delta cannot start one.
+	_, usable, err := av1stream.InspectTemporalUnit(data)
+	if err != nil || (a.packets[a.first].Payload[0]&8 != 0 && !usable) {
+		return nil
+	}
+	return data
+}
+
 func (a *videoFrameAssembler) depacketize() []byte {
-	if a.codec == "hevc" {
+	switch a.codec {
+	case "av1":
+		return a.depacketizeAV1()
+	case "hevc":
 		return a.depacketizeHEVC()
 	}
 	// Pion retains FU-A bytes until the end bit. Keep that state local
