@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -1876,6 +1877,365 @@ func TestPairedVideoAdaptiveFeedback(t *testing.T) {
 	if state != netadapt.StateAdaptiveSend || !gate.drop(state, "av1", delta, &force) || !force.Swap(false) ||
 		!gate.drop(state, "av1", delta, &force) || force.Load() || gate.drop(state, "av1", key, &force) || gate.drop(state, "av1", delta, &force) {
 		t.Fatal("resume must request one key and wait for it before sending deltas")
+	}
+}
+
+func pairedHDRDisplay() (winmedia.OutputColorInfo, error) {
+	return winmedia.OutputColorInfo{AdapterLUID: 42, TargetID: 1, SourceID: 2, HDRActive: true, TargetUnambiguous: true, ColorSpace: winmedia.ColorHDR10}, nil
+}
+
+func pairedHDRCaps() rendezvous.VideoEndpointCaps {
+	c := hevcTestCaps(true)
+	hevc := c.Codecs["hevc"]
+	hevc.P010 = true
+	c.Codecs["hevc"] = hevc
+	c.Codecs["av1"] = rendezvous.VideoCodecCaps{NV12: true, P010: true, FrameProof: true}
+	return c
+}
+
+func TestPairedVideoHDRSelection(t *testing.T) {
+	caps := pairedHDRCaps()
+	output, _ := pairedHDRDisplay()
+	sdr := winmedia.OutputColorInfo{ColorSpace: winmedia.ColorSDR, BitsPerColor: 10}
+	h := PairedVideoHostConfig{Source: "desktop", LocalEncodeCaps: &caps, Resident: &HostDaemon{probeDesktop: func() string { return hostOrdinaryDesktop }}}
+	v := PairedVideoControllerConfig{LocalDecodeCaps: &caps, HDROutput: pairedHDRDisplay, HDR: true, Chroma444: true,
+		OnNegotiatedFormat: func(uint64, rendezvous.VideoFormat) {},
+		RunSink: func(context.Context, bool, <-chan winmedia.Sample, winmedia.SinkControl, winmedia.LogFunc) error {
+			return nil
+		}}
+	for _, tc := range []struct {
+		name, codec, chroma string
+		hdr                 bool
+	}{
+		{"both", "hevc", "4:2:0", true},
+		{"pref off", "av1", "4:2:0", false},
+		{"SDR receiver", "av1", "4:2:0", false},
+		{"no presenter", "av1", "4:2:0", false},
+		{"no events", "av1", "4:2:0", false},
+		{"no encoder", "av1", "4:2:0", false},
+		{"software", "h264", "4:2:0", false},
+		{"mobile", "hevc", "4:2:0", false},
+		{"SDR host", "hevc", "4:4:4", false},
+		{"fixed H264", "h264", "4:2:0", false},
+		{"no explicit baseline", "av1", "4:2:0", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, host, out := v, h, output
+			enc, dec := pairedHDRCaps(), pairedHDRCaps()
+			enc.MaxFPS, dec.MaxWidth, dec.MaxHeight = 45, 1920, 1080
+			p := newVideoPreference(0, nil)
+			switch tc.name {
+			case "pref off":
+				cfg.HDR = false
+			case "SDR receiver":
+				cfg.HDROutput = func() (winmedia.OutputColorInfo, error) { return sdr, nil }
+			case "no presenter":
+				cfg.HDROutput = nil
+			case "no encoder":
+				enc.Codecs["hevc"] = hevcTestCaps(true).Codecs["hevc"]
+			case "software":
+				p.setMedia(peerMediaConfig{EncoderMode: "software", HDR: true})
+			case "SDR host":
+				out = sdr
+			case "fixed H264":
+				cfg.VideoCodec = "h264"
+			}
+			offer, events, _ := cfg.videoOffer(p, dec, true, false)
+			hp := rendezvous.VideoHello{VideoHelloPayload: rendezvous.VideoHelloPayload{Video: true, VideoV2: &offer, VideoColorEvents: events}}
+			switch tc.name {
+			case "mobile":
+				hp.DesktopScope = rendezvous.DesktopScopeOrdinaryOnly
+			case "no events":
+				hp.VideoColorEvents = 0
+			case "no explicit baseline":
+				offer.Formats = offer.Formats[:len(offer.Formats)-1]
+			}
+			r, base, agreed := host.selectVideoForOutput(hp, enc, true, "session", out)
+			if r == nil || r.Format.Codec != tc.codec || r.Format.Chroma != tc.chroma || (r.Format.ColorSpace == rendezvous.ColorSpaceHDR10) != tc.hdr {
+				t.Fatalf("selection %+v from %+v", r, hp.VideoV2)
+			}
+			if err := validateVideoReady(&offer, r, true); err != nil {
+				t.Fatal(err)
+			}
+			if !tc.hdr {
+				if r.Format.BitDepth != 8 || !enc.Codecs["hevc"].YUV444 {
+					t.Fatalf("unsafe SDR selection or mutated capability cache: %+v", r.Format)
+				}
+				return
+			}
+			f := r.Format
+			if f.BitDepth != 10 || f.Level != 51 || f.MaxFPS != 45 || f.MaxWidth != 1920 || f.MaxHeight != 1080 ||
+				agreed != 1 || base == nil || base.SelectionID == r.SelectionID || base.Format.MaxFPS != 45 || base.Format.MaxWidth != 1920 {
+				t.Fatalf("HDR/baseline limits: %+v, %+v", r, base)
+			}
+			if _, err := rendezvous.VideoColorEventsEnabled(hp.VideoHelloPayload, rendezvous.VideoReadyPayload{VideoV2: r}); err == nil {
+				t.Fatal("accepted HDR without signed event agreement")
+			}
+		})
+	}
+}
+
+func TestPairedVideoHDRColorLossLoopback(t *testing.T) {
+	t.Run("during playback", func(t *testing.T) { pairedHDRLossLoopback(t, false) })
+	t.Run("before path verification", func(t *testing.T) { pairedHDRLossLoopback(t, true) })
+}
+
+func pairedHDRLossLoopback(t *testing.T, early bool) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	host, _ := rendezvous.NewEphemeralIdentity()
+	viewer, _ := rendezvous.NewEphemeralIdentity()
+	hs, vs := pairStores(t, host, viewer)
+	hc := &workbenchTestSignal{testSignal: newTestSignal()}
+	vc := &workbenchTestSignal{testSignal: newTestSignal()}
+	var lost, synced, stopped, displayChanged, recovered atomic.Bool
+	var selected atomic.Pointer[rendezvous.VideoFormat]
+	hc.send = func(_ string, e rendezvous.Envelope) error {
+		switch e.Kind {
+		case rendezvous.KindVideoPath:
+			// The host has verified the viewer but the viewer hasn't yet
+			// received the proof. A timeout must still trigger signed sync.
+			if early && e.Epoch == 1 {
+				return nil
+			}
+		case rendezvous.KindVideoFormatLost:
+			var p rendezvous.VideoFormatLostPayload
+			if !stopped.Load() || e.Epoch != 1 || json.Unmarshal(e.Payload, &p) != nil ||
+				p.Reason != "source_hdr_disabled" || p.Digest != rendezvous.HDR10VideoFormat().Digest() || lost.Swap(true) {
+				t.Errorf("invalid color loss %+v", p)
+			}
+		case rendezvous.KindVideoResume:
+			var p rendezvous.VideoResumePayload
+			if json.Unmarshal(e.Payload, &p) != nil || p.HighWater != 1 || p.Action != rendezvous.VideoResumeBaseline {
+				t.Errorf("invalid recovery %+v", p)
+			}
+			synced.Store(true)
+		}
+		vc.in <- rendezvous.RelayMessage{From: e.From, Envelope: e}
+		return nil
+	}
+	var pinned rendezvous.Envelope
+	vc.send = func(_ string, e rendezvous.Envelope) error {
+		if e.Kind == rendezvous.KindHello {
+			if pinned.SessionID == "" {
+				pinned = e
+			} else if e.SessionID != pinned.SessionID || e.Epoch != 2 || string(e.Payload) != string(pinned.Payload) ||
+				e.Attempt != rendezvous.VideoSyncAttempt && e.Attempt != videoBaselineAttempt {
+				t.Error("recovery changed signed offer or session")
+			}
+		}
+		hc.in <- rendezvous.RelayMessage{From: e.From, Envelope: e}
+		return nil
+	}
+	ep, caps := loopEndpoint(t), pairedHDRCaps()
+	sample := func(context.Context) (endpoint, error) { return ep, nil }
+	d := newHostDaemon(host, hs, hc)
+	d.lanIP = ep.IP.String()
+	d.probeDesktop = func() string { return hostOrdinaryDesktop }
+	// Synthetic neutral Main 10 restart from winmedia's bitstream test.
+	hdr, err := hex.DecodeString("0000000140010c01ffff022000000300900000030000030099ac0900000001420101022000000300900000030000030099a005020181f1ad96b4a421192c3016a122013c20000003002000000781000000014401c1f3c0cc90000000012601af0ee05e2fea8354344765c26774")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := PairedVideoHostConfig{
+		Identity: host, Store: hs, Client: hc, Policy: tempPolicy(t), Source: "desktop", Resident: d,
+		SampleEndpoint: sample, NewPeer: loopbackVideoPeerFactory(), AllowLoopback: true, DisableAudio: true,
+		LocalEncodeCaps: &caps, PolicyPoll: 50 * time.Millisecond,
+		OutputColor: func() (winmedia.OutputColorInfo, error) {
+			if displayChanged.Load() {
+				return winmedia.OutputColorInfo{ColorSpace: winmedia.ColorSDR}, nil
+			}
+			return pairedHDRDisplay()
+		},
+		RunSource: func(ctx context.Context, _ string, _ *atomic.Bool, emit func(winmedia.Sample) error, _ winmedia.LogFunc, ctl winmedia.SourceControl) error {
+			au := hdr
+			if ctl.VideoCodec == "hevc" {
+				if ctl.VideoFormat != rendezvous.HDR10VideoFormat() || ctl.Chroma444 {
+					t.Errorf("missing signed P010 format: %+v", ctl.VideoFormat)
+				}
+				defer stopped.Store(true)
+				if early {
+					displayChanged.Store(true)
+				}
+			} else {
+				if ctl.VideoCodec != "h264" || !stopped.Load() || !synced.Load() || ctl.VideoFormat.BitDepth == 10 {
+					t.Error("unverified or overlapping fallback")
+				}
+				au = pairedTestIDR(0x55)
+			}
+			for stamp := uint32(1); sleepContext(ctx, 35*time.Millisecond); stamp += 3150 {
+				if err := emit(winmedia.Sample{Data: au, Stamp: stamp}); err != nil {
+					return err
+				}
+			}
+			return ctx.Err()
+		},
+	}
+	ui := defaultControllerUIConfig()
+	ui.ExperimentalFeatures = true
+	if err := saveControllerUIConfig(filepath.Dir(vs.path), ui); err != nil {
+		t.Fatal(err)
+	}
+	v := PairedVideoControllerConfig{
+		Identity: viewer, Store: vs, PeerID: host.DeviceID, Client: vc, AllowLoopback: true, ReadOnly: true, DisableAudio: true,
+		NewPeer: loopbackVideoPeerFactory(), SampleEndpoint: sample, LocalDecodeCaps: &caps, HDROutput: pairedHDRDisplay, OfferTimeout: 2 * time.Second,
+		BindMedia: func(c *viewerMediaControls) {
+			if c != nil {
+				prefs := defaultPeerMediaConfig()
+				prefs.HDR = true
+				c.setMedia(prefs)
+			}
+		},
+		OnNegotiatedFormat: func(epoch uint64, f rendezvous.VideoFormat) {
+			if epoch == 1 && (early || f != rendezvous.HDR10VideoFormat()) || epoch == 2 && f != rendezvous.BaselineH264VideoFormat() || epoch > 2 {
+				t.Errorf("unexpected format for epoch %d: %+v", epoch, f)
+			}
+			selected.Store(&f)
+		},
+		RunSink: func(ctx context.Context, _ bool, q <-chan winmedia.Sample, _ winmedia.SinkControl, _ winmedia.LogFunc) error {
+			for {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case s := <-q:
+					if f := selected.Load(); f != nil && usableKeyFrame(f.Codec, s.Data) {
+						if f.Codec == "h264" {
+							recovered.Store(true)
+							return winmedia.ErrWindowClosed
+						}
+						displayChanged.Store(true)
+					}
+				}
+			}
+		},
+	}
+	hostDone := make(chan error, 1)
+	go func() { hostDone <- RunPairedVideoHost(ctx, h) }()
+	err = RunPairedVideoController(ctx, v)
+	expired := ctx.Err()
+	cancel()
+	if hostErr := <-hostDone; err != nil || hostErr != nil || expired != nil || !recovered.Load() || !lost.Load() || !synced.Load() {
+		t.Fatalf("host=%v viewer=%v timeout=%v recovered=%v lost=%v synced=%v", hostErr, err, expired, recovered.Load(), lost.Load(), synced.Load())
+	}
+}
+
+func TestPairedVideoDecodeLoadAndLegacyHDRLoopback(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	host, _ := rendezvous.NewEphemeralIdentity()
+	viewer, _ := rendezvous.NewEphemeralIdentity()
+	hs, vs := pairStores(t, host, viewer)
+	hc := &workbenchTestSignal{testSignal: newTestSignal()}
+	vc := &workbenchTestSignal{testSignal: newTestSignal()}
+	// Exercise the resident route, which cannot forward color events.
+	router := newSignalRouter(ctx, vc)
+	route, release, err := router.openViewer(ctx, host.DeviceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	hc.send = func(_ string, e rendezvous.Envelope) error {
+		m := rendezvous.RelayMessage{From: e.From, Envelope: e}
+		router.destination(m).in <- m
+		return nil
+	}
+	var capped, retried, restored atomic.Bool
+	vc.send = func(_ string, e rendezvous.Envelope) error {
+		if e.Kind == rendezvous.KindHello && e.Epoch > 1 {
+			if e.Attempt != videoBaselineAttempt || e.Epoch != 2 || !capped.Load() {
+				t.Error("unexpected fallback handshake")
+			}
+			retried.Store(true)
+		}
+		hc.in <- rendezvous.RelayMessage{From: e.From, Envelope: e}
+		return nil
+	}
+	ep, caps := loopEndpoint(t), hevcTestCaps(true)
+	sample := func(context.Context) (endpoint, error) { return ep, nil }
+	d := newHostDaemon(host, hs, hc)
+	d.lanIP = ep.IP.String()
+	d.probeDesktop = func() string { return hostOrdinaryDesktop }
+	h := PairedVideoHostConfig{
+		Identity: host, Store: hs, Client: hc, Policy: tempPolicy(t), Source: "desktop", Resident: d,
+		SampleEndpoint: sample, NewPeer: loopbackVideoPeerFactory(), AllowLoopback: true, DisableAudio: true,
+		LocalEncodeCaps: &caps, PolicyPoll: 50 * time.Millisecond,
+		OutputColor: func() (winmedia.OutputColorInfo, error) {
+			if capped.Load() {
+				return pairedHDRDisplay()
+			}
+			return winmedia.OutputColorInfo{ColorSpace: winmedia.ColorSDR}, nil
+		},
+		RunSource: func(ctx context.Context, _ string, _ *atomic.Bool, emit func(winmedia.Sample) error, _ winmedia.LogFunc, ctl winmedia.SourceControl) error {
+			au := pairedTestIDR(0x55)
+			if ctl.Chroma444 {
+				au = hevcTestKey(19, 300)
+				ctl.OnMediaStatus(decodeStatus(60))
+			} else if !retried.Load() || ctl.VideoCodec != "h264" || ctl.VideoFormat.BitDepth == 10 {
+				return errors.New("expected negotiated SDR baseline")
+			}
+			for stamp := uint32(1); sleepContext(ctx, 17*time.Millisecond); stamp += 1500 {
+				if ctl.Chroma444 && ctl.FPSCap.Load() == 24 {
+					capped.Store(true) // trigger a display change after LRMP arrives
+				}
+				if !ctl.Chroma444 && ctl.FPSCap.Load() == 60 {
+					restored.Store(true)
+				}
+				if err := emit(winmedia.Sample{Data: au, Stamp: stamp}); err != nil {
+					return err
+				}
+			}
+			return ctx.Err()
+		},
+	}
+	windows := make(chan decodeLoadSample, 4)
+	var seq uint32
+	v := PairedVideoControllerConfig{
+		Identity: viewer, Store: vs, PeerID: host.DeviceID, Client: route, AllowLoopback: true, ReadOnly: true, DisableAudio: true,
+		NewPeer: loopbackVideoPeerFactory(), SampleEndpoint: sample, LocalDecodeCaps: &caps,
+		BindMedia: func(c *viewerMediaControls) {
+			if c != nil {
+				p := defaultPeerMediaConfig()
+				p.FPSCap, p.Chroma444 = 60, true
+				c.setMedia(p)
+			}
+		},
+		decodeLoad: func(epoch uint64) <-chan decodeLoadSample {
+			if epoch != 1 {
+				t.Error("load monitor survived 4:4:4 epoch")
+			}
+			return windows
+		},
+		onApplied: func(status winmedia.ActiveMediaStatus) {
+			if status.Chroma == rendezvous.Chroma444 && status.EffectiveFPS == 60 {
+				seq++
+				w := decodeWindow(60, 24, 40000)
+				w.WindowSeq, w.QueueEnd = seq, 2
+				select {
+				case windows <- w:
+				case <-ctx.Done():
+				}
+			}
+		},
+		RunSink: func(ctx context.Context, _ bool, q <-chan winmedia.Sample, _ winmedia.SinkControl, _ winmedia.LogFunc) error {
+			for {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case s := <-q:
+					if restored.Load() && usableKeyFrame("h264", s.Data) {
+						return winmedia.ErrWindowClosed
+					}
+				}
+			}
+		},
+	}
+	hostDone := make(chan error, 1)
+	go func() { hostDone <- RunPairedVideoHost(ctx, h) }()
+	err = RunPairedVideoController(ctx, v)
+	expired := ctx.Err()
+	cancel()
+	if hostErr := <-hostDone; err != nil || hostErr != nil || expired != nil || !capped.Load() || !retried.Load() || !restored.Load() {
+		t.Fatalf("host=%v viewer=%v timeout=%v capped=%v retried=%v restored=%v", hostErr, err, expired, capped.Load(), retried.Load(), restored.Load())
 	}
 }
 

@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -21,6 +22,35 @@ import (
 	"landremote/internal/rendezvous"
 	"landremote/internal/winmedia"
 )
+
+func TestDesktopBridgeMediaHDRLegacySnapshot(t *testing.T) {
+	id := strings.Repeat("ab", 32)
+	tracker := &PeerStatusTracker{rows: map[string]PeerStatus{id: {ID: id}}, initialized: true}
+	model := &trayModel{ctx: t.Context(), o: residentOptions{dir: t.TempDir()}, id: &rendezvous.Identity{},
+		r: &residentRun{client: &rendezvous.Client{}, host: newHostDaemon(nil, nil, nil), tracker: tracker}}
+	bridge := desktopBridge{model: model}
+	base := `{"v":1,"op":"set-media-prefs","deviceId":"` + id + `","bitrateMbps":30,"fpsCap":60,"encoderMode":"auto","audioBitrateKbps":128,"audioJitterMode":"balanced","videoCodec":"hevc","chroma444":true,"hdr":true`
+	for _, output := range []string{"", `,"audioOutputDeviceId":"headphones"`} {
+		q, ok := parseDesktopRequest([]byte(base + output + "}"))
+		if !ok {
+			t.Fatal("rejected HDR media command")
+		}
+		reply := bridge.handle(t.Context(), q)
+		if !reply.OK || len(reply.Devices) != 1 || !reply.Devices[0].MediaPrefs.HDR {
+			t.Fatalf("HDR preference lost: %s", reply.Code)
+		}
+		row := reply.Devices[0]
+		raw, err := json.Marshal(row)
+		if err != nil {
+			t.Fatal(err)
+		}
+		row.MediaPrefs.HDR = false
+		legacy, err := json.Marshal(row)
+		if err != nil || string(raw) != string(legacy) {
+			t.Fatalf("HDR changed v1 projection: %s %v", raw, err)
+		}
+	}
+}
 
 // Run only the native read-only viewer on a *new, non-input* test desktop.
 // No SwitchDesktop access requested. No capture, input hooks, keyboard or mouse

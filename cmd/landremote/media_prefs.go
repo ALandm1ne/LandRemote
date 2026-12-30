@@ -15,9 +15,11 @@ import (
 )
 
 type peerMediaConfig struct {
-	VideoCodec          string  `json:"videoCodec,omitempty"`
-	Chroma444           bool    `json:"chroma444,omitempty"`
-	chroma444Present    bool    // distinguishes explicit false from a v1 replacement
+	VideoCodec          string `json:"videoCodec,omitempty"`
+	Chroma444           bool   `json:"chroma444,omitempty"`
+	chroma444Present    bool   // distinguishes explicit false from a v1 replacement
+	HDR                 bool   `json:"-"` // desktopDevice.mediaPrefs has an exact v1 key count
+	hdrPresent          bool
 	AudioOutputDeviceID *string `json:"audioOutputDeviceId,omitempty"`
 	BitrateMbps         uint32  `json:"bitrateMbps"`
 	FPSCap              uint32  `json:"fpsCap"`
@@ -107,7 +109,7 @@ func mediaConfig(p prefs.Prefs, o prefs.PeerOverride) peerMediaConfig {
 		mode = "auto"
 	}
 	return peerMediaConfig{
-		VideoCodec: codec, Chroma444: p.Media.Chroma444,
+		VideoCodec: codec, Chroma444: p.Media.Chroma444, HDR: p.Media.HDR,
 		BitrateMbps: uint32(p.Media.BitrateMbps), FPSCap: uint32(p.Media.FPSCap), EncoderMode: mode,
 		AudioBitrateKbps: uint32(p.Audio.OpusBitrateKbps), AudioJitterMode: p.Audio.JitterMode,
 		AudioOutputDeviceID: o.Audio.OutputDeviceID, // nil must continue to follow global audio
@@ -156,9 +158,9 @@ func changeMediaPrefs(dir, id, required string, allowed func() bool, edit func(p
 	result := defaultPeerMediaConfig()
 	err = k.updatePrefs(required, allowed, func(o *prefs.PeerOverride, p prefs.Prefs) error {
 		old := mediaConfig(p, *o)
-		// An in-place edit can clear 4:4:4. A v1 caller replacing the
-		// whole value supplies neither video field. Merge under the store lock.
-		old.chroma444Present = true
+		// In-place edits can clear either switch. Older callers replacing
+		// the whole value omit newer fields. Merge under the store lock.
+		old.chroma444Present, old.hdrPresent = true, true
 		c, err := edit(old)
 		if err != nil {
 			return err
@@ -173,6 +175,9 @@ func changeMediaPrefs(dir, id, required string, allowed func() bool, edit func(p
 		}
 		if c.chroma444Present || c.Chroma444 {
 			setOverride(&o.Media.Chroma444, old.Chroma444, c.Chroma444, replace)
+		}
+		if c.hdrPresent || c.HDR {
+			setOverride(&o.Media.HDR, old.HDR, c.HDR, replace)
 		}
 		setOverride(&o.Media.BitrateMbps, int(old.BitrateMbps), int(c.BitrateMbps), replace)
 		setOverride(&o.Media.FPSCap, int(old.FPSCap), int(c.FPSCap), replace)
