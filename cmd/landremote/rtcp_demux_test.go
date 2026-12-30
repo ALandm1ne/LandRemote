@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/pion/interceptor"
+	"github.com/pion/interceptor/pkg/twcc"
 	"github.com/pion/rtcp"
 )
 
@@ -36,6 +37,65 @@ func (r *rtcpTestReader) Read(buf []byte) (int, interceptor.Attributes, error) {
 	n := copy(buf, r.packets[0])
 	r.packets = r.packets[1:]
 	return n, nil, nil
+}
+
+func TestRTCPDemuxTWCC(t *testing.T) {
+	const ssrc, epoch = 4589, 5
+	// Exercise Pion status vectors and a long run at the compound status budget.
+	feedback := func(last uint16) []byte {
+		t.Helper()
+		r := twcc.NewRecorder(123)
+		r.Record(ssrc, 1, 64_000)
+		r.Record(ssrc, last, 65_000)
+		raw, err := rtcp.Marshal(r.BuildFeedbackPacket())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	atLimit := feedback(4096)
+	valid := feedback(3)
+	for _, direction := range []rtcpDirection{rtcpToHost, rtcpAudioFeedback} {
+		d := rtcpDemux{ssrc: ssrc, epoch: epoch, direction: direction, feedback: make(chan rtcp.Packet, 1)}
+		if err := d.Dispatch(valid, epoch); err != nil || len(d.feedback) != 1 {
+			t.Fatalf("direction %d: missing TWCC feedback, err=%v", direction, err)
+		}
+		cc, ok := (<-d.feedback).(*rtcp.TransportLayerCC)
+		if !ok || cc.MediaSSRC != ssrc || cc.BaseSequenceNumber != 1 || cc.PacketStatusCount != 3 ||
+			len(cc.RecvDeltas) != 2 || cc.RecvDeltas[1].Delta != 1000 {
+			t.Fatalf("unexpected TWCC feedback: %+v", cc)
+		}
+		if err := d.Dispatch(atLimit, epoch); err != nil || len(d.feedback) != 1 {
+			t.Fatalf("direction %d: dropped feedback at status budget, err=%v", direction, err)
+		}
+		// This must also be a legal non-final packet in the compound below.
+		if cc := (<-d.feedback).(*rtcp.TransportLayerCC); cc.PacketStatusCount != 4096 || cc.Header.Padding {
+			t.Fatal("expected 4096 statuses without RTCP padding")
+		}
+	}
+
+	wrongSSRC := bytes.Clone(valid)
+	binary.BigEndian.PutUint32(wrongSSRC[8:], ssrc+1)
+	badPad := bytes.Clone(valid)
+	badPad[0] |= 0x20 // the two received deltas fill the last word
+	badPad[len(badPad)-1] = 1
+	for _, tc := range []struct {
+		name      string
+		direction rtcpDirection
+		raw       []byte
+	}{
+		{"wrong SSRC", rtcpToHost, wrongSSRC},
+		{"wrong direction", rtcpToViewer, valid},
+		{"padding overlaps delta", rtcpToHost, badPad},
+		{"compound over budget", rtcpToHost, append(atLimit, valid...)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := rtcpDemux{ssrc: ssrc, epoch: epoch, direction: tc.direction, feedback: make(chan rtcp.Packet, 2)}
+			if err := d.Dispatch(tc.raw, epoch); err == nil || len(d.feedback) != 0 {
+				t.Fatalf("invalid TWCC: err=%v, forwarded=%d", err, len(d.feedback))
+			}
+		})
+	}
 }
 
 func TestRTCPDemuxSingleReader(t *testing.T) {
@@ -204,6 +264,12 @@ func TestRTCPDemuxSingleReader(t *testing.T) {
 	})
 	if err := d.Dispatch(append(wire(pli), twcc...), epoch); err != nil || !key.Swap(false) {
 		t.Fatal("valid Pion TWCC padding", err)
+	}
+	if len(d.feedback) != 1 {
+		t.Fatal("missing padded TWCC feedback")
+	}
+	if cc, ok := (<-d.feedback).(*rtcp.TransportLayerCC); !ok || !cc.Header.Padding {
+		t.Fatal("expected padded TWCC to replace PLI in the full mailbox")
 	}
 	twccBadPad := bytes.Clone(twcc)
 	twccBadPad[len(twccBadPad)-1]++

@@ -235,7 +235,7 @@ func (d *rtcpDemux) route(packet rtcp.Packet, size int, reporter uint32) (chan r
 	case *rtcp.TransportLayerNack:
 		return d.feedback, d.direction != rtcpToViewer && p.MediaSSRC == d.ssrc && len(p.Nacks) != 0
 	case *rtcp.TransportLayerCC:
-		return nil, d.direction != rtcpToViewer && p.MediaSSRC == d.ssrc
+		return d.feedback, d.direction != rtcpToViewer && p.MediaSSRC == d.ssrc
 	case *rtcp.ReceiverEstimatedMaximumBitrate:
 		return nil, d.direction == rtcpToHost && slices.Contains(p.SSRCs, d.ssrc)
 	case *rtcp.ReceiverReport:
