@@ -115,15 +115,22 @@ func mediaConfig(p prefs.Prefs, o prefs.PeerOverride) peerMediaConfig {
 }
 
 func loadPeerMediaConfig(dir, id string) (peerMediaConfig, error) {
+	media, _, err := loadPeerMediaAndMetadata(dir, id)
+	return media, err
+}
+
+// The workbench can project history from the same locked snapshot as media.
+func loadPeerMediaAndMetadata(dir, id string) (peerMediaConfig, prefs.PeerOverride, error) {
 	k, err := peerPrefsFor(dir, id)
 	if err != nil {
-		return defaultPeerMediaConfig(), err
+		return defaultPeerMediaConfig(), prefs.PeerOverride{}, err
 	}
 	c, err := k.readPrefs("media")
 	if err != nil {
-		return defaultPeerMediaConfig(), err
+		return defaultPeerMediaConfig(), prefs.PeerOverride{}, err
 	}
-	return mediaConfig(c.ForPeer(k.id), c.Peers[k.id]), nil
+	o := c.Peers[k.id]
+	return mediaConfig(c.ForPeer(k.id), o), o, nil
 }
 
 func updateMediaPrefs(dir, id string, edit func(peerMediaConfig) (peerMediaConfig, error)) (peerMediaConfig, error) {

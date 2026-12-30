@@ -871,7 +871,7 @@ func (m *trayModel) runViewer(ctx context.Context, r controllerBackend, v *local
 				Visible: true, CaptureKeyboard: true, OnConnected: onConnected, OnViewerWindow: onWindow, OnViewerInput: onInput,
 				OnTearDown: func(reason string) {
 					switch reason {
-					case "ip_changed", "link_lost", "rtp_timeout", "video_recovery_timeout":
+					case "ip_changed", "link_lost", "rtp_timeout", "video_recovery_timeout", "host_updating":
 					default:
 						return
 					}

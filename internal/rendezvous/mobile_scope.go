@@ -38,7 +38,7 @@ var mobileKeys = [...]string{CapOrdinaryDesktop, CapMobileForeground, CapFrameGe
 
 // Shared desktop capabilities require canonical spelling too, but alone
 // must never classify a desktop peer as mobile.
-var signedCaps = append(mobileKeys[:], CapDisplay, CapFileTransfer, CapFileTransferV2,
+var signedCaps = append(mobileKeys[:], CapDisplay, CapFileTransfer, CapFileTransferV2, CapHostUpdate,
 	"clipboard", "clipboard_v2", "clipboard_lazy_files", "clipboard_version")
 
 func HasMobileCaps(c map[string]bool) bool {
@@ -82,6 +82,17 @@ func DecodeVideoLeg(raw []byte, dst any) error {
 	for k, v := range fields {
 		key := strings.ToLower(k)
 		switch key {
+		case "host_update", "resume_update_id":
+			_, hello := dst.(*VideoHello)
+			if sdp || k != key || v.Kind() == 'n' || key == "resume_update_id" && !hello {
+				return ErrMobileScope
+			}
+		case "hostversion", "remoteupdateeligible", "remoteupdateversion", "remoteupdatesecuritycritical":
+			_, ready := dst.(*VideoReady)
+			if !ready || v.Kind() == 'n' || k != "hostVersion" && k != "remoteUpdateEligible" &&
+				k != "remoteUpdateVersion" && k != "remoteUpdateSecurityCritical" {
+				return ErrMobileScope
+			}
 		case "desktop_scope", CapMobileForeground, CapFrameGeometry, CapSourceLease, CapTextInput, CapTextTarget:
 			if sdp || key != k || v.Kind() == 'n' {
 				return ErrMobileScope
@@ -141,7 +152,8 @@ func MobileReadyScope(h VideoHello, r VideoReady) (MobileScope, error) {
 	if !h.HasMobileFields() && !r.HasMobileFields() {
 		return MobileScope{}, nil
 	}
-	if !h.Video || h.ReadOnly || h.DesktopScope != DesktopScopeOrdinaryOnly || r.DesktopScope != h.DesktopScope ||
+	if h.HostUpdate != 0 || h.ResumeUpdateID != "" || r.HostUpdate != 0 || r.RemoteUpdateEligible ||
+		!h.Video || h.ReadOnly || h.DesktopScope != DesktopScopeOrdinaryOnly || r.DesktopScope != h.DesktopScope ||
 		r.Display && !h.Display || h.Clipboard || h.ClipboardLazyFiles || h.ClipboardVersion != 0 ||
 		r.Clipboard || r.ClipboardLazyFiles || r.ClipboardVersion != 0 || r.FileTransfer && !h.FileTransfer ||
 		!validMobileTransfer(h.FileTransfer, h.FileTransferVersion) || !validMobileTransfer(r.FileTransfer, r.FileTransferVersion) ||
@@ -186,7 +198,7 @@ func IntersectMobileScope(h VideoHello, r VideoReady, offer, answer SDPPayload) 
 			}
 			continue
 		}
-		if p.ControlMode != r.ControlMode || VerifyVideoSDPAgreement(r.VideoV2, p.VideoV2) != nil ||
+		if p.Caps[CapHostUpdate] || p.ControlMode != r.ControlMode || VerifyVideoSDPAgreement(r.VideoV2, p.VideoV2) != nil ||
 			p.Caps[CapDisplay] && !s.Display || p.Caps["clipboard"] || p.Caps["clipboard_v2"] || p.Caps["clipboard_lazy_files"] ||
 			p.Caps["clipboard_version"] || p.Caps[CapFileTransfer] != p.Caps[CapFileTransferV2] || p.Caps[CapFileTransfer] && !s.FileTransfer ||
 			!p.Caps[CapOrdinaryDesktop] || !p.Caps[CapMobileForeground] || !p.Caps[CapFrameGeometry] || !p.Caps[CapSourceLease] {

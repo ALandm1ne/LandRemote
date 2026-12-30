@@ -110,6 +110,9 @@ func runManagedInvocation(ctx context.Context, p ModeProbe, loc installationLoca
 	m.dialViewer = func(ctx context.Context, r manageipc.Reply) (managedViewConnection, error) {
 		return dialManagedView(ctx, loc, r)
 	}
+	m.openUpdate = func(ctx context.Context, r serviceUpdateRoute, intent serviceInstallIntent) (updateTransaction, error) {
+		return dialServiceUpdate(ctx, loc, r, intent)
+	}
 	m.elevate = func(id string) error { return launchApproval(loc, id) }
 	if !desktop {
 		return m.cli(ctx, args, out)

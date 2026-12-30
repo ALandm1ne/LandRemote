@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json/v2"
 
 	"errors"
 	"os"
@@ -93,7 +94,8 @@ func validLazyHello(hello rendezvous.VideoHello) bool {
 }
 
 func replacementHelloAllowed(next, limit rendezvous.VideoHello) bool {
-	return sameMobileHello(next, limit) && validLazyHello(next) && (!next.ClipboardLazyFiles || limit.ClipboardLazyFiles) &&
+	return (next.HostUpdate == 0 || next.HostUpdate == 1 && limit.HostUpdate == 1) &&
+		sameMobileHello(next, limit) && validLazyHello(next) && (!next.ClipboardLazyFiles || limit.ClipboardLazyFiles) &&
 		next.Video && limit.Video && (!limit.ReadOnly || next.ReadOnly) &&
 		(!next.Audio || limit.Audio) && (!next.Display || limit.Display) &&
 		(!next.Clipboard || limit.Clipboard) && (!next.FileTransfer || limit.FileTransfer) &&
@@ -140,6 +142,11 @@ func serveWorkbenchViewer(ctx context.Context, c workbenchConn, r *residentRun, 
 	var session string
 	var request, limit rendezvous.VideoHello
 	var ended hostVideoEnd
+	var updateID string
+	var updateTarget string
+	var transferEpoch uint64
+	var updateOffered bool
+	guard := rendezvous.NewReplayGuard()
 	for {
 		var frame workbenchFrame
 		select {
@@ -151,7 +158,7 @@ func serveWorkbenchViewer(ctx context.Context, c workbenchConn, r *residentRun, 
 			// Keep the pipe and its peer reservation. Only the paired host
 			// can authorize switching the route to a different signed HELLO.
 			pin := session
-			if ended == rendezvous.ByeReconnectTimeout && e.Kind == rendezvous.KindHello && e.SessionID != session {
+			if (ended == rendezvous.ByeReconnectTimeout || ended == rendezvous.ByeHostUpdating) && e.Kind == rendezvous.KindHello && e.SessionID != session {
 				pin = ""
 			}
 			if !viewerEnvelope(r, peer, pin, e) {
@@ -159,19 +166,25 @@ func serveWorkbenchViewer(ctx context.Context, c workbenchConn, r *residentRun, 
 			}
 			if e.Kind == rendezvous.KindHello {
 				var hello rendezvous.VideoHello
-				if rendezvous.DecodeVideoLeg(e.Payload, &hello) != nil || !validLazyHello(hello) {
+				if rendezvous.DecodeVideoLeg(e.Payload, &hello) != nil || !validLazyHello(hello) || !validUpdateHello(hello) {
 					return
 				}
 				if pin == "" {
-					if session != "" && !replacementHelloAllowed(hello, limit) {
+					if hello.ResumeUpdateID != updateID || session != "" && !replacementHelloAllowed(hello, limit) {
 						return
 					}
 					session, request, limit, ended = e.SessionID, hello, hello, ""
+					updateID, updateTarget, transferEpoch = "", "", 0
+					updateOffered = false
 				} else if !reflect.DeepEqual(hello, request) {
 					return // a retry cannot change the original request
 				}
 			} else if e.Kind == rendezvous.KindBye {
 				ended = rendezvous.ByeLocalClose
+			} else if e.Kind == rendezvous.KindOffer && e.Epoch > transferEpoch {
+				transferEpoch = e.Epoch
+				var offer rendezvous.SDPPayload
+				updateOffered = rendezvous.DecodeVideoLeg(e.Payload, &offer) == nil && offer.ControlMode == "desktop" && offer.Caps[rendezvous.CapHostUpdate]
 			}
 			// A failed WSS write is retryable on this same viewer reservation.
 			ok := route.SendRelay(id, e) == nil
@@ -185,11 +198,24 @@ func serveWorkbenchViewer(ctx context.Context, c workbenchConn, r *residentRun, 
 					var ready rendezvous.VideoReady
 					if e.Epoch == 1 && rendezvous.DecodeVideoLeg(e.Payload, &ready) == nil && validControlMode(ready.ControlMode) {
 						limit = agreedVideoCapabilities(limit, ready)
+						if status := remoteStatus(request, ready); status.Eligible {
+							updateTarget = status.TargetVersion
+						}
 					}
 				case rendezvous.KindBye:
 					// A delayed timeout cannot undo a revocation or local close.
 					if ended == "" || ended == rendezvous.ByeReconnectTimeout {
 						ended = parseHostVideoEnd(e.Payload)
+						// This router cannot see the authenticated DataChannel.
+						// Require independently signed authorization for one SID
+						// change. The viewer also binds the operation and ACK.
+						var bye rendezvous.ByePayload
+						if updateOffered && updateTarget != "" && transferEpoch > 0 && transferEpoch != ^uint64(0) &&
+							e.Epoch == transferEpoch+1 && e.Attempt == 0 && json.Unmarshal(e.Payload, &bye, json.RejectUnknownMembers(true)) == nil &&
+							bye.Reason == rendezvous.ByeHostUpdating && bye.TargetVersion == updateTarget && validMaintenanceID(bye.UpdateID) &&
+							bye.RetryAfterMS >= 1000 && bye.RetryAfterMS <= 30000 && guard.CheckNonce(id, session, e.Nonce, time.Now()) == nil {
+							ended, updateID = rendezvous.ByeHostUpdating, bye.UpdateID
+						}
 					}
 				}
 			}

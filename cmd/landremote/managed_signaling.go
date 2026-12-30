@@ -59,7 +59,9 @@ type managedSignalRoute struct {
 var _ ControllerSignaling = (*managedSignalRoute)(nil)
 
 func (v *managedSignalRoute) SendHello(ctx context.Context, h HelloIntent) error {
-	if h.HasMobileFields() || !h.Video || !validLazyHello(h) || v.readOnly && !h.ReadOnly ||
+	// A one-shot View ticket cannot receive an asynchronous update BYE
+	// or authorize another SID. Do not negotiate update control on it.
+	if h.HostUpdate != 0 || h.ResumeUpdateID != "" || h.HasMobileFields() || !h.Video || !validLazyHello(h) || v.readOnly && !h.ReadOnly ||
 		h.ReadOnly && (h.Display || h.Clipboard || h.FileTransfer) {
 		return manageipc.ErrAccessDenied
 	}
@@ -95,6 +97,9 @@ func (v *managedSignalRoute) sendPath(ctx context.Context, op string, p PathInte
 }
 
 func (v *managedSignalRoute) SendBye(ctx context.Context, b ByeIntent) error {
+	if b.UpdateID != "" || b.TargetVersion != "" || b.RetryAfterMS != 0 {
+		return manageipc.ErrAccessDenied
+	}
 	switch b.Reason {
 	case rendezvous.ByeLocalClose, rendezvous.ByeReconnectTimeout, rendezvous.ByeRevoked, rendezvous.ByeFailedAuth, rendezvous.ByeModeMismatch:
 	default:
@@ -456,7 +461,7 @@ func (s *trustedViewSignaling) intent(cmd manageipc.Command) (rendezvous.Envelop
 			h.Clipboard, h.FileTransfer, h.ClipboardLazyFiles = false, false, false
 			h.ClipboardVersion, h.FileTransferVersion = 0, 0
 		}
-		if h.HasMobileFields() || op != rendezvous.KindHello || v.RouteID != s.route || s.readOnly != h.ReadOnly || !h.Video || !validLazyHello(h) ||
+		if h.HostUpdate != 0 || h.ResumeUpdateID != "" || h.HasMobileFields() || op != rendezvous.KindHello || v.RouteID != s.route || s.readOnly != h.ReadOnly || !h.Video || !validLazyHello(h) ||
 			h.ReadOnly && (h.Display || h.Clipboard || h.FileTransfer) || h.VideoV2 == nil || len(h.VideoV2.Formats) == 0 ||
 			len(h.VideoV2.Formats) > 16 || s.baseline || s.reconnect() != nil {
 			return none, denied

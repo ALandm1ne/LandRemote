@@ -109,19 +109,23 @@ func (b *desktopBridge) bindViewerIdentity(s *workbenchSnapshot) bool {
 // The shell passes through extra descriptor keys. Only sessions advertised
 // through the bridge offer v2. Older viewers continue to send Hello v1.
 type qtViewerSession struct {
-	ServerPID           uint32                 `json:"serverPid,omitempty"`
-	ViewportState       *qtViewportStateMsg    `json:"viewportState,omitempty"`
-	Capabilities        viewerPipeCapabilities `json:"capabilities"`
-	PipeVersions        []int                  `json:"pipeVersions,omitempty"`
-	AudioOutputControls bool                   `json:"audioOutputControls,omitempty"`
-	ClipboardControls   bool                   `json:"clipboardControls,omitempty"`
-	SessionID           string                 `json:"sessionId"`
-	DeviceID            string                 `json:"deviceId"`
-	DeviceName          string                 `json:"deviceName"`
-	PipeName            string                 `json:"pipeName"`
-	Token               string                 `json:"token"`
-	ReadOnly            bool                   `json:"readOnly"`
-	State               string                 `json:"state"`
+	HostUpdateControls  bool                    `json:"hostUpdateControls,omitempty"`
+	RemoteHostUpdate    *remoteHostUpdateStatus `json:"remoteHostUpdate,omitempty"`
+	UpdateGeneration    uint64                  `json:"updateGeneration,string,omitempty"`
+	UpdateOfferID       string                  `json:"updateOfferId,omitempty"`
+	ServerPID           uint32                  `json:"serverPid,omitempty"`
+	ViewportState       *qtViewportStateMsg     `json:"viewportState,omitempty"`
+	Capabilities        viewerPipeCapabilities  `json:"capabilities"`
+	PipeVersions        []int                   `json:"pipeVersions,omitempty"`
+	AudioOutputControls bool                    `json:"audioOutputControls,omitempty"`
+	ClipboardControls   bool                    `json:"clipboardControls,omitempty"`
+	SessionID           string                  `json:"sessionId"`
+	DeviceID            string                  `json:"deviceId"`
+	DeviceName          string                  `json:"deviceName"`
+	PipeName            string                  `json:"pipeName"`
+	Token               string                  `json:"token"`
+	ReadOnly            bool                    `json:"readOnly"`
+	State               string                  `json:"state"`
 }
 
 // The common registry owns the presentation capabilities. Keep its legacy
@@ -335,7 +339,7 @@ func (b *desktopBridge) modelReply(snapshot bool, started *qtViewerSession, code
 		p := s.peers[i]
 		prefs, _, _ := preferencesFor(dir, row.DeviceID).snapshot()
 		canSend := readyPeer != "" && readyPeer == row.DeviceID
-		media, err := loadPeerMediaConfig(dir, row.DeviceID)
+		media, metadata, err := loadPeerMediaAndMetadata(dir, row.DeviceID)
 		// viewSession already validated the selected peer before reserving its pipe.
 		if err != nil && code == "ok" && started == nil {
 			code, msg = "setting-failed", err.Error()
@@ -343,6 +347,7 @@ func (b *desktopBridge) modelReply(snapshot bool, started *qtViewerSession, code
 		display, displayErr := loadPeerDisplayConfig(dir, row.DeviceID)
 		devices = append(devices, desktopDevice{
 			statusDevice: row, CanAttemptViewer: canAttempt && row.Phase == "unknown",
+			LastConnectedAt: metadata.LastConnectedAt, LastRoute: metadata.LastRoute, LastRTTMs: metadata.LastRTTMs,
 			FirewallBlocked:      p.Online && p.UpdatedAt != 0 && p.InboundFirewallOK != nil && !*p.InboundFirewallOK,
 			SuperScreenOnConnect: displayErr == nil && display.SuperScreenOnConnect,
 			MediaPrefs:           media, ClipboardSync: prefs.Clipboard, FileTransfer: prefs.Files, CanSendFiles: canSend,

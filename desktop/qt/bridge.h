@@ -38,6 +38,7 @@ class Bridge final : public QObject {
     Q_PROPERTY(QVariantMap signalConfig READ signalConfig NOTIFY changed)
     Q_PROPERTY(QVariantMap signalProbe READ signalProbe NOTIFY changed)
     Q_PROPERTY(QVariantMap update READ update NOTIFY changed)
+    Q_PROPERTY(QVariantMap remoteHostUpdate READ remoteHostUpdate NOTIFY remoteHostUpdateChanged)
     Q_PROPERTY(QString bridgeEpoch READ bridgeEpoch NOTIFY changed)
     Q_PROPERTY(bool updateEnabled READ updateEnabled NOTIFY changed)
     Q_PROPERTY(bool updateHandoffCommitted READ updateHandoffCommitted NOTIFY updateLaunching)
@@ -234,6 +235,9 @@ public:
     Q_INVOKABLE void refresh();
     Q_INVOKABLE void startDevice(const QString &id, bool readOnly = false);
     Q_INVOKABLE void stopViewer();
+    QVariantMap remoteHostUpdate() const { return remoteUpdateInfo; }
+    Q_INVOKABLE bool requestRemoteHostUpdate();
+    bool requestViewerUpdate(const QString &session, qint64 generation);
     Q_INVOKABLE void revealDevice(const QString &id);
     Q_INVOKABLE void disconnectSession();
     Q_INVOKABLE void setMediaPrefs(QString deviceId, QVariantMap prefs);
@@ -254,6 +258,8 @@ signals:
     void bridgeRestarted();
     void viewerSessionStarted(QVariantMap descriptor);
     void viewerSessionEnded();
+    void remoteHostUpdateChanged();
+    void viewerUpdateChanged(QString session, qint64 generation, QVariantMap status);
     void changed();
     void stateChanged();
     void hostAudioChanged();
@@ -309,6 +315,10 @@ private:
     std::optional<bool> shutdownVerdict;
     QByteArray buffer;
     QString pending, viewerId, stopId;
+    QString remoteOffer;
+    qint64 remoteGeneration = 0;
+    QVariantMap remoteUpdateInfo;
+    void setViewerUpdate(const QJsonObject &descriptor);
     QString configSecret; // only until the config reply has been filtered
     QJsonObject queued, deferredClose;
     // Only the identities and flags needed to correlate a reply survive a write.

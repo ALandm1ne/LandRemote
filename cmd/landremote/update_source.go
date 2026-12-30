@@ -18,6 +18,7 @@ import (
 
 	"landremote/internal/managedstate"
 	"landremote/internal/releasesig"
+	"landremote/internal/winupdate"
 )
 
 // Like defaultUpdateRepo, this string can be supplied by an official build
@@ -528,6 +529,9 @@ func verifyReleaseBundle(p sourcePolicy, tag string, installer releaseAsset, sum
 		r.ManifestFormat, r.SecurityCritical = manifest.Format, manifest.SecurityCritical
 		if b2ReleaseEnabled() {
 			d, err := releasesig.VerifyB2Release(keys, tag, r.Sums, r.Signature, descriptor)
+			if err != nil {
+				d, err = winupdate.VerifyServiceBundle(keys, tag, r.Sums, r.Signature, descriptor)
+			}
 			if err != nil || d.Size != installer.Size || d.Installer != installer.Name {
 				return nil, errUpdateSignature
 			}

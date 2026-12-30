@@ -141,6 +141,10 @@ func checkHelper(ctx context.Context, path, flag, expected string) error {
 }
 
 func launchWatcher(ctx context.Context, req TransactionRequest, sid string) (net.Conn, error) {
+	return launchWatcherMode(ctx, req, sid, false)
+}
+
+func launchWatcherMode(ctx context.Context, req TransactionRequest, sid string, service bool) (net.Conn, error) {
 	opID := randomHex(16)
 	if req.B2Evidence != nil {
 		opID = req.TransactionID
@@ -158,6 +162,9 @@ func launchWatcher(ctx context.Context, req TransactionRequest, sid string) (net
 		}
 		defer guard.close()
 		mode = "user-watch-b2"
+		if service {
+			mode = "user-watch-service"
+		}
 	} else {
 		exe, err = privateHelper(req, sid)
 		if err != nil {

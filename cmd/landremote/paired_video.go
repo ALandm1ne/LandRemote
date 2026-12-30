@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -30,6 +31,7 @@ import (
 	"landremote/internal/windisplay"
 	"landremote/internal/wininput"
 	"landremote/internal/winmedia"
+	"landremote/internal/winupdate"
 )
 
 const defaultVideoRxTimeout = 6 * time.Second
@@ -49,12 +51,14 @@ func sourceByeReason(err error) string {
 }
 
 // Unknown or malformed signed BYEs are terminal. Only allowlisted values
-// reach diagnostics, and only a reconnect timeout permits a fresh HELLO.
+// reach diagnostics. Transaction-bound terminations are handled separately.
 type hostVideoEnd string
 
 func parseHostVideoEnd(payload json.RawMessage) hostVideoEnd {
-	var b rendezvous.ByePayload
-	if json.Unmarshal(payload, &b) == nil {
+	var b struct {
+		Reason string `json:"reason"`
+	}
+	if jsonv2.Unmarshal(payload, &b, jsonv2.RejectUnknownMembers(true)) == nil {
 		switch b.Reason {
 		case byeDesktopUnavailable, byeHostUnavailable, byeSourceFailed, rendezvous.ByeLocalClose,
 			rendezvous.ByeReconnectTimeout, rendezvous.ByeRevoked, rendezvous.ByeFailedAuth, rendezvous.ByeModeMismatch, "busy":
@@ -115,15 +119,16 @@ type pairedHostInput struct {
 	log            winmedia.LogFunc
 	observed       func(byte, error)
 
-	mu       sync.Mutex
-	active   *input.Host
-	previous *input.Observation // detached transport summary only; no input or authorization objects
-	rect     input.Rect
-	owner    input.CursorOwner
-	hasRect  bool
-	revoked  bool
-	access   pairedAccess
-	display  *hostDisplaySession
+	mu           sync.Mutex
+	active       *input.Host
+	presentation remotePresentation
+	previous     *input.Observation // detached transport summary only; no input or authorization objects
+	rect         input.Rect
+	owner        input.CursorOwner
+	hasRect      bool
+	revoked      bool
+	access       pairedAccess
+	display      *hostDisplaySession
 	// Protected by mu. A non-nil topologySwitching gate bars new desktop
 	// captures until the display worker closes it.
 	topologySwitching chan struct{}
@@ -199,6 +204,10 @@ func (h *pairedHostInput) denyLocked() {
 func (h *pairedHostInput) deny() { h.mu.Lock(); defer h.mu.Unlock(); h.denyLocked() }
 func (h *pairedHostInput) localRevoke() error {
 	h.deny()
+	if h.access.execution != nil {
+		h.access.execution.Invalidate()
+		return errRevoked
+	}
 	return h.policy.set(true)
 }
 
@@ -571,6 +580,7 @@ var wrapLoopbackSource func(captureSource) captureSource
 var superScreenDisconnectGrace = 8 * time.Second
 
 type PairedVideoHostConfig struct {
+	RemoteUpdate      *remoteUpdateHostService
 	CertifyTextTarget wininput.TargetCertification
 	LocalEncodeCaps   *rendezvous.VideoEndpointCaps
 	EncoderMode       string // "software" restricts negotiation to the H.264 software path.
@@ -934,6 +944,13 @@ func (cfg *PairedVideoHostConfig) hostSharingEpoch(ctx context.Context, peer str
 }
 
 func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error {
+	managed := cfg.managedHost()
+	if managed && (cfg.Store == nil || cfg.Store.managed == nil || cfg.Resident.managedHello == nil ||
+		cfg.Resident.managedDrained == nil || cfg.Resident.managedAdmission == nil || cfg.Display == nil ||
+		cfg.superScreen == nil || cfg.Sharing != nil || !cfg.DisableAudio || cfg.SendSAS != nil ||
+		cfg.Source != "desktop" || cfg.ControlMode != "desktop" || cfg.Fixture != nil || !cfg.headlessDesktop) {
+		return errManagedUnavailable
+	}
 	if !validControlMode(cfg.ControlMode) {
 		return errControlMode
 	}
@@ -981,11 +998,11 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 	defer cancel()
 	ctx, clipboardExitErr := trackClipboardAgentExits(ctx)
 
-	if cfg.Policy == "" {
+	if !managed && cfg.Policy == "" {
 		cfg.Policy = defaultPolicy
 	}
 	if cfg.ExitOnPeerClose && cfg.ControlMode != "" {
-		if err := cfg.Policy.check(); err != nil {
+		if err := cfg.controlPolicy(); err != nil {
 			return err
 		}
 	}
@@ -994,9 +1011,11 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 		superScreen = windisplay.NewSuperScreenManagerWithLog(cfg.Store.superScreenJournalPath(), logLine)
 		defer superScreen.Close()
 	}
-	_ = restoreHostSuperScreen(superScreen, logLine)
-	if cfg.Display != nil {
-		_ = restoreHostDisplay(cfg.Display, cfg.desktopState(), logLine)
+	if !managed {
+		_ = restoreHostSuperScreen(superScreen, logLine)
+		if cfg.Display != nil {
+			_ = restoreHostDisplay(cfg.Display, cfg.desktopState(), logLine)
+		}
 	}
 	if cfg.ReconnectGrace <= 0 && (cfg.Source == "desktop" || cfg.Display != nil || cfg.Resident != nil) {
 		cfg.ReconnectGrace = defaultReconnectGrace
@@ -1004,10 +1023,10 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 	var sessionInput *pairedHostInput
 	var denyUntilEnabled bool
 	loginPolicyAllowed := func() bool {
-		return !denyUntilEnabled && cfg.localControlAllowed() && cfg.Policy.loginAllowed()
+		return !managed && !denyUntilEnabled && cfg.localControlAllowed() && cfg.Policy.loginAllowed()
 	}
 	allowedMode := func() string {
-		if denyUntilEnabled || !cfg.localControlAllowed() || cfg.Policy.check() != nil {
+		if denyUntilEnabled || !cfg.localControlAllowed() || cfg.controlPolicy() != nil {
 			return ""
 		}
 		return cfg.ControlMode
@@ -1184,7 +1203,17 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 			sendCtx, stopSender := context.WithCancel(sCtx)
 			go func() {
 				defer close(senderDone)
-				sender.run(sendCtx, (*videoTrack).write, logLine)
+				write := (*videoTrack).write
+				if managed {
+					write = func(track *videoTrack, sample winmedia.Sample) error {
+						if cfg.desktopState() != hostOrdinaryDesktop {
+							cancel()
+							return errRevoked
+						}
+						return track.write(sample)
+					}
+				}
+				sender.run(sendCtx, write, logLine)
 			}()
 			var err error
 			if hostIn != nil && hostIn.display != nil && cfg.Source == "desktop" {
@@ -1221,7 +1250,9 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 	type closedSession struct {
 		id, reason string
 		pair       rendezvous.PeerRecord
+		planned    *rendezvous.Envelope
 	}
+	remoteCommits := make(chan remoteHostCommit)
 	closed := make(map[string]closedSession)
 	// Only the host loop mutates the current epoch and session reservation.
 	var activeEp *activeVideoHostEpoch
@@ -1238,6 +1269,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 	var sessionEpoch uint64
 	// HELLOs can interleave before the first offer reserves the host.
 	type helloCapabilities struct {
+		update      remoteUpdateCandidate
 		hello       rendezvous.VideoHello
 		audio       *sessionAudio
 		peerVersion rendezvous.AppVersion
@@ -1319,7 +1351,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 		} else if !stopping {
 			desktop = cfg.desktopState()
 		}
-		if !stopping {
+		if !stopping && !managed {
 			if sessionInput != nil && sessionInput.display != nil {
 				sessionInput.display.syncDesktop(sessionInput)
 			} else if d == nil || d.MaintenanceStatus().State != "draining" {
@@ -1383,6 +1415,10 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 			sessionInput.mu.Unlock()
 			cleanup = s.finish(reason, desktop)
 			s.mu.Unlock()
+		} else if managed {
+			// The managed host never changes topology. Pending recovery is
+			// evidence against admission and must not be consumed here.
+			cleanup = verifyDisplayCleanup(superScreen, cfg.Display)
 		} else if reason == "update_maintenance" {
 			// An idle host may still have a recovery journal from an earlier
 			// session. Retry both restorations and verify the readback.
@@ -1408,7 +1444,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 			guard.MarkTerminal(sessionPeerID, sessionID, sessionEpoch)
 			delete(closed, sessionPeerID)
 			if bye != "" {
-				closed[sessionPeerID] = closedSession{sessionID, bye, reservedPair}
+				closed[sessionPeerID] = closedSession{id: sessionID, reason: bye, pair: reservedPair}
 				if !earlyBye {
 					sendBye(sessionPeerID, sessionID, sessionEpoch, bye)
 				}
@@ -1418,6 +1454,9 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 		sessionPeerID, sessionID, sessionEpoch = "", "", 0
 		reservedPair = rendezvous.PeerRecord{}
 		state("")
+		if managed {
+			cfg.Resident.managedDrained(cleanup, clipboardExitErr())
+		}
 		releaseLease()
 		// A normal disconnect may already have been restoring the display
 		// when maintenance began. Do not lose its failure to an idle retry.
@@ -1483,6 +1522,51 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 		select {
 		case <-ctx.Done():
 			return nil
+		case request := <-remoteCommits:
+			// A planned BYE can only be issued after a matching, durable
+			// service commit. Freeze the signed destination before draining.
+			g, d := request.grant, cfg.Resident
+			if d == nil || g.sid != sessionID || g.peer != sessionPeerID || g.epoch != sessionEpoch ||
+				sessionEpoch == ^uint64(0) || activeEp == nil || !activeEp.verified.Load() ||
+				maintenanceActive() || !request.authorized() {
+				g.service.Abort(request.id)
+				continue
+			}
+			status, err := d.BeginMaintenance("update_maintenance", request.id)
+			if err != nil || status.ID != request.id || status.State != "draining" {
+				g.service.Abort(request.id)
+				continue
+			}
+			original := reservedPair
+			decision, stop := context.WithTimeout(ctx, remoteUpdateTerminalTimeout)
+			clear(hellos)
+			reset("update_maintenance", "")
+			status = d.MaintenanceStatus()
+			current, _, pairErr := cfg.Store.CheckAllowed(g.peer)
+			err = errRemoteUpdateUnavailable
+			if status.Active && status.ID == request.id && status.DisplayRestored && status.LeaseReleased &&
+				status.State == "drained" && pairErr == nil && sameControllerPair(original, current) &&
+				cfg.remoteDesktopReady(superScreen) && decision.Err() == nil {
+				err = g.service.Commit(decision, request.id)
+			}
+			stop()
+			if err != nil {
+				// A lost ACK is not proof the service failed to commit.
+				// Retain its exclusion until the supervisor recovers it.
+				if !errors.Is(err, winupdate.ErrCommitUnknown) {
+					g.service.Abort(request.id)
+					d.AbortMaintenance(request.id)
+				}
+				sendBye(g.peer, g.sid, g.epoch, byeHostUnavailable)
+				continue
+			}
+			payload := rendezvous.ByePayload{Reason: rendezvous.ByeHostUpdating, UpdateID: request.id, TargetVersion: g.candidate.TargetVersion, RetryAfterMS: 2000}
+			if bye, err := rendezvous.SignEnvelope(cfg.Identity, g.peer, rendezvous.KindBye, g.sid, g.epoch+1, 0, payload, cfg.Now()); err == nil {
+				closed[g.peer] = closedSession{id: g.sid, reason: payload.Reason, pair: original, planned: &bye}
+				if cfg.Client.SendRelay(g.peer, bye) == nil && d.managedTerminal != nil {
+					d.managedTerminal()
+				}
+			}
 		case c := <-commands:
 			var err error
 			switch c.kind {
@@ -1496,6 +1580,10 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					return nil
 				}
 			case hostSetPolicy:
+				if managed {
+					err = errManagedUnavailable
+					break
+				}
 				if !c.allow {
 					denyUntilEnabled = true
 					if sessionInput != nil {
@@ -1646,7 +1734,14 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 				}
 				continue
 			}
-			if (env.Kind == rendezvous.KindHello || env.Kind == rendezvous.KindOffer) &&
+			if last := closed[msg.From]; last.planned != nil && env.SessionID == last.id &&
+				(env.Kind == rendezvous.KindHello || env.Kind == rendezvous.KindOffer) && sameControllerPair(last.pair, rec) {
+				if consumeSessionNonce(cfg.Client, guard, msg, cfg.Now()) == nil {
+					_ = cfg.Client.SendRelay(msg.From, *last.planned)
+				}
+				continue
+			}
+			if (env.Kind == rendezvous.KindHello && (!managed || sessionID != "") || env.Kind == rendezvous.KindOffer) &&
 				(maintenanceActive() || cfg.Resident.admissionBlocked(filepath.Dir(cfg.Store.path), msg.From, env.SessionID)) {
 				reject("update_maintenance")
 				refuse(env, byeHostUnavailable)
@@ -1700,8 +1795,23 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					continue
 				}
 				var hp rendezvous.VideoHello
-				if rendezvous.DecodeVideoLeg(env.Payload, &hp) != nil || !hp.Video {
+				if rendezvous.DecodeVideoLeg(env.Payload, &hp) != nil || !hp.Video || !validUpdateHello(hp) {
 					reject("bad_hello")
+					continue
+				}
+				// Signaling may return before the replacement worker has a
+				// healthy receipt. Do not terminate the single replacement SID
+				// or reveal whether a particular operation exists.
+				if managed && hp.ResumeUpdateID != "" && (maintenanceActive() || cfg.Resident.managedResume == nil ||
+					!cfg.Resident.managedResume(msg.From, hp.ResumeUpdateID, env.SessionID)) {
+					reject("update_resume_unavailable")
+					continue
+				}
+				if managed && (hp.HasMobileFields() || maintenanceActive() ||
+					cfg.Resident.managedHello(ctx, msg.From, env.SessionID, hp.ReadOnly) != nil ||
+					cfg.Resident.admissionBlocked("", msg.From, env.SessionID)) {
+					reject("managed_admission_denied")
+					sendBye(msg.From, env.SessionID, env.Epoch, byeHostUnavailable)
 					continue
 				}
 				if why := refresh(msg.From); why != "" {
@@ -1718,7 +1828,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 						sendBye(msg.From, env.SessionID, env.Epoch, rendezvous.ByeRevoked)
 						continue
 					}
-					if !sameMobileHello(hp, previous.hello) {
+					if hp.HostUpdate != previous.hello.HostUpdate || hp.ResumeUpdateID != previous.hello.ResumeUpdateID || !sameMobileHello(hp, previous.hello) {
 						reject("mobile_scope_changed")
 						continue
 					}
@@ -1732,6 +1842,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					}
 					hp = agreedVideoCapabilities(hp, previous.ready)
 					// Retries retain the original signed session metadata.
+					hp.HostUpdate = previous.hello.HostUpdate
 					hp.AppVersion = previous.peerVersion
 				} else {
 					if previous.session != "" {
@@ -1743,7 +1854,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 				if hp.ReadOnly {
 					mode = ""
 				}
-				displayOn := hp.Display && mode == "desktop" && cfg.Source == "desktop" && cfg.Display != nil
+				displayOn := !managed && hp.Display && mode == "desktop" && cfg.Source == "desktop" && cfg.Display != nil
 				features := cfg.Sharing.hostFeatures(hp, mode)
 				version := cfg.Sharing.clipboardVersion(features.Clipboard && hp.ClipboardVersion == clipboardwire.Version2)
 				ready := rendezvous.VideoReady{AppVersion: localAppVersion(), VideoReadyPayload: rendezvous.VideoReadyPayload{Display: displayOn, ControlMode: mode, Audio: audioOn, Clipboard: features.Clipboard, ClipboardVersion: version, FileTransfer: features.Files, FileTransferVersion: cfg.Sharing.fileTransferVersion(features.Files && hp.FileTransferVersion == fileTransferVersionV2)},
@@ -1773,7 +1884,15 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					sendBye(msg.From, env.SessionID, env.Epoch, rendezvous.ByeModeMismatch)
 					continue
 				}
-				hellos[msg.From] = helloCapabilities{hello: hp, audio: scope, peerVersion: hp.AppVersion, session: env.SessionID, pair: rec, ready: ready, baseline: baseline, helloDigest: digest}
+				var update remoteUpdateCandidate
+				if previous.session == env.SessionID {
+					update = previous.update
+					ready.HostVersion, ready.HostUpdate = previous.ready.HostVersion, previous.ready.HostUpdate
+					ready.RemoteUpdateVersion, ready.RemoteUpdateEligible, ready.RemoteUpdateSecurityCritical = previous.ready.RemoteUpdateVersion, previous.ready.RemoteUpdateEligible, previous.ready.RemoteUpdateSecurityCritical
+				} else {
+					update = cfg.advertiseRemoteUpdate(ctx, hp, &ready, superScreen)
+				}
+				hellos[msg.From] = helloCapabilities{update: update, hello: hp, audio: scope, peerVersion: hp.AppVersion, session: env.SessionID, pair: rec, ready: ready, baseline: baseline, helloDigest: digest}
 				if c := coordinatorFor(cfg.Client); c != nil && baseline != nil {
 					if a := c.active(directKey{msg.From, env.SessionID}); a != nil && a.RouteGen == msg.RouteGen {
 						a.Session.mu.Lock()
@@ -1901,7 +2020,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					// of the viewer's consent. Retire this SID just as on grace
 					// expiry, including replay of a lost BYE on the next OFFER.
 					guard.MarkTerminal(msg.From, env.SessionID, env.Epoch)
-					closed[msg.From] = closedSession{env.SessionID, rendezvous.ByeReconnectTimeout, rec}
+					closed[msg.From] = closedSession{id: env.SessionID, reason: rendezvous.ByeReconnectTimeout, pair: rec}
 					refuse(env, rendezvous.ByeReconnectTimeout)
 					continue
 				}
@@ -1990,7 +2109,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					}
 				}
 				if mode != "" && sessionInput == nil {
-					sessionInput, err = newPairedHostInput(cfg.Source, mode, cfg.Policy, cfg.LiveDevice, cfg.Fixture, logLine)
+					sessionInput, err = cfg.createHostInput(mode, logLine)
 					if err != nil {
 						reject("control_unavailable")
 						abortOffer()
@@ -1999,7 +2118,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					sessionInput.sendSAS, sessionInput.now = cfg.SendSAS, cfg.Now
 					sessionInput.scope = mobileScope
 					sessionInput.configureAccess(cfg, rec)
-					if hello.ready.Display && mode == "desktop" && (!mobileScope.OrdinaryOnly || mobileScope.Display) {
+					if hello.hello.ResumeUpdateID == "" && hello.ready.Display && mode == "desktop" && (!mobileScope.OrdinaryOnly || mobileScope.Display) {
 						h := sessionInput
 						h.display = &hostDisplaySession{
 							startup: make(chan struct{}), startupOpened: make(chan struct{}),
@@ -2022,7 +2141,9 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					hostIn = nil
 				}
 
-				localEP.bindICEStore(filepath.Dir(cfg.Store.path))
+				if !managed {
+					localEP.bindICEStore(filepath.Dir(cfg.Store.path))
+				}
 				pc, closePeer, err := newVideoPeerForCodec(cfg.NewPeer, localEP, format.Codec)
 				if err != nil {
 					reject("peer_init:" + err.Error())
@@ -2130,10 +2251,26 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					baseClose := closePeer
 					closePeer = sync.OnceFunc(func() { share.closeWithPeer(baseClose) })
 				}
+				var updateWire chan *remoteUpdateWire
+				if hostIn != nil && mode == "desktop" && !mobileScope.OrdinaryOnly && hello.hello.HostUpdate == 1 && !hello.hello.ReadOnly &&
+					hello.ready.HostUpdate == 1 && hello.ready.RemoteUpdateEligible && payload.Caps[rendezvous.CapHostUpdate] {
+					updateWire = make(chan *remoteUpdateWire, 1)
+				}
 				if hostIn != nil {
 					epochIH = input.NewHostAt(hostIn.dev, nil, env.Epoch<<32)
-					var claimed atomic.Bool
+					var claimed, updateClaimed atomic.Bool
 					pc.OnDataChannel(func(d *webrtc.DataChannel) {
+						if d.Label() == updateChannelLabel {
+							if updateWire == nil || d.Transport() == nil || d.Transport() != pc.SCTP() || d.Negotiated() || !d.Ordered() ||
+								d.Protocol() != "" || d.MaxRetransmits() != nil || d.MaxPacketLifeTime() != nil || !updateClaimed.CompareAndSwap(false, true) {
+								_ = d.Close()
+								return
+							}
+							updateWire <- bindRemoteUpdate(epCtx, env.SessionID, env.Epoch, d, func() bool {
+								return pathVerified.Load() && inputBound.Load() && mediaAuthorized(localEP)
+							})
+							return
+						}
 						if d.Label() != inputwire.Label {
 							if display != nil && d.Transport() == pc.SCTP() &&
 								(!mobileScope.OrdinaryOnly || d.Protocol() == "" && !d.Negotiated()) && display.bind(epCtx, d) {
@@ -2387,6 +2524,29 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					stopSetup()
 					pathVerified.Store(true)
 					s.verified.Store(true)
+					if updateWire != nil {
+						epochWorkers.Go(func() {
+							select {
+							case <-epCtx.Done():
+								return
+							case w := <-updateWire:
+								if w.dc.Transport() != verifiedSCTP {
+									w.close()
+									return
+								}
+								g := remoteHostGrant{
+									service: cfg.RemoteUpdate, candidate: hello.update, peer: s.peerID, sid: s.sessionID, epoch: s.epoch,
+									evidence: func() (hostaccess.Evidence, remotePresentation, bool) { return hostIn.updateEvidence(s.inputHost) },
+									ready: func() bool {
+										return epCtx.Err() == nil && s.inputBound.Load() && s.verified.Load() && mediaAuthorized(lEP) &&
+											!maintenanceActive() && cfg.remoteDesktopReady(superScreen) && remoteSharingIdle(share)
+									},
+									refresh: func() { forceKey.Store(true) },
+								}
+								g.serve(w, remoteCommits)
+							}
+						})
+					}
 					if display != nil {
 						ds := hostIn.display
 						epochWorkers.Add(1)
@@ -2453,7 +2613,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 						return
 					}
 
-					if lEP.attemptLease() == nil {
+					if !managed && lEP.attemptLease() == nil {
 						_ = cfg.Store.updateHint(rec, ownPath.Remote.Addr().String())
 					}
 					modeLabel := mode
@@ -2513,10 +2673,13 @@ type viewerMediaControls struct {
 }
 
 type PairedVideoControllerConfig struct {
-	VideoCodec      string
-	Chroma444       bool
-	LocalDecodeCaps *rendezvous.VideoEndpointCaps
-	formatRejected  <-chan uint64
+	updateReconnect      *remoteReconnect
+	OnRemoteHostUpdate   func(remoteHostUpdateStatus)
+	BindRemoteHostUpdate func(func(targetVersion string) error)
+	VideoCodec           string
+	Chroma444            bool
+	LocalDecodeCaps      *rendezvous.VideoEndpointCaps
+	formatRejected       <-chan uint64
 	// Called after path verification, before the first AU or applied status.
 	OnNegotiatedFormat func(epoch uint64, format rendezvous.VideoFormat)
 	// BindMedia applies the latest saved settings before the sink starts and registers live updates.
@@ -2624,6 +2787,9 @@ func validLazyChannels(ready rendezvous.VideoReady, caps map[string]bool) bool {
 
 func agreedVideoCapabilities(hello rendezvous.VideoHello, ready rendezvous.VideoReady) rendezvous.VideoHello {
 	hello.VideoHelloPayload = agreedVideoHello(hello.VideoHelloPayload, ready.VideoReadyPayload)
+	if ready.HostUpdate != 1 || !ready.RemoteUpdateEligible || ready.ControlMode != "desktop" || hello.ReadOnly {
+		hello.HostUpdate = 0
+	}
 	hello.ClipboardLazyFiles = hello.ClipboardVersion == clipboardwire.Version2 && hello.FileTransfer &&
 		hello.ClipboardLazyFiles && ready.ClipboardLazyFiles
 	return hello
@@ -2653,6 +2819,9 @@ func negotiateVideo(ctx context.Context, cfg *PairedVideoControllerConfig, rec r
 ) (rendezvous.VideoReady, error) {
 	var empty rendezvous.VideoReady
 	for {
+		if err := cfg.updateReconnect.wait(ctx); err != nil {
+			return empty, err
+		}
 		if err := cfg.Client.WaitConnected(ctx); err != nil {
 			return empty, err
 		}
@@ -2731,7 +2900,7 @@ func negotiateVideo(ctx context.Context, cfg *PairedVideoControllerConfig, rec r
 	}
 }
 
-func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerConfig) error {
+func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerConfig) (result error) {
 	if cfg.Identity == nil || cfg.Client == nil {
 		return errManagedUnavailable
 	}
@@ -2802,6 +2971,18 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 	guard := mediaReplayGuard(cfg.Client)
 	var epoch uint64
 	var managedOffers, localAudioEpoch uint64
+	updates := &remoteViewer{publish: cfg.OnRemoteHostUpdate, bind: cfg.BindRemoteHostUpdate}
+	defer func() {
+		if r := cfg.updateReconnect; r != nil {
+			r.stop()
+			if parent.Err() == nil {
+				if !time.Now().Before(r.until) {
+					result = errUpdateReconnectTimeout
+				}
+				updates.show(r.plan.status, "failed", "宿主更新后未能重新连接，请稍后手动连接")
+			}
+		}
+	}()
 	sendBye := func(reason string) {
 		if cfg.Signaling != nil {
 			if reason == byeRenderError {
@@ -2818,6 +2999,18 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 	// Called only after peer, signature, session and nonce validation below.
 	acceptHostBye := func(env rendezvous.Envelope) hostVideoEnd {
 		guard.MarkTerminal(rec.DeviceID, sessionID, env.Epoch)
+		if plan := updates.pending.Swap(nil); plan != nil {
+			now := time.Now()
+			bye, ok := plan.match(env, now)
+			current, _, err := cfg.peerSource().CheckAllowed(rec.DeviceID)
+			if !ok || err != nil || !samePair(rec, current) || ctx.Err() != nil || epoch != plan.epoch || cfg.updateReconnect != nil {
+				updates.show(plan.status, "failed", "未确认宿主更新，已停止自动重连")
+				return "unknown"
+			}
+			cfg.updateReconnect = &remoteReconnect{plan: plan, until: now.Add(10 * time.Minute), delay: time.Duration(bye.RetryAfterMS) * time.Millisecond,
+				timer: time.AfterFunc(10*time.Minute, cancel)}
+			return rendezvous.ByeHostUpdating
+		}
 		return parseHostVideoEnd(env.Payload)
 	}
 
@@ -2892,8 +3085,24 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 		Clipboard: sharing, ClipboardVersion: cfg.Sharing.clipboardVersion(sharing), FileTransfer: sharing, FileTransferVersion: cfg.Sharing.fileTransferVersion(sharing),
 	}}
 	hello.ClipboardLazyFiles = hello.ClipboardVersion == clipboardwire.Version2 && hello.FileTransfer
+	if cfg.OnRemoteHostUpdate != nil && cfg.Signaling == nil {
+		hello.HostUpdate = 1
+	}
 	startSession := func(dialCtx context.Context) error {
 		for {
+			if r := cfg.updateReconnect; r != nil {
+				// Never reapply old display or sharing commands after an update.
+				if hello.ResumeUpdateID != "" {
+					return errUpdateReconnectTimeout
+				}
+				hello.ResumeUpdateID = r.plan.op
+				hello.HostUpdate = 0
+				hello.Display, hello.Clipboard, hello.FileTransfer, hello.ClipboardLazyFiles = false, false, false, false
+				hello.ClipboardVersion, hello.FileTransferVersion = 0, 0
+				updates.show(r.plan.status, "reconnecting", "正在等待宿主更新并重新连接")
+			} else {
+				hello.ResumeUpdateID = ""
+			}
 			if route, managed := cfg.Signaling.(*managedSignalRoute); managed {
 				// A new session needs a fresh one-use worker ticket.
 				if sessionID != "" {
@@ -2917,7 +3126,7 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 			hello.VideoV2 = &offer
 			originalHello = hello
 			ready, err := negotiateVideo(dialCtx, &cfg, rec, guard, watcher.Changes(), sessionID, hello, 1)
-			if err == hostVideoEnd(rendezvous.ByeReconnectTimeout) {
+			if err == hostVideoEnd(rendezvous.ByeReconnectTimeout) && cfg.updateReconnect == nil {
 				continue
 			}
 			if err != nil {
@@ -3115,6 +3324,10 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 
 	sinkResult := func() error {
 		playout.control.close()
+		if cfg.updateReconnect != nil && ctx.Err() == nil {
+			cfg.updateReconnect.stop()
+			cfg.updateReconnect = nil
+		}
 		if ctx.Err() != nil && errors.Is(sinkExitErr, ctx.Err()) {
 			sendBye(rendezvous.ByeLocalClose)
 			return nil
@@ -3135,7 +3348,8 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 			sendBye(rendezvous.ByeLocalClose)
 			return nil
 		}
-		// Only a verified timeout can reach this loop with a closed ID.
+		// Only a verified timeout or a transaction-bound termination may
+		// reach this loop with a closed ID.
 		// Keep epochs monotonic so delayed input tags cannot match a new session.
 		if guard.IsTerminal(rec.DeviceID, sessionID) {
 			if err := startSession(dialCtx); err != nil {
@@ -3154,6 +3368,15 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 				}
 				return err
 			}
+		} else if err := cfg.updateReconnect.wait(dialCtx); err != nil {
+			if sinkExited.Load() {
+				return sinkResult()
+			}
+			if parent.Err() != nil {
+				sendBye(rendezvous.ByeLocalClose)
+				return nil
+			}
+			return err
 		}
 		if err := cfg.Client.WaitConnected(dialCtx); err != nil {
 			if fatalSignalError(err) {
@@ -3236,6 +3459,7 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 		}
 
 		var inputDC *webrtc.DataChannel
+		var updateWire *remoteUpdateWire
 		inputOpenCh := make(chan *webrtc.DataChannel, 1)
 		epCtx, cancelEpoch := bindMediaContext(ctx, localEP)
 		// A local failure before SendOffer still consumes an audio token.
@@ -3353,6 +3577,15 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 		rx := tr.Receiver()
 		var audioRx *webrtc.RTPReceiver
 		caps := map[string]bool{}
+		updateStatus := remoteStatus(originalHello, originalReady)
+		if updateStatus.Eligible && inputDC != nil && cfg.BindRemoteHostUpdate != nil {
+			if dc, err := pc.CreateDataChannel(updateChannelLabel, nil); err == nil {
+				updateWire = bindRemoteUpdate(epCtx, sessionID, epoch, dc, func() bool {
+					return pathVerified.Load() && mediaAuthorized(localEP) && inputDC.ReadyState() == webrtc.DataChannelStateOpen
+				})
+				caps[rendezvous.CapHostUpdate] = true
+			}
+		}
 		if displayOn {
 			caps["display"] = true
 		}
@@ -3868,6 +4101,9 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 		}
 
 		var epWorkers sync.WaitGroup
+		verifiedPath := ownPath.verified(peerProof)
+		summary := outboundSummary{at: cfg.Now().Unix(), route: connectionRoute(localEP.attemptLease(), verifiedPath)}
+		epWorkers.Go(func() { summary.connected(ctx, cfg.UserDir, rec.DeviceID) })
 		if display != nil {
 			epWorkers.Add(1)
 			go func() {
@@ -3905,6 +4141,12 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 		}()
 		var epochVI *viewerInput
 		if vInput != nil && inputDC != nil {
+			if cfg.updateReconnect != nil {
+				// An update cannot inherit focus from the previous session.
+				vInput.mu.Lock()
+				vInput.focused = false
+				vInput.mu.Unlock()
+			}
 			epochVI = newViewerInput(inputDC, func() bool { return epCtx.Err() == nil && mediaAuthorized(localEP) })
 			if cfg.Fixture != nil && cfg.Fixture.mobileChannel != nil {
 				cfg.Fixture.mobileChannel(inputDC)
@@ -3928,6 +4170,7 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 			}
 			cfg.notifyTearDown(reason)
 			epWorkers.Wait()
+			summary.finish()
 			if cfg.onApplied != nil {
 				cfg.onApplied(winmedia.ActiveMediaStatus{})
 			}
@@ -3965,10 +4208,28 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 		}
 		logf("%s video epoch=%d | %s %s/%s | mode=%s", prefix, epoch, strings.ToUpper(udpProtocol(ownPath.Local.Addr())), ownPath.LocalType, ownPath.RemoteType, modeLabel)
 		if cfg.OnConnected != nil {
-			cfg.OnConnected(epoch, ownPath.verified(peerProof), controlMode)
+			cfg.OnConnected(epoch, verifiedPath, controlMode)
 		}
 		// The Qt sink gates samples by its connected epoch. Publish that
 		// transition before a buffered first IDR can reach the viewer.
+		if r := cfg.updateReconnect; r != nil {
+			r.stop()
+			if ctx.Err() != nil || !time.Now().Before(r.until) {
+				tearDownEpoch("link_lost")
+				return errUpdateReconnectTimeout
+			}
+			cfg.updateReconnect = nil
+			if updateStatus.HostVersion != r.plan.status.TargetVersion {
+				updates.show(updateStatus, "failed", "已重新连接，但宿主版本与预期不符")
+			} else {
+				updates.show(updateStatus, "", "已重新连接到宿主")
+			}
+		} else if updateWire != nil && updateWire.dc.Transport() == inputDC.Transport() {
+			epWorkers.Go(func() { updates.run(updateWire, updateStatus) })
+		} else {
+			updateStatus.Eligible = false
+			updates.show(updateStatus, updateStatus.State, updateStatus.Message)
+		}
 		epWorkers.Add(1)
 		go func() {
 			defer epWorkers.Done()
@@ -4008,6 +4269,9 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 				statsTick.Stop()
 				rtpWatchTick.Stop()
 				tearDownEpoch("format_rejected")
+				if updates.pending.Load() != nil {
+					goto nextEpoch
+				}
 				if forceBaseline || format.Codec == "h264" {
 					sendBye(byeRenderError)
 					return errors.New("video: baseline decoder rejected")
@@ -4049,6 +4313,9 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 					return nil
 				}
 				tearDownEpoch("link_lost")
+				if updates.pending.Load() != nil {
+					goto nextEpoch
+				}
 				// Wait out retry backoff while honoring any in-flight host BYE
 				// (which may trail direct-LAN ICE/SCTP teardown over WSS) or an
 				// immediate physical IP change.
@@ -4072,7 +4339,7 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 								consumeSessionNonce(cfg.Client, guard, msg, cfg.Now()) == nil {
 								waitT.Stop()
 								end := acceptHostBye(msg.Envelope)
-								if end == rendezvous.ByeReconnectTimeout {
+								if end == rendezvous.ByeReconnectTimeout || end == rendezvous.ByeHostUpdating {
 									goto nextEpoch
 								}
 								if end == rendezvous.ByeLocalClose {
@@ -4088,13 +4355,21 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 				}
 
 			case <-rtpWatchTick.C:
-				if cfg.OnVideoMetrics != nil {
-					rtt := float64(0)
-					if dtls := rx.Transport(); dtls != nil {
-						if pair, ok := dtls.ICETransport().GetSelectedCandidatePairStats(); ok {
-							rtt = pair.CurrentRoundTripTime * 1000
-						}
+				if plan := updates.pending.Load(); plan != nil && !time.Now().Before(plan.expires) {
+					statsTick.Stop()
+					rtpWatchTick.Stop()
+					updates.show(plan.status, "failed", "未收到宿主签名更新通知，已停止自动重连")
+					tearDownEpoch("link_lost")
+					return errUpdateReconnectTimeout
+				}
+				rtt := float64(0)
+				if dtls := rx.Transport(); dtls != nil {
+					if pair, ok := dtls.ICETransport().GetSelectedCandidatePairStats(); ok {
+						rtt = pair.CurrentRoundTripTime * 1000
+						summary.sample(rtt)
 					}
+				}
+				if cfg.OnVideoMetrics != nil {
 					cfg.OnVideoMetrics(stats.bytes.Load(), stats.skippedAUs.Load()+stats.notPresented.Load(), rtt)
 				}
 				now, resumeBy := time.Now(), displayClient.resumeBy.Load()
@@ -4130,6 +4405,10 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 					rtpWatchTick.Stop()
 					epCancel()
 					end := acceptHostBye(env)
+					if end == rendezvous.ByeHostUpdating {
+						tearDownEpoch(rendezvous.ByeHostUpdating)
+						goto nextEpoch
+					}
 					if end == rendezvous.ByeReconnectTimeout {
 						tearDownEpoch("link_lost")
 						goto nextEpoch
@@ -4143,5 +4422,34 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 			}
 		}
 	nextEpoch:
+		if plan := updates.pending.Load(); plan != nil {
+			// Media may close before the signed terminal reaches signaling.
+			// Do not change routing or send an OFFER on this SID while waiting.
+			timer := time.NewTimer(time.Until(plan.expires))
+		waitTerminal:
+			for {
+				select {
+				case <-dialCtx.Done():
+					timer.Stop()
+					return nil
+				case <-timer.C:
+					updates.show(plan.status, "failed", "未收到宿主签名更新通知，已停止自动重连")
+					return errUpdateReconnectTimeout
+				case msg := <-cfg.Client.Incoming():
+					env := msg.Envelope
+					if msg.From != rec.DeviceID || env.SessionID != sessionID || env.Kind != rendezvous.KindBye ||
+						rendezvous.VerifyEnvelope(env, peerPub, rec.DeviceID, cfg.Identity.DeviceID, cfg.Now()) != nil ||
+						consumeSessionNonce(cfg.Client, guard, msg, cfg.Now()) != nil {
+						continue
+					}
+					timer.Stop()
+					end := acceptHostBye(env)
+					if end != rendezvous.ByeHostUpdating {
+						return end.cause()
+					}
+					break waitTerminal
+				}
+			}
+		}
 	}
 }

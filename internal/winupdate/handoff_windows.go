@@ -139,6 +139,10 @@ func InteractiveSession() (uint32, error) {
 // must wait for WaitElevationReady before requesting any disconnections.
 // ctx bounds startup only. Closing the bridge before commit cancels the update.
 func BeginTransaction(ctx context.Context, req TransactionRequest) (*TransactionHandle, error) {
+	return beginWatcher(ctx, req, false)
+}
+
+func beginWatcher(ctx context.Context, req TransactionRequest, service bool) (*TransactionHandle, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -149,6 +153,13 @@ func BeginTransaction(ctx context.Context, req TransactionRequest) (*Transaction
 	self, err := os.Executable()
 	if err != nil {
 		return nil, err
+	}
+	if service {
+		if req.Managed == nil || req.B2Evidence == nil || !strings.EqualFold(filepath.Base(self), "landremote.exe") {
+			return nil, errInvalidResult
+		}
+		req.InstallDir = filepath.Dir(self)
+		req.HelperSourcePath = filepath.Join(req.InstallDir, helperName)
 	}
 	if !strings.EqualFold(filepath.Dir(self), req.InstallDir) {
 		return nil, errors.New("install directory differs from bridge directory")
@@ -199,7 +210,7 @@ func BeginTransaction(ctx context.Context, req TransactionRequest) (*Transaction
 		return nil, fmt.Errorf("validate Qt executable: %w", err)
 	}
 	qt.Close()
-	c, err := launchWatcher(ctx, req, sid)
+	c, err := launchWatcherMode(ctx, req, sid, service)
 	if err != nil {
 		return nil, err
 	}
@@ -215,6 +226,9 @@ func readTicket(r io.Reader) (ticket, error) {
 // RunHelper is the entry point of the copied landremote-update executable.
 // The only public command-line data is a mode and, for runas, a pipe name.
 func RunHelper(args []string) error {
+	if len(args) > 0 && (args[0] == "service-apply" || args[0] == "service-recover") {
+		return runServiceHelper(args)
+	}
 	if len(args) == 1 && args[0] == "--managed-protocol-version" {
 		if _, err := releasesig.ParsePublicKeys(ReleasePublicKeys); err != nil {
 			return err
@@ -232,7 +246,8 @@ func RunHelper(args []string) error {
 	}
 	dir := filepath.Dir(exe)
 	leaf := filepath.Base(dir)
-	b2 := len(args) > 0 && (args[0] == "user-watch-b2" || args[0] == "elevated-b2")
+	serviceWatch := len(args) == 1 && args[0] == "user-watch-service"
+	b2 := serviceWatch || len(args) > 0 && (args[0] == "user-watch-b2" || args[0] == "elevated-b2")
 	if b2 {
 		guard, e := pinB2Helper(exe)
 		if e != nil {
@@ -253,7 +268,7 @@ func RunHelper(args []string) error {
 	var c net.Conn
 	elevated := len(args) == 3 && (args[0] == "elevated-apply" || args[0] == "elevated-b2") && args[1] == "--pipe"
 	switch {
-	case len(args) == 1 && (args[0] == "user-watch" || args[0] == "user-watch-b2"):
+	case serviceWatch || len(args) == 1 && (args[0] == "user-watch" || args[0] == "user-watch-b2"):
 		sid, err = interactiveUser()
 		if err != nil {
 			return err
@@ -322,6 +337,9 @@ func RunHelper(args []string) error {
 		err = errors.New("missing maintenance preflight identities")
 	}
 	if err == nil {
+		if serviceWatch {
+			return watchServiceUpdate(c, req)
+		}
 		if elevated {
 			return applyUpdate(c, req, t.OpID, productionOps())
 		}

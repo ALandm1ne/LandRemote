@@ -46,6 +46,7 @@ package main
 //  24 MonitorMetrics {controllerRefreshHz:u32}; zero means unknown.
 //       Sending this frame also opts into applied-media telemetry.
 //  25 SetClipboardSync {enabled:bool} with mutually negotiated clipboardControls.
+//  40 HostUpdateCommand (qtHostUpdateIntent) with mutual hostUpdateControls.
 //
 // Go -> Qt:
 //  16 VideoAU: 32-byte prefix followed by 1..4,194,304 H.264 Annex B bytes.
@@ -72,6 +73,7 @@ package main
 //  22 MediaState {all SetMediaPrefs fields, audioVolume, hudVisible, hudExpanded, hudPosX, hudPosY, notice}
 //     v2 adds videoCodec, chroma444, activeCodec, activeChroma, experimentalFeatures.
 //  26 ClipboardState {enabled:bool, effective:bool, available:bool, reason:string}
+//  41 HostUpdateState with mutual hostUpdateControls.
 //
 // Preference = {resolutionMode:"keep"|"follow_controller"|"custom",
 //   customWidth?:u32, customHeight?:u32, refreshHz?:u32,
@@ -354,6 +356,7 @@ type qtWireCapabilities struct {
 }
 
 type qtHelloMsg struct {
+	HostUpdateControls  bool                `json:"hostUpdateControls,omitempty"`
 	Capabilities        *qtWireCapabilities `json:"capabilities,omitempty"`
 	DecodeCaps          *qtDecodeCapsMsg    `json:"decodeCaps,omitempty"`
 	AudioOutputControls bool                `json:"audioOutputControls,omitempty"`
@@ -691,6 +694,7 @@ type qtVideoFrame struct {
 }
 
 type qtViewerPipe struct {
+	hostUpdate       qtHostUpdate
 	parent           *qtViewerIdentity
 	viewerCtx        context.Context
 	viewport         *viewportService
@@ -821,6 +825,10 @@ func (p *qtViewerPipe) snapshot() qtViewerSession {
 	s := p.session
 	s.PipeVersions = []int{1, 2}
 	s.State, s.ReadOnly = p.state.Phase, p.state.ReadOnly
+	if p.parent != nil && s.ServerPID != 0 {
+		s.HostUpdateControls = true
+		p.projectHostUpdateLocked(&s)
+	}
 	return s
 }
 
@@ -975,8 +983,8 @@ func validateQtHello(data []byte, h qtHelloMsg) bool {
 	if h.Version != 1 && h.Version != 2 {
 		return false
 	}
-	fields, err := qtFields(data, "version", "token", "audioOutputControls", "clipboardControls", "appliedMedia", "mediaControls", "controllerWidth", "controllerHeight", "controllerDpiPercent", "controllerRefreshHz", "decodeCaps", "capabilities")
-	if err != nil || h.Width > 16384 || h.Height > 16384 {
+	fields, err := qtFields(data, "version", "token", "audioOutputControls", "clipboardControls", "appliedMedia", "mediaControls", "controllerWidth", "controllerHeight", "controllerDpiPercent", "controllerRefreshHz", "decodeCaps", "capabilities", "hostUpdateControls")
+	if err != nil || h.Width > 16384 || h.Height > 16384 || fields["hostUpdateControls"] != nil && h.Version != 2 {
 		return false
 	}
 	if raw := fields["capabilities"]; raw != nil {
@@ -1058,6 +1066,10 @@ func decodeQtPresent3(data []byte) (qtPresent3Msg, error) {
 // The common registry already owns the direction and size of 50/51. Only
 // the authenticated viewport intersection can enable these two entries.
 func (p *qtViewerPipe) permitsFrame(kind qtFrameType, fromQt bool) bool {
+	if kind == qtHostUpdateCommand || kind == qtHostUpdateState {
+		_, ok := viewerPipeLimit(byte(kind), fromQt)
+		return ok && p.version == 2 && p.hostUpdate.negotiated
+	}
 	if kind == qtViewportState || kind == qtSetViewportPrefs {
 		_, ok := viewerPipeLimit(byte(kind), fromQt)
 		return ok && p.version == 2 && p.viewportControls
@@ -1194,7 +1206,7 @@ func (p *qtViewerPipe) authenticate(c net.Conn) (qtHelloMsg, bool) {
 	}
 	// A legacy descriptor cannot authenticate an enhanced Hello. Silently
 	// intersecting its offer down to zero would accept a token-only session.
-	if h.Capabilities != nil && *h.Capabilities != (qtWireCapabilities{}) && (p.parent == nil || p.session.ServerPID == 0) {
+	if (h.HostUpdateControls || h.Capabilities != nil && *h.Capabilities != (qtWireCapabilities{})) && (p.parent == nil || p.session.ServerPID == 0) {
 		return h, false
 	}
 	token, err := hex.DecodeString(h.Token)
@@ -1236,6 +1248,7 @@ func (p *qtViewerPipe) serve(cancel context.CancelFunc) {
 			continue
 		}
 		p.version = h.Version
+		p.hostUpdate.negotiated = h.Version == 2 && h.HostUpdateControls && p.advertised && p.parent != nil && p.session.ServerPID != 0
 		if h.Capabilities != nil {
 			p.capabilities = p.session.Capabilities.intersect(h.Version, &h.Capabilities.viewerPipeCapabilities)
 			p.viewportControls = h.Version == 2 && h.Capabilities.ViewportControls && p.parent != nil &&
@@ -1284,6 +1297,14 @@ func (p *qtViewerPipe) read(c net.Conn, cancel context.CancelFunc, writerDone <-
 		})
 		if err != nil || p.parent != nil && !p.parent.live() {
 			return
+		}
+		if f.kind == qtHostUpdateCommand {
+			intent, err := decodeHostUpdateIntent(f.data)
+			if err != nil {
+				return
+			}
+			p.requestHostUpdate(intent)
+			continue
 		}
 		if f.kind == qtSetViewportPrefs {
 			if !p.handleViewport(f.data) {
@@ -1627,6 +1648,7 @@ func (p *qtViewerPipe) queueStampedAU(au []byte, received int64, proof winmedia.
 }
 
 func (p *qtViewerPipe) configure(cfg *PairedVideoControllerConfig, dir string) {
+	p.bindHostUpdate(cfg)
 	prefs := preferencesFor(dir, p.session.DeviceID)
 	onSharing := cfg.OnSharing
 	cfg.OnSharing = func(s *sharingEpoch) {
@@ -1808,6 +1830,7 @@ func (p *qtViewerPipe) configure(cfg *PairedVideoControllerConfig, dir string) {
 			}
 		}
 		p.pushClipboardLocked(true)
+		p.publishHostUpdateLocked()
 		p.mu.Unlock()
 		if connected != nil {
 			connected(epoch, path, mode)
@@ -1817,12 +1840,14 @@ func (p *qtViewerPipe) configure(cfg *PairedVideoControllerConfig, dir string) {
 	cfg.OnTearDown = func(reason string) {
 		p.mu.Lock()
 		p.detached = true
+		p.hostUpdate.offer = ""
+		p.hostUpdate.request = nil
 		p.displayDC, p.pendingDisplay = nil, 0
 		p.sharing = nil
 		p.display.State, p.display.Result = nil, nil
 		p.clearConfigLocked()
 		switch reason {
-		case "link_lost", "ip_changed", "rtp_timeout", "format_rejected":
+		case "link_lost", "ip_changed", "rtp_timeout", "format_rejected", "host_updating":
 			p.applied = winmedia.ActiveMediaStatus{}
 			p.rttMs = 0
 			p.transport = ""
@@ -2024,6 +2049,9 @@ func (p *qtViewerPipe) presentation(q *qtPresentation, msg qtPresentMsg, ctl win
 	q.width, q.height = msg.Width, msg.Height
 	q.frames++
 	p.updateState(func(s *qtSessionMsg) { s.HostWidth, s.HostHeight = q.width, q.height })
+	if lastSeq == 0 {
+		p.publishHostUpdateLocked()
+	}
 	p.mu.Unlock()
 	if p.onPresented != nil {
 		p.onPresented(epoch)

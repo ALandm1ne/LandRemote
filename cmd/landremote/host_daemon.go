@@ -75,6 +75,11 @@ type HostDaemon struct {
 	// Bound before Run. A managed host must never fall through to the
 	// standalone lock file or local policy writer when a service is offline.
 	execution          *revocationBarrier
+	managedHello       func(context.Context, string, string, bool) error
+	managedResume      func(peer, operation, session string) bool
+	managedReady       func(string) (available, control bool)
+	managedDrained     func(DisplayCleanupResult, error)
+	managedTerminal    func()
 	managedAdmission   func(reconnect bool) (release func(), err error)
 	persistRestriction func(ExecutionSnapshot) error
 	pairingActive      bool // set together with SignalRouter.pairingActive under router.mu -> host.mu
@@ -514,6 +519,9 @@ func (d *HostDaemon) notifyPolicy() {
 func (d *HostDaemon) desktopState() string {
 	if b := d.execution; b != nil {
 		s := b.Snapshot()
+		if d.managedHello != nil && (d.probeDesktop == nil || d.probeDesktop() != hostOrdinaryDesktop || s.Desktop != hostaccess.UserDesktop) {
+			return hostDesktopUnknown
+		}
 		if b.now == nil || !s.allows(executeVideo, b.now()) {
 			return hostDesktopUnknown
 		}
@@ -631,6 +639,16 @@ func (d *HostDaemon) publish(peer string) {
 		p.ControlMode = ""
 		if available {
 			p.ControlMode = d.offeredMode
+		}
+	}
+	// Only an authenticated peer receives the standby projection. It
+	// conveys no authority to capture, inject input or accept an offer.
+	if d.managedReady != nil && !p.Busy && address != "" {
+		if ready, control := d.managedReady(peer); ready {
+			p.SessionState, p.Ready, p.ControlMode = hostOrdinaryDesktop, true, ""
+			if control {
+				p.ControlMode = "desktop"
+			}
 		}
 	}
 	now := time.Now()

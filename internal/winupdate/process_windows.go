@@ -116,6 +116,32 @@ func runSetup(path, stateDir string, args []string, timeout time.Duration) (uint
 	if err != nil {
 		return 0, err
 	}
+	job, err := setupJob()
+	if err != nil {
+		return 0, err
+	}
+	defer windows.CloseHandle(job)
+	return startSetup(path, args, timeout, env, job, nil, nil)
+}
+
+func setupJob() (windows.Handle, error) {
+	job, err := windows.CreateJobObject(nil, nil)
+	if err != nil {
+		if job != 0 {
+			windows.CloseHandle(job)
+		}
+		return 0, err
+	}
+	var limits windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+	limits.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	if _, err = windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&limits)), uint32(unsafe.Sizeof(limits))); err != nil {
+		windows.CloseHandle(job)
+		return 0, err
+	}
+	return job, nil
+}
+
+func startSetup(path string, args []string, timeout time.Duration, env []uint16, job windows.Handle, pinned *os.File, beforeResume func(windows.Handle) error) (uint32, error) {
 	exe, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return 0, err
@@ -128,26 +154,35 @@ func runSetup(path, stateDir string, args []string, timeout time.Duration) (uint
 	if err != nil {
 		return 0, err
 	}
-	job, err := windows.CreateJobObject(nil, nil)
-	if err != nil {
-		return 0, err
-	}
-	defer windows.CloseHandle(job)
-	var limits windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
-	limits.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-	if _, err = windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&limits)), uint32(unsafe.Sizeof(limits))); err != nil {
-		return 0, err
-	}
-	var si windows.StartupInfo
-	si.Cb = uint32(unsafe.Sizeof(si))
+	var si windows.StartupInfoEx
+	si.Cb = uint32(unsafe.Sizeof(si.StartupInfo))
 	var pi windows.ProcessInformation
 	flags := uint32(windows.CREATE_UNICODE_ENVIRONMENT | windows.CREATE_NO_WINDOW | windows.CREATE_SUSPENDED)
-	if err = windows.CreateProcess(exe, line, nil, nil, false, flags, &env[0], cwd, &si, &pi); err != nil {
+	if pinned != nil {
+		// PROC_THREAD_ATTRIBUTE_JOB_LIST (winbase.h). Associate at creation
+		// so even a crash before ResumeThread leaves no untracked process.
+		const jobList = 0x0002000d
+		attrs, err := windows.NewProcThreadAttributeList(1)
+		if err != nil {
+			return 0, err
+		}
+		defer attrs.Delete()
+		if err = attrs.Update(jobList, unsafe.Pointer(&job), unsafe.Sizeof(job)); err != nil {
+			return 0, err
+		}
+		si.Cb = uint32(unsafe.Sizeof(si))
+		si.ProcThreadAttributeList = attrs.List()
+		flags |= windows.EXTENDED_STARTUPINFO_PRESENT
+	}
+	if err = windows.CreateProcess(exe, line, nil, nil, false, flags, &env[0], cwd, &si.StartupInfo, &pi); err != nil {
 		return 0, err
 	}
 	defer windows.CloseHandle(pi.Process)
 	defer windows.CloseHandle(pi.Thread)
-	if err = windows.AssignProcessToJobObject(job, pi.Process); err != nil {
+	if pinned == nil {
+		err = windows.AssignProcessToJobObject(job, pi.Process)
+	}
+	if err != nil {
 		stopErr := windows.TerminateProcess(pi.Process, 1)
 		event, waitErr := windows.WaitForSingleObject(pi.Process, 5000)
 		if waitErr == nil && event != windows.WAIT_OBJECT_0 {
@@ -158,6 +193,17 @@ func runSetup(path, stateDir string, args []string, timeout time.Duration) (uint
 	stopJob := func(cause error) (uint32, error) {
 		stopErr := windows.TerminateJobObject(job, 1)
 		return 0, errors.Join(cause, stopErr, waitSetupJob(job, time.Now().Add(5*time.Second)))
+	}
+	if pinned != nil {
+		if err := confirmSetupImage(pi.Process, pinned); err != nil {
+			return stopJob(err)
+		}
+		if beforeResume == nil {
+			return stopJob(errors.New("missing service installation journal"))
+		}
+		if err := beforeResume(pi.Process); err != nil {
+			return stopJob(err)
+		}
 	}
 	deadline := time.Now().Add(timeout)
 	if _, err = windows.ResumeThread(pi.Thread); err != nil {

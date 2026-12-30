@@ -68,6 +68,7 @@ func (v accessFileVersion) current(path string) bool {
 // reader on Windows denies delete sharing. Take the writer lease on actual
 // reads, but allow the last verified peer to be checked with just a stat.
 type localPeerStore struct {
+	managed *b2PeerView
 	raw     *rendezvous.PeerStore
 	path    string
 	pathErr error
@@ -100,6 +101,9 @@ func openPeerStore(dir string) *localPeerStore {
 }
 
 func (s *localPeerStore) lock() (func(), error) {
+	if s.managed != nil {
+		return nil, errManagedUnavailable // never open a standalone file in a worker
+	}
 	if s.pathErr != nil {
 		return nil, s.pathErr
 	}
@@ -107,6 +111,10 @@ func (s *localPeerStore) lock() (func(), error) {
 }
 
 func (s *localPeerStore) Get(id string) (rendezvous.PeerRecord, error) {
+	if s.managed != nil {
+		rec, _, err := s.managed.allowed(id)
+		return rec, err
+	}
 	release, err := s.lock()
 	if err != nil {
 		return rendezvous.PeerRecord{}, err
@@ -116,6 +124,15 @@ func (s *localPeerStore) Get(id string) (rendezvous.PeerRecord, error) {
 }
 
 func (s *localPeerStore) List() ([]rendezvous.PeerRecord, error) {
+	if s.managed != nil {
+		var peers []rendezvous.PeerRecord
+		for id := range s.managed.controllers {
+			if rec, _, err := s.managed.allowed(id); err == nil {
+				peers = append(peers, rec)
+			}
+		}
+		return peers, nil
+	}
 	release, err := s.lock()
 	if err != nil {
 		return nil, err
@@ -125,6 +142,9 @@ func (s *localPeerStore) List() ([]rendezvous.PeerRecord, error) {
 }
 
 func (s *localPeerStore) CheckAllowed(id string) (rendezvous.PeerRecord, ed25519.PublicKey, error) {
+	if s.managed != nil {
+		return s.managed.allowed(id)
+	}
 	if p := s.allowed.Load(); p != nil && p.record.DeviceID == id {
 		if p.version.current(s.path) {
 			return p.copy()

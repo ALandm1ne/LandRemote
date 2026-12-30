@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -97,6 +98,13 @@ func runDirectControl(t *testing.T, ep endpoint, factory func(endpoint, ...func(
 	}
 	if err := simAwait(t, ctx, presented); err != nil {
 		t.Fatal(err)
+	}
+	sharingWait(t, "verified outbound connection history", func() bool {
+		_, o, err := loadPeerMediaAndMetadata(filepath.Dir(f.vs.path), f.host.DeviceID)
+		return err == nil && o.LastConnectedAt > 0 && o.LastRoute == connectionRoute(nil, b)
+	})
+	if _, o, err := loadPeerMediaAndMetadata(filepath.Dir(f.hs.path), f.viewer.DeviceID); err != nil || o.LastConnectedAt != 0 {
+		t.Fatal("inbound session wrote outbound history", err)
 	}
 	for _, down := range []bool{true, false} {
 		key := input.Event{Kind: input.Key, Code: 0x2a, Down: down}

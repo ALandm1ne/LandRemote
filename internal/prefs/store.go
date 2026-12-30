@@ -63,6 +63,9 @@ func (c Config) Validate() error {
 		if strings.TrimSpace(id) == "" || !utf8.ValidString(id) {
 			return errors.New("prefs: invalid peer ID")
 		}
+		if !peer.validHistory() {
+			return errors.New("prefs: invalid connection history")
+		}
 		// merge suppresses stored bounds when memory is disabled. Still
 		// validate the dormant override before it can be published.
 		if r := peer.Viewport.SavedWindowRect; r != nil && *r != (WindowRect{}) && !r.valid() {
@@ -248,6 +251,11 @@ func decode(data []byte) (Config, error) {
 	for id, o := range doc.Peers {
 		if o == nil {
 			return Config{}, ErrCorrupt
+		}
+		// Discard untrusted route strings without losing sharing restrictions
+		// or other settings because of damage to optional history.
+		if !o.validHistory() {
+			o.LastConnectedAt, o.LastRoute, o.LastRTTMs = 0, "", 0
 		}
 		c.Peers[id] = *o
 	}

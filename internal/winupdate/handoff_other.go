@@ -9,6 +9,10 @@ func BeginTransaction(context.Context, TransactionRequest) (*TransactionHandle, 
 	return nil, ErrUnsupported
 }
 
+func BeginServiceWatch(context.Context, TransactionRequest) (*ServiceWatch, error) {
+	return nil, ErrUnsupported
+}
+
 // RunHelper is available only on Windows.
 func RunHelper([]string) error { return ErrUnsupported }
 
