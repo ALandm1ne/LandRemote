@@ -60,7 +60,7 @@ else
     build_helpers
 fi
 codesign --force --sign - "$bin/viewer-helper"
-swiftc -O -parse-as-library -target arm64-apple-macos13.0 desktop/macos/Controller.swift desktop/macos/Video.swift desktop/macos/Viewer.swift -o "$bin/LandRemote"
+swiftc -O -parse-as-library -target arm64-apple-macos13.0 desktop/macos/*.swift -o "$bin/LandRemote"
 codesign --force --sign - "$bin/pair-helper"
 codesign --force --sign - "$app"
 codesign --verify --strict --deep "$app"

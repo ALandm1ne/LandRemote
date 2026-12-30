@@ -19,6 +19,7 @@ import (
 	"time"
 	"unicode"
 
+	"landremote/internal/assist"
 	"landremote/internal/peerstate"
 	rv "landremote/internal/rendezvous"
 )
@@ -43,12 +44,14 @@ type reply struct {
 	Network           string   `json:"network,omitempty"`
 	Status            string   `json:"status"`
 	Local             string   `json:"local,omitempty"`
+	LocalID           string   `json:"localID,omitempty"`
 	Peers             []device `json:"peers,omitempty"`
 	Peer              *device  `json:"peer,omitempty"`
 	SAS               string   `json:"sas,omitempty"`
 	Message           string   `json:"message,omitempty"`
 	BuiltinSignal     bool     `json:"builtinSignal,omitempty"`
 	BuiltinSignalHost string   `json:"builtinSignalHost,omitempty"`
+	BuiltinAssist     bool     `json:"builtinAssist"`
 }
 
 func display(p rv.PeerRecord) device {
@@ -216,9 +219,12 @@ func serve(ctx context.Context, dir string, in io.Reader, out io.Writer) {
 		return
 	}
 	unlock()
-	r := reply{Network: networkSummary(ctx), Status: "ready", Local: rv.ShortID(id.DeviceID)}
+	r := reply{Network: networkSummary(ctx), Status: "ready", Local: rv.ShortID(id.DeviceID), LocalID: id.DeviceID}
 	if cfg, ok := builtinSignalConfig(); ok {
 		r.BuiltinSignal = true
+		// A custom pairing path may not identify an assistance endpoint.
+		_, _, err := assist.CanonicalOrigin(cfg.URL)
+		r.BuiltinAssist = err == nil
 		if u, err := url.Parse(cfg.URL); err == nil {
 			r.BuiltinSignalHost = u.Host
 		}

@@ -5,13 +5,15 @@ import QuartzCore
 
 enum LANQuality {
     static let choices = [(20, "办公 20 Mbps"), (40, "高清 ≤40 Mbps"), (65, "超清 65 Mbps"), (0, "自动码率")]
+    static func validated(_ rate: Int) -> Int {
+        choices.contains(where: { $0.0 == rate }) ? rate : 20
+    }
     static var selected: Int {
-        let n = UserDefaults.standard.object(forKey: "viewer.lan.rate") as? Int ?? 20
-        return choices.contains(where: { $0.0 == n }) ? n : 20
+        validated(UserDefaults.standard.object(forKey: "viewer.lan.rate") as? Int ?? 20)
     }
 }
 
-struct LinkStats: Decodable {
+struct LinkStats: Decodable, Sendable {
     let fps, bitrateKbps, rttMs: Double
     let effectiveFpsCap, requestedFpsCap, requestedBitrateMbps, droppedFrames, pipeDrops: Int
     let capturePath: String
@@ -20,6 +22,48 @@ struct LinkStats: Decodable {
     enum CodingKeys: String, CodingKey {
         case fps, bitrateKbps, rttMs, effectiveFpsCap, requestedFpsCap, requestedBitrateMbps, droppedFrames,
             pipeDrops, capturePath
+    }
+    var displayFPS: Int { Int(exactly: fps.rounded()) ?? 0 }
+    var roundTrip: String { rttMs > 0 ? String(format: "%.0f ms", rttMs) : "—" }
+
+    func hudText(peakFPS: Int, renderMS: Double?, queueDrops: Int, unavailableSwaps: Int) -> String {
+        let rate = String(format: "%.1f", bitrateKbps / 1000)
+        let local = renderMS.map { String(format: "%.1f ms", $0) } ?? "—"
+        let requested = requestedFpsCap > 0 ? "请求 \(requestedFpsCap)" : "上限 —"
+        let cap = effectiveFpsCap > 0 ? "上限 \(effectiveFpsCap)" : requested
+        let target = requestedBitrateMbps == 0 ? "自动" : "\(requestedBitrateMbps) Mbps"
+        let path = capturePath.isEmpty ? "" : "   " + String(capturePath.prefix(20))
+        return """
+            显示 \(displayFPS) FPS   \(rate) Mbps   RTT \(roundTrip)
+            \(actualFormat)   目标 \(target)\(path)
+            收到 \(incoming)   峰值 \(peakFPS)   \(cap)   本机含缓冲 \(local)
+            丢帧   上游 \(droppedFrames)   管道 \(pipeDrops)   调度 \(queueDrops)   未显示 \(unavailableSwaps)
+            """
+    }
+}
+
+// The helper consumes exactly one preamble before Viewer Pipe v2 frames.
+// Only the public partner ID may appear in the assist process arguments.
+struct ViewerLaunch {
+    enum Invalid: Error { case invite, signal }
+    let arguments: [String]
+    let preamble: Data
+
+    init(device: Device, mode: SessionMode, assist: AssistLaunch?, rate: Int, codec: String) throws {
+        let bitrate = String(LANQuality.validated(rate))
+        if let assist {
+            guard AssistInviteParser.normalizeID(device.id) == device.id,
+                AssistInviteParser.normalizeCode(assist.code) == assist.code
+            else { throw Invalid.invite }
+            var line = try JSONEncoder().encode(assist)
+            line.append(10)
+            guard line.count <= 4096 else { throw Invalid.signal }
+            preamble = line
+            arguments = ["assist-" + mode.rawValue, device.id, bitrate, "h264"]
+        } else {
+            preamble = Data(device.id.utf8)
+            arguments = [mode.rawValue, bitrate, codec]
+        }
     }
 }
 
@@ -136,15 +180,16 @@ final class Stream: @unchecked Sendable {
     var onFailure: ((String) -> Void)?
     var onStats: ((LinkStats) -> Void)?
 
-    func start(_ device: Device, mode: SessionMode) throws {
+    func start(_ device: Device, mode: SessionMode, assist: AssistLaunch? = nil) throws {
         guard let path = Bundle.main.url(forAuxiliaryExecutable: "viewer-helper") else {
             throw CocoaError(.fileNoSuchFile)
         }
         process.executableURL = path
+        let assisting = assist != nil
         let preference = UserDefaults.standard.string(forKey: "viewer.format") ?? "auto"
-        let best = VideoDecoder.best
-        let codec = preference == "h264" ? "h264" : (preference == "hevc" && best == "hevc444" ? "hevc" : best)
-        process.arguments = [mode.rawValue, String(LANQuality.selected), codec]
+        let codec = assisting ? "h264" : VideoDecoder.offer(preference: preference, best: VideoDecoder.best)
+        let launch = try ViewerLaunch(device: device, mode: mode, assist: assist, rate: LANQuality.selected, codec: codec)
+        process.arguments = launch.arguments
         process.standardOutput = output
         process.standardInput = input
         process.standardError = errors
@@ -157,11 +202,10 @@ final class Stream: @unchecked Sendable {
                 if diagnostic.count > 8192 { diagnostic = Data(diagnostic.suffix(8192)) }
             }
         }
-        let identity = Data(device.id.utf8)
-        _ = writer.submit { [self] in
-            do { try input.fileHandleForWriting.write(contentsOf: identity) } catch { stop("无法发送设备标识。") }
+        writer.submit { [self, preamble = launch.preamble] in
+            do { try input.fileHandleForWriting.write(contentsOf: preamble) } catch { stop("无法发送连接请求。") }
         }
-        DispatchQueue.global(qos: .userInitiated).async { self.receive() }
+        DispatchQueue.global(qos: .userInitiated).async { self.receive(assisting: assisting, offer: codec) }
     }
 
     private func write(_ kind: UInt16, _ object: [String: Any]) throws {
@@ -229,7 +273,7 @@ final class Stream: @unchecked Sendable {
         return bytes
     }
 
-    private func receive() {
+    private func receive(assisting: Bool, offer: String) {
         var generation = 0
         var previous = ""
         var authorized = false
@@ -254,11 +298,7 @@ final class Stream: @unchecked Sendable {
                     config = nil
                     generation += 1
                     decoder.setGeneration(generation)
-                    let ok =
-                        cfg.supported
-                        && (!cfg.hevc
-                            || (VideoDecoder.best != "h264"
-                                && (cfg.chroma != "4:4:4" || VideoDecoder.best == "hevc444")))
+                    let ok = cfg.accepted(by: offer)
                     if ok { config = cfg }
                     onState?(previous, authorized, generation)
                     send(
@@ -303,7 +343,20 @@ final class Stream: @unchecked Sendable {
             onFailure?(reason)
             return
         }
-        let text = String(decoding: diagnostic, as: UTF8.self)
+        onFailure?(Self.failureMessage(String(decoding: diagnostic, as: UTF8.self), assisting: assisting))
+    }
+
+    static func failureMessage(_ text: String, assisting: Bool) -> String {
+        if assisting {
+            if text.contains("viewer: assist_config") { return "请在设置中检查协助信令地址（wss://）和证书指纹，或使用带内置信令的版本。" }
+            if text.contains("viewer: assist_invalid") { return "请检查伙伴的 9 位设备 ID 和 8 位验证码。" }
+            if text.contains("viewer: assist_unavailable") { return "协助设备不可用。请核对设备 ID，并请伙伴开启「允许他人远程协助」。" }
+            if text.contains("viewer: assist_unsupported") { return "此信令服务器未启用远程协助。请与伙伴改用支持协助的服务器。" }
+            if text.contains("viewer: assist_rate") { return "协助请求过于频繁，请稍后重试。" }
+            if text.contains("viewer: assist_auth") { return "协助验证失败。请向伙伴确认设备 ID 和最新验证码。" }
+            if text.contains("viewer: assist_connection") { return "协助连接失败。请确认双方使用相同的信令服务器，且网络允许直连。" }
+            return "远程协助已结束。如需再次连接，请向伙伴获取新的验证码。"
+        }
         var message = "连接已结束。请确认 Windows 在线并允许共享桌面。"
         if text.contains("viewer: busy") { message = "Windows 正在共享或等待旧会话释放。请在被控端断开旧会话后重试。" }
         if text.contains("viewer: discovery") {
@@ -326,12 +379,55 @@ final class Stream: @unchecked Sendable {
             message = "当前 Windows 桌面不可共享，请在被控端确认桌面状态。"
         }
         if text.contains("viewer: reconnect_timeout") { message = "网络恢复超时，请确认两台电脑处于同一局域网后重试。" }
-        onFailure?(message)
+        return message
     }
 }
 
-final class Readout: NSTextField {
+// Keep the overlay out of hit testing, including its text and padding.
+private final class StatusHUD: NSVisualEffectView {
+    private let label = NSTextField(wrappingLabelWithString: "")
+    var text: String {
+        get { label.stringValue }
+        set { label.stringValue = newValue }
+    }
+
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        layer?.borderWidth = 1 / (window?.backingScaleFactor ?? 1)
+    }
+
+    func install(on canvas: NSView) {
+        material = .hudWindow
+        blendingMode = .withinWindow
+        state = .active
+        appearance = NSAppearance(named: .darkAqua)
+        translatesAutoresizingMaskIntoConstraints = false
+        canvas.addSubview(self)
+        wantsLayer = true
+        layer?.masksToBounds = true
+        layer?.cornerRadius = Theme.cardRadius
+        layer?.borderColor = Theme.glassBorder.cgColor
+        layer?.borderWidth = 1 / (window?.backingScaleFactor ?? 1)
+        layer?.backgroundColor = Theme.midnight.withAlphaComponent(0.76).cgColor
+
+        text = "等待统计数据…"
+        label.font = .monospacedSystemFont(ofSize: 12, weight: .medium)
+        label.textColor = .white
+        label.maximumNumberOfLines = 4
+        label.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
+        NSLayoutConstraint.activate([
+            leadingAnchor.constraint(equalTo: canvas.leadingAnchor, constant: 12),
+            topAnchor.constraint(equalTo: canvas.topAnchor, constant: 12),
+            trailingAnchor.constraint(lessThanOrEqualTo: canvas.trailingAnchor, constant: -12),
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            label.topAnchor.constraint(equalTo: topAnchor, constant: 8),
+            label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
+        ])
+    }
 }
 
 struct CursorUpdate: Decodable, Sendable {
@@ -470,6 +566,7 @@ final class Viewer: NSObject, NSWindowDelegate, ViewerWindow {
     private let stream = Stream()
     private let name: String
     private let observe: Bool
+    private let assisting: Bool
     private var timer: Timer?
     private var firstFrame = FirstFrameTimer()
     private var presented = false
@@ -487,11 +584,14 @@ final class Viewer: NSObject, NSWindowDelegate, ViewerWindow {
     private var latestMove: [String: Any]?
     private var sendMove: DispatchWorkItem?
     private var lastMove = 0.0
-    private let statsLabel = Readout(labelWithString: "")
+    private let hud = StatusHUD(frame: .zero)
+    private let hudButton = NSButton(title: "状态", target: nil, action: nil)
+    private let hudItem = NSMenuItem(title: "状态统计", action: nil, keyEquivalent: "")
+    private var hudMonitor: Any?
     private let quality = NSPopUpButton()
     private let interactiveItem = NSMenuItem(title: "交互", action: nil, keyEquivalent: "")
     private let smoothItem = NSMenuItem(title: "平稳", action: nil, keyEquivalent: "")
-    private var smooth = false
+    private var smooth = UserDefaults.standard.bool(forKey: "viewer.smooth")
     private var pending: [(frame: VideoFrame, due: Double)] = []
     private var clock = PlaybackClock()
     private var nextDraw = 0.0
@@ -503,7 +603,6 @@ final class Viewer: NSObject, NSWindowDelegate, ViewerWindow {
 
     private var scaleMatched = false
     private var latencies: [Double] = []
-    private var renderMS: Double?
     private var rtt = ""
     private let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
 
@@ -514,7 +613,7 @@ final class Viewer: NSObject, NSWindowDelegate, ViewerWindow {
     var hasEnded: Bool { ended }
     var deviceID: String
 
-    init?(_ device: Device, mode: SessionMode) {
+    init?(_ device: Device, mode: SessionMode, assist: AssistLaunch? = nil) {
         guard let gpuDevice = MTLCreateSystemDefaultDevice(), let q = gpuDevice.makeCommandQueue() else {
             return nil
         }
@@ -523,13 +622,16 @@ final class Viewer: NSObject, NSWindowDelegate, ViewerWindow {
         name = device.name
         deviceID = device.id
         self.observe = mode == .watch
-        smooth = observe
+        assisting = assist != nil
         let screen = NSScreen.main?.visibleFrame.size ?? CGSize(width: 1280, height: 800)
         let width = min(1280, screen.width * 0.84, screen.height * 1.42)
         window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: width, height: width * 9 / 16),
             styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         super.init()
+        let appearance = UserDefaults.standard.string(forKey: "ui.appearance") ?? "system"
+        window.appearance = (Appearance(rawValue: appearance) ?? .system).appKit
+        if assisting { hint.stringValue = "正在连接远程协助…" }
         window.contentMinSize = NSSize(width: 580, height: 270)
         window.title = name + " · 正在连接"
         window.isReleasedWhenClosed = false
@@ -573,7 +675,7 @@ final class Viewer: NSObject, NSWindowDelegate, ViewerWindow {
         canvas.resize = { [weak self] in self?.redraw() }
         let mailbox = PendingFrames()
         activity = ProcessInfo.processInfo.beginActivity(
-            options: [.userInitiated, .latencyCritical], reason: "Interactive LAN desktop viewing")
+            options: [.userInitiated, .latencyCritical], reason: "Remote desktop viewing")
         stream.onFrame = { [weak self] f in
             if mailbox.put(f) {
                 DispatchQueue.main.async {
@@ -599,7 +701,15 @@ final class Viewer: NSObject, NSWindowDelegate, ViewerWindow {
         timer = Timer.scheduledTimer(withTimeInterval: 0.16, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.heartbeat() }
         }
-        do { try stream.start(device, mode: mode) } catch { failure("无法启动视频助手，请检查应用包。") }
+        do {
+            try stream.start(device, mode: mode, assist: assist)
+        } catch ViewerLaunch.Invalid.invite {
+            failure("请检查伙伴的 9 位设备 ID 和 8 位验证码。")
+        } catch ViewerLaunch.Invalid.signal {
+            failure("协助信令配置过长，请检查服务器地址和证书指纹。")
+        } catch {
+            failure("无法启动视频助手，请检查应用包。")
+        }
     }
 
     private func resetPlayback() {
@@ -675,9 +785,9 @@ final class Viewer: NSObject, NSWindowDelegate, ViewerWindow {
         native.toolTip = "按屏幕实际像素匹配窗口。屏幕空间不足时缩小到可用尺寸。"
         native.target = self
         button.menu?.addItem(native)
-        let stats = NSMenuItem(title: "统计", action: #selector(toggleData(_:)), keyEquivalent: "")
-        stats.target = self
-        button.menu?.addItem(stats)
+        hudItem.target = self
+        hudItem.action = #selector(toggleHUD)
+        button.menu?.addItem(hudItem)
         return button
     }
     private func installControls() {
@@ -690,7 +800,15 @@ final class Viewer: NSObject, NSWindowDelegate, ViewerWindow {
         quality.action = #selector(changeQuality)
         quality.controlSize = .small
         quality.toolTip = "动态调整 Windows 目标码率，目标帧率 60 fps"
-        let tools = NSStackView(views: [quality, makeViewMenu()])
+        hudButton.target = self
+        hudButton.action = #selector(toggleHUD)
+        hudButton.setButtonType(.toggle)
+        hudButton.controlSize = .small
+        hudButton.toolTip = "显示或隐藏状态浮层（⌥⌘H）"
+        hudButton.setAccessibilityLabel("状态浮层")
+        // Assistance uses a fixed H.264 stream without paired media controls.
+        let tools = NSStackView(views: [hudButton, makeViewMenu()])
+        if !assisting { tools.insertArrangedSubview(quality, at: 0) }
         tools.spacing = 5
         tools.edgeInsets = NSEdgeInsets(top: 0, left: 2, bottom: 0, right: 10)
         tools.setFrameSize(NSSize(width: tools.fittingSize.width, height: 26))
@@ -698,22 +816,21 @@ final class Viewer: NSObject, NSWindowDelegate, ViewerWindow {
         accessory.layoutAttribute = .right
         accessory.view = tools
         window.addTitlebarAccessoryViewController(accessory)
-        statsLabel.isHidden = true
-        statsLabel.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .medium)
-        statsLabel.textColor = .white
-        statsLabel.drawsBackground = true
-        statsLabel.backgroundColor = NSColor.black.withAlphaComponent(0.8)
-        statsLabel.translatesAutoresizingMaskIntoConstraints = false
-        statsLabel.maximumNumberOfLines = 4
-        canvas.addSubview(statsLabel)
-        NSLayoutConstraint.activate([
-            statsLabel.leadingAnchor.constraint(equalTo: canvas.leadingAnchor, constant: 12),
-            statsLabel.topAnchor.constraint(equalTo: canvas.topAnchor, constant: 12),
-        ])
+        hud.install(on: canvas)
+        setHUD(UserDefaults.standard.bool(forKey: "viewer.hud"))
+        // Intercept before AppKit's Hide Others shortcut, only in the active viewer.
+        hudMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, self.window.isKeyWindow, !self.ended,
+                event.modifierFlags.intersection([.option, .command, .control, .shift]) == [.option, .command],
+                event.charactersIgnoringModifiers?.lowercased() == "h"
+            else { return event }
+            if !event.isARepeat { self.toggleHUD() }
+            return nil
+        }
     }
 
     @objc private func changeQuality() {
-        guard let rate = quality.selectedItem?.tag else { return }
+        guard !assisting, let rate = quality.selectedItem?.tag else { return }
         UserDefaults.standard.set(rate, forKey: "viewer.lan.rate")
         stream.send(
             13,
@@ -723,10 +840,15 @@ final class Viewer: NSObject, NSWindowDelegate, ViewerWindow {
             ])
         resume()
     }
-    @objc private func toggleData(_ sender: NSMenuItem) {
-        statsLabel.isHidden.toggle()
-        sender.state = statsLabel.isHidden ? .off : .on
-        resume()
+    private func setHUD(_ shown: Bool) {
+        hud.isHidden = !shown
+        hudButton.state = shown ? .on : .off
+        hudItem.state = hudButton.state
+    }
+    @objc private func toggleHUD() {
+        guard !ended else { return }
+        setHUD(hud.isHidden)
+        if window.firstResponder !== canvas { window.makeFirstResponder(canvas) }
     }
     @objc private func matchPixels() {
         guard let f = current else { return }
@@ -749,22 +871,17 @@ final class Viewer: NSObject, NSWindowDelegate, ViewerWindow {
     }
     private func updateStats(_ stats: LinkStats) {
         guard connected, !ended else { return }
-        fps = Int(stats.fps.rounded())
+        fps = stats.displayFPS
         peakFPS = max(peakFPS, fps)
         codecLabel = stats.actualFormat
-        rtt = stats.rttMs > 0 ? String(format: "  RTT %.0f ms", stats.rttMs) : ""
-        renderMS = nil
+        rtt = stats.rttMs > 0 ? "  RTT " + stats.roundTrip : ""
+        var renderMS: Double?
         if !latencies.isEmpty {
             renderMS = latencies.sorted()[latencies.count / 2]
             latencies.removeAll(keepingCapacity: true)
         }
-        let local = renderMS.map { String(format: "%.1f ms", $0) } ?? "—"
-        let cap = stats.effectiveFpsCap > 0 ? String(stats.effectiveFpsCap) : "—"
-        let target = stats.requestedBitrateMbps == 0 ? "自动" : "\(stats.requestedBitrateMbps) Mbps"
-        let path = stats.capturePath.isEmpty ? "" : "  " + stats.capturePath
-        let rate = String(format: "%.1f", stats.bitrateKbps / 1000)
-        statsLabel.stringValue =
-            "  收到 \(stats.incoming)   显示 \(fps)   峰值 \(peakFPS)   上限 \(cap) fps  \n  \(codecLabel)   \(rate) Mbps   目标 \(target)\(path)  \n  本机含缓冲 \(local)\(rtt)  \n  累计丢帧  上游 \(stats.droppedFrames)   管道 \(stats.pipeDrops)   调度 \(queueDrops)   未显示 \(unavailableSwaps)  "
+        hud.text = stats.hudText(
+            peakFPS: peakFPS, renderMS: renderMS, queueDrops: queueDrops, unavailableSwaps: unavailableSwaps)
         title()
     }
 
@@ -811,6 +928,10 @@ final class Viewer: NSObject, NSWindowDelegate, ViewerWindow {
     func windowWillClose(_ n: Notification) {
         endActivity()
         timer?.invalidate()
+        if let hudMonitor {
+            NSEvent.removeMonitor(hudMonitor)
+            self.hudMonitor = nil
+        }
         NotificationCenter.default.removeObserver(self)
         if !ended {
             clear()
@@ -877,6 +998,11 @@ final class Viewer: NSObject, NSWindowDelegate, ViewerWindow {
             remoteCursor = nil
             firstFrame.reset()
             presented = false
+            hud.text = "等待统计数据…"
+            fps = 0
+            codecLabel = ""
+            rtt = ""
+            latencies.removeAll(keepingCapacity: true)
         }
         let wasConnected = connected
         connected = phase == "connected"
@@ -884,7 +1010,8 @@ final class Viewer: NSObject, NSWindowDelegate, ViewerWindow {
         if connected != wasConnected { connectionChanged?(connected) }
         if !connected {
             hint.isHidden = false
-            hint.stringValue = phase == "reconnecting" ? "网络中断，正在重新连接…" : "正在连接 Windows…"
+            let connecting = assisting ? "正在连接远程协助…" : "正在连接 Windows…"
+            hint.stringValue = phase == "reconnecting" ? "网络中断，正在重新连接…" : connecting
             window.title = name + " · " + hint.stringValue
         } else if current == nil {
             hint.stringValue = "正在等待首帧…"
@@ -896,6 +1023,8 @@ final class Viewer: NSObject, NSWindowDelegate, ViewerWindow {
         guard !ended else { return }
         clear()
         ended = true
+        setHUD(false)
+        hudButton.isEnabled = false
         stream.stop()
         timer?.invalidate()
         hint.stringValue = text
@@ -910,7 +1039,7 @@ final class Viewer: NSObject, NSWindowDelegate, ViewerWindow {
         {
         case .request: stream.keyframe()
         case .timeout:
-            failure("首帧显示超时。请重试或切换到兼容 H.264。")
+            failure(assisting ? "首帧显示超时。请检查直连网络并重新发起协助。" : "首帧显示超时。请重试或切换到兼容 H.264。")
             return
         case .none: break
         }
