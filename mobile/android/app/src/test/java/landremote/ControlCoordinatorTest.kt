@@ -562,6 +562,61 @@ class ControlCoordinatorTest : ControlPort {
         assertTrue(owner.ui.inputReady)
     }
 
+    @Test fun mainLooperOneFrameBehindStillPresentsEachRenderAfterItsGeometry() {
+        bootstrap()
+        val key = FrameGeneration(1, 2, 3)
+        val table = FrameTable(strictCapacity = true).apply { reset(key) }
+        val main = ArrayDeque<Runnable>()
+        var retired = false
+        var last: FrameIdentity? = null
+        val callbacks = RenderCallbacks({ main.addLast(it) }, { retired }) { frame ->
+            if (frame.canPresentAfter(last, now)) {
+                last = frame
+                owner.rendered(PresentReceipt(true, true, frame.tagged, 100, 100, frame.seq,
+                    frame.captureNs, frame.receivedNs, frame.epoch, frame.configId), frame.arrivalNs, layout)
+            }
+        }
+        fun decode(seq: ULong) {
+            now += 16_000_000L
+            val geometry = FrameGeometryEvent(1uL, 7, seq, 1uL, false, 2uL, 3uL,
+                0, 0, 100, 100, 100, 100, PixelRect(0, 0, 100, 100))
+            main.addLast(Runnable { owner.event(geometry) })
+            val au = AU2Packet(1uL, 7, true, false, seq, 0, 9, -1, byteArrayOf(1))
+            val pts = checkNotNull(table.submit(key, au, now))
+            assertTrue(table.release(key, pts, now))
+            callbacks.enqueue(checkNotNull(table.consume(key, pts, now)))
+        }
+        fun drainFrame(seq: ULong) {
+            main.removeFirst().run() // geometry
+            assertEquals(seq - 1uL, frames.last().id.auSeq)
+            main.removeFirst().run() // render
+            assertEquals(seq, frames.last().id.auSeq)
+            assertEquals(0, clears)
+        }
+        decode(3uL)
+        // Keep N+1 queued before running N for longer than the 1.5 s watchdog.
+        for (seq in 4uL..124uL) {
+            decode(seq)
+            drainFrame(seq - 1uL)
+            owner.tick()
+        }
+        drainFrame(124uL)
+        assertTrue(main.isEmpty())
+
+        // One frame expires on the main queue while its successor is still fresh.
+        decode(125uL)
+        decode(126uL)
+        now += FrameTable.FRESH_NS - 16_000_000L
+        while (main.isNotEmpty()) main.removeFirst().run()
+        assertEquals(listOf(124uL, 126uL), frames.takeLast(2).map { it.id.auSeq })
+        assertEquals(0, clears)
+
+        decode(127uL)
+        retired = true
+        while (main.isNotEmpty()) main.removeFirst().run()
+        assertEquals(126uL, frames.last().id.auSeq)
+    }
+
     @Test fun slidingGeometryWindowSurvivesResizeBurstAndStillRejectsRollback() {
         bootstrap()
         owner.resize()

@@ -21,6 +21,9 @@ import android.view.View
 import android.widget.FrameLayout
 import androidx.compose.ui.geometry.Offset
 
+internal fun FrameIdentity.canPresentAfter(previous: FrameIdentity?, nowNs: Long): Boolean =
+    seq > (previous?.seq ?: 0uL) && FrameTable.fresh(arrivalNs, nowNs)
+
 /** The parent allocates the safe area outside all bars, gestures, cutouts and IME.
  * Only offer() runs off the UI thread. The secure surface stays behind the window
  * so an ordinary opaque sibling covers it, including while the codec drains.
@@ -318,8 +321,7 @@ class ViewerSurface(context: Context) : FrameLayout(context), SurfaceHolder.Call
         if (current !== request || request.ackNs == null || request.resizing || frame.arrivalNs < request.earliestNs) return
         val now = SystemClock.elapsedRealtimeNanos()
         if (!visible(request, key) || expired(request, now)) return fail("surface_hidden")
-        val previous = request.pending ?: request.last
-        if (!FrameTable.fresh(frame.arrivalNs, now) || frame.seq <= (previous?.seq ?: 0uL)) return
+        if (!frame.canPresentAfter(request.pending ?: request.last, now)) return
         if (!covered && request.pending == null && request.last != null) return present(request, frame)
 
         // The video buffer may render while still completely hidden. Keep
@@ -367,9 +369,13 @@ class ViewerSurface(context: Context) : FrameLayout(context), SurfaceHolder.Call
         val frame = request.pending ?: return
         request.pending = null
         val now = SystemClock.elapsedRealtimeNanos()
-        if (covered || !visible(request, key) || expired(request, now) ||
-            !FrameTable.fresh(frame.arrivalNs, now)
-        ) return fail("presentation_expired")
+        if (covered || !visible(request, key) || expired(request, now)) return fail("presentation_expired")
+        if (!frame.canPresentAfter(request.last, now)) {
+            // The pending frame aged out during the draw. Require a fresh
+            // frame and another commit without extending the watchdog.
+            cover.visibility = VISIBLE
+            return
+        }
         present(request, frame)
     }
 

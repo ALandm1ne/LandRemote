@@ -12,7 +12,6 @@ import android.os.SystemClock
 import android.view.Surface
 import java.nio.ByteBuffer
 import java.util.ArrayDeque
-import java.util.concurrent.atomic.AtomicReference
 
 /** Go validates the SPS, PPS, DPB and slice types against the intersected budget.
  * Remove both parameter sets from the submitted IDR. MediaCodec sends the CSD.
@@ -81,6 +80,18 @@ internal class AvcIdr(val sps: ByteArray, val pps: ByteArray, val picture: ByteA
     }
 }
 
+/** Each render keeps its place behind its own geometry event on the main looper.
+ * Only the UI thread can coalesce frames waiting for the cover to be removed. */
+internal class RenderCallbacks(
+    private val post: (Runnable) -> Unit,
+    private val retired: () -> Boolean,
+    private val onRendered: (FrameIdentity) -> Unit,
+) {
+    fun enqueue(rendered: FrameIdentity) {
+        post(Runnable { if (!retired()) onRendered(rendered) })
+    }
+}
+
 /**
  * One config and one Surface per instance. All MediaCodec operations and the
  * frame table share a serial thread across instances. No Go or UI lock is
@@ -95,7 +106,7 @@ class VideoDecoder internal constructor(
     val config: VideoConfig,
     private val budget: DecodeBudget,
     private val onPrepared: () -> Unit,
-    private val onRendered: (FrameIdentity) -> Unit,
+    onRendered: (FrameIdentity) -> Unit,
     private val onFailure: () -> Unit,
 ) {
     private class Pending(val packet: AU2Packet, val arrivalNs: Long, val recovery: Boolean)
@@ -107,7 +118,7 @@ class VideoDecoder internal constructor(
     private var scheduled = false
     @Volatile private var retired = false
     @Volatile private var prepared = false
-    private val latest = AtomicReference<FrameIdentity?>()
+    private val renders = RenderCallbacks({ main.post(it) }, { retired }, onRendered)
 
     // Codec-thread state only.
     private var codec: MediaCodec? = null
@@ -239,15 +250,7 @@ class VideoDecoder internal constructor(
         decoder.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT)
         val listener = MediaCodec.OnFrameRenderedListener { source, ptsUs, _ ->
             if (!retired && source === codec) {
-                val rendered = table.consume(generation, ptsUs, SystemClock.elapsedRealtimeNanos())
-                if (rendered != null) {
-                    latest.set(rendered)
-                    main.post {
-                        // Preserve FIFO order after Go's preceding FrameGeometryEvent on the main
-                        // looper while still skipping any frame superseded by a newer decode.
-                        if (!retired && latest.compareAndSet(rendered, null)) onRendered(rendered)
-                    }
-                }
+                table.consume(generation, ptsUs, SystemClock.elapsedRealtimeNanos())?.let(renders::enqueue)
             }
         }
         decoder.setOnFrameRenderedListener(listener, worker)
@@ -340,7 +343,6 @@ class VideoDecoder internal constructor(
             // Enqueue before publishing retirement to a replacement decoder.
             worker.post(::dispose)
         }
-        latest.set(null)
     }
 
     private fun dispose() {
