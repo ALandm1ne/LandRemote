@@ -270,6 +270,32 @@ ColumnLayout {
                 return qsTr("当前已回退到 4:2:0。被控端未输出 HEVC 4:4:4。请检查编码策略，更改设置后重新连接。")
             }
         }
+        PropertyRow {
+            visible: editor.formatControls && editor.experimentalFeatures
+            Views.PlainLabel { Layout.fillWidth: true; text: qsTr("10-bit HDR 透传") }
+            Views.KleinSwitch {
+                id: hdrSwitch
+                objectName: "hdrSwitch"
+                Accessible.name: qsTr("10-bit HDR 透传")
+                Accessible.description: enabled ? hdrCaption.text : hdrHint.text
+                // Older bridges reject the entire edit if it includes an unknown key.
+                enabled: typeof editor.prefs.hdr === "boolean"
+                checked: !!editor.prefs.hdr
+                onToggled: editor.edited({hdr: checked})
+            }
+            HoverHandler { id: hdrHover }
+            Views.KleinToolTip {
+                id: hdrHint
+                visible: !hdrSwitch.enabled && hdrHover.hovered
+                text: qsTr("当前版本暂不支持更改 HDR 设置")
+            }
+        }
+        Caption {
+            id: hdrCaption
+            visible: editor.formatControls && editor.experimentalFeatures
+            Layout.bottomMargin: Views.Theme.spaceXS
+            text: qsTr("两端均支持 HDR 显示与 10-bit 编解码时启用，否则自动 GPU 色调映射至 SDR")
+        }
     }
 
     Views.KleinGroup {

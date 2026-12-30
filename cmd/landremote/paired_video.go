@@ -1,8 +1,8 @@
 package main
 
 import (
+	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
 	"errors"
@@ -479,6 +479,7 @@ func readEpochVideo(
 		return errors.New("video: unexpected RTP codec")
 	}
 	sb := videoFrameAssembler{codec: format.Codec, recovery: recoveryForPeer(peerID)}
+	var hdr winmedia.HEVCRestartInspector
 	waitIDR := true
 	for ctx.Err() == nil {
 		p, _, err := track.ReadRTP()
@@ -511,6 +512,17 @@ func readEpochVideo(
 				stats.skippedAUs.Add(1)
 				pli(videoPLICooldown)
 				continue
+			}
+			if format.ColorSpace == rendezvous.ColorSpaceHDR10 {
+				if waitIDR {
+					hdr.Reset()
+				}
+				info, err := hdr.InspectHDR10(s.Data, winmedia.HEVCStreamLimits{
+					MaxWidth: format.MaxWidth, MaxHeight: format.MaxHeight, MaxAU: format.MaxAU, ChromaFormatIDC: 1,
+				})
+				if err != nil || waitIDR && !info.StrictIDR {
+					return errSourceFormat
+				}
 			}
 			if controlEpoch != 0 {
 				// Validate the embedded receipt, but keep it on the exact AU for
@@ -625,11 +637,14 @@ type PairedVideoHostConfig struct {
 	OnTearDown        func(reason string)
 	OnRejected        func(reason string)
 	Now               func() time.Time
+	// OutputColor describes the primary capture target. When supplied,
+	// LocalEncodeCaps must describe this same device.
+	OutputColor func() (winmedia.OutputColorInfo, error)
 }
 
 type sourceFormatKey struct {
-	codec, profile, chroma string
-	level                  int
+	format rendezvous.VideoFormat
+	level  int
 }
 
 // The bandwidth controller needs the source curve before its own FPS limit.
@@ -764,6 +779,170 @@ func (cfg *PairedVideoControllerConfig) decodeCaps() rendezvous.VideoEndpointCap
 	return localVideoCaps(false)
 }
 
+// The legacy codec table also describes 10-bit SDR. Do not offer or
+// select those entries: the only live 10-bit path is an exact HDR mode.
+func sdrVideoCaps(caps rendezvous.VideoEndpointCaps, hdrSource bool) rendezvous.VideoEndpointCaps {
+	caps.Codecs = maps.Clone(caps.Codecs)
+	for codec, c := range caps.Codecs {
+		c.P010 = false
+		if hdrSource {
+			// Native HDR capture converts directly to NV12 or P010. A BGRA
+			// 444 intermediate would lose the source's precision and range.
+			c.YUV444 = false
+		}
+		caps.Codecs[codec] = c
+	}
+	return caps
+}
+
+func colorVideoModes(caps rendezvous.VideoEndpointCaps, output winmedia.OutputColorInfo) []rendezvous.LocalVideoMode {
+	base := rendezvous.BuildControllerVideoOffer(caps, rendezvous.VideoCodecH264, false, true)
+	baseline := base.Formats[len(base.Formats)-1]
+	h264 := caps.Codecs[rendezvous.VideoCodecH264]
+	baseline.FrameProof = h264.FrameProof
+	hevc := caps.Codecs[rendezvous.VideoCodecHEVC]
+	f := rendezvous.HDR10VideoFormat()
+	f.MaxWidth = min(f.MaxWidth, baseline.MaxWidth) &^ 1
+	f.MaxHeight = min(f.MaxHeight, baseline.MaxHeight) &^ 1
+	f.MaxFPS = min(f.MaxFPS, baseline.MaxFPS)
+	local := rendezvous.LocalHDRCapabilities{
+		Enabled: true, TargetVerified: output.CanCaptureHDR10(output.AdapterLUID),
+		HDR10Active: output.HDRActive, SameDevice: output.AdapterLUID != 0,
+		PipelineVerified: hevc.P010 && hevc.FrameProof, VideoColorEvents: rendezvous.VideoColorEventsV1,
+	}
+	return []rendezvous.LocalVideoMode{local.Mode(f), {Format: baseline, Available: h264.NV12}}
+}
+
+func (cfg *PairedVideoHostConfig) captureOutput() winmedia.OutputColorInfo {
+	if cfg.Source != "desktop" {
+		return winmedia.OutputColorInfo{}
+	}
+	if cfg.OutputColor != nil {
+		o, err := cfg.OutputColor()
+		if err == nil {
+			return o
+		}
+		return winmedia.OutputColorInfo{}
+	}
+	o, _ := winmedia.QueryOutputColor(0)
+	return o
+}
+
+func sameColorTarget(a, b winmedia.OutputColorInfo) bool {
+	return a.AdapterLUID == b.AdapterLUID && a.TargetID == b.TargetID && a.SourceID == b.SourceID && a.Rotation == b.Rotation
+}
+
+func (cfg *PairedVideoHostConfig) colorLoss(format rendezvous.VideoFormat, prior winmedia.OutputColorInfo) string {
+	out := cfg.captureOutput()
+	if format.ColorSpace == rendezvous.ColorSpaceHDR10 {
+		switch {
+		case cfg.desktopState() != hostOrdinaryDesktop:
+			return "desktop_changed"
+		case !out.HDRActive:
+			return "source_hdr_disabled"
+		case !sameColorTarget(prior, out):
+			return "capture_target_changed"
+		case !out.CanCaptureHDR10(prior.AdapterLUID):
+			return "capture_precision_lost"
+		}
+	} else if format.Chroma == rendezvous.Chroma444 && out.HDRActive {
+		return hdrRequires420
+	}
+	return ""
+}
+
+// Only query the encoder on the adapter which owns the verified primary.
+// The native path rechecks the actual capture texture and encoder on open.
+func (cfg *PairedVideoHostConfig) colorEncodeCaps(caps rendezvous.VideoEndpointCaps, output winmedia.OutputColorInfo) rendezvous.VideoEndpointCaps {
+	if cfg.LocalEncodeCaps != nil || cfg.EncoderMode == "software" {
+		return caps
+	}
+	if hw, err := winmedia.ProbeHardwareCapabilities(); err == nil {
+		for _, a := range hw.Adapters {
+			if a.LUID == output.AdapterLUID {
+				h := a.Codecs[winmedia.CodecHEVC]
+				caps.Codecs = maps.Clone(caps.Codecs)
+				caps.Codecs[rendezvous.VideoCodecHEVC] = rendezvous.VideoCodecCaps{P010: h.EncodeHardware && h.EncodeFormats.P010, FrameProof: true}
+				break
+			}
+		}
+	}
+	return caps
+}
+
+func (cfg *PairedVideoHostConfig) selectVideoForOutput(h rendezvous.VideoHello, caps rendezvous.VideoEndpointCaps, control bool, id string, output winmedia.OutputColorInfo) (selected, baseline *rendezvous.VideoReadyV2, events uint8) {
+	caps = videoCapsForHello(caps, h)
+	sdr := sdrVideoCaps(caps, output.HDRActive)
+	selected = selectVideo(h.VideoV2, sdr, control, id)
+	if selected == nil {
+		return
+	}
+	color := h.VideoColorEvents == rendezvous.VideoColorEventsV1 && !h.HasMobileFields() &&
+		cfg.Source == "desktop" && !cfg.managedHost() && coordinatorFor(cfg.Client) == nil
+	if color && output.CanCaptureHDR10(output.AdapterLUID) && cfg.desktopState() == hostOrdinaryDesktop {
+		modes := colorVideoModes(cfg.colorEncodeCaps(caps, output), output)
+		if f, err := rendezvous.SelectVideoMode(*h.VideoV2, modes, control); err == nil && f.ColorSpace == rendezvous.ColorSpaceHDR10 {
+			selected = &rendezvous.VideoReadyV2{SelectionID: id, Format: f, Digest: f.Digest()}
+		}
+	}
+	if selected.Format.Codec == rendezvous.VideoCodecH264 {
+		return
+	}
+	if f, err := rendezvous.SelectVideoBaseline(*h.VideoV2, colorVideoModes(caps, winmedia.OutputColorInfo{}), control); err == nil {
+		baseline = &rendezvous.VideoReadyV2{SelectionID: id, Format: f, Digest: f.Digest()}
+		if color && (selected.Format.ColorSpace == rendezvous.ColorSpaceHDR10 || selected.Format.Chroma == rendezvous.Chroma444) {
+			events = rendezvous.VideoColorEventsV1
+			baseline.SelectionID += "-sdr"
+		}
+	}
+	return
+}
+
+func (cfg *PairedVideoControllerConfig) hdrOutput(pref *videoPreference) (winmedia.OutputColorInfo, bool) {
+	if cfg.HDROutput == nil || cfg.RunSink == nil || cfg.OnNegotiatedFormat == nil || cfg.LocalDecodeCaps == nil {
+		return winmedia.OutputColorInfo{}, false
+	}
+	pref.mu.Lock()
+	enabled := (pref.hdr || cfg.BindMedia == nil && cfg.HDR) && pref.media>>16&255 != winmedia.EncoderModeSoftware
+	pref.mu.Unlock()
+	if !enabled {
+		return winmedia.OutputColorInfo{}, false
+	}
+	out, err := cfg.HDROutput()
+	return out, err == nil && out.CanCaptureHDR10(out.AdapterLUID)
+}
+
+func (cfg *PairedVideoControllerConfig) videoOffer(pref *videoPreference, caps rendezvous.VideoEndpointCaps, control, baseline bool) (rendezvous.VideoHelloV2, uint8, winmedia.OutputColorInfo) {
+	sdr := sdrVideoCaps(caps, false)
+	if baseline {
+		return rendezvous.BuildControllerVideoOffer(sdr, rendezvous.VideoCodecH264, false, control), 0, winmedia.OutputColorInfo{}
+	}
+	offer := pref.videoOffer(sdr, cfg.VideoCodec, cfg.BindMedia == nil && cfg.Chroma444, control)
+	// Managed signaling and the legacy resident router cannot carry the
+	// signed color events. Never advertise a recovery path they cannot use.
+	switch cfg.Client.(type) {
+	case *viewerRoute, *workbenchSignalTransport:
+		return offer, 0, winmedia.OutputColorInfo{}
+	}
+	if cfg.Signaling != nil || coordinatorFor(cfg.Client) != nil {
+		return offer, 0, winmedia.OutputColorInfo{}
+	}
+	if out, ok := cfg.hdrOutput(pref); ok {
+		intent := rendezvous.VideoIntent{PreferredCodec: offer.PreferredCodec, AllowHDR: true, ControlMode: control}
+		if extra, err := rendezvous.BuildVideoOffer(colorVideoModes(caps, out), intent); err == nil && extra.Formats[0].ColorSpace == rendezvous.ColorSpaceHDR10 {
+			// Preserve the existing SDR order, including 8-bit AV1.
+			offer.Formats = append([]rendezvous.VideoFormat{extra.Formats[0]}, offer.Formats...)
+			return offer, rendezvous.VideoColorEventsV1, out
+		}
+	}
+	for _, f := range offer.Formats {
+		if f.Chroma == rendezvous.Chroma444 {
+			return offer, rendezvous.VideoColorEventsV1, winmedia.OutputColorInfo{}
+		}
+	}
+	return offer, 0, winmedia.OutputColorInfo{}
+}
+
 func selectedVideoFormat(ready *rendezvous.VideoReadyV2) rendezvous.VideoFormat {
 	if ready == nil {
 		return rendezvous.BaselineH264VideoFormat()
@@ -799,6 +978,9 @@ func validateVideoReady(hello *rendezvous.VideoHelloV2, ready *rendezvous.VideoR
 }
 
 func liveVideoFormat(f rendezvous.VideoFormat) bool {
+	if f.ColorSpace == rendezvous.ColorSpaceHDR10 {
+		return rendezvous.ValidateLiveVideoFormat(f) == nil
+	}
 	// H.264 v2 always advertises High 5.2. The H.264-only legacy
 	// exchange can also constrain the encoder to 5.1 through SDP.
 	if f.BitDepth != 8 || f.ColorSpace != rendezvous.ColorSpaceSDR {
@@ -822,7 +1004,10 @@ const videoBaselineAttempt = 0x48323634 // "H264", distinct from ordinary retry 
 
 // A video-only SRTCP BYE retires the failed source without terminating the
 // signed session. The viewer must still complete the pinned Hello/Ready retry.
-const av1EncoderFailed = "av1_encoder_failed"
+const (
+	av1EncoderFailed = "av1_encoder_failed"
+	hdrRequires420   = "source_hdr_requires_420"
+)
 
 var errSourceFormat = errors.New("video: source exceeds negotiated format")
 
@@ -1193,9 +1378,10 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 	}
 	defer stopSource()
 
-	ensureSourceStarted := func(hostIn *pairedHostInput, mode string, key sourceFormatKey, format rendezvous.VideoFormat) {
+	ensureSourceStarted := func(hostIn *pairedHostInput, mode string, key sourceFormatKey) {
+		format := key.format
 		sourceMu.Lock()
-		if sourceRunning {
+		if sourceRunning || activeTrack.Load() == nil {
 			sourceMu.Unlock()
 			return
 		}
@@ -1263,7 +1449,12 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 			}
 			// SourceWithControl binds AttachFrameTagForCodec to this codec
 			// and the capture timestamp before handing the AU to the sender.
-			ctl.VideoCodec, ctl.Chroma444, ctl.MaxH264Level = key.codec, key.chroma == rendezvous.Chroma444, key.level
+			ctl.VideoCodec, ctl.Chroma444, ctl.MaxH264Level = format.Codec, format.Chroma == rendezvous.Chroma444, key.level
+			// Only the signed HDR selection enables P010. For SDR, winmedia
+			// observes the real capture target and maps HDR to BT.709 NV12.
+			if format.ColorSpace == rendezvous.ColorSpaceHDR10 {
+				ctl.VideoFormat = format
+			}
 			var damage winmedia.CaptureDamageStats
 			ctl.OnCaptureDamage = func(s winmedia.CaptureDamageStats) { damage = s }
 			defer func() {
@@ -1386,7 +1577,10 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 		pair        rendezvous.PeerRecord
 		ready       rendezvous.VideoReady
 		baseline    *rendezvous.VideoReadyV2
-		helloDigest [sha256.Size]byte
+		original    []byte
+		output      winmedia.OutputColorInfo
+		colorLost   bool
+		resumeEpoch uint64
 	}
 	// Keep one pending Hello per paired peer. An authenticated peer can retry
 	// with a new session ID without accumulating abandoned negotiations.
@@ -1440,6 +1634,40 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 			grace = time.NewTimer(cfg.ReconnectGrace)
 			graceC = grace.C
 		}
+	}
+	// The host loop owns the pinned selection and retires it once. A lost
+	// notification is recovered by the next signed sync, never by sending
+	// SDR samples on a track whose Ready still identifies PQ or 4:4:4.
+	loseColor := func(reason string) {
+		h := hellos[sessionPeerID]
+		if h.colorLost || h.ready.VideoColorEvents == 0 || h.ready.VideoV2 == h.baseline {
+			return
+		}
+		h.colorLost = true
+		hellos[sessionPeerID] = h
+		// Join setup before stopping capture. Setup may still be between
+		// path verification and installing the source on the new track.
+		clearActiveEpoch("format_rejected")
+		epochDone = nil
+		stopSource()
+		r := h.ready.VideoV2
+		lost := rendezvous.VideoFormatLostPayload{SelectionID: r.SelectionID, Digest: r.Digest, Reason: reason}
+		if msg, err := rendezvous.SignEnvelope(cfg.Identity, sessionPeerID, rendezvous.KindVideoFormatLost, sessionID, sessionEpoch, 0, lost, cfg.Now()); err == nil {
+			_ = cfg.Client.SendRelay(sessionPeerID, msg)
+		}
+		startGrace()
+	}
+	// Workbench routes without color signaling can still use the existing
+	// authenticated video-only BYE and pinned, signed baseline handshake.
+	// CompareAndSwap makes concurrent source/policy notifications one-shot.
+	requestBaseline := func() bool {
+		if activeEp == nil || activeEp.encoderFailed == nil || !activeTrack.CompareAndSwap(activeEp.track, nil) {
+			return false
+		}
+		activeEp.releaseInput()
+		close(activeEp.encoderFailed)
+		stopSource()
+		return true
 	}
 	verified := make(chan *activeVideoHostEpoch, 1)
 	stopping := false
@@ -1784,14 +2012,29 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 				continue
 			}
 			reason := sourceByeReason(se.err)
-			if reason == byeSourceFailed && !errors.Is(se.err, winmedia.ErrCaptureLost) && !errors.Is(se.err, errRevoked) &&
-				!errors.Is(se.err, winmedia.ErrSelectionRequired) && !errors.Is(se.err, errSourceFormat) &&
-				activeEp != nil && activeEp.encoderFailed != nil && activeTrack.Load() == activeEp.track {
-				logLine("AV1 source failed, requesting H.264 fallback")
-				activeEp.releaseInput()
-				close(activeEp.encoderFailed)
-				stopSource()
-				continue
+			if reason == byeSourceFailed && !errors.Is(se.err, errRevoked) && !errors.Is(se.err, winmedia.ErrSelectionRequired) {
+				h := hellos[sessionPeerID]
+				f := selectedVideoFormat(h.ready.VideoV2)
+				if h.ready.VideoColorEvents != 0 && h.ready.VideoV2 != h.baseline {
+					why := cfg.colorLoss(f, h.output)
+					if why == "" {
+						why = "encoder_surface_lost"
+					}
+					loseColor(why)
+					continue
+				}
+				av1Failed := f.Codec == rendezvous.VideoCodecAV1 && !errors.Is(se.err, winmedia.ErrCaptureLost) && !errors.Is(se.err, errSourceFormat)
+				hdrChanged := f.Chroma == rendezvous.Chroma444 && activeEp != nil && activeEp.encoderFailed != nil && cfg.captureOutput().HDRActive
+				if (av1Failed || hdrChanged) && requestBaseline() {
+					logLine("video source format unavailable, requesting H.264 fallback")
+					continue
+				}
+				if hdrChanged {
+					// A disconnected track cannot send SRTCP. Retire capture
+					// now and recheck the output on the next verified track.
+					stopSource()
+					continue
+				}
 			}
 			if reason != rendezvous.ByeLocalClose {
 				logf("video source terminated (%s)", reason)
@@ -1808,6 +2051,14 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 			if sessionPeerID != "" {
 				if rec, _, err := cfg.Store.inbound(sessionPeerID); err != nil || !sameControllerPair(reservedPair, rec) || (sessionInput != nil && sessionInput.peerRemoved()) {
 					reset("local_revoked", rendezvous.ByeRevoked)
+				} else if h := hellos[sessionPeerID]; h.ready.VideoColorEvents != 0 && !h.colorLost && h.ready.VideoV2 != h.baseline &&
+					activeEp != nil && activeEp.verified.Load() {
+					if why := cfg.colorLoss(h.ready.VideoV2.Format, h.output); why != "" {
+						loseColor(why)
+					}
+				} else if activeEp != nil && activeEp.encoderFailed != nil && activeTrack.Load() == activeEp.track &&
+					selectedVideoFormat(h.ready.VideoV2).Chroma == rendezvous.Chroma444 && cfg.captureOutput().HDRActive {
+					requestBaseline()
 				}
 			}
 		case msg := <-cfg.Client.Incoming():
@@ -1873,6 +2124,54 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 			}
 			switch env.Kind {
 			case rendezvous.KindHello:
+				if env.Attempt == rendezvous.VideoSyncAttempt {
+					if sessionID == "" {
+						if consumeSessionNonce(cfg.Client, guard, msg, cfg.Now()) == nil {
+							why := rendezvous.ByeReconnectTimeout
+							if last := closed[msg.From]; last.id == env.SessionID && sameControllerPair(last.pair, rec) {
+								why = last.reason
+							}
+							guard.MarkTerminal(msg.From, env.SessionID, env.Epoch)
+							if hellos[msg.From].session == env.SessionID {
+								delete(hellos, msg.From)
+							}
+							sendBye(msg.From, env.SessionID, env.Epoch, why)
+						}
+						continue
+					}
+					h := hellos[msg.From]
+					binding := rendezvous.VideoColorBinding{HostPublic: cfg.Identity.Public, ControllerPublic: peerPub,
+						SessionID: sessionID, Epoch: sessionEpoch, OriginalHello: h.original, Ready: h.ready.VideoReadyPayload, Guard: guard}
+					if h.session != sessionID || h.ready.VideoV2 == h.baseline || !sameControllerPair(h.pair, rec) ||
+						binding.VerifySync(env, cfg.Now()) != nil {
+						reject("invalid_color_sync")
+						continue
+					}
+					r := h.ready.VideoV2
+					high := max(sessionEpoch, guard.CurrentEpoch(msg.From, sessionID))
+					p := rendezvous.VideoResumePayload{RequestNonce: env.Nonce, HighWater: high, SelectionID: r.SelectionID, Digest: r.Digest, Action: rendezvous.VideoResumeKeep}
+					if refresh(msg.From) != "" || high == ^uint64(0) || h.ready.ControlMode != "" && high >= uint64(^uint32(0)) {
+						p.Action = rendezvous.VideoResumeClose
+					} else if h.colorLost || cfg.colorLoss(r.Format, h.output) != "" {
+						h.colorLost = true
+						p.Action = rendezvous.VideoResumeBaseline
+					}
+					clearActiveEpoch("color_sync")
+					epochDone = nil
+					stopSource()
+					startGrace()
+					if p.Action != rendezvous.VideoResumeClose {
+						h.resumeEpoch = max(env.Epoch, high+1)
+					}
+					hellos[msg.From] = h
+					if reply, err := rendezvous.SignEnvelope(cfg.Identity, msg.From, rendezvous.KindVideoResume, sessionID, env.Epoch, env.Attempt, p, cfg.Now()); err == nil {
+						_ = cfg.Client.SendRelay(msg.From, reply)
+					}
+					if p.Action == rendezvous.VideoResumeClose {
+						reset("color_sync_closed", "")
+					}
+					continue
+				}
 				if err := consumeSessionNonce(cfg.Client, guard, msg, cfg.Now()); err != nil {
 					reject("hello_replay")
 					continue
@@ -1899,9 +2198,18 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 							narrowAudio(retry.Audio)
 						}
 					}
-					if env.Attempt == videoBaselineAttempt && env.Epoch == sessionEpoch+1 &&
-						h.baseline != nil && sha256.Sum256(env.Payload) == h.helloDigest {
+					expected := sessionEpoch + 1
+					if h.ready.VideoColorEvents != 0 {
+						expected = h.resumeEpoch
+					}
+					if env.Attempt == videoBaselineAttempt && expected > sessionEpoch && env.Epoch == expected &&
+						env.Epoch > guard.CurrentEpoch(msg.From, sessionID) && h.baseline != nil && bytes.Equal(env.Payload, h.original) {
+						if why := refresh(msg.From); why != "" {
+							refuse(env, why)
+							continue
+						}
 						h.ready.VideoV2 = h.baseline
+						h.colorLost = false
 						narrowAudio(h.ready.Audio)
 						hellos[msg.From] = h
 						reply, err := rendezvous.SignEnvelope(cfg.Identity, msg.From, rendezvous.KindReady, sessionID, env.Epoch, env.Attempt, h.ready, cfg.Now())
@@ -1981,22 +2289,23 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					ClipboardLazyFiles: hp.ClipboardLazyFiles && version == clipboardwire.Version2 && features.Files,
 				}
 				var baseline *rendezvous.VideoReadyV2
-				digest := sha256.Sum256(env.Payload)
+				var output winmedia.OutputColorInfo
+				original := env.Payload
 				if previous.session == env.SessionID {
 					// An earlier signed Ready may still be in flight. Retries must
 					// preserve even a legacy selection.
 					ready.VideoV2 = previous.ready.VideoV2
-					baseline, digest = previous.baseline, previous.helloDigest
+					ready.VideoColorEvents = previous.ready.VideoColorEvents
+					output, original = previous.output, previous.original
+					baseline = previous.baseline
 				} else if hp.VideoV2 != nil {
-					caps := videoCapsForHello(encodeCaps(), hp)
-					ready.VideoV2 = selectVideo(hp.VideoV2, caps, mode != "", env.SessionID)
-					if ready.VideoV2 != nil && ready.VideoV2.Format.Codec != "h264" && caps.Codecs["h264"].NV12 {
-						caps.Codecs = map[string]rendezvous.VideoCodecCaps{"h264": caps.Codecs["h264"]}
-						baseline = selectVideo(hp.VideoV2, caps, mode != "", env.SessionID)
-						if validateVideoReady(hp.VideoV2, baseline, mode != "") != nil {
-							baseline = nil
-						}
-					}
+					output = cfg.captureOutput()
+					ready.VideoV2, baseline, ready.VideoColorEvents = cfg.selectVideoForOutput(hp, encodeCaps(), mode != "", env.SessionID, output)
+				}
+				if _, err := rendezvous.VideoColorEventsEnabled(hp.VideoHelloPayload, ready.VideoReadyPayload); err != nil ||
+					ready.VideoColorEvents != 0 && !bytes.Equal(original, env.Payload) {
+					reject("video_color_mismatch")
+					continue
 				}
 				textEnabled := cfg.CertifyTextTarget != nil || (cfg.Fixture != nil && cfg.Fixture.mobileSetup != nil)
 				if hp.HasMobileFields() && (cfg.Resident != nil && cfg.Resident.execution != nil || cfg.desktopState() != hostOrdinaryDesktop || mobileReady(hp, &ready, textEnabled) != nil) {
@@ -2012,7 +2321,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 				} else {
 					update = cfg.advertiseRemoteUpdate(ctx, hp, &ready, superScreen)
 				}
-				hellos[msg.From] = helloCapabilities{update: update, hello: hp, audio: scope, peerVersion: hp.AppVersion, session: env.SessionID, pair: rec, ready: ready, baseline: baseline, helloDigest: digest}
+				hellos[msg.From] = helloCapabilities{update: update, hello: hp, audio: scope, peerVersion: hp.AppVersion, session: env.SessionID, pair: rec, ready: ready, baseline: baseline, original: original, output: output}
 				if c := coordinatorFor(cfg.Client); c != nil && baseline != nil {
 					if a := c.active(directKey{msg.From, env.SessionID}); a != nil && a.RouteGen == msg.RouteGen {
 						a.Session.mu.Lock()
@@ -2096,6 +2405,16 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 				}
 
 			case rendezvous.KindOffer:
+				// Reject retired selections before advancing the high-water
+				// mark. A delayed PQ Offer must not consume the SDR epoch.
+				hello := hellos[msg.From]
+				var payload rendezvous.SDPPayload
+				color := hello.session == env.SessionID && hello.ready.VideoColorEvents != 0
+				if color && (hello.colorLost || hello.resumeEpoch != 0 && env.Epoch < hello.resumeEpoch ||
+					rendezvous.DecodeVideoLeg(env.Payload, &payload) != nil || verifyVideoSDP(hello.ready.VideoV2, payload, "recvonly") != nil) {
+					reject("retired_color_selection")
+					continue
+				}
 				curEpoch, err := guard.AcceptOffer(msg.From, env.SessionID, env.Epoch, env.Nonce, cfg.Now())
 				if err != nil {
 					if last := closed[msg.From]; errors.Is(err, rendezvous.ErrSessionClosed) &&
@@ -2114,12 +2433,10 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					refuse(env, why)
 					continue
 				}
-				var payload rendezvous.SDPPayload
-				if rendezvous.DecodeVideoLeg(env.Payload, &payload) != nil || payload.SDP == "" {
+				if !color && rendezvous.DecodeVideoLeg(env.Payload, &payload) != nil || payload.SDP == "" {
 					reject("empty_sdp")
 					continue
 				}
-				hello := hellos[msg.From]
 				readOnly := payload.ControlMode == "" || (hello.session == env.SessionID && hello.ready.ControlMode == "")
 				if readOnly && strings.Contains("\n"+payload.SDP, "\nm=application ") {
 					reject("readonly_refused_sctp")
@@ -2182,7 +2499,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					continue
 				}
 				format := selectedVideoFormat(hello.ready.VideoV2)
-				if (mode != "" && !format.FrameProof) || verifyVideoSDP(hello.ready.VideoV2, payload, "recvonly") != nil {
+				if (mode != "" && !format.FrameProof) || !color && verifyVideoSDP(hello.ready.VideoV2, payload, "recvonly") != nil {
 					reject("video_format_mismatch")
 					refuse(env, rendezvous.ByeModeMismatch)
 					continue
@@ -2483,7 +2800,8 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					activeTrack: &activeTrack,
 				}
 
-				if format.Codec == rendezvous.VideoCodecAV1 && hello.baseline != nil {
+				legacy444 := format.Chroma == rendezvous.Chroma444 && !color && cfg.Source == "desktop" && !managed && !hello.hello.HasMobileFields()
+				if (format.Codec == rendezvous.VideoCodecAV1 || legacy444) && hello.baseline != nil {
 					epSess.encoderFailed = make(chan struct{})
 				}
 				activeEp = epSess
@@ -2495,6 +2813,10 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 				sessionPeerID = msg.From
 				sessionID = env.SessionID
 				sessionEpoch = env.Epoch
+				if hello.resumeEpoch != 0 {
+					hello.resumeEpoch = 0
+					hellos[msg.From] = hello
+				}
 
 				state(msg.From)
 
@@ -2698,7 +3020,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					fpsCap.Store(limitVideoFPS(0, format.MaxFPS))
 					encoderMode.Store(hostMode)
 					audioBitrateBps.Store(audio.DefaultBitrate)
-					key := sourceFormatKey{codec: format.Codec, profile: format.Profile, chroma: format.Chroma}
+					key := sourceFormatKey{format: format}
 					if format.Codec == "h264" {
 						key.level = negotiatedH264Level(pc.RemoteDescription())
 					}
@@ -2711,7 +3033,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					}
 					activeTrack.Store(s.track)
 					forceKey.Store(true)
-					ensureSourceStarted(hostIn, mode, key, format)
+					ensureSourceStarted(hostIn, mode, key)
 					if len(encodings) > 0 {
 						epochWorkers.Add(1)
 						go func() { defer epochWorkers.Done(); reporter.send(epCtx, pc, videoSSRC, s.track) }()
@@ -2779,7 +3101,11 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					case <-s.encoderFailed:
 						// Repeat across packet loss, including encoder-open failures
 						// before the first RTP packet. A new Offer cancels this epoch.
-						bye := &rtcp.Goodbye{Sources: []uint32{videoSSRC}, Reason: av1EncoderFailed}
+						reason := av1EncoderFailed
+						if legacy444 {
+							reason = hdrRequires420
+						}
+						bye := &rtcp.Goodbye{Sources: []uint32{videoSSRC}, Reason: reason}
 						for range 3 {
 							if pc.WriteRTCP([]rtcp.Packet{bye}) != nil || !sleepContext(epCtx, time.Second) {
 								break
@@ -2815,8 +3141,14 @@ type PairedVideoControllerConfig struct {
 	BindRemoteHostUpdate func(func(targetVersion string) error)
 	VideoCodec           string
 	Chroma444            bool
-	LocalDecodeCaps      *rendezvous.VideoEndpointCaps
-	formatRejected       <-chan uint64
+	HDR                  bool // standalone opt-in; a bound editor supersedes it
+	// Only a sink with a verified same-device P010 decoder and PQ presenter
+	// may provide its current HDR output. A codec probe alone is insufficient.
+	HDROutput func() (winmedia.OutputColorInfo, error)
+	// Each verified epoch gets a fresh stream from the ACKed local decoder.
+	decodeLoad      func(epoch uint64) <-chan decodeLoadSample
+	LocalDecodeCaps *rendezvous.VideoEndpointCaps
+	formatRejected  <-chan uint64
 	// Called after path verification, before the first AU or applied status.
 	OnNegotiatedFormat func(epoch uint64, format rendezvous.VideoFormat)
 	// BindMedia applies the latest saved settings before the sink starts and registers live updates.
@@ -2949,6 +3281,56 @@ func agreedVideoHello(hello rendezvous.VideoHelloPayload, ready rendezvous.Video
 	return hello
 }
 
+// An Offer can have been consumed even when its Answer never reached the
+// controller. Bind the host's high-water mark to a fresh, pinned Hello
+// before reconnecting or requesting the one permitted SDR fallback.
+func (cfg *PairedVideoControllerConfig) syncVideoColor(ctx context.Context, binding rendezvous.VideoColorBinding, highest uint64) (uint64, bool, error) {
+	peer := rendezvous.DeviceIDFromPublic(binding.HostPublic)
+	next, err := (rendezvous.VideoResumePayload{Action: rendezvous.VideoResumeKeep}).NextEpoch(highest, binding.Epoch, binding.Ready.ControlMode != "")
+	if err != nil {
+		return 0, false, err
+	}
+	for {
+		request, err := rendezvous.SignEnvelope(cfg.Identity, peer, rendezvous.KindHello, binding.SessionID, next,
+			rendezvous.VideoSyncAttempt, json.RawMessage(binding.OriginalHello), cfg.Now())
+		if err != nil {
+			return 0, false, err
+		}
+		if err := sendSignalContext(ctx, cfg.Client, peer, request); err != nil {
+			return 0, false, err
+		}
+		timer := time.NewTimer(cfg.OfferTimeout)
+	wait:
+		for {
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return 0, false, ctx.Err()
+			case <-timer.C:
+				break wait
+			case m := <-cfg.Client.Incoming():
+				e := m.Envelope
+				if m.From != peer || e.SessionID != binding.SessionID {
+					continue
+				}
+				if e.Kind == rendezvous.KindBye && rendezvous.VerifyEnvelope(e, binding.HostPublic, peer, cfg.Identity.DeviceID, cfg.Now()) == nil &&
+					consumeSessionNonce(cfg.Client, binding.Guard, m, cfg.Now()) == nil {
+					timer.Stop()
+					binding.Guard.MarkTerminal(peer, binding.SessionID, e.Epoch)
+					return 0, false, parseHostVideoEnd(e.Payload)
+				}
+				p, err := binding.VerifyResume(request, e, cfg.Now())
+				if err != nil {
+					continue
+				}
+				timer.Stop()
+				epoch, err := p.NextEpoch(highest, binding.Epoch, binding.Ready.ControlMode != "")
+				return epoch, p.Action == rendezvous.VideoResumeBaseline, err
+			}
+		}
+	}
+}
+
 // negotiateVideo retries HELLO on the same logical session until the paired
 // host authenticates its capabilities. The local sink outlives this exchange.
 func negotiateVideo(ctx context.Context, cfg *PairedVideoControllerConfig, rec rendezvous.PeerRecord,
@@ -3028,6 +3410,9 @@ func negotiateVideo(ctx context.Context, cfg *PairedVideoControllerConfig, rec r
 						return empty, errors.New("host did not accept read-only session")
 					}
 					if err := validateVideoReady(hello.VideoV2, ready.VideoV2, ready.ControlMode != ""); err != nil {
+						return empty, err
+					}
+					if _, err := rendezvous.VideoColorEventsEnabled(hello.VideoHelloPayload, ready.VideoReadyPayload); err != nil {
 						return empty, err
 					}
 					return ready, nil
@@ -3197,6 +3582,10 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 	if cfg.BindMedia != nil {
 		controls := &viewerMediaControls{
 			setMedia: func(c peerMediaConfig) {
+				if c.HDR {
+					ui, err := loadControllerUIConfig(cfg.UserDir)
+					c.HDR = err == nil && ui.ExperimentalFeatures
+				}
 				pref.setMedia(c)
 				playout.SetJitterMode(c.AudioJitterMode)
 			},
@@ -3216,6 +3605,9 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 	var selection *rendezvous.VideoReadyV2
 	var originalHello rendezvous.VideoHello
 	var originalReady rendezvous.VideoReady
+	var colorBinding *rendezvous.VideoColorBinding
+	var viewerOutput winmedia.OutputColorInfo
+	var fallbackRequested bool
 	forceBaseline := false
 	hello := rendezvous.VideoHello{AppVersion: localAppVersion(), VideoHelloPayload: rendezvous.VideoHelloPayload{
 		Video: true, ReadOnly: cfg.ReadOnly, Display: !cfg.ReadOnly, Audio: requestAudio,
@@ -3254,12 +3646,12 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 				sessionID = id
 			}
 			originalReady = rendezvous.VideoReady{}
+			colorBinding, fallbackRequested = nil, false
 			// With a bound editor the current gated preference supersedes
 			// the pipe snapshot, including when the user has turned it off.
-			offer := pref.videoOffer(decodeCaps, cfg.VideoCodec, cfg.BindMedia == nil && cfg.Chroma444, !hello.ReadOnly)
-			if forceBaseline {
-				offer = rendezvous.BuildControllerVideoOffer(decodeCaps, "h264", false, !hello.ReadOnly)
-			}
+			offer, events, output := cfg.videoOffer(pref, decodeCaps, !hello.ReadOnly, forceBaseline)
+			viewerOutput = output
+			hello.VideoColorEvents = events
 			hello.VideoV2 = &offer
 			originalHello = hello
 			ready, err := negotiateVideo(dialCtx, &cfg, rec, guard, watcher.Changes(), sessionID, hello, 1)
@@ -3532,6 +3924,53 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 				return err
 			}
 			return hostVideoEnd(rendezvous.ByeRevoked)
+		}
+
+		if colorBinding != nil {
+			syncCtx, stop := context.WithTimeout(dialCtx, 2*cfg.OfferTimeout)
+			next, lost, err := cfg.syncVideoColor(syncCtx, *colorBinding, epoch)
+			stop()
+			if err != nil {
+				if sinkExited.Load() {
+					return sinkResult()
+				}
+				if ctx.Err() != nil || err == hostVideoEnd(rendezvous.ByeLocalClose) {
+					return nil
+				}
+				if err == hostVideoEnd(rendezvous.ByeReconnectTimeout) {
+					forceBaseline = forceBaseline || fallbackRequested
+					continue
+				}
+				sendBye(byeRenderError)
+				return fmt.Errorf("video: color sync: %w", err)
+			}
+			epoch = next - 1
+			fallbackRequested = fallbackRequested || lost
+			if selection.Format.ColorSpace == rendezvous.ColorSpaceHDR10 {
+				out, ok := cfg.hdrOutput(pref)
+				fallbackRequested = fallbackRequested || !ok || !sameColorTarget(viewerOutput, out)
+			}
+		}
+		if fallbackRequested {
+			if forceBaseline || selectedVideoFormat(selection).Codec == rendezvous.VideoCodecH264 {
+				sendBye(byeRenderError)
+				return errors.New("video: baseline decoder rejected")
+			}
+			retryCtx, stop := context.WithTimeout(dialCtx, 2*cfg.OfferTimeout)
+			ready, err := negotiateVideo(retryCtx, &cfg, rec, guard, watcher.Changes(), sessionID, originalHello, epoch+1)
+			stop()
+			if err != nil {
+				sendBye(byeRenderError)
+				return fmt.Errorf("video: baseline negotiation: %w", err)
+			}
+			next := ready.VideoV2
+			if !ready.SameBaselineSessionScope(originalReady) || next == nil || next.Format.Codec != "h264" || next.Format.Chroma != rendezvous.Chroma420 ||
+				colorBinding != nil && next.SelectionID == selection.SelectionID {
+				sendBye(byeRenderError)
+				return errors.New("video: invalid baseline renegotiation")
+			}
+			originalReady, selection = ready, next
+			colorBinding, fallbackRequested, forceBaseline = nil, false, true
 		}
 
 		// Queued notifications predate the authoritative sample below.
@@ -3867,6 +4306,22 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 				return nil
 			}
 			continue
+		}
+
+		// The host can start and invalidate capture before our path check
+		// finishes. Even a lost Answer must lead through sync on retry.
+		if originalReady.VideoColorEvents != 0 && format.Codec != rendezvous.VideoCodecH264 {
+			if colorBinding == nil {
+				raw, err := json.Marshal(originalHello)
+				if err != nil {
+					epCancel()
+					closePeer()
+					return err
+				}
+				colorBinding = &rendezvous.VideoColorBinding{HostPublic: peerPub, ControllerPublic: cfg.Identity.Public,
+					SessionID: sessionID, OriginalHello: raw, Ready: originalReady.VideoReadyPayload, Guard: guard}
+			}
+			colorBinding.Epoch = epoch
 		}
 
 		// Wait for ANSWER, STALE, or terminal BYE.
@@ -4217,6 +4672,14 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 		}
 
 		// Epoch verified! Bind RTP reader + optional input channel.
+		if format.ColorSpace == rendezvous.ColorSpaceHDR10 {
+			if out, ok := cfg.hdrOutput(pref); !ok || !sameColorTarget(viewerOutput, out) {
+				epCancel()
+				closePeer()
+				fallbackRequested = true
+				continue
+			}
+		}
 		if cfg.OnNegotiatedFormat != nil {
 			cfg.OnNegotiatedFormat(epoch, format)
 		}
@@ -4258,10 +4721,11 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 			epWorkers.Add(1)
 			go func() { defer epWorkers.Done(); playout.receive(epCtx, audioToken, incomingAudioTrack) }()
 		}
+		load := pref.beginDecodeLoad(epoch, uint32(videoTrack.SSRC()), format, cfg.decodeLoad)
 		epWorkers.Add(1)
 		go func() { defer epWorkers.Done(); pref.feedback(epCtx, pc, rx) }()
 		var sourceBye chan rtcp.Packet
-		if format.Codec == rendezvous.VideoCodecAV1 {
+		if format.Codec == rendezvous.VideoCodecAV1 || format.Chroma == rendezvous.Chroma444 && colorBinding == nil {
 			sourceBye = make(chan rtcp.Packet, 1)
 		}
 		epWorkers.Add(1)
@@ -4271,6 +4735,7 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 			d := rtcpDemux{ssrc: uint32(videoTrack.SSRC()), epoch: epoch, direction: rtcpToViewer, bye: sourceBye}
 			d.read(epCtx, rx, &epWorkers, func(pkt rtcp.Packet) {
 				if s, ok := readEpochMediaStatus(pkt, d.ssrc, &last, format); ok {
+					pref.decodeApplied(d.ssrc, last, s, time.Now())
 					tsMapper.mu.Lock()
 					tsMapper.activeFPS = s.EffectiveFPS
 					tsMapper.mu.Unlock()
@@ -4311,6 +4776,7 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 			}
 			cfg.notifyTearDown(reason)
 			epWorkers.Wait()
+			pref.endDecodeLoad()
 			summary.finish()
 			if cfg.onApplied != nil {
 				cfg.onApplied(winmedia.ActiveMediaStatus{})
@@ -4402,13 +4868,22 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 				tearDownEpoch("local_close")
 				return nil
 
+			case sample, ok := <-load:
+				if !ok {
+					load = nil
+				} else {
+					pref.observeDecodeLoad(sample, time.Now())
+				}
+
 			case rejected := <-cfg.formatRejected:
 				if rejected == epoch {
 					break steady
 				}
 
 			case pkt := <-sourceBye:
-				if bye, ok := pkt.(*rtcp.Goodbye); ok && len(bye.Sources) == 1 && bye.Reason == av1EncoderFailed {
+				if bye, ok := pkt.(*rtcp.Goodbye); ok && len(bye.Sources) == 1 &&
+					(format.Codec == rendezvous.VideoCodecAV1 && bye.Reason == av1EncoderFailed ||
+						format.Chroma == rendezvous.Chroma444 && bye.Reason == hdrRequires420) {
 					break steady
 				}
 
@@ -4420,7 +4895,10 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 				tearDownEpoch("ip_changed")
 				goto nextEpoch
 
-			case <-epFail:
+			case failure := <-epFail:
+				if format.ColorSpace == rendezvous.ColorSpaceHDR10 && errors.Is(failure, errSourceFormat) {
+					break steady
+				}
 				statsTick.Stop()
 				rtpWatchTick.Stop()
 				if sinkExited.Load() {
@@ -4492,9 +4970,15 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 					cfg.OnVideoMetrics(stats.bytes.Load(), stats.skippedAUs.Load()+stats.notPresented.Load(), rtt)
 				}
 				now, resumeBy := time.Now(), displayClient.resumeBy.Load()
+				pref.tickDecodeLoad(now)
+				if format.ColorSpace == rendezvous.ColorSpaceHDR10 {
+					if out, ok := cfg.hdrOutput(pref); !ok || !sameColorTarget(viewerOutput, out) {
+						break steady
+					}
+				}
 				reason := recovery.check(now, cfg.VideoRxTimeout, resumeBy, decoderNeedsKey.Load(), pli)
 				if reason == "" && now.UnixNano() >= resumeBy && cfg.presentationStalled != nil && cfg.presentationStalled(epoch, now) {
-					if format.Codec == rendezvous.VideoCodecAV1 {
+					if format.Codec == rendezvous.VideoCodecAV1 || format.ColorSpace == rendezvous.ColorSpaceHDR10 {
 						break steady
 					}
 					reason = "presentation_timeout"
@@ -4516,6 +5000,14 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 					continue
 				}
 				env := msg.Envelope
+				if colorBinding != nil && env.Kind == rendezvous.KindVideoFormatLost {
+					// The binding verifies identity, the current selection and
+					// epoch, and consumes the session nonce exactly once.
+					if _, err := colorBinding.VerifyFormatLost(env, cfg.Now()); err == nil {
+						break steady
+					}
+					continue
+				}
 				if rendezvous.VerifyEnvelope(env, peerPub, rec.DeviceID, cfg.Identity.DeviceID, cfg.Now()) != nil {
 					continue
 				}
@@ -4543,32 +5035,11 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 				}
 			}
 		}
-		// Only codec failures on a verified epoch take this one-shot retry.
-		// Transport failures keep the selection and reconnect normally.
+		// A verified format failure retires the decoder before any sync.
 		statsTick.Stop()
 		rtpWatchTick.Stop()
 		tearDownEpoch("format_rejected")
-		if updates.pending.Load() == nil {
-			if forceBaseline || format.Codec == "h264" {
-				sendBye(byeRenderError)
-				return errors.New("video: baseline decoder rejected")
-			}
-			retryCtx, stop := context.WithTimeout(dialCtx, 2*cfg.OfferTimeout)
-			ready, err := negotiateVideo(retryCtx, &cfg, rec, guard, watcher.Changes(), sessionID, originalHello, epoch+1)
-			stop()
-			if err != nil {
-				sendBye(byeRenderError)
-				return fmt.Errorf("video: baseline negotiation: %w", err)
-			}
-			next := ready.VideoV2
-			if !ready.SameBaselineSessionScope(originalReady) || next == nil || next.Format.Codec != "h264" || next.Format.Chroma != rendezvous.Chroma420 {
-				sendBye(byeRenderError)
-				return errors.New("video: invalid baseline renegotiation")
-			}
-			originalReady.AppVersion = ready.AppVersion
-			selection = next
-			forceBaseline = true
-		}
+		fallbackRequested = true
 	nextEpoch:
 		if plan := updates.pending.Load(); plan != nil {
 			// Media may close before the signed terminal reaches signaling.

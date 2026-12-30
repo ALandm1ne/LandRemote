@@ -21,7 +21,9 @@ type videoPreference struct {
 	mu                    sync.Mutex
 	requestedFPS, refresh uint32
 	codec                 string
-	chroma444             bool
+	chroma444, hdr        bool
+	decodeCap             uint32 // temporary viewer ceiling, never saved to preferences
+	load                  *decodeLoadPolicy
 	media                 uint32 // packed FPS, encoder mode and Opus kbps
 	value                 atomic.Uint64
 	changed               chan struct{}
@@ -46,11 +48,16 @@ func (p *videoPreference) set(bps uint32) {
 }
 func (p *videoPreference) setMedia(c peerMediaConfig) {
 	mode, _ := winmedia.ParseEncoderMode(c.EncoderMode) // validated when selected
+	bps, media := c.BitrateMbps*winmedia.Mbps, mode<<16|c.AudioBitrateKbps
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.codec, p.chroma444 = c.VideoCodec, c.Chroma444
+	p.codec, p.chroma444, p.hdr = c.VideoCodec, c.Chroma444, c.HDR
+	if p.load != nil && (p.requestedFPS != c.FPSCap || p.media&0xffffff != media || p.current() != bps) {
+		p.load.cancelRequest()
+		p.decodeCap = p.load.confirmedCap
+	}
 	p.requestedFPS = c.FPSCap
-	p.publish(c.BitrateMbps*winmedia.Mbps, p.resolvedFPS()<<24|mode<<16|c.AudioBitrateKbps)
+	p.publish(bps, p.resolvedFPS()<<24|media)
 }
 
 // Snapshot user intent only at negotiation time. LRMP remains v1.
@@ -66,11 +73,14 @@ func (p *videoPreference) videoOffer(caps rendezvous.VideoEndpointCaps, codec st
 	return rendezvous.BuildControllerVideoOffer(caps, codec, chroma444 || p.chroma444, control)
 }
 
-func (p *videoPreference) resolvedFPS() uint32 {
+func (p *videoPreference) baseFPS() uint32 {
 	if p.requestedFPS != 0 || p.refresh == 0 {
 		return p.requestedFPS
 	}
 	return max(winmedia.MinFPSCap, min(winmedia.MaxFPSCap, p.refresh))
+}
+func (p *videoPreference) resolvedFPS() uint32 {
+	return minNonZeroFPS(p.baseFPS(), p.decodeCap)
 }
 func (p *videoPreference) setRefresh(hz uint32) {
 	p.mu.Lock()
@@ -79,12 +89,84 @@ func (p *videoPreference) setRefresh(hz uint32) {
 		return
 	}
 	p.refresh = hz
+	if p.load != nil && p.requestedFPS == 0 {
+		p.load.cancelRequest()
+		p.decodeCap = p.load.confirmedCap
+	}
 	media := p.resolvedFPS()<<24 | p.media&0xffffff
 	if media == p.media {
 		p.wake()
 		return
 	}
 	p.publish(p.current(), media)
+}
+
+// Only an ACKed software decoder can supply load windows. Each epoch uses a
+// separate local channel and a fresh LRMS sequence space, including read-only.
+func (p *videoPreference) beginDecodeLoad(epoch uint64, ssrc uint32, f rendezvous.VideoFormat, source func(uint64) <-chan decodeLoadSample) <-chan decodeLoadSample {
+	if source == nil || epoch == 0 || f.Codec != rendezvous.VideoCodecHEVC || f.Chroma != rendezvous.Chroma444 || f.BitDepth != 8 {
+		return nil
+	}
+	ch := source(epoch)
+	if ch != nil {
+		p.mu.Lock()
+		p.load = &decodeLoadPolicy{epoch: epoch, ssrc: ssrc, negotiated: f.MaxFPS}
+		p.mu.Unlock()
+	}
+	return ch
+}
+
+func (p *videoPreference) endDecodeLoad() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.load = nil
+	p.setDecodeCap(0)
+}
+
+// Called under mu. LRMP carries the lower ceiling, and the host still applies
+// its independent BWE AutoFPSCap. Neither affects the user's requested FPS.
+func (p *videoPreference) setDecodeCap(cap uint32) {
+	if cap != p.decodeCap {
+		p.decodeCap = cap
+		p.publish(p.current(), p.resolvedFPS()<<24|p.media&0xffffff)
+	}
+}
+
+func (p *videoPreference) observeDecodeLoad(s decodeLoadSample, now time.Time) {
+	var limited bool
+	p.mu.Lock()
+	if d := p.load; d != nil {
+		wasLimited := d.limited
+		d.observe(s, now, p.baseFPS())
+		limited = d.limited && !wasLimited
+		p.setDecodeCap(d.cap())
+	}
+	p.mu.Unlock()
+	if limited && p.report != nil {
+		p.report("decode load: overloaded at minimum FPS")
+	}
+}
+
+func (p *videoPreference) tickDecodeLoad(now time.Time) {
+	var status string
+	p.mu.Lock()
+	if d := p.load; d != nil {
+		status = d.tick(now, p.baseFPS())
+		p.setDecodeCap(d.cap())
+	}
+	p.mu.Unlock()
+	if status != "" && p.report != nil {
+		p.report("decode load: " + status)
+	}
+}
+
+func (p *videoPreference) decodeApplied(ssrc, seq uint32, status winmedia.ActiveMediaStatus, now time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if d := p.load; d != nil {
+		d.applied(ssrc, seq, status, now)
+		p.setDecodeCap(d.cap())
+	}
 }
 
 // Called under mu so both APP packets describe the same selection.
@@ -108,12 +190,16 @@ func (p *videoPreference) wake() {
 	}
 }
 func (p *videoPreference) packets(ssrc uint32) []rtcp.Packet {
+	packets, _ := p.packetBatch(ssrc)
+	return packets
+}
+func (p *videoPreference) packetBatch(ssrc uint32) ([]rtcp.Packet, uint32) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	value := p.value.Load()
 	data := binary.BigEndian.AppendUint32(nil, uint32(value>>32))
 	data = binary.BigEndian.AppendUint32(data, p.media)
-	return []rtcp.Packet{bitratePacket(ssrc, value), &rtcp.ApplicationDefined{SSRC: ssrc, Name: "LRMP", Data: data}}
+	return []rtcp.Packet{bitratePacket(ssrc, value), &rtcp.ApplicationDefined{SSRC: ssrc, Name: "LRMP", Data: data}}, uint32(value >> 32)
 }
 func applyMediaPacket(packet rtcp.Packet, last *uint32, fpsCap, encoderMode, audioBitrate *atomic.Uint32) bool {
 	return applyEpochMediaPacket(packet, last, fpsCap, encoderMode, audioBitrate, rendezvous.VideoFormat{}, 0)
@@ -245,7 +331,15 @@ func (p *videoPreference) feedback(ctx context.Context, pc *webrtc.PeerConnectio
 	p.status()
 	for {
 		if t := rx.Track(); t != nil && t.SSRC() != 0 {
-			_ = pc.WriteRTCP(p.packets(uint32(t.SSRC())))
+			ssrc := uint32(t.SSRC())
+			packets, version := p.packetBatch(ssrc)
+			if pc.WriteRTCP(packets) == nil {
+				p.mu.Lock()
+				if p.load != nil && version == uint32(p.value.Load()>>32) {
+					p.load.sent(ssrc, time.Now())
+				}
+				p.mu.Unlock()
+			}
 		}
 		select {
 		case <-ctx.Done():

@@ -35,6 +35,7 @@ func parseDesktopMedia(line []byte, op string) (desktopRequest, bool) {
 			peerMediaConfig
 			DeviceID string `json:"deviceId"`
 			ID       string `json:"id"`
+			HDR      *bool  `json:"hdr"`
 		}
 		if err := decodeSettings(line, &msg, mediaFields...); err != nil || msg.Version != 1 || validatePeerMediaConfig(msg.peerMediaConfig) != nil {
 			return q, false
@@ -47,7 +48,7 @@ func parseDesktopMedia(line []byte, op string) (desktopRequest, bool) {
 			id = msg.ID
 		}
 		_, err := hex.DecodeString(id)
-		allowed := append([]string{"v", "op", "deviceId", "id", "videoCodec", "chroma444", "audioOutputDeviceId"}, mediaFields...)
+		allowed := append([]string{"v", "op", "deviceId", "id", "videoCodec", "chroma444", "hdr", "audioOutputDeviceId"}, mediaFields...)
 		fields, fieldErr := qtFieldsWithNullable(line, []string{"audioOutputDeviceId"}, allowed...)
 		if fieldErr != nil {
 			return q, false
@@ -66,6 +67,9 @@ func parseDesktopMedia(line []byte, op string) (desktopRequest, bool) {
 				return q, false
 			}
 			msg.chroma444Present = true
+		}
+		if msg.HDR != nil {
+			msg.peerMediaConfig.HDR, msg.hdrPresent = *msg.HDR, true
 		}
 		q.MediaPrefs, q.DeviceID = msg.peerMediaConfig, id
 		return q, err == nil && len(id) == 64 && strings.ToLower(id) == id

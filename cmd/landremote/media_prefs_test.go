@@ -660,3 +660,62 @@ func TestMediaPrefsExplicitDefaultsStayPinned(t *testing.T) {
 		t.Fatal("lost explicit choices equal to global defaults", o)
 	}
 }
+
+func TestMediaPrefsHDRSparseOverrides(t *testing.T) {
+	dir, id := t.TempDir(), strings.Repeat("ab", 32)
+	putPrefsFixture(t, filepath.Join(dir, "prefs.json"), `{"version":1,"global":{"media":{"hdr":true}}}`)
+	saved, err := updateMediaPrefs(dir, id, func(c peerMediaConfig) (peerMediaConfig, error) {
+		c.FPSCap = 60
+		return c, nil
+	})
+	if err != nil || !saved.HDR || readSessionPrefs(t, dir).Peers[id].Media.HDR != nil {
+		t.Fatalf("unrelated edit pinned or lost inherited HDR: %+v %v", saved, err)
+	}
+	for _, on := range []bool{false, true} {
+		saved, err = updateMediaPrefs(dir, id, func(c peerMediaConfig) (peerMediaConfig, error) {
+			c.HDR = on
+			return c, nil
+		})
+		if err != nil || saved.HDR != on || saved.FPSCap != 60 {
+			t.Fatalf("HDR edit: %+v %v", saved, err)
+		}
+		got, o, err := loadPeerMediaAndMetadata(dir, id)
+		if err != nil || got != saved || o.Media.HDR == nil || *o.Media.HDR != on {
+			t.Fatalf("HDR override lost on reload: %+v %v", got, err)
+		}
+	}
+}
+
+func TestMediaPrefsHDRWire(t *testing.T) {
+	id := strings.Repeat("ab", 32)
+	model := trayModel{o: residentOptions{dir: t.TempDir()}}
+	base := `{"v":1,"op":"set-media-prefs","deviceId":"` + id + `","bitrateMbps":0,"fpsCap":0,"encoderMode":"auto","audioBitrateKbps":128,"audioJitterMode":"balanced"`
+	for _, tc := range []struct {
+		extra string
+		pin   *bool
+	}{
+		{"", nil},
+		{`,"hdr":false`, new(false)}, // Explicitly pin even when equal to the global default.
+		{`,"hdr":true`, new(true)},
+		{`,"videoCodec":"hevc","chroma444":false`, new(true)},
+		{`,"hdr":false`, new(false)},
+		{"", new(false)},
+	} {
+		q, ok := parseDesktopRequest([]byte(base + tc.extra + "}"))
+		if !ok {
+			t.Fatalf("rejected edit %s", tc.extra)
+		}
+		if err := model.setMediaPrefs(q.DeviceID, q.MediaPrefs, q.OutputPresent); err != nil {
+			t.Fatal(err)
+		}
+		got, o, err := loadPeerMediaAndMetadata(model.o.dir, id)
+		if err != nil || got.HDR != (tc.pin != nil && *tc.pin) || !reflect.DeepEqual(o.Media.HDR, tc.pin) {
+			t.Fatalf("wrong HDR edit %s: %+v %v", tc.extra, got, err)
+		}
+	}
+	for _, bad := range []string{`"hdr":null`, `"hdr":1`, `"hdr":"on"`, `"HDR":true`, `"hdr":false,"hdr":true`} {
+		if _, ok := parseDesktopRequest([]byte(base + "," + bad + "}")); ok {
+			t.Fatalf("accepted invalid edit %s", bad)
+		}
+	}
+}
