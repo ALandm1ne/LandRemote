@@ -160,8 +160,9 @@ void Shell::attach(QQuickWindow *w, bool registerTray)
     checkTray.start(3000);
 }
 
-void Shell::setViewerFullscreen(bool fullscreen) {
-    exitViewerFullscreen->setVisible(fullscreen && !exiting);
+void Shell::setFullscreenViewerCount(int count) {
+    exitViewerFullscreen->setText(count > 1 ? tr("退出全部远控全屏（%1）").arg(count) : tr("退出远控全屏"));
+    exitViewerFullscreen->setVisible(count > 0 && !exiting);
 }
 
 void Shell::syncTheme(bool dark) {
@@ -337,6 +338,7 @@ void Shell::exitForSystemShutdown() {
 void Shell::cleanupTray() {
     if (exiting) return;
     exiting = true;
+    setFullscreenViewerCount(0);
     emit shuttingDown();
     checkTray.stop();
     updateMarker(false);

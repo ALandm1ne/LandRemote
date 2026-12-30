@@ -28,7 +28,7 @@ public:
     void present(PresentationReason reason);
     void cleanupTray();
     Q_INVOKABLE void syncTheme(bool dark);
-    Q_INVOKABLE void setViewerFullscreen(bool fullscreen);
+    Q_INVOKABLE void setFullscreenViewerCount(int count);
     QScreen *currentScreen() const { return window ? window->screen() : nullptr; }
     Q_INVOKABLE void closeWindow();
     Q_INVOKABLE void hideToTray();

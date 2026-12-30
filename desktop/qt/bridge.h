@@ -1,7 +1,9 @@
 #pragma once
+#include <QHash>
 #include <QJsonObject>
 #include <QProcess>
 #include <QQueue>
+#include <QSet>
 #include <QTimer>
 #include <QVariantList>
 #include <QPointer>
@@ -15,6 +17,7 @@
 class Bridge final : public QObject {
     Q_OBJECT
     Q_PROPERTY(QVariantList devices READ devices NOTIFY devicesChanged)
+    Q_PROPERTY(QVariantList viewerSessions READ viewerSessions NOTIFY viewerSessionsChanged)
     Q_PROPERTY(QVariantList controllers READ controllers NOTIFY hostAccessChanged)
     Q_PROPERTY(QVariantMap activeInbound READ activeInbound NOTIFY hostAccessChanged)
     Q_PROPERTY(QVariantMap groupState READ groupState NOTIFY hostAccessChanged)
@@ -213,6 +216,7 @@ public:
                                      const QString &localDir, const QString &conflictPolicy);
     Q_INVOKABLE void fileManagerTaskAction(const QString &deviceId, const QString &transferId, const QString &action);
     Q_INVOKABLE void clearFileManagerTasks(const QString &deviceId);
+    Q_INVOKABLE bool selectFileManager(const QString &deviceId);
     Q_INVOKABLE void setFileManagerOpen(bool open);
     void open(const QString &stateDir, quintptr hostWindow = 0);
     void shutdown();
@@ -259,7 +263,8 @@ public:
     bool hideOnWindowClose() const { return preferencesAvailable() && configured && mode == "hide"; }
     bool busy() const;
     bool refreshing() const;
-    bool hasActiveViewer() const { return !viewerId.isEmpty() || pending == "start" || pending == "assist-connect"; }
+    QVariantList viewerSessions() const { return viewerRows; }
+    bool hasActiveViewer() const;
     bool canDisconnect() const { return hostManageable() && disconnectAllowed; }
     bool canRevokeControl() const { return canDisconnect() && policy == "allowed"; }
     QString controlPolicy() const { return hostManageable() ? policy : QStringLiteral("unavailable"); }
@@ -269,7 +274,9 @@ public:
     Q_INVOKABLE void refresh();
     Q_INVOKABLE void startDevice(const QString &id, bool readOnly = false);
     Q_INVOKABLE void stopViewer();
-    QVariantMap remoteHostUpdate() const { return remoteUpdateInfo; }
+    Q_INVOKABLE void stopViewerFor(const QString &deviceId);
+    Q_INVOKABLE void setFocusedViewer(const QString &deviceId);
+    QVariantMap remoteHostUpdate() const { return viewers.value(primaryViewer).update; }
     Q_INVOKABLE bool requestRemoteHostUpdate();
     bool requestViewerUpdate(const QString &session, qint64 generation);
     Q_INVOKABLE void revealDevice(const QString &id);
@@ -293,7 +300,9 @@ signals:
     void groupVaultCreated(const QString &secretKey, const QString &vaultJson);
     void groupActionFinished(const QString &op, bool ok, const QString &message);
     void bridgeRestarted();
+    void viewerSessionsChanged();
     void viewerSessionStarted(QVariantMap descriptor);
+    void viewerSessionEndedFor(QString deviceId);
     void viewerSessionEnded();
     void remoteHostUpdateChanged();
     void viewerUpdateChanged(QString session, qint64 generation, QVariantMap status);
@@ -352,12 +361,26 @@ private:
     int exitCode = -1;
     std::optional<bool> shutdownVerdict;
     QByteArray buffer;
-    QString pending, viewerId, stopId;
-    bool ephemeralViewer_ = false;
-    QString remoteOffer;
-    qint64 remoteGeneration = 0;
-    QVariantMap remoteUpdateInfo;
-    void setViewerUpdate(const QJsonObject &descriptor);
+    QString pending, pendingSession, pendingDevice;
+    struct ViewerEntry {
+        QString device, pipe, offer;
+        bool ephemeral = false;
+        qint64 generation = 0;
+        QVariantMap update;
+    };
+    // Keys are local, single-use session IDs. Attachment tokens never enter the model.
+    QHash<QString, ViewerEntry> viewers;
+    QVariantList viewerRows;
+    QString primaryViewer;
+    bool supportsViewerSet = false;
+    QQueue<QString> viewerStops;
+    QQueue<QJsonObject> viewerStarts;
+    std::optional<QString> viewerFocus;
+    QString sessionForDevice(const QString &device) const;
+    void enqueueStop(const QString &session);
+    bool syncViewers(const QJsonObject &reply, const QSet<QString> &devices);
+    void clearViewers();
+    static void readViewerUpdate(ViewerEntry &entry, const QJsonObject &descriptor);
     QString configSecret; // only until the config reply has been filtered
     QJsonObject queued, deferredClose;
     // Only the identities and flags needed to correlate a reply survive a write.
@@ -374,6 +397,7 @@ private:
     QVariantMap transferInfo;
     QVariantMap fileManagerInfo;
     QQueue<QJsonObject> fileManagerQueue;
+    QString fileManagerSession;
     bool fileManagerOpen = false;
     const QString version = QStringLiteral(LANDREMOTE_VERSION);
     QString commit = QStringLiteral(LANDREMOTE_COMMIT);

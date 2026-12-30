@@ -205,18 +205,86 @@ ApplicationWindow {
         clearUpdateIntent()
         if (!id) blockInstall(qsTr("无法开始安装，请重新确认更新。"))
     }
-    property var viewer: null
-    readonly property bool viewerFullscreen: !!viewer && viewer.visibility === Window.FullScreen
-    onViewerFullscreenChanged: shell.setViewerFullscreen(viewerFullscreen)
+    property var viewerWindows: Object.create(null)
+    property string focusedViewerId: ""
+    property bool closingViewers: false
+    // Compatibility for single-window consumers. Actions always use a device ID.
+    readonly property var viewer: viewerWindows[focusedViewerId] || Object.values(viewerWindows)[0] || null
+    readonly property var fullscreenViewers: Object.values(viewerWindows).filter(w => w.visibility === Window.FullScreen)
+    readonly property bool viewerFullscreen: fullscreenViewers.length > 0
+    onFullscreenViewersChanged: shell.setFullscreenViewerCount(fullscreenViewers.length)
+
+    function updateViewerFocus(window) {
+        const id = window.descriptor.deviceId
+        if (closingViewers || viewerWindows[id] !== window) return
+        if (window.active && window.visible && window.visibility !== Window.Minimized && !window.ending) {
+            if (focusedViewerId === id) return
+            focusedViewerId = id
+        } else {
+            // The previous window can lose activation after the next one gained it.
+            if (focusedViewerId !== id) return
+            focusedViewerId = ""
+        }
+        bridge.setFocusedViewer(focusedViewerId)
+    }
+    function startViewer(descriptor) {
+        if (closingViewers) return
+        const id = descriptor.deviceId, sessionId = descriptor.sessionId
+        const previous = viewerWindows[id]
+        if (previous) {
+            if (previous.descriptor.sessionId === sessionId) return
+            previous.finish(false)
+        }
+        const window = viewerFactory.createObject(null, { descriptor: descriptor })
+        if (!window) {
+            bridge.stopViewerFor(id)
+            return
+        }
+        window.screen = root.screen
+        window.x = root.x
+        window.y = root.y
+        const next = Object.assign(Object.create(null), viewerWindows)
+        next[id] = window
+        viewerWindows = next
+        window.finished.connect(function(userClose) {
+            if (viewerWindows[id] === window && window.descriptor.sessionId === sessionId) {
+                // A closing window can finish before the platform reports blur.
+                root.updateViewerFocus(window)
+                const remaining = Object.assign(Object.create(null), viewerWindows)
+                delete remaining[id]
+                viewerWindows = remaining
+                if (userClose && !closingViewers) bridge.stopViewerFor(id)
+            }
+            window.destroy()
+        })
+        window.start()
+    }
+    function revealViewer(id) {
+        const window = viewerWindows[id]
+        bridge.revealDevice(id)
+        if (!window || window.ending) return
+        if (window.visibility === Window.Minimized) window.showNormal()
+        else if (!window.visible) window.show()
+        window.raise()
+        window.requestActivate()
+    }
     Component {
         id: viewerFactory
         RemoteViewerWindow {
             id: viewerWindow
+            title: {
+                const name = descriptor.deviceName || qsTr("远程桌面")
+                const duplicate = Object.values(root.viewerWindows).some(other =>
+                    other !== viewerWindow && other.descriptor.deviceName === viewerWindow.descriptor.deviceName)
+                return (duplicate ? name + " · " + descriptor.deviceId.slice(0, 6) : name) + " · LandRemote"
+            }
+            onActiveChanged: root.updateViewerFocus(viewerWindow)
+            onVisibilityChanged: root.updateViewerFocus(viewerWindow)
             viewerShortcuts: root.bridge.viewerShortcuts
             trayAvailable: root.shell.trayAvailable
             globalOutputId: root.bridge.audioOutputDeviceId
-            fileManagerAvailable: !descriptor.ephemeral && !!root.bridge.fileManager.available
-                && root.bridge.fileManager.deviceId === descriptor.deviceId
+            fileManagerAvailable: !descriptor.ephemeral && root.bridge.devices.some(row =>
+                row.deviceId === viewerWindow.descriptor.deviceId && row.canFileManager)
             onFileManagerRequested: {
                 if (root.visibility === Window.Minimized) root.showNormal()
                 else root.show()
@@ -227,28 +295,16 @@ ApplicationWindow {
         }
     }
     function openFileManager(deviceId, deviceName) {
-        if (hasModal || !bridge.fileManager.available || bridge.fileManager.deviceId !== deviceId) return
+        if (hasModal || !bridge.selectFileManager(deviceId)) return
         fileManagerDialog.showFor(deviceId, deviceName || "")
     }
     Connections {
         target: root.bridge
-        function onViewerSessionStarted(descriptor) {
-            const window = viewerFactory.createObject(null, { descriptor: descriptor })
-            if (!window) { root.bridge.stopViewer(); return }
-            window.screen = root.screen
-            window.x = root.x
-            window.y = root.y
-            root.viewer = window
-            window.finished.connect(function(userClose) {
-                if (root.viewer === window) {
-                    root.viewer = null
-                    if (userClose) root.bridge.stopViewer()
-                }
-                window.destroy()
-            })
-            window.start()
+        function onViewerSessionStarted(descriptor) { root.startViewer(descriptor) }
+        function onViewerSessionEndedFor(deviceId) {
+            const window = root.viewerWindows[deviceId]
+            if (window) window.finish(false)
         }
-        function onViewerSessionEnded() { if (root.viewer) root.viewer.finish(false) }
         function onChanged() {
             if (endInbound.opened && !root.bridge.canDisconnect) endInbound.close()
             if (!root.installOrigin) return
@@ -308,12 +364,15 @@ ApplicationWindow {
     Connections {
         target: root.shell
         function onExitViewerFullscreenRequested() {
-            if (root.viewerFullscreen) root.viewer.exitFullscreen()
+            for (const window of root.fullscreenViewers) window.exitFullscreen()
         }
         function onShuttingDown() {
+            root.closingViewers = true
+            root.focusedViewerId = ""
             root.showUpdatesAfterModal = false
             root.clearUpdateIntent()
-            if (root.viewer) root.viewer.finish(false, root.bridge.updateHandoffCommitted)
+            for (const window of Object.values(root.viewerWindows))
+                window.finish(false, root.bridge.updateHandoffCommitted)
         }
         function onSettingsRequested() { if (!root.otherModal) settings.showPage(0) }
         function onUpdatesRequested() { if (!root.otherModal) settings.openUpdates() }
@@ -670,9 +729,18 @@ ApplicationWindow {
         devices: !root.managedInstallation ? root.bridge.devices : root.bridge.devices.map(row =>
             row.phase === "ready" && row.canAttemptViewer === false ? Object.assign({}, row, {phase: "unknown"}) : row)
         selectedId: root.selectedId
-        viewerDeviceId: root.viewer ? root.viewer.descriptor.deviceId || "" : ""
-        viewerMode: !root.viewer ? "" : root.viewer.reconnecting ? "reconnecting"
-            : root.viewer.canControl ? "control" : root.viewer.descriptor.readOnly ? "readOnly" : ""
+        activeViewerIds: Object.keys(root.viewerWindows)
+        viewerModes: {
+            const modes = Object.create(null)
+            for (const session of root.bridge.viewerSessions) {
+                const window = root.viewerWindows[session.deviceId]
+                modes[session.deviceId] = !window || session.state === "closing" || session.state === "closed" ? "closing"
+                    : window.reconnecting || session.state === "reconnecting" ? "reconnecting"
+                    : window.descriptor.readOnly || session.readOnly ? "readOnly"
+                    : window.canControl ? "control" : ""
+            }
+            return modes
+        }
         actionsEnabled: root.bridge.controllerAvailable && !root.bridge.busy && !root.accessBlocked
         assistanceEnabled: !root.managed && !root.accessBlocked
         hostGroupContent: Views.HostGroupWorkspace {
@@ -710,7 +778,7 @@ ApplicationWindow {
         onSelectionRequested: id => root.selectedId = id
         onStartRequested: id => root.bridge.startDevice(id, false)
         onReadOnlyRequested: id => root.bridge.startDevice(id, true)
-        onRevealViewerRequested: id => root.bridge.revealDevice(id)
+        onRevealViewerRequested: id => root.revealViewer(id)
         onClipboardRequested: value => root.bridge.setClipboardSync(root.selectedId, value)
         onFileTransferRequested: value => root.bridge.setFileTransfer(root.selectedId, value)
         onSuperScreenRequested: value => root.bridge.setSuperScreenOnConnect(root.selectedId, value)
@@ -728,6 +796,8 @@ ApplicationWindow {
         }
         onSendFilesRequested: {
             sendDialog.peer = root.selectedId
+            sendDialog.peerName = workspace.device?.name || root.selectedId
+            sendDialog.sessionId = root.viewerWindows[root.selectedId]?.descriptor.sessionId || ""
             destDir.clear()
             sendDialog.open()
         }
@@ -768,7 +838,8 @@ ApplicationWindow {
                 }
                 RowLayout {
                     id: progressRow
-                    readonly property var info: root.bridge.transfer
+                    readonly property var info: !root.bridge.transfer.deviceId || root.bridge.transfer.deviceId === root.selectedId
+                        ? root.bridge.transfer : ({})
                     visible: !!info.state
                     Layout.fillWidth: true; Layout.preferredHeight: 42
                     Layout.leftMargin: 16; Layout.rightMargin: 16; spacing: 10
@@ -940,8 +1011,7 @@ ApplicationWindow {
                 width: mediaScroll.availableWidth - mediaScroll.effectiveScrollBarWidth
                 prefs: deviceMedia.draft
                 outputBridge: root.bridge
-                outputState: root.viewer && root.viewer.descriptor.deviceId === root.selectedId
-                    ? root.bridge.audioOutputState : ({})
+                outputState: root.viewerWindows[root.selectedId]?.output || ({})
                 experimentalFeatures: root.bridge.experimentalFeatures
                 monitorRefreshHz: root.shell.currentScreen && root.shell.currentScreen.refreshRate > 1
                     ? Math.round(root.shell.currentScreen.refreshRate) : 60
@@ -972,7 +1042,9 @@ ApplicationWindow {
     Views.KleinDialog {
         id: sendDialog; objectName: "sendFilesDialog"
         property string peer
-        title: qsTr("发送文件…")
+        property string peerName
+        property string sessionId
+        title: qsTr("发送文件到 %1").arg(peerName)
         width: Math.min(420, root.width - 40)
         contentItem: ColumnLayout {
             Views.PlainLabel { text: qsTr("对方保存目录（可选）") }
@@ -982,11 +1054,15 @@ ApplicationWindow {
             Views.ViewButton { text: qsTr("取消"); onClicked: sendDialog.close() }
             Views.ViewButton {
                 text: qsTr("选择文件…"); role: "primary"
+                enabled: !sendDialog.sessionId || root.viewerWindows[sendDialog.peer]?.descriptor.sessionId === sendDialog.sessionId
                 onClicked: {
-                    const peer = sendDialog.peer, dir = destDir.text
+                    const peer = sendDialog.peer, session = sendDialog.sessionId, dir = destDir.text
                     sendDialog.close()
                     const paths = root.bridge.pickFiles()
-                    if (paths.length) root.bridge.sendFiles(peer, paths, dir)
+                    // The native picker runs a nested event loop. A replacement
+                    // session on the same device must not inherit this request.
+                    if (paths.length && (root.viewerWindows[peer]?.descriptor.sessionId || "") === session)
+                        root.bridge.sendFiles(peer, paths, dir)
                 }
             }
         }

@@ -697,9 +697,9 @@ func TestDesktopBridgeUpdateHandoff(t *testing.T) {
 		t.Fatal("premature drain or incorrect transaction", h.req)
 	}
 	h.decision <- nil
-	waitUpdate(t, b.updater, func(s DesktopUpdateStatus) bool { return stops.Load() == 2 })
+	waitUpdate(t, b.updater, func(s DesktopUpdateStatus) bool { return stops.Load() == 1 })
 	checkInstallBusy(t, b, "draining")
-	// BeginMaintenance cancels the viewer once. StopOutbound cancels again
+	// BeginMaintenance cancels once. StopOutbound joins that same cleanup
 	// and must wait for done before polling the host.
 	if host.begins != 1 || host.polls != 0 || h.commits != 0 || !isMaintenanceAdmissionActive(b.dir) {
 		t.Fatal("did not wait for viewer exit")
@@ -711,7 +711,7 @@ func TestDesktopBridgeUpdateHandoff(t *testing.T) {
 	waitUpdate(t, b.updater, func(s DesktopUpdateStatus) bool { return s.State == "launching" })
 	r := desktopUpdateRPC(t, b, `{"v":1,"op":"snapshot"}`)
 	if !r.OK || !r.Update.HandoffCommitted || r.Update.State != "launching" || r.Update.Message != "正在启动安装程序并重启 LandRemote…" ||
-		host.polls != 7 || h.commits != 1 {
+		host.polls != 7 || h.commits != 1 || stops.Load() != 1 {
 		t.Fatal(r, host.polls, h.commits)
 	}
 	checkInstallBusy(t, b, "launching")
@@ -841,10 +841,10 @@ func TestDesktopBridgeCloseAbortsPendingUpdate(t *testing.T) {
 		startBridgeAuthorization(t, b, h, confirmedApply)
 		if draining {
 			h.decision <- nil
-			waitUpdate(t, b.updater, func(s DesktopUpdateStatus) bool { return stops.Load() == 2 })
+			waitUpdate(t, b.updater, func(s DesktopUpdateStatus) bool { return stops.Load() == 1 })
 		}
 		b.Close()
-		if (host.begins == 1) != draining || host.begins != host.aborts || h.aborts != 1 || h.commits != 0 ||
+		if (host.begins == 1) != draining || host.begins != host.aborts || int(stops.Load()) != host.begins || h.aborts != 1 || h.commits != 0 ||
 			isMaintenanceAdmissionActive(b.dir) || b.updater.Snapshot().HandoffCommitted {
 			t.Fatal("incomplete shutdown", host, h)
 		}
@@ -914,10 +914,10 @@ func TestDesktopBridgeServiceAbortOnShutdown(t *testing.T) {
 	b.model.viewer = &localViewer{cancel: func() { stops.Add(1) }, done: make(chan struct{})}
 	startBridgeAuthorization(t, b, h, confirmedApply)
 	h.decision <- nil
-	waitUpdate(t, b.updater, func(s DesktopUpdateStatus) bool { return stops.Load() == 2 })
+	waitUpdate(t, b.updater, func(s DesktopUpdateStatus) bool { return stops.Load() == 1 })
 	cancel()
 	b.Close()
-	if aborts.Load() != 1 || h.aborts != 1 || h.commits != 0 {
+	if aborts.Load() != 1 || h.aborts != 1 || h.commits != 0 || stops.Load() != 1 {
 		t.Fatal("service still in maintenance after parent cancellation", aborts.Load(), h)
 	}
 }
@@ -1042,7 +1042,7 @@ func TestDesktopTransferRequests(t *testing.T) {
 		{desktopRequest{Op: "send-files", DeviceID: id, Paths: []string{""}}, false},
 		{desktopRequest{Op: "snapshot", Paths: []string{"a"}}, false},
 		{desktopRequest{Op: "cancel-transfer"}, true},
-		{desktopRequest{Op: "cancel-transfer", DeviceID: id}, false},
+		{desktopRequest{Op: "cancel-transfer", DeviceID: id}, true},
 		{desktopRequest{Op: "cancel-transfer", Mode: "on"}, false},
 	} {
 		tc.q.Version = 1
@@ -1131,7 +1131,13 @@ func TestDesktopRequestFraming(t *testing.T) {
 		{`{"v":1,"op":"start","deviceId":"` + id + `","readOnly":"true"}`, false},
 		{`{"v":1,"op":"snapshot","readOnly":false}`, false},
 		{`{"v":1,"op":"stop-viewer"}`, true},
-		{`{"v":1,"op":"stop-viewer","deviceId":"` + id + `"}`, false},
+		{`{"v":1,"op":"stop-viewer","deviceId":"` + id + `"}`, true},
+		{`{"v":1,"op":"stop-viewer","deviceId":""}`, false},
+		{`{"v":1,"op":"stop-viewer","deviceId":null}`, false},
+		{`{"v":1,"op":"set-focused-viewer","deviceId":"` + id + `"}`, true},
+		{`{"v":1,"op":"set-focused-viewer","deviceId":""}`, true},
+		{`{"v":1,"op":"set-focused-viewer"}`, false},
+		{`{"v":1,"op":"set-focused-viewer","deviceId":"` + id + `","sessionId":"old"}`, false},
 		{`{"v":1,"op":"reveal","deviceId":"` + id + `"}`, true}, {`{"v":1,"op":"set-close","mode":"hide"}`, true},
 		{`{"v":1,"op":"start","deviceId":"label"}`, false}, {`{"op":"quit"}`, false},
 		{`{"v":1,"op":"snapshot"} {"v":1,"op":"quit"}`, false}, {`{"v":2,"op":"quit"}`, false},

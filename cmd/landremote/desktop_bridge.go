@@ -60,6 +60,7 @@ type desktopRequest struct {
 	Version             int                `json:"v"`
 	Op                  string             `json:"op"`
 	DeviceID            string             `json:"deviceId,omitempty"`
+	SessionID           string             `json:"sessionId,omitempty"`
 	Mode                string             `json:"mode,omitempty"`
 	ReadOnly            bool               `json:"readOnly,omitempty"`
 }
@@ -142,7 +143,8 @@ type desktopReply struct {
 	AudioVolume           int                     `json:"audioVolume"`
 	HudVisible            bool                    `json:"hudVisible"`
 	ViewerSession         *qtViewerSession        `json:"viewerSession,omitempty"`
-	Transfer              *desktopTransferStatus  `json:"transfer,omitempty"`
+	ViewerSessions        []qtViewerSession       `json:"viewerSessions,omitzero"`
+	Transfer              *viewerTransferStatus   `json:"transfer,omitempty"`
 	AudioMuted            bool                    `json:"audioMuted"`
 	Version               int                     `json:"v"`
 	OK                    bool                    `json:"ok"`
@@ -171,6 +173,21 @@ func parseDesktopRequest(line []byte) (desktopRequest, bool) {
 		return q, false
 	}
 	switch header.Op {
+	case "stop-viewer", "set-focused-viewer", "reveal":
+		fields, err := qtFields(line, "v", "op", "deviceId", "sessionId")
+		if err != nil || decodeQtJSON(line, &q) != nil || q.Version != 1 {
+			return desktopRequest{}, false
+		}
+		if fields["sessionId"] != nil && (!cacheHex(q.SessionID, 32) || q.DeviceID == "") {
+			return desktopRequest{}, false
+		}
+		if q.DeviceID == "" {
+			// An omitted stop target is the legacy stop-all. An explicit
+			// empty focus target revokes ownership on application blur.
+			return q, q.Op == "stop-viewer" && fields["deviceId"] == nil ||
+				q.Op == "set-focused-viewer" && fields["deviceId"] != nil
+		}
+		return q, cacheHex(q.DeviceID, 64)
 	case "assist-set-enabled", "assist-refresh-code", "assist-set-refresh-policy", "assist-connect",
 		"assist-disconnect-outbound", "assist-set-inbound-control", "assist-disconnect-inbound", "assist-remove-recent", "assist-clear-recent":
 		return parseDesktopAssist(line, header.Op)
@@ -233,7 +250,7 @@ func parseDesktopRequest(line []byte) (desktopRequest, bool) {
 	}{desktopRequest: &q}
 	dec := json.NewDecoder(bytes.NewReader(line))
 	dec.DisallowUnknownFields()
-	if dec.Decode(&wire) != nil || dec.Decode(new(json.RawMessage)) != io.EOF || q.Version != 1 {
+	if dec.Decode(&wire) != nil || dec.Decode(new(json.RawMessage)) != io.EOF || q.Version != 1 || q.SessionID != "" {
 		return q, false
 	}
 	if wire.ReadOnly != nil {
@@ -263,8 +280,8 @@ func parseDesktopRequest(line []byte) (desktopRequest, bool) {
 		}
 		return q, true
 	case "cancel-transfer":
-		return q, q.Mode == "" && q.DeviceID == ""
-	case "start", "reveal":
+		return q, q.Mode == "" && (q.DeviceID == "" || validPeer())
+	case "start":
 		return q, q.Mode == "" && validPeer()
 	case "set-audio-mute":
 		return q, q.DeviceID == "" && (q.Mode == "muted" || q.Mode == "unmuted")
@@ -272,7 +289,7 @@ func parseDesktopRequest(line []byte) (desktopRequest, bool) {
 		return q, q.DeviceID == "" && (q.Mode == "hide" || q.Mode == "exit")
 	case "set-control":
 		return q, q.DeviceID == "" && (q.Mode == "allowed" || q.Mode == "read-only")
-	case "refresh", "disconnect", "stop-viewer", "quit":
+	case "refresh", "disconnect", "quit":
 		return q, q.Mode == "" && q.DeviceID == ""
 	default:
 		return q, false
@@ -502,6 +519,7 @@ type desktopBridge struct {
 	diagJob          *diagJob
 	lastDiag         diagExport
 	fileManagerJobs  []*fileManagerJob
+	fileManagerPeer  string
 	fileManagerTail  [2]<-chan struct{}
 
 	signal             desktopSignal
@@ -545,7 +563,7 @@ func (u *appUpdater) Active() bool {
 func (b *desktopBridge) activeSessionForServiceChange() bool {
 	if m := b.model; m != nil {
 		m.mu.Lock()
-		busy := m.viewer != nil || m.assistInbound || m.pairing || m.maintenance
+		busy := m.hasOutboundLocked() || m.assistInbound || m.pairing || m.maintenance
 		if backend := m.backendLocked(); !busy && backend != nil {
 			s := backend.observation()
 			busy = s != nil && (s.Busy || s.SessionBusy || s.ActiveSessions > 0)
@@ -759,7 +777,7 @@ func (b *desktopBridge) handle(ctx context.Context, q desktopRequest) (reply des
 		return idleDesktopReply("identity-changed", "无法验证工作台进程")
 	}
 	if q.Op == "request_host_update" {
-		return b.requestHostUpdate(q.hostUpdate)
+		return b.requestViewerHostUpdate(q.hostUpdate)
 	}
 	if b.managed != nil {
 		// Reuse the managed observation and identity fence for global edits
@@ -790,7 +808,7 @@ func (b *desktopBridge) handleStandalone(ctx context.Context, q desktopRequest) 
 	if b.dir == "" && b.model != nil {
 		b.dir = b.model.o.dir
 	}
-	if strings.HasPrefix(q.Op, "assist-") || q.Op == "stop-viewer" && b.assist != nil && b.assist.hasViewer() {
+	if strings.HasPrefix(q.Op, "assist-") || q.Op == "stop-viewer" && q.DeviceID == "" && b.assist != nil && b.assist.hasViewer() {
 		return b.handleAssist(q)
 	}
 	if q.Diag != nil {
@@ -804,8 +822,13 @@ func (b *desktopBridge) handleStandalone(ctx context.Context, q desktopRequest) 
 	if q.Op == "set-audio-mute" && b.model != nil {
 		b.model.mu.Lock()
 		localMute = b.model.audioLocked()
-		b.model.mu.Unlock()
 		localMute.setMuted(q.Mode == "muted")
+		for _, v := range b.model.viewers {
+			if v.focusManaged && v.playback != nil {
+				v.playback.setVolume(b.model.volumeLocked(v))
+			}
+		}
+		b.model.mu.Unlock()
 	}
 	var uiOp bool
 	var saveErr error
@@ -829,7 +852,8 @@ func (b *desktopBridge) handleStandalone(ctx context.Context, q desktopRequest) 
 	workerCode := "ok"
 	// Preflight and apply already queried maintenance. A presentation-only
 	// poll here can also starve pending automation controls during shutdown.
-	if b.worker != nil && localMute == nil && q.FileManager == nil && q.Op != "quit" && q.Op != "prepare-update" && q.Op != "apply-update" &&
+	localViewerOp := q.Op == "stop-viewer" || q.Op == "set-focused-viewer" || q.Op == "reveal"
+	if b.worker != nil && !localViewerOp && localMute == nil && q.FileManager == nil && q.Op != "quit" && q.Op != "prepare-update" && q.Op != "apply-update" &&
 		q.Op != "set-update-automation" && q.Op != "cancel-update" && q.Op != "cancel-pair" && q.Op != "reset-pair" && q.Op != "reset-local-identity" {
 		workerCode = b.pollWorker(ctx, q.Op)
 		if q.Op == "snapshot" && workerCode == "ok" && b.signal.pendingReload {
@@ -862,7 +886,7 @@ func (b *desktopBridge) handleStandalone(ctx context.Context, q desktopRequest) 
 	case q.FileManager != nil:
 		// These operations address the current in-process controller viewer.
 		reply = b.handleFileManager(ctx, q)
-	case b.model != nil && q.Op == "stop-viewer":
+	case b.model != nil && localViewerOp:
 		// Stopping our own viewer does not require an observation of the host.
 		reply = b.handleModel(ctx, q)
 	case q.Pair != nil && b.model != nil:
@@ -915,13 +939,10 @@ func (b *desktopBridge) handleStandalone(ctx context.Context, q desktopRequest) 
 		// no ready peers and no authority to operate the worker.
 		m := b.model
 		m.mu.Lock()
-		if v := m.viewer; v != nil && m.id != nil {
+		if m.hasOutboundLocked() && m.id != nil {
 			reply.ControllerAvailable = true
 			reply.AudioMuted = m.audioMuted.Load()
-			if v.qt != nil {
-				session := snapshotDesktopViewer(v.qt)
-				reply.ViewerSession = &session
-			}
+			reply.ViewerSession, reply.ViewerSessions = m.viewerSessionsLocked(nil)
 			if reply.Code == "service-unavailable" {
 				reply.Code, reply.Message = "snapshot-unavailable", "暂时无法获取设备状态，正在重试…"
 			}
@@ -949,10 +970,6 @@ func (b *desktopBridge) handleStandalone(ctx context.Context, q desktopRequest) 
 		b.model.mu.Unlock()
 	}
 	reply.FileManager = b.fileManagerSnapshot()
-	for i := range reply.Devices {
-		d := &reply.Devices[i]
-		d.CanFileManager = reply.FileManager.Available && d.DeviceID == reply.FileManager.DeviceID && d.Phase == "connected"
-	}
 	if q.Op == "snapshot" {
 		// An update operation can reuse snapshot construction, but the Qt
 		// client only consumes asynchronous receipts on actual polls.

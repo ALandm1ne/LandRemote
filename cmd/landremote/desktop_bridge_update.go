@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 )
 
 func isDesktopUpdate(op string) bool {
@@ -316,6 +317,20 @@ func (b *desktopBridge) beginDesktopUpdate(ctx context.Context, q desktopRequest
 				}
 			}
 			preflight, err = b.prepareUpdate(ctx, q)
+			if err == nil && preflight.OutboundActive && b.model != nil {
+				b.model.mu.Lock()
+				n := len(b.model.viewers)
+				b.model.mu.Unlock()
+				if n > 1 {
+					preflight.SessionSummary = fmt.Sprintf("当前存在 %d 个活动远控窗口", n)
+					if preflight.InboundActive {
+						preflight.SessionSummary += "，本机屏幕也正在共享"
+					}
+					if preflight.SuperScreenActive {
+						preflight.SessionSummary += "（超级屏已开启）"
+					}
+				}
+			}
 			result.Applied = err == nil && !preflight.Blocked
 		} else {
 			initial, err = b.startUpdate(q)

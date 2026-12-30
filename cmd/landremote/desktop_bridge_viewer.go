@@ -11,7 +11,7 @@ import (
 )
 
 // Only serveDesktopRequests can supply this binding, shared by the stdio
-// connection and its one reserved viewer. It is never unmarshaled from JSON.
+// connection and all of its reserved viewers. It is never unmarshaled from JSON.
 type qtViewerLaunch struct {
 	parent   *qtViewerIdentity
 	enhanced bool
@@ -52,13 +52,14 @@ func (b *desktopBridge) projectViewport(ctx context.Context, edit *qtViewportEdi
 		})
 		if err == nil && b.model != nil {
 			b.model.mu.Lock()
-			v := b.model.viewer
-			var pipe *qtViewerPipe
-			if v != nil {
-				pipe = v.qt
+			var pipes []*qtViewerPipe
+			for _, v := range b.model.outboundLocked() {
+				if v.qt != nil {
+					pipes = append(pipes, v.qt)
+				}
 			}
 			b.model.mu.Unlock()
-			if pipe != nil {
+			for _, pipe := range pipes {
 				pipe.refreshViewport()
 			}
 		}
@@ -82,11 +83,10 @@ func (b *desktopBridge) projectViewport(ctx context.Context, edit *qtViewportEdi
 func (b *desktopBridge) fenceViewer() {
 	m := b.model
 	m.mu.Lock()
-	if m.viewer != nil {
-		m.viewer.cancel()
-	}
+	viewers := m.blockOutboundLocked()
 	m.id = nil
 	m.mu.Unlock()
+	cancelViewers(viewers)
 }
 
 func (b *desktopBridge) bindViewerIdentity(s *workbenchSnapshot) bool {
@@ -94,10 +94,11 @@ func (b *desktopBridge) bindViewerIdentity(s *workbenchSnapshot) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if s == nil || !cacheHex(s.DeviceID, 64) || m.id != nil && m.id.DeviceID != s.DeviceID {
-		if m.viewer != nil {
-			m.viewer.cancel()
-		}
+		viewers := m.blockOutboundLocked()
 		m.id = nil
+		m.mu.Unlock()
+		cancelViewers(viewers)
+		m.mu.Lock()
 		return false
 	}
 	if m.id == nil {
@@ -109,6 +110,8 @@ func (b *desktopBridge) bindViewerIdentity(s *workbenchSnapshot) bool {
 // The shell passes through extra descriptor keys. Only sessions advertised
 // through the bridge offer v2. Older viewers continue to send Hello v1.
 type qtViewerSession struct {
+	Focused             bool                    `json:"focused"`
+	AudioActive         bool                    `json:"audioActive"`
 	Ephemeral           bool                    `json:"ephemeral,omitempty"`
 	HostUpdateControls  bool                    `json:"hostUpdateControls,omitempty"`
 	RemoteHostUpdate    *remoteHostUpdateStatus `json:"remoteHostUpdate,omitempty"`
@@ -147,6 +150,73 @@ func (s qtViewerSession) MarshalJSON() ([]byte, error) {
 	}})
 }
 
+type viewerTransferStatus struct {
+	*desktopTransferStatus
+	DeviceID string `json:"deviceId"`
+}
+
+// [] is an authoritative empty set. Omit the set on unrelated ACKs and
+// temporary assistance, which uses its own restricted v1 descriptor.
+func (m *trayModel) viewerSessionsLocked(started *qtViewerSession) (*qtViewerSession, []qtViewerSession) {
+	sessions := make([]qtViewerSession, 0, len(m.viewers))
+	var primary *qtViewerSession
+	for _, v := range m.outboundLocked() {
+		if v.qt == nil {
+			continue
+		}
+		s := snapshotDesktopViewer(v.qt)
+		if s.Ephemeral {
+			return &s, nil
+		}
+		s.Focused = !v.closing && m.focusedViewerID == v.peer
+		if v.reconnecting {
+			s.State = "reconnecting"
+		}
+		if v.playback != nil && (s.Focused || !v.focusManaged) {
+			a := v.playback.current.Load()
+			s.AudioActive = a.SessionAllowed && a.MediaAllowed && a.PreferenceVerified &&
+				!a.Muted && !a.Closing && a.Volume != 0 && !v.closing && !v.reconnecting
+		}
+		isStart := started != nil && started.SessionID == s.SessionID
+		if primary == nil || isStart || started == nil && s.Focused {
+			copy := s
+			primary = &copy
+		}
+		// Existing members have already consumed their one-time token.
+		if !isStart {
+			s.Token = ""
+		}
+		sessions = append(sessions, s)
+	}
+	return primary, sessions
+}
+
+// Match the exact instance before asking its pipe to consume a one-shot
+// offer. The legacy helper has the same checks but only sees one window.
+func (b *desktopBridge) requestViewerHostUpdate(q *qtHostUpdateIntent) desktopReply {
+	if b.model == nil || b.managed != nil || q == nil {
+		return b.requestHostUpdate(q)
+	}
+	b.model.mu.Lock()
+	var pipe *qtViewerPipe
+	for _, v := range b.model.viewers {
+		if !b.model.maintenance && v.verified && !v.readOnly && !v.reconnecting && !v.closing && v.qt != nil && v.matches(q.SessionID) {
+			pipe = v.qt
+			break
+		}
+	}
+	legacy := len(b.model.viewers) == 0
+	b.model.mu.Unlock()
+	if legacy {
+		return b.requestHostUpdate(q)
+	}
+	if pipe == nil || b.launch == nil || !b.launch.enhanced || !b.launch.parent.live() ||
+		pipe.parent != b.launch.parent || !pipe.requestHostUpdate(*q) {
+		return idleDesktopReply("access-denied", "当前连接无法请求宿主更新")
+	}
+	return idleDesktopReply("ok", "已向宿主请求更新")
+}
+
 func (b *desktopBridge) handleModel(ctx context.Context, q desktopRequest) desktopReply {
 	m := b.model
 	code, msg := "ok", ""
@@ -180,13 +250,20 @@ func (b *desktopBridge) handleModel(ctx context.Context, q desktopRequest) deskt
 	case "send-files", "cancel-transfer":
 		m.mu.Lock()
 		var session *sharingEpoch
-		if v := m.viewer; v != nil && v.verified && (q.Op == "cancel-transfer" || v.peer == q.DeviceID) {
+		v := m.viewerForLocked(q.DeviceID)
+		ambiguous := len(m.viewers) > 1
+		if q.Op == "cancel-transfer" && q.DeviceID == "" && len(m.outboundLocked()) == 1 {
+			v = m.viewer
+		}
+		if v != nil && v.verified && !v.readOnly && !v.closing && !v.reconnecting {
 			session = v.sharing
 		}
 		m.mu.Unlock()
 		if q.Op == "cancel-transfer" {
 			if session != nil {
 				session.CancelTransfer()
+			} else if q.DeviceID != "" || ambiguous {
+				code, msg = "transfer-unavailable", "当前会话没有可取消的传输"
 			}
 		} else {
 			kind := transfer.Downloads
@@ -205,23 +282,19 @@ func (b *desktopBridge) handleModel(ctx context.Context, q desktopRequest) deskt
 	case "start":
 		code, started = m.viewSession(q.DeviceID, "auto", q.ReadOnly, m.qtViewers)
 	case "stop-viewer":
-		m.mu.Lock()
-		v := m.viewer
-		m.mu.Unlock()
-		if v != nil && v.cancel != nil {
-			v.cancel()
-			wait, stop := context.WithTimeout(ctx, 2*time.Second)
-			select {
-			case <-v.done:
-			case <-wait.Done():
-				code, msg = "stop-failed", "未能确认查看器已关闭"
-			}
-			stop()
+		wait, stop := context.WithTimeout(ctx, 2*time.Second)
+		if m.stopViewers(wait, q.DeviceID, q.SessionID) != nil {
+			code, msg = "stop-failed", "未能确认查看器已关闭"
+		}
+		stop()
+	case "set-focused-viewer":
+		if !m.focusViewer(q.DeviceID, q.SessionID) {
+			code, msg = "no-viewer", "该远控窗口已关闭"
 		}
 	case "reveal":
 		m.mu.Lock()
-		v := m.viewer
-		if v == nil || v.peer != q.DeviceID || (!v.verified && v.qt == nil) || v.reveal == nil {
+		v := m.viewerForLocked(q.DeviceID)
+		if v == nil || v.closing || !v.matches(q.SessionID) || (!v.verified && v.qt == nil) || v.reveal == nil {
 			m.mu.Unlock()
 			code, msg = "no-viewer", "该设备没有可唤回的本机查看器"
 		} else {
@@ -278,7 +351,7 @@ func (b *desktopBridge) handleModel(ctx context.Context, q desktopRequest) deskt
 	return b.modelReply(q.Op == "snapshot", started, code, msg)
 }
 
-func (b *desktopBridge) modelReply(snapshot bool, started *qtViewerSession, code, msg string) desktopReply {
+func (b *desktopBridge) modelReply(_ bool, started *qtViewerSession, code, msg string) desktopReply {
 	m := b.model
 	m.mu.Lock()
 	s := m.snapshotLocked()
@@ -292,28 +365,18 @@ func (b *desktopBridge) modelReply(snapshot bool, started *qtViewerSession, code
 		}
 	}
 	residents := makeStatusSnapshot(s.peers, false)
-	var viewerSession *qtViewerSession
-	if m.viewer != nil {
-		connected := m.viewer.verified && m.viewer.reveal != nil
-		if m.viewer.qt != nil {
-			current := snapshotDesktopViewer(m.viewer.qt)
-			connected = current.State == "connected"
-			if snapshot || (started != nil && started.SessionID == current.SessionID) {
-				viewerSession = &current
-			}
+	viewerSession, sessions := m.viewerSessionsLocked(started)
+	full := len(m.outboundLocked()) >= m.viewerLimitLocked()
+	for i := range residents.Devices {
+		p := &residents.Devices[i]
+		v := m.viewerForLocked(p.DeviceID)
+		switch {
+		case v != nil && (v.qt != nil || v.verified && v.reveal != nil):
+			// The workspace can reveal even a connecting or reconnecting window.
+			p.Phase = "connected"
+		case (v != nil || full) && p.Phase == "ready":
+			p.Phase = "waiting"
 		}
-		for i := range residents.Devices {
-			p := &residents.Devices[i]
-			switch {
-			case p.DeviceID == m.viewer.peer && connected:
-				p.Phase = "connected" // our own viewer, never another controller's Busy bit
-			case p.Phase == "ready":
-				p.Phase = "waiting" // one viewer per runtime
-			}
-		}
-	}
-	if viewerSession == nil {
-		viewerSession = started
 	}
 	if msg == "" {
 		msg = s.msg
@@ -326,23 +389,29 @@ func (b *desktopBridge) modelReply(snapshot bool, started *qtViewerSession, code
 		}
 	}
 	devices := make([]desktopDevice, 0, len(residents.Devices))
-	var progress *desktopTransferStatus
-	var readyPeer string
-	if v := m.viewer; v != nil && v.sharing != nil && v.verified {
-		progress = v.sharing.status()
-		if v.sharing.fileReady() {
-			readyPeer = v.peer
+	var progress *viewerTransferStatus
+	fileSessions := make(map[string]*sharingEpoch)
+	for _, v := range m.outboundLocked() {
+		if v.sharing == nil || !v.verified || v.readOnly || v.reconnecting || v.closing {
+			continue
+		}
+		if t := v.sharing.status(); t != nil && (progress == nil || t.Active && (!progress.Active || m.focusedViewerID == v.peer)) {
+			progress = &viewerTransferStatus{desktopTransferStatus: t, DeviceID: v.peer}
+		}
+		if v.qt == nil || v.qt.snapshot().State == "connected" {
+			fileSessions[v.peer] = v.sharing
 		}
 	}
 	pair, dir := b.pairSnapshotLocked(), m.o.dir
-	canAttempt := b.managed != nil && !b.managed.recovery.Load() && m.viewer == nil && !m.maintenance && m.id != nil && !pair.Active
+	canAttempt := b.managed != nil && !b.managed.recovery.Load() && !m.hasOutboundLocked() && !m.maintenance && m.id != nil && !pair.Active
 	m.mu.Unlock()
 	// A preferences writer may be syncing the file. Snapshot the live session
 	// first so waiting for that lease never stalls route or viewer callbacks.
 	for i, row := range residents.Devices {
 		p := s.peers[i]
 		prefs, _, _ := preferencesFor(dir, row.DeviceID).snapshot()
-		canSend := readyPeer != "" && readyPeer == row.DeviceID
+		share := fileSessions[row.DeviceID]
+		canSend := share != nil && share.fileReady()
 		media, metadata, err := loadPeerMediaAndMetadata(dir, row.DeviceID)
 		// viewSession already validated the selected peer before reserving its pipe.
 		if err != nil && code == "ok" && started == nil {
@@ -354,8 +423,9 @@ func (b *desktopBridge) modelReply(snapshot bool, started *qtViewerSession, code
 			LastConnectedAt: metadata.LastConnectedAt, LastRoute: metadata.LastRoute, LastRTTMs: metadata.LastRTTMs,
 			FirewallBlocked:      p.Online && p.UpdatedAt != 0 && p.InboundFirewallOK != nil && !*p.InboundFirewallOK,
 			SuperScreenOnConnect: displayErr == nil && display.SuperScreenOnConnect,
+			CanFileManager:       share != nil && share.fileManagerReady(),
 			MediaPrefs:           media, ClipboardSync: prefs.Clipboard, FileTransfer: prefs.Files, CanSendFiles: canSend,
 		})
 	}
-	return desktopReply{PairState: pair, ViewerSession: viewerSession, Transfer: progress, Version: 1, OK: code == "ok", Code: code, AudioMuted: m.audioMuted.Load(), Devices: devices, Host: s.host, Message: msg, CanDisconnect: s.busy, ControlPolicy: policy}
+	return desktopReply{PairState: pair, ViewerSession: viewerSession, ViewerSessions: sessions, Transfer: progress, Version: 1, OK: code == "ok", Code: code, AudioMuted: m.audioMuted.Load(), Devices: devices, Host: s.host, Message: msg, CanDisconnect: s.busy, ControlPolicy: policy}
 }

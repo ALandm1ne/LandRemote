@@ -87,7 +87,17 @@ func (b *desktopBridge) handlePeerManage(ctx context.Context, q desktopRequest) 
 	case "unpair-device":
 		return b.handleUnpairDevice(ctx, q.DeviceID, q.Direction)
 	case "host-block-controller", "host-unblock-controller":
-		return b.setControllerBlocked(ctx, q.DeviceID, q.Op == "host-block-controller")
+		block := q.Op == "host-block-controller"
+		reply := b.setControllerBlocked(ctx, q.DeviceID, block)
+		if !block || !reply.OK {
+			return reply
+		}
+		wait, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		if b.model.stopViewers(wait, q.DeviceID, "") != nil {
+			return b.modelReply(false, nil, "busy", "已阻止控制端，仍在等待远控窗口关闭。")
+		}
+		return b.modelReply(false, nil, reply.Code, reply.Message)
 	case "clear-all-peers":
 		return b.handleClearAllPeers(ctx)
 	case "reset-local-identity":
@@ -133,7 +143,15 @@ func (b *desktopBridge) handleManagedPeerRemoval(ctx context.Context, q desktopR
 	if keepHost {
 		return idleDesktopReply("ok", "已撤销控制本机的权限，仍可连接对方。")
 	}
-	b.fenceViewer()
+	if op == "peers.revoke-all" {
+		b.fenceViewer()
+	} else {
+		wait, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		if b.model.stopViewers(wait, q.DeviceID, "") != nil {
+			return idleDesktopReply("busy", "已撤销配对，仍在等待远控窗口关闭。")
+		}
+	}
 	for _, peer := range s.Peers {
 		if op == "peers.revoke-all" || peer.ID == q.DeviceID {
 			_ = removeAllPeerPrefs(b.dir, peer.ID)
@@ -167,16 +185,11 @@ func (b *desktopBridge) handleUnpairDevice(ctx context.Context, id, direction st
 			return b.modelReply(false, nil, "ok", "已撤销控制本机的权限，仍可连接对方。")
 		}
 	}
-	b.model.mu.Lock()
-	outboundMatch := b.model.viewer != nil && b.model.viewer.peer == id
-	b.model.mu.Unlock()
-	if outboundMatch {
-		waitCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		stopErr := b.model.StopOutbound(waitCtx)
-		cancel()
-		if stopErr != nil {
-			return b.modelReply(false, nil, "busy", "无法关闭当前远控窗口，请先关闭窗口后再试。")
-		}
+	waitCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	stopErr := b.model.stopViewers(waitCtx, id, "")
+	cancel()
+	if stopErr != nil {
+		return b.modelReply(false, nil, "busy", "无法关闭当前远控窗口，请先关闭窗口后再试。")
 	}
 	// Revocation barrier before disconnecting or deleting the record.
 	if _, revErr := store.SetRevoked(id, true, 0); revErr != nil && !errors.Is(revErr, errPeerEpochExhausted) {
@@ -214,16 +227,11 @@ func (b *desktopBridge) handleClearAllPeers(ctx context.Context) desktopReply {
 	if b.peerManageBusy() {
 		return b.modelReply(false, nil, "busy", "正在进行配对或更新，请稍后再清空设备。")
 	}
-	b.model.mu.Lock()
-	hasViewer := b.model.viewer != nil
-	b.model.mu.Unlock()
-	if hasViewer {
-		waitCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		stopErr := b.model.StopOutbound(waitCtx)
-		cancel()
-		if stopErr != nil {
-			return b.modelReply(false, nil, "busy", "无法关闭当前远控窗口，请先关闭窗口后再试。")
-		}
+	waitCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	stopErr := b.model.StopOutbound(waitCtx)
+	cancel()
+	if stopErr != nil {
+		return b.modelReply(false, nil, "busy", "无法关闭当前远控窗口，请先关闭窗口后再试。")
 	}
 	store := openPeerStore(b.dir)
 	peers, err := store.List()

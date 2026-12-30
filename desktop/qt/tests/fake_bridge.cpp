@@ -7,6 +7,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMap>
 #include <QThread>
 #include <QUuid>
 #include <iostream>
@@ -500,6 +501,58 @@ static int hostAudioControl()
     return 0;
 }
 
+// Each test supplies a unique pipe prefix. The two servers live in shell_test
+// so it can drive independent SessionState frames while JSONL is in flight.
+struct MultiViewerFixture {
+    QMap<QString, QJsonObject> sessions;
+    QString focused;
+
+    bool reply(const QByteArray &scenario, const QJsonObject &req, QJsonObject &out)
+    {
+        const QStringList peers{QString(64, '1'), QString(64, '2')};
+        const auto name = [&](const QString &peer) { return peer == peers.first() ? "办公室电脑" : "客厅电脑"; };
+        const auto op = req["op"].toString();
+        const auto id = req["deviceId"].toString();
+        if (op == "start") {
+            if (!peers.contains(id) || sessions.contains(id)) return false;
+            sessions[id] = {{"deviceId", id}, {"deviceName", name(id)}, {"state", "connected"},
+                {"readOnly", req["readOnly"].toBool()}, {"sessionId", QUuid::createUuid().toString(QUuid::Id128)},
+                {"pipeName", QStringLiteral("\\\\.\\pipe\\landremote-qt-viewer-") + QString::fromLatin1(scenario) + "-" + id},
+                {"token", QString(64, id == peers.first() ? 'a' : 'b')}};
+        } else if (op == "stop-viewer" || op == "set-focused-viewer" || op == "reveal") {
+            if (!id.isEmpty() && (!sessions.contains(id) || req["sessionId"] != sessions.value(id)["sessionId"]))
+                return false;
+            if (op == "set-focused-viewer") focused = id;
+            if (op == "stop-viewer") {
+                if (id.isEmpty()) sessions.clear();
+                else sessions.remove(id);
+                if (!sessions.contains(focused)) focused.clear();
+            }
+        }
+        QJsonArray devices, viewers;
+        for (const auto &peer : peers) {
+            devices.append(QJsonObject{{"deviceId", peer}, {"name", name(peer)},
+                {"phase", sessions.contains(peer) ? "connected" : "ready"}});
+            if (!sessions.contains(peer)) continue;
+            auto descriptor = sessions.value(peer);
+            descriptor["focused"] = peer == focused;
+            descriptor["audioActive"] = peer == focused && !out["audioMuted"].toBool();
+            viewers.append(descriptor);
+            if (peer == (op == "start" ? id : focused)) out["viewerSession"] = descriptor;
+        }
+        out["devices"] = devices;
+        // A preference ACK has no membership information. An empty full
+        // snapshot, in contrast, explicitly ends the last viewer.
+        if (op == "set-audio-mute") {
+            out.remove("viewerSession");
+        } else {
+            out["viewerSessions"] = viewers;
+            if (!viewers.isEmpty() && !out.contains("viewerSession")) out["viewerSession"] = viewers.first();
+        }
+        return true;
+    }
+};
+
 struct AssistFixture {
     QJsonObject state{
         {"available",true},{"reason",""},{"allowIncoming",true},{"deviceId","123456789"},
@@ -633,6 +686,7 @@ int main(int argc, char **argv)
     bool inbound = scenario != "empty" && !showcase && !readyUpdate && !scenario.startsWith("service-action");
     if (scenario == "matrix-inbound") inbound = true;
     AssistFixture assist;
+    MultiViewerFixture multiViewer;
     const bool hostGroup = scenario.endsWith("host-group");
     bool revokedInbound = false, groupDenied = false, created = false;
     const QString memberId(64, 'c');
@@ -919,6 +973,7 @@ int main(int argc, char **argv)
         if (transfer) reply["transfer"] = QJsonObject{{"active", true}, {"state", "sending"},
             {"bytesTransferred", 12}, {"bytesTotal", 24}, {"currentFile", "样本.txt"}};
         if (scenario != "legacy") reply["audioMuted"] = muted;
+        if (scenario.startsWith("multi-viewer-") && !multiViewer.reply(scenario, req, reply)) return 7;
         if (scenario != "legacy") reply["controlPolicy"] = scenario == "unknown-policy" ? "future-mode" : scenario == "unavailable" ? "unavailable" : policy;
         if (scenario == "policy-loss" && count >= 2) reply["controlPolicy"] = "unavailable";
         if (resident) {
