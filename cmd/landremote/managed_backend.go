@@ -131,17 +131,42 @@ func (m *managedBackend) invoke(ctx context.Context, channel manageipc.Channel, 
 }
 
 func (m *managedBackend) publicPeers(ctx context.Context) ([]rendezvous.PeerRecord, error) {
+	return m.peerList(ctx, "peers.list", nil)
+}
+
+func (s *workbenchSnapshot) removalPeer(id string, requireController bool) (rendezvous.PeerRecord, bool) {
+	for _, peer := range s.Controllers {
+		if peer.DeviceID == id && peer.CanBeControlledBy() {
+			return peer, true
+		}
+	}
+	if !requireController {
+		for _, peer := range s.managedHosts {
+			if peer.DeviceID == id {
+				return peer, true
+			}
+		}
+	}
+	return rendezvous.PeerRecord{}, false
+}
+
+// Every page must describe the same authenticated service and deny floor as
+// the observation that requested it. A torn result conveys no authority.
+func (m *managedBackend) peerList(ctx context.Context, op string, observation *manageipc.Reply) ([]rendezvous.PeerRecord, error) {
 	var peers []rendezvous.PeerRecord
 	seen := make(map[string]bool)
 	var cursor, epoch string
 	var generation, revision uint64
 	for page := 0; page < 1024; page++ {
-		r, err := m.invoke(ctx, manageipc.Control, "peers.list", manageipc.Page{Cursor: cursor})
+		r, err := m.invoke(ctx, manageipc.Control, op, manageipc.Page{Cursor: cursor})
 		if err != nil {
 			return nil, err
 		}
 		if page == 0 {
 			epoch, generation, revision = r.ServiceEpoch, r.Generation, r.Revision
+			if observation != nil && (epoch != observation.ServiceEpoch || generation != observation.Generation || revision != observation.Revision) {
+				return nil, manageipc.ErrConflict
+			}
 		}
 		if epoch != r.ServiceEpoch || generation != r.Generation || revision != r.Revision {
 			return nil, manageipc.ErrConflict
@@ -149,7 +174,8 @@ func (m *managedBackend) publicPeers(ctx context.Context) ([]rendezvous.PeerReco
 		for _, row := range r.Body.Page {
 			var p rendezvous.PeerRecord
 			if json.Unmarshal([]byte(row.Status), &p, json.RejectUnknownMembers(true)) != nil || row.ID != p.DeviceID || seen[row.ID] ||
-				p.IsRevoked() || p.Role != rendezvous.RoleHost || p.PairedAt <= 0 || p.LastLANIP != "" {
+				p.IsRevoked() || p.PairedAt <= 0 || p.LastLANIP != "" ||
+				op == "peers.list" && !p.CanControlHost() || op == "controllers.list" && !p.CanBeControlledBy() {
 				return nil, manageipc.ErrInvalidFrame
 			}
 			if _, err := p.PublicKey(); err != nil {
@@ -167,6 +193,26 @@ func (m *managedBackend) publicPeers(ctx context.Context) ([]rendezvous.PeerReco
 		cursor = r.Body.Next
 	}
 	return nil, manageipc.ErrInvalidFrame
+}
+
+// Never attribute a replacement session to the controller from an earlier
+// poll. Older services can provide an anonymous session for emergency stop.
+func (m *managedBackend) inbound(ctx context.Context, r manageipc.Reply, s *workbenchSnapshot) {
+	info, err := m.invoke(ctx, manageipc.Control, "inbound.list", manageipc.Page{})
+	if err != nil || info.ServiceEpoch != r.ServiceEpoch || info.Generation != r.Generation || info.Revision != r.Revision || len(info.Body.Page) != 1 {
+		return
+	}
+	row, target := info.Body.Page[0], r.Body.Page[2]
+	var active desktopActiveInbound
+	if row.ID != target.ID || row.Revision != target.Revision ||
+		json.Unmarshal([]byte(row.Status), &active, json.RejectUnknownMembers(true)) != nil ||
+		!cacheHex(active.DeviceID, 64) || active.DeviceID == s.DeviceID || active.Source != "pairwise" ||
+		active.ControlPolicy != "allowed" && active.ControlPolicy != "read-only" || active.ConnectedAt <= 0 {
+		return
+	}
+	s.ActivePeerID, s.ActivePeerSource = active.DeviceID, active.Source
+	s.ActivePeerName = statusDeviceName(PeerStatus{ID: active.DeviceID, Label: active.Name})
+	s.ActiveSince, s.ActiveControlPolicy = active.ConnectedAt, active.ControlPolicy
 }
 
 func (m *managedBackend) observe(ctx context.Context) (manageipc.Reply, error) {
@@ -194,14 +240,27 @@ func (m *managedBackend) observe(ctx context.Context) (manageipc.Reply, error) {
 			s.Busy = true
 		}
 		m.emergency.Store(b)
+		if s.Busy {
+			m.inbound(ctx, r, s)
+		}
+	} else {
+		m.emergency.Store(nil)
 	}
 	if r.Phase == "management-ready" {
-		peers, e := m.publicPeers(ctx)
+		peers, e := m.peerList(ctx, "peers.list", &r)
 		if e != nil && !errors.Is(e, manageipc.ErrAccessDenied) {
 			m.snapshot.Store(nil)
 			return r, e
 		}
 		s.managedOperator = e == nil
+		if s.managedOperator {
+			s.managedHosts = peers
+			s.Controllers, e = m.peerList(ctx, "controllers.list", &r)
+			if e != nil && !errors.Is(e, manageipc.ErrAccessDenied) {
+				m.snapshot.Store(nil)
+				return r, e
+			}
+		}
 		for _, peer := range peers {
 			s.Peers = append(s.Peers, PeerStatus{ID: peer.DeviceID, Label: peer.Label})
 		}
@@ -232,7 +291,11 @@ func (m *managedBackend) command(ctx context.Context, req workbenchRequest) stri
 		if b == nil || !manageipc.ValidID(b.session) {
 			return "not-controlled"
 		}
-		_, err = m.invoke(ctx, manageipc.Emergency, "inbound.disconnect", manageipc.Reference{ID: b.session})
+		var r manageipc.Reply
+		r, err = m.invoke(ctx, manageipc.Emergency, "inbound.disconnect", manageipc.Reference{ID: b.session})
+		if err == nil && !r.Committed {
+			return "disconnect-failed"
+		}
 	default:
 		return "bad-request"
 	}

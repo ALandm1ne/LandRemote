@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -14,21 +16,23 @@ import (
 
 func parsePeerManageRequest(line []byte, op string) (desktopRequest, bool) {
 	switch op {
-	case "unpair-device":
+	case "unpair-device", "host-block-controller", "host-unblock-controller":
 		var msg struct {
-			Version  int    `json:"v"`
-			Op       string `json:"op"`
-			DeviceID string `json:"deviceId"`
+			Direction string `json:"direction"`
+			Version   int    `json:"v"`
+			Op        string `json:"op"`
+			DeviceID  string `json:"deviceId"`
 		}
-		fields, err := qtFields(line, "v", "op", "deviceId")
-		if err != nil || len(fields) != 3 || decodeQtJSON(line, &msg) != nil || msg.Version != 1 {
+		fields, err := qtFields(line, "v", "op", "deviceId", "direction")
+		if err != nil || decodeQtJSON(line, &msg) != nil || msg.Version != 1 || msg.Op != op ||
+			fields["direction"] != nil && (op != "unpair-device" || msg.Direction != "all" && msg.Direction != "inbound") {
 			return desktopRequest{}, false
 		}
 		_, e := hex.DecodeString(msg.DeviceID)
 		if len(msg.DeviceID) != 64 || e != nil || strings.ToLower(msg.DeviceID) != msg.DeviceID {
 			return desktopRequest{}, false
 		}
-		return desktopRequest{Version: 1, Op: op, DeviceID: msg.DeviceID}, true
+		return desktopRequest{Version: 1, Op: op, DeviceID: msg.DeviceID, Direction: msg.Direction}, true
 	case "clear-all-peers", "reset-local-identity":
 		var msg struct {
 			Version int    `json:"v"`
@@ -81,7 +85,9 @@ func (b *desktopBridge) handlePeerManage(ctx context.Context, q desktopRequest) 
 	}
 	switch q.Op {
 	case "unpair-device":
-		return b.handleUnpairDevice(ctx, q.DeviceID)
+		return b.handleUnpairDevice(ctx, q.DeviceID, q.Direction)
+	case "host-block-controller", "host-unblock-controller":
+		return b.setControllerBlocked(ctx, q.DeviceID, q.Op == "host-block-controller")
 	case "clear-all-peers":
 		return b.handleClearAllPeers(ctx)
 	case "reset-local-identity":
@@ -99,33 +105,33 @@ func (b *desktopBridge) handleManagedPeerRemoval(ctx context.Context, q desktopR
 	if s == nil || !s.managedOperator {
 		return idleDesktopReply("access-denied", "请在设置中申请操作权限。")
 	}
-	if b.peerManageBusy() || m.approvalID != "" {
-		return idleDesktopReply("busy", "请等待配对、审批或更新完成。")
-	}
 	op := "peers.revoke-all"
 	var body any = manageipc.Empty{}
-	if q.Op == "unpair-device" {
-		peers, err := m.publicPeers(ctx)
-		if err != nil {
-			return idleDesktopReply("service-unavailable", "无法确认设备配对信息。")
-		}
-		for _, peer := range peers {
-			if peer.DeviceID == q.DeviceID {
-				op = "peers.revoke"
-				body = manageipc.PeerTarget{DeviceID: peer.DeviceID, Role: peer.Role, PublicKey: peer.PubKey,
-					PairedAt: strconv.FormatInt(peer.PairedAt, 10), RevokedEpoch: &peer.RevokedEpoch}
-				break
-			}
-		}
-		if op != "peers.revoke" {
+	keepHost := false
+	if q.Op == "unpair-device" || q.Op == "host-block-controller" {
+		// Use the authenticated observation. An emergency must never queue
+		// behind a control poll or wait for an in-flight approval.
+		peer, ok := s.removalPeer(q.DeviceID, q.Direction == "inbound" || q.Op == "host-block-controller")
+		if !ok {
 			return idleDesktopReply("unknown-peer", "未找到已配对设备。")
 		}
+		keepHost = q.Direction == "inbound" && peer.Role == rendezvous.RoleBoth
+		if keepHost {
+			peer.Role = rendezvous.RoleController
+		}
+		op = "peers.revoke"
+		body = manageipc.PeerTarget{DeviceID: peer.DeviceID, Role: peer.Role, PublicKey: peer.PubKey,
+			PairedAt: strconv.FormatInt(peer.PairedAt, 10), RevokedEpoch: &peer.RevokedEpoch}
 	} else if q.Op != "clear-all-peers" {
 		return idleDesktopReply("bad-request", "未知操作")
 	}
 	r, err := m.invoke(ctx, manageipc.Emergency, op, body)
 	if err != nil || !r.Committed {
 		return idleDesktopReply("service-unavailable", "未能确认系统服务已撤销配对，请刷新后检查。")
+	}
+	m.snapshot.CompareAndSwap(s, nil)
+	if keepHost {
+		return idleDesktopReply("ok", "已撤销控制本机的权限，仍可连接对方。")
 	}
 	b.fenceViewer()
 	for _, peer := range s.Peers {
@@ -136,7 +142,7 @@ func (b *desktopBridge) handleManagedPeerRemoval(ctx context.Context, q desktopR
 	return idleDesktopReply("ok", "系统服务已撤销配对。")
 }
 
-func (b *desktopBridge) handleUnpairDevice(ctx context.Context, id string) desktopReply {
+func (b *desktopBridge) handleUnpairDevice(ctx context.Context, id, direction string) desktopReply {
 	if b.peerManageBusy() {
 		return b.modelReply(false, nil, "busy", "正在进行配对或更新，请稍后再解除配对。")
 	}
@@ -147,6 +153,19 @@ func (b *desktopBridge) handleUnpairDevice(ctx context.Context, id string) deskt
 	}
 	if err != nil {
 		return b.modelReply(false, nil, "store-error", "无法读取已配对设备列表。")
+	}
+	if direction == "inbound" {
+		if !rec.CanBeControlledBy() {
+			return b.modelReply(false, nil, "bad-request", "此设备没有控制本机的配对权限。")
+		}
+		if rec.Role == rendezvous.RoleBoth {
+			if err := store.removeInbound(id); err != nil {
+				return b.modelReply(false, nil, "store-error", "未能撤销控制权限。")
+			}
+			b.disconnectMatchingInbound(ctx, id, rec.Role)
+			b.refreshAfterPeerChange(ctx)
+			return b.modelReply(false, nil, "ok", "已撤销控制本机的权限，仍可连接对方。")
+		}
 	}
 	b.model.mu.Lock()
 	outboundMatch := b.model.viewer != nil && b.model.viewer.peer == id
@@ -178,8 +197,8 @@ func (b *desktopBridge) disconnectMatchingInbound(ctx context.Context, id, role 
 	defer cancel()
 	if b.worker != nil {
 		s := b.worker.latest
-		if role == rendezvous.RoleController && s != nil && s.Busy && id != "" && s.ActivePeerID == id {
-			_ = b.worker.command(waitCtx, workbenchRequest{Op: "disconnect"})
+		if rendezvous.CanBeControlledBy(role) && s != nil && s.Busy && id != "" && s.ActivePeerID == id {
+			_ = b.worker.command(waitCtx, workbenchRequest{Op: "disconnect", Peer: id})
 		}
 		return
 	}
@@ -187,7 +206,7 @@ func (b *desktopBridge) disconnectMatchingInbound(ctx context.Context, id, role 
 	r := b.model.r
 	b.model.mu.Unlock()
 	if r != nil && r.host != nil && r.host.ActivePeerID() == id {
-		_ = r.host.DisconnectSession(waitCtx)
+		_ = r.host.disconnectPeer(waitCtx, id)
 	}
 }
 
@@ -345,6 +364,18 @@ func cleanupReplacedIdentity(dir string) error {
 		if _, rmErr := store.Remove(p.DeviceID); rmErr != nil && !errors.Is(rmErr, rendezvous.ErrPeerUnknown) {
 			cleanupErr = rmErr
 		}
+	}
+	// These keys belong to the replaced identity. Never attach a new
+	// identity to the old trust root or leave its admin seed accessible.
+	if release, err := lockGroup(dir); err != nil {
+		cleanupErr = errors.Join(cleanupErr, err)
+	} else {
+		for _, name := range []string{"group-admin-key.json", "group-state.json", "group-local-deny.json", groupVaultFile} {
+			if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				cleanupErr = errors.Join(cleanupErr, err)
+			}
+		}
+		release()
 	}
 	return errors.Join(cleanupErr, clearAllPeerPrefs(dir), clearAllSignalPeerPolicies(dir))
 }

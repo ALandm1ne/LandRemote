@@ -5654,6 +5654,116 @@ private slots:
         ui.shell.exitApp();
         QTRY_COMPARE(ui.stopped.count(), 1);
     }
+    void hostGroupWorkspace() {
+        for (const auto scenario : {"host-group", "b2-host-group", "group-create"}) {
+            Workbench ui(scenario);
+            auto *w = ui.window;
+            auto &b = ui.bridge;
+            QVERIFY(w);
+            w->resize(960, 640);
+            QTRY_VERIFY(b.available());
+            auto activate = [&](const QString &name) {
+                auto *item = visibleItem(w->contentItem(), [&](QQuickItem *i) { return i->objectName() == name; });
+                return item && item->isEnabled() && QMetaObject::invokeMethod(item, "click");
+            };
+            QVERIFY(!b.groupState().contains("secretKey"));
+            QVERIFY(click(w, "openHostGroup"));
+            QTRY_VERIFY(ui.visible("hostGroupWorkspace"));
+            if (QByteArray(scenario) == "group-create") {
+                QSignalSpy vault(&b, &Bridge::groupVaultCreated);
+                QVERIFY(click(w, "createDeviceGroup"));
+                QTRY_VERIFY(ui.visible("groupNameInput"));
+                auto enter = [&](const char *field, const QString &text) {
+                    auto *control = w->findChild<QQuickItem *>(field);
+                    return control && control->setProperty("text", text);
+                };
+                QVERIFY(enter("groupNameInput", "我的设备"));
+                QVERIFY(enter("groupPassphraseInput", "test-recovery"));
+                QVERIFY(enter("groupPassphraseConfirm", "different"));
+                QVERIFY(!click(w, "submitGroupEdit"));
+                QVERIFY(enter("groupPassphraseConfirm", "test-recovery"));
+                QVERIFY(click(w, "submitGroupEdit"));
+                QTRY_COMPARE(vault.count(), 1);
+                QCOMPARE(vault.first().at(0).toString(), QString(32, 'f'));
+                QVERIFY(vault.first().at(1).toString().contains("encrypted"));
+                QTRY_VERIFY(ui.visible("groupBackupDialog"));
+                QVERIFY(!b.groupState().contains("secretKey") && !b.groupState().contains("vaultJson"));
+                QVERIFY(!ui.fixture.trace().contains("test-recovery"));
+                QVERIFY(click(w, "acknowledgeGroupBackup"));
+                QTRY_VERIFY(ui.visible("addGroupMember"));
+                QVERIFY(click(w, "addGroupMember"));
+                QTRY_VERIFY(ui.visible("groupIdentityInput"));
+                saveFixtureImage(w, "group-add.png");
+            } else {
+                QTRY_COMPARE(b.activeInbound().value("name").toString(), "办公室电脑");
+                QCOMPARE(w->findChild<QObject *>("inboundStatus")->property("text").toString(),
+                         b.managedMode() ? QStringLiteral("办公室电脑 正在观看本机屏幕") : QStringLiteral("正在被 办公室电脑 控制"));
+                QVERIFY(ui.visible("activeController"));
+                if (b.managedMode()) {
+                    QTRY_VERIFY(ui.visible("groupManagedNotice"));
+                    QVERIFY(!ui.visible("createDeviceGroup") && !ui.visible("addGroupMember"));
+                    QVERIFY(click(w, "blockActiveController"));
+                    QTRY_COMPARE(ui.fixture.requests("host-block-controller").size(), 1);
+                    QTRY_VERIFY(b.activeInbound().isEmpty());
+                } else {
+                    QCOMPARE(b.controllers().size(), 2);
+                    saveFixtureImage(w, "group-active.png");
+                    w->resize(540, 560);
+                    saveFixtureImage(w, "group-narrow.png");
+                    QVERIFY(activate("revokeInboundOnly0"));
+                    QTRY_COMPARE(b.controllers().size(), 1);
+                    QCOMPARE(ui.fixture.requests("unpair-device").first().value("direction").toString(), "inbound");
+                    QVERIFY(!b.canDisconnect() && b.activeInbound().isEmpty());
+                    QCOMPARE(b.devices().size(), 1);
+                    QTRY_VERIFY(!b.busy());
+                    QVERIFY(activate("toggleControllerBlock0"));
+                    QTRY_VERIFY(b.controllers().first().toMap().value("denied").toBool());
+                    QCOMPARE(ui.fixture.requests("host-block-controller").size(), 1);
+                    QVERIFY(activate("toggleControllerBlock0"));
+                    QTRY_VERIFY(!b.controllers().first().toMap().value("denied").toBool());
+                    QCOMPARE(ui.fixture.requests("host-unblock-controller").size(), 1);
+                    QVERIFY(activate("removeController0"));
+                    QTRY_VERIFY(ui.visible("confirmControllerRemoval"));
+                    QVERIFY(ui.fixture.requests("group-remove-member").isEmpty());
+                    QVERIFY(click(w, "confirmControllerRemovalButton"));
+                    QTRY_COMPARE(ui.fixture.requests("group-remove-member").size(), 1);
+                    QTRY_VERIFY(!b.busy());
+                    b.setThemeMode("dark");
+                    QTRY_COMPARE(b.themeMode(), "dark");
+                    w->resize(1000, 840);
+                    saveFixtureImage(w, "group-dark.png");
+                }
+            }
+            b.shutdown();
+            QTRY_COMPARE(ui.stopped.count(), 1);
+        }
+    }
+    void bidirectionalPairing() {
+        for (const bool direct : {false, true}) {
+            Workbench ui("workbench");
+            auto *w = ui.window;
+            QVERIFY(w);
+            QTRY_VERIFY(ui.bridge.available());
+            QVERIFY(click(w, "addDeviceButton"));
+            QTRY_VERIFY(ui.visible("pairRoleBoth"));
+            QVERIFY(click(w, "pairRoleBoth"));
+            if (direct) {
+                QVERIFY(click(w, "pairTransportDirect"));
+                QVERIFY(click(w, "pairBothGenerate"));
+                QVERIFY(ui.visible("pairListenPortField"));
+            } else {
+                QVERIFY(ui.visible("pairCodeField"));
+                QVERIFY(w->findChild<QObject *>("pairCodeField")->setProperty("text", "ABCDEFGHJKLMNPQR"));
+            }
+            saveFixtureImage(w, direct ? "pair-both-host.png" : "pair-both-controller.png");
+            QVERIFY(click(w, "pairStartButton"));
+            QTRY_COMPARE(ui.bridge.pairState().value("role").toString(), "both");
+            QTRY_VERIFY(ui.visible(direct ? "pairGeneratedCode" : "pairSasText"));
+            QVERIFY(!ui.fixture.trace().contains("ABCDEFGHJKLMNPQR"));
+            ui.bridge.shutdown();
+            QTRY_COMPARE(ui.stopped.count(), 1);
+        }
+    }
     void pairWizard() {
         {
             Workbench ui("bad-pair");

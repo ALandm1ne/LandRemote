@@ -638,7 +638,7 @@ func RunPairedHost(ctx context.Context, cfg PairedHostConfig) error {
 			if cur == nil {
 				continue
 			}
-			if rec, _, err := cfg.Store.CheckAllowed(cur.peerID); err != nil || generationOf(rec) != cur.pair {
+			if rec, _, err := cfg.Store.inbound(cur.peerID); err != nil || generationOf(rec) != cur.pair {
 				guard.MarkTerminal(cur.peerID, cur.sessionID, cur.epoch+1)
 				clearActive("local_revoked")
 				if bye, sErr := rendezvous.SignEnvelope(cfg.Identity, cur.peerID, rendezvous.KindBye, cur.sessionID, cur.epoch+1, 0, rendezvous.ByePayload{Reason: rendezvous.ByeRevoked}, cfg.Now()); sErr == nil {
@@ -649,14 +649,14 @@ func RunPairedHost(ctx context.Context, cfg PairedHostConfig) error {
 
 		case msg := <-cfg.Client.Incoming():
 			env := msg.Envelope
-			rec, peerPub, err := cfg.Store.CheckAllowed(msg.From)
+			rec, peerPub, err := cfg.Store.inbound(msg.From)
+			if err != nil && !rec.IsRevoked() && !rec.CanBeControlledBy() {
+				reject("wrong_role")
+				continue
+			}
 			if err != nil {
 				reject("peer_not_allowed")
 				continue // Silent drop: no oracle for unknown/revoked devices (DSH P0-5/P0-7).
-			}
-			if rec.Role != rendezvous.RoleController {
-				reject("wrong_role")
-				continue
 			}
 			if err := rendezvous.VerifyEnvelope(env, peerPub, msg.From, cfg.Identity.DeviceID, cfg.Now()); err != nil {
 				reject("bad_envelope:" + err.Error())
@@ -773,7 +773,7 @@ func RunPairedHost(ctx context.Context, cfg PairedHostConfig) error {
 					case <-gatherDone:
 					}
 					full := pc.LocalDescription()
-					current, _, check := cfg.Store.CheckAllowed(s.peerID)
+					current, _, check := cfg.Store.inbound(s.peerID)
 					activeMu.Lock()
 					owned := active == s
 					activeMu.Unlock()
@@ -859,11 +859,11 @@ func RunPairedController(ctx context.Context, cfg PairedControllerConfig) error 
 		}
 	}
 
-	rec, peerPub, err := cfg.Store.CheckAllowed(cfg.PeerID)
+	rec, peerPub, err := cfg.Store.outbound(cfg.PeerID)
 	if err != nil {
 		return err
 	}
-	if rec.Role != rendezvous.RoleHost {
+	if !rec.CanControlHost() {
 		return fmt.Errorf("paired peer %s has role %q, expected host", rendezvous.ShortID(rec.DeviceID), rec.Role)
 	}
 	if !cfg.AllowLoopback {
@@ -903,7 +903,7 @@ func RunPairedController(ctx context.Context, cfg PairedControllerConfig) error 
 			return nil
 		}
 		var current rendezvous.PeerRecord
-		if current, peerPub, err = cfg.Store.CheckAllowed(rec.DeviceID); err != nil || !samePair(rec, current) {
+		if current, peerPub, err = cfg.Store.outbound(rec.DeviceID); err != nil || !samePair(rec, current) {
 			sendBye(rendezvous.ByeRevoked)
 			if err == nil {
 				return rendezvous.ErrPeerRevoked

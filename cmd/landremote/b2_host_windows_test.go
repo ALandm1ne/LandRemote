@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"strings"
 	"sync/atomic"
@@ -194,6 +195,74 @@ func TestB2HostPeerProjectionReadOnly(t *testing.T) {
 		if _, _, err := s.CheckAllowed(p.DeviceID); err == nil {
 			t.Fatal("invalid managed controller admitted")
 		}
+	}
+}
+
+func TestManagedBidirectionalDenyFloorSurvivesRestart(t *testing.T) {
+	id, err := rendezvous.NewEphemeralIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := managedstate.CurrentGeneration{Schema: managedstate.Schema, InstallationID: manageipc.NewID(),
+		Generation: 1, ManifestSHA256: manageipc.NewNonce(), TransactionID: manageipc.NewID()}
+	current, _ := json.Marshal(c)
+	store := &denyJournalFixture{current: current}
+	p := managedstate.Peer{DeviceID: id.DeviceID, Role: rendezvous.RoleBoth, PubKey: base64.StdEncoding.EncodeToString(id.Public), Label: "Studio", PairedAt: 10}
+	var state managedstate.Snapshot
+	state.History.DenyRevision = 1
+	state.History.History = map[string]managedstate.PeerHistory{id.DeviceID: {DeviceID: id.DeviceID}}
+	state.Peers.Peers = map[string]managedstate.Peer{id.DeviceID: p}
+	state.Policy = managedstate.PolicyDocument{Schema: managedstate.Schema, Revision: 1,
+		Policies: map[string]managedstate.PolicyRow{managedstate.ControllerPolicy: {Revoked: true}}}
+	if err := initializeDenials(store, c, state); err != nil {
+		t.Fatal(err)
+	}
+	a := &workbenchAuthority{}
+	a.public.Store(&state)
+	w, err := openServiceWriter(store, c, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := manageipc.PeerTarget{DeviceID: p.DeviceID, PublicKey: p.PubKey, Role: p.Role, PairedAt: "10", RevokedEpoch: &p.RevokedEpoch}
+	if !matchesController(state, target) || len(a.peers(w.latest.Load(), manageipc.Page{}, true).Body.Page) != 1 {
+		t.Fatal("both peer omitted from the controller list")
+	}
+	if paired, _, _ := controllerCeiling(state, p.DeviceID); !paired {
+		t.Fatal("both peer rejected by the worker")
+	}
+	target.Role = rendezvous.RoleController
+	if !matchesRevocation(state, w.latest.Load(), target) || matchesPairing(state, target) {
+		t.Fatal("inbound restriction changed the meaning of the exact pairing")
+	}
+	bad := target
+	bad.PairedAt = "11"
+	if matchesRevocation(state, w.latest.Load(), bad) {
+		t.Fatal("restriction accepted a stale binding")
+	}
+	rule, _ := manageipc.Lookup(manageipc.Emergency, manageipc.ToServer, "peers.revoke")
+	cmd := manageipc.Command{Rule: rule, Body: target, Request: manageipc.Request{Operation: "peers.revoke", OperationID: manageipc.NewID()}}
+	d := w.latest.Load()
+	attempt, _, err := w.replay.Begin(cmd, manageipc.Binding{Caller: "operator", Target: c.InstallationID}, d.Floor, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.restrict(attempt, cmd, ExecutionSnapshot{Scope: revokePair, GrantDenyFloor: d.Floor + 1}, &state); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := openServiceWriter(store, c, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d = reopened.latest.Load()
+	if !d.controllerBlocked(p.DeviceID) || d.BlockedPeers[p.DeviceID] || len(a.peers(d, manageipc.Page{}, true).Body.Page) != 0 {
+		t.Fatal("wrong controller authority after restart")
+	}
+	page := a.peers(d, manageipc.Page{}, false).Body.Page
+	var host rendezvous.PeerRecord
+	target.Role = rendezvous.RoleHost
+	if len(page) != 1 || json.Unmarshal([]byte(page[0].Status), &host) != nil || host.Role != target.Role ||
+		!matchesRevocation(state, d, target) || host.Label != p.Label {
+		t.Fatal("outbound pairing was not preserved")
 	}
 }
 

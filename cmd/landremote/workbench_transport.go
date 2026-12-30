@@ -85,7 +85,7 @@ func viewerEnvelope(r *residentRun, peer rendezvous.PeerRecord, session string, 
 	if e.SessionID == "" || rendezvous.VerifyEnvelope(e, id.Public, id.DeviceID, peer.DeviceID, time.Now()) != nil {
 		return false
 	}
-	current, _, err := r.host.store.CheckAllowed(peer.DeviceID)
+	current, _, err := r.host.store.outbound(peer.DeviceID)
 	return err == nil && samePair(peer, current)
 }
 
@@ -104,8 +104,8 @@ func replacementHelloAllowed(next, limit rendezvous.VideoHello) bool {
 
 func serveWorkbenchViewer(ctx context.Context, c workbenchConn, r *residentRun, id string) {
 	reject := func() { _ = writeWorkbench(c, workbenchReply{Version: 1, Code: "viewer-unavailable"}) }
-	peer, pub, err := r.host.store.CheckAllowed(id)
-	if err != nil || peer.Role != rendezvous.RoleHost {
+	peer, pub, err := r.host.store.outbound(id)
+	if err != nil || !peer.CanControlHost() {
 		reject()
 		return
 	}

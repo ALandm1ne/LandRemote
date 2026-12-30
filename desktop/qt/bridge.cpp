@@ -10,6 +10,7 @@
 #include <QDesktopServices>
 #include <QDir>
 #include <QFileDialog>
+#include <QSaveFile>
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <algorithm>
@@ -125,6 +126,14 @@ bool peerManageCommand(const QString &op) {
     return op == "unpair-device" || op == "clear-all-peers" || op == "reset-local-identity";
 }
 
+bool controllerCommand(const QString &op) {
+    return op == "host-block-controller" || op == "host-unblock-controller";
+}
+
+bool groupCommand(const QString &op) {
+    return op.startsWith("group-") || controllerCommand(op);
+}
+
 bool validPolicy(const QJsonObject &reply) {
     for (const auto key : {"managedMode", "approvalPending", "recoveryRequired", "upgradeRequired"})
         if (reply.contains(key) && !reply[key].isBool()) return false;
@@ -153,14 +162,14 @@ bool validPairState(const QJsonObject &s, bool managed) {
     if (!active && !paired && phase != "idle" && phase != "failed" && phase != "cancelled"
         && !(managed && phase == "committed")) return false;
     if (phase == "idle" ? !role.isEmpty() || !transport.isEmpty()
-        : (role != "controller" && role != "host") || (transport != "direct" && transport != "signal_server")) return false;
+        : (role != "controller" && role != "host" && role != "both") || (transport != "direct" && transport != "signal_server")) return false;
     const int secs = s["expiresInSec"].toInt(-1);
     if (managed && phase != "idle" && (role != "host" || transport != "signal_server" || paired)) return false;
     if (active != s["active"].toBool() || secs < 0 || secs > (active ? 120 : 0)
         || ((phase == "failed") != !s["error"].toString().isEmpty() && !(managed && phase == "connecting"))) return false;
     static const QRegularExpression code("^[A-HJ-NP-Z2-9]{4}(-[A-HJ-NP-Z2-9]{4}){3}\\z");
     static const QRegularExpression sas("^[0-9]{6}\\z"), id("^[a-f0-9]{12}\\z");
-    if (phase == "waiting" ? role != "host" || !code.match(s["code"].toString()).hasMatch()
+    if (phase == "waiting" ? (role != "host" && role != "both") || !code.match(s["code"].toString()).hasMatch()
                             : !s["code"].toString().isEmpty()) return false;
     static const QRegularExpression managedId("^[a-f0-9]{64}\\z");
     if (paired || confirming) {
@@ -1105,9 +1114,96 @@ void Bridge::cancelPair() {
 }
 void Bridge::resetPair() { action(request("reset-pair")); }
 void Bridge::unpairDevice(const QString &deviceId) {
+    unpairDeviceDirection(deviceId, {});
+}
+void Bridge::unpairDeviceDirection(const QString &deviceId, const QString &direction) {
     auto req = request("unpair-device");
     req["deviceId"] = deviceId;
+    if (!direction.isEmpty()) req["direction"] = direction;
     action(std::move(req));
+}
+
+void Bridge::setHostAccess(const QJsonObject &reply)
+{
+    // Project only public snapshot fields. Recovery material is delivered to
+    // the requesting dialog once and is never stored in a QML property here.
+    QVariantList controllers;
+    for (const auto &row : reply["controllers"].toArray()) {
+        const auto item = row.toObject();
+        if (item["deviceId"].toString().isEmpty() || !oneOf(item["source"], {"pairwise", "group"})) continue;
+        controllers.append(scalars(item, {"deviceId", "name", "source", "role", "canHost",
+                                         "canController", "active", "denied", "pairedAt"}).toVariantMap());
+    }
+    auto inbound = scalars(reply["activeInbound"].toObject(),
+                           {"deviceId", "name", "source", "controlPolicy", "connectedAt"}).toVariantMap();
+    const auto state = reply["group"].toObject();
+    auto group = scalars(state, {"initialized", "managedBlocked", "groupId", "groupName", "rosterRevision",
+                                 "adminRevision", "isAdmin", "hasConflict", "syncedCount", "pendingCount",
+                                 "hasVault", "localDeviceId", "localPublicKey"}).toVariantMap();
+    QVariantList members;
+    for (const auto &member : state["members"].toArray())
+        members.append(scalars(member.toObject(), {"deviceId", "name", "canHost", "canController",
+                                                   "isAdmin", "isLocal", "syncStatus"}).toVariantMap());
+    if (!group.isEmpty()) group["members"] = members;
+    if (controllers == controllerRows && inbound == inboundInfo && group == groupInfo) return;
+    controllerRows = std::move(controllers);
+    inboundInfo = std::move(inbound);
+    groupInfo = std::move(group);
+    emit hostAccessChanged();
+}
+
+void Bridge::blockController(const QString &deviceId) {
+    action({{"v", 1}, {"op", "host-block-controller"}, {"deviceId", deviceId}});
+}
+void Bridge::unblockController(const QString &deviceId) {
+    action({{"v", 1}, {"op", "host-unblock-controller"}, {"deviceId", deviceId}});
+}
+void Bridge::createGroup(const QString &name, const QString &passphrase) {
+    action({{"v", 1}, {"op", "group-create"}, {"name", name}, {"passphrase", passphrase}});
+}
+void Bridge::joinGroup(const QString &groupId) {
+    action({{"v", 1}, {"op", "group-join"}, {"groupId", groupId}});
+}
+void Bridge::addGroupMember(const QString &deviceId, const QString &publicKey, const QString &name,
+                            bool canHost, bool canController) {
+    QJsonObject req{{"v", 1}, {"op", "group-add-member"}, {"name", name},
+                    {"canHost", canHost}, {"canController", canController}};
+    if (!deviceId.isEmpty()) req["deviceId"] = deviceId;
+    if (!publicKey.isEmpty()) req["publicKey"] = publicKey;
+    action(std::move(req));
+}
+void Bridge::changeGroupMember(const QString &deviceId, const QString &name, bool canHost, bool canController) {
+    action({{"v", 1}, {"op", "group-change-member"}, {"deviceId", deviceId}, {"name", name},
+            {"canHost", canHost}, {"canController", canController}});
+}
+void Bridge::removeGroupMember(const QString &deviceId) {
+    action({{"v", 1}, {"op", "group-remove-member"}, {"deviceId", deviceId}});
+}
+void Bridge::changeGroupPassphrase(const QString &oldPassphrase, const QString &secretKey, const QString &newPassphrase) {
+    action({{"v", 1}, {"op", "group-change-passphrase"}, {"oldPassphrase", oldPassphrase},
+            {"secretKey", secretKey}, {"newPassphrase", newPassphrase}});
+}
+void Bridge::revokeGroupAdmin(const QString &targetDeviceId, const QString &passphrase, const QString &secretKey) {
+    action({{"v", 1}, {"op", "group-revoke-admin"}, {"targetDeviceId", targetDeviceId},
+            {"passphrase", passphrase}, {"secretKey", secretKey}});
+}
+void Bridge::syncGroupNow() { action(request("group-sync-now")); }
+void Bridge::exportGroupVault() { action(request("group-export-vault")); }
+bool Bridge::saveGroupVault(const QString &vaultJson) {
+    if (!QJsonDocument::fromJson(vaultJson.toUtf8()).isObject()) return false;
+    QFileDialog dialog(nullptr, tr("导出加密恢复包"));
+    dialog.setAcceptMode(QFileDialog::AcceptSave);
+    dialog.setNameFilter(tr("JSON 文件 (*.json)"));
+    dialog.setDefaultSuffix("json");
+    dialog.selectFile("LandRemote-vault.json");
+    if (dialogOwner) {
+        dialog.winId();
+        dialog.windowHandle()->setTransientParent(dialogOwner);
+    }
+    if (dialog.exec() != QDialog::Accepted || dialog.selectedFiles().isEmpty()) return false;
+    QSaveFile file(dialog.selectedFiles().first());
+    const auto bytes = vaultJson.toUtf8();
+    return file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size() && file.commit();
 }
 void Bridge::clearAllPeers() { action(request("clear-all-peers")); }
 void Bridge::resetLocalIdentity() { action(request("reset-local-identity")); }
@@ -1644,13 +1740,19 @@ bool Bridge::allowed(const QJsonObject &req) const
             && req["role"] == "host" && req["transport"] == "signal_server";
     }
     if (pairCommand(op)) return updateEnabled() && !pairInfo.isEmpty();
-    if (op == "unpair-device") {
-        if (!controllerAvailable()) return false;
+    if (op == "unpair-device" || controllerCommand(op)) {
+        if (!controllerAvailable() && !hostManageable()) return false;
         const auto id = req.value("deviceId").toString();
-        return std::any_of(rows.cbegin(), rows.cend(), [&id](const QVariant &row) {
+        if (id.isEmpty()) return false;
+        const auto matches = [&id](const QVariant &row) {
             return row.toMap().value("deviceId").toString() == id;
-        });
+        };
+        const bool listed = std::any_of(controllerRows.cbegin(), controllerRows.cend(), matches);
+        if (controllerCommand(op)) return listed || (op == "host-block-controller" && inboundInfo.value("deviceId") == id);
+        if (req.contains("direction") && !oneOf(req["direction"], {"all", "inbound"})) return false;
+        return listed || (controllerAvailable() && std::any_of(rows.cbegin(), rows.cend(), matches));
     }
+    if (groupCommand(op)) return controllerAvailable() && !managedMode() && !blocked;
     if (op == "clear-all-peers") return controllerAvailable();
     if (op == "reset-local-identity") return canResetIdentity();
     if (maintenanceCommand(op) || diagCommand(op) || signalCommand(op) || op == "manage-service" || op == "list-audio-outputs" || isUpdateRequest(op)) return updateEnabled();
@@ -1718,6 +1820,7 @@ void Bridge::action(QJsonObject req, bool requireInbound)
     if (flushing || !allowed(req) || (requireInbound && !canDisconnect())) {
         if (isPreference(op)) emit preferenceFinished(op, false);
         else if (peerManageCommand(op)) emit peerActionFinished(op, false, tr("当前无法执行该操作，请稍后重试。"));
+        else if (groupCommand(op)) emit groupActionFinished(op, false, tr("当前无法执行该操作，请检查设备和授权状态。"));
         return;
     }
     if (busy() && (!isPreference(op) || !queued.isEmpty() || op == "set-close-mode")) {
@@ -1725,6 +1828,7 @@ void Bridge::action(QJsonObject req, bool requireInbound)
         if (op == "set-close-mode") deferredClose = std::move(req);
         else if (isPreference(op)) emit preferenceFinished(op, false);
         else if (peerManageCommand(op)) emit peerActionFinished(op, false, tr("工作台正忙，请稍后重试。"));
+        else if (groupCommand(op)) emit groupActionFinished(op, false, tr("工作台正忙，请稍后重试。"));
         return;
     }
     if (grantForeground && viewerId.isEmpty() && req.value("op") == "reveal"
@@ -1751,7 +1855,8 @@ void Bridge::dispatchNext()
                 continue;
             }
             const auto op = queued.value("op").toString();
-            if (!isPreference(op) && !signalCommand(op) && !diagCommand(op) && !maintenanceCommand(op) && op != "manage-service")
+            if (!isPreference(op) && !signalCommand(op) && !diagCommand(op) && !maintenanceCommand(op)
+                && !groupCommand(op) && !peerManageCommand(op) && op != "manage-service")
                 rejectUpdate(std::exchange(queued, {}), "cancelled");
             writeRequest(stop);
             return;
@@ -1779,6 +1884,8 @@ void Bridge::dispatchNext()
         }
         rejectUpdate(next, "rejected");
         if (isPreference(op)) emit preferenceFinished(op, false);
+        if (groupCommand(op)) emit groupActionFinished(op, false, tr("设备状态已变更，请重试。"));
+        if (peerManageCommand(op)) emit peerActionFinished(op, false, tr("设备状态已变更，请重试。"));
         emit changed();
     }
 }
@@ -1826,7 +1933,7 @@ void Bridge::writeRequest(QJsonObject req)
         return;
     }
     const auto sent = child.write(line);
-    if (diagCommand(pending) || signalCommand(pending) || pairCommand(pending)
+    if (diagCommand(pending) || signalCommand(pending) || pairCommand(pending) || groupCommand(pending)
         || pending == "assist-connect" || pending == "set-update-config") line.fill(0);
     if (sent != line.size()) { fail(tr("无法向本地服务发送请求。")); return; }
     deadline.start((pending == "manage-service" || pending == "repair-firewall") ? 90000 : pending == "snapshot" ? std::min(timeout, 8000) : timeout);
@@ -1871,6 +1978,7 @@ void Bridge::readReply()
         || (!metadata && nextUpdate.value("updateNegotiated").toBool() != schemaOffered)) {
         fail(tr("本地服务协议不兼容。请检查前后端版本。")); return;
     }
+    if (groupCommand(pending)) buffer.fill(0);
     buffer.clear();
     if (offer) {
         // Publish a single coherent initial snapshot after the backend acknowledges V4.
@@ -1935,6 +2043,14 @@ void Bridge::readReply()
         emit changed();
         return;
     }
+    if (groupCommand(finished)) {
+        const bool ok = reply["ok"].toBool();
+        if (ok && (finished == "group-create" || finished == "group-export-vault" || finished == "group-change-passphrase")
+            && !reply["vaultJson"].toString().isEmpty())
+            emit groupVaultCreated(finished == "group-create" ? reply["secretKey"].toString() : QString{},
+                                   reply["vaultJson"].toString());
+        emit groupActionFinished(finished, ok, reply["message"].toString());
+    }
     if (peerManageCommand(finished)) {
         const bool restart = reply["restartBridge"].toBool();
         if (restart) recycleBridge();
@@ -1948,6 +2064,9 @@ void Bridge::readReply()
     if (restarted) recycle = Recycle::None;
     // Full snapshots replace assistance state. Metadata-only acknowledgements
     // do not observe inbound sharing and must not hide the safety controls.
+    if (!controllerAvailable() && !hostManageable()) setHostAccess();
+    else if (finished == "snapshot" || reply["group"].isObject() || reply["controllers"].isArray())
+        setHostAccess(reply);
     if (!controllerAvailable()) setAssistState();
     else if (finished == "snapshot" || isAssistCommand(finished) || reply.contains("assist") || reply.contains("devices"))
         setAssistState(reply["assist"].toObject());
@@ -2196,7 +2315,7 @@ bool Bridge::applyReply(const QJsonObject &reply, bool committing, const QVarian
     }
     // A successful approval submission is not a new observation of devices,
     // control policy or inbound sharing. Keep emergency actions available.
-    if (managedMode() && (localAck || pending == "request-operator" || peerManageCommand(pending) || pairCommand(pending)
+    if (managedMode() && (localAck || pending == "request-operator" || peerManageCommand(pending) || groupCommand(pending) || pairCommand(pending)
         || pending == "set-control" || pending == "disconnect" || pending == "set-host-clipboard-allowed")) {
         if (pending == "set-audio-mute" && reply["ok"] == true) {
             if (!reply["audioMuted"].isBool()) return false;
@@ -2211,7 +2330,7 @@ bool Bridge::applyReply(const QJsonObject &reply, bool committing, const QVarian
     }
     // A rejected JSONL request can carry the generic, empty bridge snapshot.
     // Report the input error to the dialog and retain the live session state.
-    if (isFileManagerRequest(pending) && reply["code"] == "bad-request" && !reply["ok"].toBool()) return true;
+    if ((isFileManagerRequest(pending) || groupCommand(pending)) && reply["code"] == "bad-request" && !reply["ok"].toBool()) return true;
     const auto text = reply.value("message");
     const bool ok = reply.value("ok").toBool();
     // Legacy update/preference replies can omit the entire resident snapshot.
@@ -2275,6 +2394,7 @@ bool Bridge::applyReply(const QJsonObject &reply, bool committing, const QVarian
             {"canFileManager", item.value("canFileManager").toBool(false)}, {"deviceId", id},
             {"name", item.value("name").toString()}, {"phase", item.value("phase").toString()}};
         if (item.contains("canAttemptViewer")) row["canAttemptViewer"] = item["canAttemptViewer"].toBool();
+        if (item["groupAccess"].toBool()) row["groupAccess"] = true;
         row["lastConnectedAt"] = std::max<qint64>(0, item["lastConnectedAt"].toInteger());
         row["lastRoute"] = oneOf(item["lastRoute"], {"lan", "mesh", "direct", "signal"})
             ? item["lastRoute"].toString() : QString{};
@@ -2363,6 +2483,7 @@ void Bridge::fail(const QString &message)
     const bool managing = serviceBusy();
     recycle = Recycle::None;
     failed = true; valid = false;
+    setHostAccess();
     ephemeralViewer_ = false;
     setAssistState();
     diagUploading = false;
@@ -2380,6 +2501,7 @@ void Bridge::fail(const QString &message)
     if (firewallCommand(op)) emit firewallActionFinished(false, message);
     if (managing) emit serviceActionFinished(false, message);
     if (peerManageCommand(op)) emit peerActionFinished(op, false, message);
+    if (groupCommand(op)) emit groupActionFinished(op, false, message);
     if (isPreference(op)) emit preferenceFinished(op, false);
     if (closeWaiting) emit preferenceFinished("set-close-mode", false);
     child.closeReadChannel(QProcess::StandardOutput);
@@ -2390,6 +2512,7 @@ void Bridge::fail(const QString &message)
 void Bridge::recycleBridge()
 {
     recycle = Recycle::Closing;
+    setHostAccess();
     setAssistState();
     poll.stop();
     probePoll.stop();

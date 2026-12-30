@@ -25,23 +25,25 @@ import (
 // read-only status pipe, it is NOT a public control listener. No cache, lease or
 // new signaling connection is created for each poll.
 type desktopRequest struct {
+	Direction                string               `json:"-"`
+	Group                    *desktopGroupRequest `json:"-"`
 	assistTarget, assistCode string
-	shortcuts       prefs.ViewerShortcuts
-	ServiceAction   string `json:"-"`
-	launch          *qtViewerLaunch
-	viewportEdit    *qtViewportEdit
-	hostUpdate      *qtHostUpdateIntent
-	PreflightID     string                 `json:"-"`
-	UpdateRequestID string                 `json:"-"`
-	ReleaseID       string                 `json:"-"`
-	DownloadID      string                 `json:"-"`
-	Manual          bool                   `json:"-"`
-	UpdateSchema    int                    `json:"-"`
-	UpdateResume    bool                   `json:"-"`
-	Automation      updateAutomationChange `json:"-"`
-	Pair            *desktopPairRequest    `json:"-"`
-	Diag            *diagRequest           `json:"-"`
-	FileManager     *fileManagerRequest    `json:"-"`
+	shortcuts                prefs.ViewerShortcuts
+	ServiceAction            string `json:"-"`
+	launch                   *qtViewerLaunch
+	viewportEdit             *qtViewportEdit
+	hostUpdate               *qtHostUpdateIntent
+	PreflightID              string                 `json:"-"`
+	UpdateRequestID          string                 `json:"-"`
+	ReleaseID                string                 `json:"-"`
+	DownloadID               string                 `json:"-"`
+	Manual                   bool                   `json:"-"`
+	UpdateSchema             int                    `json:"-"`
+	UpdateResume             bool                   `json:"-"`
+	Automation               updateAutomationChange `json:"-"`
+	Pair                     *desktopPairRequest    `json:"-"`
+	Diag                     *diagRequest           `json:"-"`
+	FileManager              *fileManagerRequest    `json:"-"`
 
 	Signal              *signalRequest     `json:"-"`
 	OutputPresent       bool               `json:"-"`
@@ -62,6 +64,7 @@ type desktopRequest struct {
 	ReadOnly            bool               `json:"readOnly,omitempty"`
 }
 type desktopDevice struct {
+	GroupAccess          bool            `json:"groupAccess,omitempty"`
 	LastConnectedAt      int64           `json:"lastConnectedAt,omitempty"`
 	LastRoute            string          `json:"lastRoute,omitempty"`
 	LastRTTMs            int             `json:"lastRttMs,omitempty"`
@@ -90,7 +93,12 @@ func (d desktopDevice) MarshalJSON() ([]byte, error) {
 }
 
 type desktopReply struct {
-	Assist *desktopAssistState `json:"assist,omitempty"`
+	Controllers     []desktopController   `json:"controllers"`
+	ActiveInbound   *desktopActiveInbound `json:"activeInbound,omitempty"`
+	Group           *desktopGroupView     `json:"group,omitempty"`
+	SecretKey       string                `json:"secretKey,omitempty"`
+	VaultJSON       string                `json:"vaultJson,omitempty"`
+	Assist          *desktopAssistState   `json:"assist,omitempty"`
 	ViewerShortcuts prefs.ViewerShortcuts `json:"viewerShortcuts"`
 	CacheInfo       *cacheInfo            `json:"cacheInfo,omitempty"`
 	Firewall        *firewallHealth       `json:"firewall,omitempty"`
@@ -201,7 +209,10 @@ func parseDesktopRequest(line []byte) (desktopRequest, bool) {
 		return q, ok
 	case "start-pair", "cancel-pair", "reset-pair", "confirm-pair":
 		return parseDesktopPair(line, header.Op)
-	case "unpair-device", "clear-all-peers", "reset-local-identity":
+	case "group-create", "group-join", "group-add-member", "group-change-member", "group-remove-member",
+		"group-export-vault", "group-change-passphrase", "group-revoke-admin", "group-sync-now":
+		return parseDesktopGroup(line, header.Op)
+	case "unpair-device", "host-block-controller", "host-unblock-controller", "clear-all-peers", "reset-local-identity":
 		return parsePeerManageRequest(line, header.Op)
 	case "get-diag-config", "set-diag-config", "export-diag", "upload-diag", "reveal-path":
 		return parseDiagRequest(line)
@@ -385,6 +396,11 @@ func serveDesktopRequests(ctx context.Context, in io.ReadCloser, out io.Writer, 
 			reduced.desktopPolicyStatus, reduced.Mode = reply.desktopPolicyStatus, reply.Mode
 			reduced.HostClipboardAllowed = false
 			reduced.Assist = reply.Assist
+			if q.Group != nil && reply.OK {
+				reduced.OK, reduced.Code, reduced.Message = true, "ok", reply.Message
+				reduced.Update, reduced.AppVersion = reply.Update, reply.AppVersion
+				reduced.SecretKey, reduced.VaultJSON = reply.SecretKey, reply.VaultJSON
+			}
 			frame, err = json.Marshal(reduced)
 			if err != nil || len(frame)+1 > 1<<20 {
 				return errors.New("invalid desktop reply")
@@ -476,8 +492,8 @@ func serveDesktopModelWithLock(ctx context.Context, m *trayModel, in io.ReadClos
 }
 
 type desktopBridge struct {
-	assist *assistRuntime
-	assistClosed bool
+	assist           *assistRuntime
+	assistClosed     bool
 	launch           *qtViewerLaunch
 	viewport         *viewportService
 	managed          *managedBackend
@@ -725,7 +741,14 @@ func (b *desktopBridge) readUI(reply *desktopReply) error {
 }
 
 func (b *desktopBridge) handle(ctx context.Context, q desktopRequest) (reply desktopReply) {
-	defer func() { b.projectAssist(q.Op, &reply) }()
+	defer func() {
+		b.projectAssist(q.Op, &reply)
+		if q.Op == "snapshot" || q.Op == "refresh" || q.Group != nil || q.Op == "unpair-device" ||
+			q.Op == "host-block-controller" || q.Op == "host-unblock-controller" || q.Op == "clear-all-peers" {
+			b.projectControllers(&reply)
+			b.projectGroup(&reply)
+		}
+	}()
 	if q.launch != nil && b.launch == nil {
 		if err := b.bindQtLaunch(q.launch); err != nil {
 			return idleDesktopReply("setting-failed", "无法验证查看器启动设置")
@@ -844,7 +867,10 @@ func (b *desktopBridge) handleStandalone(ctx context.Context, q desktopRequest) 
 		reply = b.handleModel(ctx, q)
 	case q.Pair != nil && b.model != nil:
 		reply = b.handlePair(q)
-	case q.Op == "unpair-device" || q.Op == "clear-all-peers" || q.Op == "reset-local-identity":
+	case q.Group != nil:
+		reply = b.handleGroup(ctx, q)
+	case q.Op == "unpair-device" || q.Op == "host-block-controller" || q.Op == "host-unblock-controller" ||
+		q.Op == "clear-all-peers" || q.Op == "reset-local-identity":
 		reply = b.handlePeerManage(ctx, q)
 	case workerCode != "ok":
 		if workerCode == "refresh-failed" {
@@ -905,7 +931,7 @@ func (b *desktopBridge) handleStandalone(ctx context.Context, q desktopRequest) 
 	readErr := b.readUI(&reply)
 	if saveErr != nil {
 		reply.OK, reply.Code, reply.Message = false, "setting-failed", saveErr.Error()
-	} else if readErr != nil && reply.OK && q.Op != "quit" && !(q.Op == "start" && reply.ViewerSession != nil) {
+	} else if readErr != nil && reply.OK && q.Group == nil && q.Op != "quit" && !(q.Op == "start" && reply.ViewerSession != nil) {
 		reply.OK, reply.Code, reply.Message = false, "setting-failed", readErr.Error()
 	}
 	if q.Op == "snapshot" || q.Op == "refresh" {

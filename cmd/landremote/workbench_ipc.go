@@ -93,7 +93,13 @@ type workbenchSnapshot struct {
 	CanPairServer        bool `json:",omitempty"`
 	ServerConfigured     bool `json:",omitempty"`
 	DeviceID             string
-	ActivePeerID         string `json:"activePeerId,omitempty"`
+	ActivePeerID         string                  `json:"activePeerId,omitempty"`
+	ActivePeerName       string                  `json:"activePeerName,omitempty"`
+	ActivePeerSource     string                  `json:"activePeerSource,omitempty"`
+	ActiveSince          int64                   `json:"activeSince,omitempty"`
+	ActiveControlPolicy  string                  `json:"activeControlPolicy,omitempty"`
+	Controllers          []rendezvous.PeerRecord `json:"-"`
+	managedHosts         []rendezvous.PeerRecord
 	// A successful operator-scoped query is the only positive observation.
 	// Never transmit this inferred capability on the legacy worker wire.
 	managedOperator bool
@@ -213,6 +219,11 @@ func readWorkbench(c workbenchConn, v any, limit uint32, required ...string) err
 				if fields["Code"] != nil {
 					return errWorkbench
 				}
+			case rendezvous.RoleBoth:
+				if fields["Code"] == nil {
+					break
+				}
+				fallthrough
 			case rendezvous.RoleController:
 				if _, err := rendezvous.NormalizePairCode(q.Code); err != nil || len(q.Code) > 64 {
 					return errWorkbench
@@ -240,7 +251,14 @@ func serveWorkbenchConn(ctx context.Context, c workbenchConn, r *residentRun, ve
 	stop := context.AfterFunc(ctx, func() { c.Close() })
 	defer stop()
 	var q workbenchRequest
-	if c.SetDeadline(time.Now().Add(workbenchTimeout)) != nil || readWorkbench(c, &q, 1024) != nil || q.Version != 1 || r.stopped() || !q.validMaintenanceFields() || (q.Op == "set-control") != (q.Allowed != nil) || (q.Op == "open-viewer") != (q.Peer != "") {
+	if c.SetDeadline(time.Now().Add(workbenchTimeout)) != nil || readWorkbench(c, &q, 1024) != nil || q.Version != 1 || r.stopped() || !q.validMaintenanceFields() || (q.Op == "set-control") != (q.Allowed != nil) {
+		return
+	}
+	if q.Op == "group-join" || q.Op == "group-sync-now" || q.Op == "disconnect" && q.Peer != "" {
+		if ctx.Err() != nil || !standaloneDomain() || !verifyClient() || (q.Op == "group-join" || q.Peer != "") && !cacheHex(q.Peer, 64) {
+			return
+		}
+	} else if (q.Op == "open-viewer") != (q.Peer != "") {
 		return
 	}
 	reply := workbenchReply{Version: 1, Code: "ok"}
@@ -297,10 +315,21 @@ func serveWorkbenchConn(ctx context.Context, c workbenchConn, r *residentRun, ve
 	case "open-viewer":
 		serveWorkbenchViewer(ctx, c, r, q.Peer)
 		return
-	case "snapshot", "refresh", "set-control", "disconnect":
+	case "snapshot", "refresh", "set-control", "disconnect", "group-sync-now", "group-join":
 		wait, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 		defer cancel()
-		reply.Code = r.command(wait, q)
+		switch q.Op {
+		case "group-sync-now":
+			if r.router.group == nil || r.router.group.push(q.Peer) != nil {
+				reply.Code = "group-sync-failed"
+			}
+		case "group-join":
+			if r.router.group == nil || r.router.group.join(q.Peer) != nil {
+				reply.Code = "group-join-failed"
+			}
+		default:
+			reply.Code = r.command(wait, q)
+		}
 		if r.stopped() || ctx.Err() != nil {
 			return
 		}
@@ -675,18 +704,18 @@ func serveWorkbenchServerPair(parent context.Context, c workbenchConn, r *reside
 	}()
 	defer func() { c.Close(); <-readerDone }()
 	var result rendezvous.PairResult
-	if q.Role == rendezvous.RoleHost {
+	if q.Code == "" {
 		var code string
 		code, err = rendezvous.GeneratePairCode()
 		if err == nil {
-			result, err = client.PairHost(ctx, code, q.Label, time.Until(deadline), func() {
+			result, err = client.Pair(ctx, rendezvous.PairOptions{Role: q.Role, Open: true, Code: code, Label: q.Label, TTL: time.Until(deadline), OnWait: func() {
 				if !verifyClient() || writeWorkbench(c, workbenchPairFrame{Phase: "waiting", Code: code, ExpiresInSec: max(0, int(time.Until(deadline).Seconds()))}) != nil {
 					cancel()
 				}
-			})
+			}})
 		}
 	} else {
-		result, err = client.PairController(ctx, q.Code, q.Label)
+		result, err = client.Pair(ctx, rendezvous.PairOptions{Role: q.Role, Code: q.Code, Label: q.Label})
 	}
 	frame := workbenchPairFrame{Phase: "failed"}
 	switch {
@@ -711,7 +740,7 @@ func serveWorkbenchServerPair(parent context.Context, c workbenchConn, r *reside
 			r.tracker.Refresh()
 			// The tracker subscribes only to hosts. A live pairing does not
 			// reconnect, so add the new controller's watch here as well.
-			if result.Peer.Role == rendezvous.RoleController {
+			if result.Peer.CanBeControlledBy() {
 				r.host.client.Watch(result.Peer.DeviceID)
 			}
 			frame = workbenchPairFrame{Phase: "paired", SAS: result.SAS, PeerID: rendezvous.ShortID(result.Peer.DeviceID),

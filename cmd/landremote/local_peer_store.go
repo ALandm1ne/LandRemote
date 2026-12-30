@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"landremote/internal/devicegroup"
 	"landremote/internal/peerstate"
 	"landremote/internal/rendezvous"
 )
@@ -68,11 +69,13 @@ func (v accessFileVersion) current(path string) bool {
 // reader on Windows denies delete sharing. Take the writer lease on actual
 // reads, but allow the last verified peer to be checked with just a stat.
 type localPeerStore struct {
-	managed *b2PeerView
-	raw     *rendezvous.PeerStore
-	path    string
-	pathErr error
-	allowed atomic.Pointer[allowedPeer]
+	managed     *b2PeerView
+	raw         *rendezvous.PeerStore
+	path        string
+	pathErr     error
+	allowed     atomic.Pointer[allowedPeer]
+	group       atomic.Pointer[devicegroup.Store]
+	groupAccess [2]atomic.Pointer[groupAccessCache]
 }
 
 type allowedPeer struct {
@@ -184,6 +187,9 @@ func (s *localPeerStore) updateHint(verified rendezvous.PeerRecord, ip string) e
 	if err != nil {
 		return err
 	}
+	if current.Role == rendezvous.RoleBoth && rendezvous.ValidPeerRole(verified.Role) {
+		current.Role = verified.Role
+	}
 	if !samePair(verified, current) {
 		return errors.New("peer pairing changed before address update")
 	}
@@ -199,6 +205,15 @@ var errPeerEpochExhausted = peerstate.ErrEpochExhausted
 // Upsert installs a new pairing, including an explicit re-pair of a known
 // key. A new record has a fresh marker even after same-second remove/re-pair.
 func (s *localPeerStore) Upsert(r rendezvous.PeerRecord) error {
+	return s.writePair(r, peerstate.UpsertLocked)
+}
+
+// Only a completed, explicit pairing ceremony can extend a live pin.
+func (s *localPeerStore) UpsertMerged(r rendezvous.PeerRecord) error {
+	return s.writePair(r, peerstate.UpsertMergedLocked)
+}
+
+func (s *localPeerStore) writePair(r rendezvous.PeerRecord, write func(*rendezvous.PeerStore, rendezvous.PeerRecord) error) error {
 	release, err := s.lock()
 	if err != nil {
 		return err
@@ -206,7 +221,27 @@ func (s *localPeerStore) Upsert(r rendezvous.PeerRecord) error {
 	defer s.pairChanged(r.DeviceID)
 	defer release()
 	accessWrites.Add(1)
-	return peerstate.UpsertLocked(s.raw, r)
+	return write(s.raw, r)
+}
+
+// Keep the outbound generation and its route leases intact. Inbound checks
+// require the controller direction even if the key and epoch still match.
+func (s *localPeerStore) removeInbound(id string) error {
+	release, err := s.lock()
+	if err != nil {
+		return err
+	}
+	defer release()
+	r, _, err := s.raw.CheckAllowed(id)
+	if err != nil {
+		return err
+	}
+	if r.Role != rendezvous.RoleBoth {
+		return rendezvous.ErrPeerUnknown
+	}
+	r.Role = rendezvous.RoleHost
+	accessWrites.Add(1)
+	return s.raw.Upsert(r)
 }
 
 func (s *localPeerStore) SetRevoked(id string, revoke bool, epoch uint64) (rendezvous.PeerRecord, error) {

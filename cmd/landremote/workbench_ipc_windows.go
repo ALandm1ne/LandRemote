@@ -549,7 +549,7 @@ func (a *workbenchAuthority) diff(q manageipc.ApprovalRequest, p approvalPrincip
 	switch {
 	case q.Operation == "pair.confirm" && a.operator(p.User):
 		peer, sas, ok := a.pair.candidate(p, q.Target)
-		if !ok || sas == "" || peer.IsRevoked() || peer.Role != rendezvous.RoleController || peer.DeviceID == state.DeviceID {
+		if !ok || sas == "" || peer.IsRevoked() || !peer.CanBeControlledBy() || peer.DeviceID == state.DeviceID {
 			return approvalDiff{}, manageipc.ErrAccessDenied
 		}
 		if _, err := peer.PublicKey(); err != nil {
@@ -563,7 +563,7 @@ func (a *workbenchAuthority) diff(q manageipc.ApprovalRequest, p approvalPrincip
 				return approvalDiff{}, manageipc.ErrConflict
 			}
 		}
-		x.Before, x.After = "unpaired", fmt.Sprintf("controller %s, SAS %s", peer.DeviceID, sas)
+		x.Before, x.After = "unpaired", fmt.Sprintf("%s %s, SAS %s", peer.Role, peer.DeviceID, sas)
 		x.PeerID, x.PublicKey, x.PairedAt, x.PeerEpoch = peer.DeviceID, peer.PubKey, peer.PairedAt, peer.RevokedEpoch
 	case q.Operation == "operators.set" && q.Target == "current-user" && !a.operator(p.User):
 		x.Target, x.Before, x.After = p.User, "console", "operator"
@@ -777,7 +777,7 @@ func (a *workbenchAuthority) Authorize(ctx context.Context, c winmanage.Caller, 
 			auth.TargetVerified = v.ApprovalID == t.ID && cmd.Request.OperationID == t.ID
 			auth.Approved = principalOf(c) == t.Approver && t.Digest == v.Digest
 		}
-	case "approval.prepare", "operation.status", "peers.list", "inbound.list", "signal.get", "firewall.repair", "pair.begin", "pair.status", "pair.cancel", "pair.reset", "viewer.open", "viewer.close":
+	case "approval.prepare", "operation.status", "peers.list", "controllers.list", "inbound.list", "signal.get", "firewall.repair", "pair.begin", "pair.status", "pair.cancel", "pair.reset", "viewer.open", "viewer.close":
 		q := cmd
 		q.Request.Operation = "service.status"
 		q.Rule, _ = manageipc.Lookup(manageipc.Control, manageipc.ToServer, q.Request.Operation)
@@ -816,7 +816,7 @@ func (a *workbenchAuthority) Authorize(ctx context.Context, c winmanage.Caller, 
 		}
 		target, ok := cmd.Body.(manageipc.PeerTarget)
 		auth.Caller, auth.State = manageipc.CallerO, manageipc.Ready
-		auth.TargetVerified = ok && matchesPairing(*a.public.Load(), target)
+		auth.TargetVerified = ok && matchesRevocation(*a.public.Load(), w.writer.latest.Load(), target)
 	default:
 		return a.serviceDispatch.Authorize(ctx, c, cmd)
 	}
@@ -877,7 +877,7 @@ func (a *workbenchAuthority) Execute(ctx context.Context, c winmanage.Caller, cm
 		e = a.guard.commit(cmd.Body.(manageipc.Approval), p, *cmd.Request.IfRevision, diff, func(ticket approvalTicket) error {
 			if diff.Operation == "pair.confirm" {
 				return a.pair.commit(t.Requester, target, func(peer rendezvous.PeerRecord) error {
-					if peer.DeviceID != diff.PeerID || peer.PubKey != diff.PublicKey || peer.PairedAt != diff.PairedAt || peer.RevokedEpoch != diff.PeerEpoch || peer.IsRevoked() || peer.Role != rendezvous.RoleController {
+					if peer.DeviceID != diff.PeerID || peer.PubKey != diff.PublicKey || peer.PairedAt != diff.PairedAt || peer.RevokedEpoch != diff.PeerEpoch || peer.IsRevoked() || !peer.CanBeControlledBy() || !strings.HasPrefix(diff.After, peer.Role+" ") {
 						return manageipc.ErrConflict
 					}
 					return a.publish(ctx, ticket, cmd.Request.OperationID)
@@ -932,10 +932,23 @@ func (a *workbenchAuthority) Execute(ctx context.Context, c winmanage.Caller, cm
 		}
 	case "inbound.list":
 		if s := w.gate.Snapshot(); s.Session != "" {
-			r.Body.Page = []manageipc.Projection{{ID: s.Session, Status: "active", Revision: s.GrantRevision}}
+			peer := a.public.Load().Peers.Peers[s.Peer]
+			policy := "read-only"
+			if s.Control && s.State == executionEnabled {
+				policy = "allowed"
+			}
+			active := desktopActiveInbound{
+				DeviceID: s.Peer, Name: statusDeviceName(PeerStatus{ID: s.Peer, Label: peer.Label}),
+				Source: "pairwise", ControlPolicy: policy, ConnectedAt: s.ActiveSince,
+			}
+			data, err := json.Marshal(active)
+			if err != nil {
+				return manageipc.Reply{Code: "unavailable"}
+			}
+			r.Body.Page = []manageipc.Projection{{ID: s.Session, Status: string(data), Revision: s.GrantRevision}}
 		}
-	case "peers.list":
-		return a.peers(d, cmd.Body.(manageipc.Page))
+	case "peers.list", "controllers.list":
+		return a.peers(d, cmd.Body.(manageipc.Page), cmd.Request.Operation == "controllers.list")
 	case "firewall.repair":
 		// The authenticated operator cannot supply a path or rule. Re-pin the
 		// installed client image for the duration of this fixed repair.
@@ -957,13 +970,17 @@ func (a *workbenchAuthority) Execute(ctx context.Context, c winmanage.Caller, cm
 	return r
 }
 
-func (a *workbenchAuthority) peers(d *denyJournal, page manageipc.Page) manageipc.Reply {
+func (a *workbenchAuthority) peers(d *denyJournal, page manageipc.Page, inbound bool) manageipc.Reply {
 	state := a.public.Load()
 	r := manageipc.Reply{Code: "ok", Generation: d.Current.Generation, Revision: d.Floor}
 	var ids []string
 	for id, p := range state.Peers.Peers {
 		h, ok := state.History.History[id]
-		if ok && !h.ReviewRequired && !h.Deleted && h.RevokedEpoch == p.RevokedEpoch && p.Role == rendezvous.RoleHost && !p.Revoked && !d.BlockedPeers[id] {
+		allowed := rendezvous.CanControlHost(p.Role) && !d.BlockedPeers[id]
+		if inbound {
+			allowed = rendezvous.CanBeControlledBy(p.Role) && !d.controllerBlocked(id)
+		}
+		if allowed && ok && h.DeviceID == id && p.DeviceID == id && !h.ReviewRequired && !h.Deleted && h.RevokedEpoch == p.RevokedEpoch && !p.Revoked {
 			ids = append(ids, id)
 		}
 	}
@@ -976,6 +993,9 @@ func (a *workbenchAuthority) peers(d *denyJournal, page manageipc.Page) manageip
 			continue
 		}
 		p := state.Peers.Peers[id]
+		if d.BlockedControllers[id] {
+			p.Role = rendezvous.RoleHost
+		}
 		allowed := false
 		pub := rendezvous.PeerRecord{DeviceID: id, Role: p.Role, PubKey: p.PubKey, PairedAt: p.PairedAt, Label: p.Label, Revoked: &allowed, RevokedEpoch: p.RevokedEpoch}
 		data, err := json.Marshal(pub)
@@ -1037,7 +1057,7 @@ func (a *workbenchAuthority) viewerAllowed(q manageipc.ViewerTarget) bool {
 	p, paired := state.Peers.Peers[q.Host]
 	h, found := state.History.History[q.Host]
 	return q.Kind == "video" && (q.CapabilityHash == viewerCapabilityHash(false) || q.CapabilityHash == viewerCapabilityHash(true)) &&
-		paired && found && p.Role == rendezvous.RoleHost && p.DeviceID == q.Host && h.DeviceID == q.Host && !p.Revoked &&
+		paired && found && rendezvous.CanControlHost(p.Role) && p.DeviceID == q.Host && h.DeviceID == q.Host && !p.Revoked &&
 		!h.ReviewRequired && !h.Deleted && h.RevokedEpoch == p.RevokedEpoch && !d.BlockedPeers[q.Host]
 }
 
@@ -1584,7 +1604,7 @@ func (h *managedWorkerEndpoint) runViewer(ctx context.Context, l *managedWorkerV
 	}
 	peer, ok := state.Peers.Peers[g.Host]
 	history, found := state.History.History[g.Host]
-	if !ok || !found || peer.Role != rendezvous.RoleHost || peer.Revoked || history.Deleted || history.ReviewRequired ||
+	if !ok || !found || !rendezvous.CanControlHost(peer.Role) || peer.Revoked || history.Deleted || history.ReviewRequired ||
 		history.RevokedEpoch != peer.RevokedEpoch {
 		return
 	}

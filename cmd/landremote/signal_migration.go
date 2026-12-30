@@ -151,7 +151,7 @@ func migrationPeers(peers []rendezvous.PeerRecord) (map[string]string, error) {
 		if p.IsRevoked() {
 			continue
 		}
-		if roles[p.DeviceID] != "" || p.Role != rendezvous.RoleHost && p.Role != rendezvous.RoleController {
+		if roles[p.DeviceID] != "" || !rendezvous.ValidPeerRole(p.Role) {
 			return nil, rendezvous.ErrPeerUnknown
 		}
 		roles[p.DeviceID] = p.Role
@@ -197,7 +197,7 @@ func activeV1Listener(cfg rendezvous.ProfileConfig, roles map[string]string, opt
 		return nil, nil
 	case port == 0:
 		for _, id := range slices.Sorted(maps.Keys(roles)) {
-			if roles[id] != rendezvous.RoleController {
+			if !rendezvous.CanBeControlledBy(roles[id]) {
 				continue
 			}
 			bound := peerProfile(cfg, id)
@@ -311,7 +311,7 @@ func ComputeEffectiveV1(raw []byte, peers []rendezvous.PeerRecord, opt Migration
 			plan.AllowFallback = false
 			s.warnings = append(s.warnings, MigrationWarning{Code: "inactive_peer_outbound_disabled", ProfileID: p.ID, PeerID: id})
 		}
-		if roles[id] == rendezvous.RoleController {
+		if rendezvous.CanBeControlledBy(roles[id]) {
 			hostProfiles[p.ID] = true
 			for _, active := range s.Listeners {
 				plan.AcceptEntries = append(plan.AcceptEntries, rendezvous.InboundAcceptSpec{ProfileID: active.ProfileID, ListenerIDs: []string{active.Listener.ID}})

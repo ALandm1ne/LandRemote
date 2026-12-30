@@ -59,7 +59,7 @@ func openProfileLAN(p rendezvous.SignalProfile, bound ...netip.Addr) (rendezvous
 }
 
 func hasLANPeer(dir string) bool {
-	peers, err := openPeerStore(dir).List()
+	peers, err := openPeerStore(dir).discoveryPeers()
 	if err == nil {
 		for _, p := range peers {
 			if !p.IsRevoked() {
@@ -192,8 +192,8 @@ func (c *directSignalClient) UpdateLANHint(peer string, addr netip.AddrPort) {
 	if addr.Port() == 0 || !lanAddressFilter(c.signalProfile(peer))(addr.Addr()) {
 		return
 	}
-	rec, _, err := c.store.CheckAllowed(peer)
-	if err != nil || rec.Role != rendezvous.RoleHost {
+	rec, _, err := c.store.outbound(peer)
+	if err != nil || !rec.CanControlHost() {
 		return
 	}
 	c.mu.Lock()
@@ -214,7 +214,7 @@ func lanSources(addrs boundAddresses) []netip.Addr {
 }
 
 func (c *directSignalClient) startLAN(addrs boundAddresses) {
-	s := rendezvous.NewLANDiscoveryService(c.id, c.store.List)
+	s := rendezvous.NewLANDiscoveryService(c.id, c.store.discoveryPeers)
 	p := c.signalProfile("")
 	if len(addrs) > 0 {
 		s.Port = addrs[0].Port()

@@ -18,10 +18,10 @@ type b2PeerView struct {
 
 func (v *b2PeerView) allowed(id string) (rendezvous.PeerRecord, ed25519.PublicKey, error) {
 	p, ok := v.controllers[id]
-	if !ok || p.DeviceID != id || p.Revoked || p.Role != rendezvous.RoleController || v.live == nil || !v.live() {
+	if !ok || p.DeviceID != id || p.Revoked || !rendezvous.CanBeControlledBy(p.Role) || v.live == nil || !v.live() {
 		return rendezvous.PeerRecord{}, nil, errManagedUnavailable
 	}
-	rec := rendezvous.PeerRecord{DeviceID: id, PubKey: p.PubKey, Role: p.Role, PairedAt: p.PairedAt, RevokedEpoch: p.RevokedEpoch, Revoked: new(bool)}
+	rec := rendezvous.PeerRecord{DeviceID: id, PubKey: p.PubKey, Label: p.Label, Role: p.Role, PairedAt: p.PairedAt, RevokedEpoch: p.RevokedEpoch, Revoked: new(bool)}
 	key, err := rec.PublicKey()
 	if err != nil {
 		return rendezvous.PeerRecord{}, nil, err

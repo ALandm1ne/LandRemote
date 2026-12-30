@@ -32,6 +32,7 @@ const (
 type ExecutionSnapshot struct {
 	Actor           string                 `json:"actor"`
 	Session         string                 `json:"session"`
+	ActiveSince     int64                  `json:"active_since,string,omitzero"`
 	Peer            string                 `json:"peer"`
 	ServiceEpoch    string                 `json:"service_epoch"`
 	WorkerEpoch     string                 `json:"worker_epoch"`

@@ -75,7 +75,11 @@ func (c *RouteCoordinator) accepts(m rendezvous.RelayMessage) bool {
 	if m.Inbound == "" || m.RouteGen == 0 {
 		return false
 	}
-	a := c.active(directKey{m.From, m.Envelope.SessionID})
+	key := directKey{m.From, m.Envelope.SessionID}
+	if m.Envelope.Kind == rendezvous.KindStatusReq {
+		key.session = inboundStatusKey
+	}
+	a := c.active(key)
 	if a == nil || m.BindingID != a.Session.ID {
 		return false
 	}
@@ -99,6 +103,7 @@ func (r *signalRoute) Events() <-chan rendezvous.ClientEvent    { return r.event
 // SignalRouter owns the only reader of the device's WSS channels. Queue sends
 // apply backpressure and can always be interrupted by route or runtime shutdown.
 type SignalRouter struct {
+	group        *groupSync
 	client       signalTransport
 	host, status *signalRoute
 	mu           sync.Mutex
@@ -267,6 +272,10 @@ func (r *SignalRouter) Run(ctx context.Context) {
 			if !ok {
 				return
 			}
+			if m.Envelope.Kind == rendezvous.KindGroupSync {
+				r.group.enqueue(m)
+				continue
+			}
 			if c := coordinatorFor(r.client); c != nil && !c.accepts(m) {
 				continue
 			}
@@ -291,6 +300,7 @@ func (r *SignalRouter) Run(ctx context.Context) {
 			if !ok {
 				return
 			}
+			r.group.presence(ev)
 			for _, dst := range []*signalRoute{r.host, r.status} {
 				select {
 				case dst.events <- ev:

@@ -6,6 +6,7 @@ import "../qt/ui" as Icons
 Rectangle {
     id: banner
     required property string status
+    property string controllerName: ""
     required property bool canRevoke
     required property bool busy
     property bool sharing: true
@@ -34,7 +35,10 @@ Rectangle {
             PlainLabel {
                 objectName: "inboundStatus"
                 Layout.minimumWidth: 0
-                text: banner.status; color: Theme.warningText
+                text: !banner.controllerName ? banner.status
+                    : banner.canRevoke ? qsTr("正在被 %1 控制").arg(banner.controllerName)
+                    : qsTr("%1 正在观看本机屏幕").arg(banner.controllerName)
+                color: Theme.warningText
                 font.pixelSize: Theme.compact; font.weight: Font.DemiBold
             }
             PlainLabel {

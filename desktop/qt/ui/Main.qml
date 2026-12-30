@@ -17,6 +17,7 @@ ApplicationWindow {
     flags: Qt.Window | Qt.FramelessWindowHint | Qt.WindowMinMaxButtonsHint | Qt.WindowSystemMenuHint
     readonly property real captionHeight: bar.height
     readonly property bool conflictingModal: closePrompt.visible || deviceMedia.visible || sendDialog.visible || endInbound.visible
+        || !!workspace.hostGroupItem?.hasModal
         || unpairDialog.visible || managedPair.visible || fileManagerDialog.visible || pairDialog.visible || settings.conflictingModal
     readonly property bool updateConfirmVisible: updateConfirmDialog.visible
     readonly property bool otherModal: conflictingModal || updateConfirmVisible
@@ -333,6 +334,7 @@ ApplicationWindow {
         if (unpairDialog.visible) { unpairDialog.close(); return }
         if (managedPair.visible) { managedPair.close(); return }
         if (endInbound.visible) { endInbound.close(); return }
+        if (workspace.hostGroupItem?.hasModal) { workspace.hostGroupItem.closeDialog(); return }
         clearUpdateIntent()
         if (shell.trayAvailable && !bridge.closeModeConfigured) closePrompt.open()
         else shell.closeWindow()
@@ -673,6 +675,10 @@ ApplicationWindow {
             : root.viewer.canControl ? "control" : root.viewer.descriptor.readOnly ? "readOnly" : ""
         actionsEnabled: root.bridge.controllerAvailable && !root.bridge.busy && !root.accessBlocked
         assistanceEnabled: !root.managed && !root.accessBlocked
+        hostGroupContent: Views.HostGroupWorkspace {
+            bridge: root.bridge
+            gutter: workspace.gutter
+        }
         onAssistanceOpened: root.checkAssistClipboard()
         assistanceContent: Views.AssistWorkspace {
             id: assistance
@@ -737,7 +743,7 @@ ApplicationWindow {
                 RowLayout {
                     id: attempt
                     readonly property bool canTry: workspace.device?.canAttemptViewer === true
-                    visible: !workspace.showingAssistance && root.bridge.managedMode && !root.accessBlocked && workspace.phase === "unknown"
+                    visible: !workspace.showingAssistance && !workspace.showingHostGroup && root.bridge.managedMode && !root.accessBlocked && workspace.phase === "unknown"
                         && workspace.device?.canAttemptViewer !== undefined
                     Layout.fillWidth: true; Layout.margins: 8
                     Views.PlainLabel {
@@ -832,7 +838,8 @@ ApplicationWindow {
                     Layout.fillWidth: true
                     sharing: root.bridge.canDisconnect
                     status: root.bridge.inboundStatus
-                    canRevoke: root.bridge.canRevokeControl
+                    controllerName: root.bridge.activeInbound.name || ""
+                    canRevoke: root.bridge.canRevokeControl && root.bridge.activeInbound.controlPolicy !== "read-only"
                     busy: root.bridge.busy
                     onRevokeRequested: root.bridge.setControlPolicy("read-only")
                     onDisconnectRequested: endInbound.open()
@@ -1010,7 +1017,9 @@ ApplicationWindow {
             Views.PlainLabel {
                 Layout.fillWidth: true; wrapMode: Text.Wrap
                 color: Views.Theme.secondary
-                text: qsTr("将立即断开与该设备的连接、移除本机信任及专属偏好。如需再次使用，需要重新配对。")
+                text: root.bridge.managedMode
+                    ? qsTr("系统服务将撤销整项配对并移除专属偏好。当前版本无法恢复该设备 ID 的授权。")
+                    : qsTr("将立即断开与该设备的连接、移除本机配对及专属偏好。设备组授权不受影响。")
             }
         }
         footer: Views.KleinDialogActions {

@@ -211,6 +211,29 @@ func (c *RouteCoordinator) startPool(ctx context.Context, config rendezvous.Prof
 	return nil
 }
 
+// Use only the WSS profile selected by this peer's route policy. Group
+// sync is independent of media and remains possible for a removed member.
+func (c *RouteCoordinator) groupRelay(peer string) *signalEntry {
+	if c.pendingChanges.Load() != 0 || c.planner == nil {
+		return nil
+	}
+	policy, err := c.planner.Resolve(peer)
+	if err != nil {
+		return nil
+	}
+	for _, r := range policy.Routes {
+		if slot := c.pool.byProfile[r.ProfileID]; slot != nil {
+			return slot.entry
+		}
+	}
+	for _, r := range policy.AcceptEntries {
+		if slot := c.pool.byProfile[r.ProfileID]; slot != nil {
+			return slot.entry
+		}
+	}
+	return nil
+}
+
 func (c *RouteCoordinator) Watch(peer string) {
 	plan, err := c.peerPlan(peer)
 	if err != nil {
@@ -226,8 +249,8 @@ func (c *RouteCoordinator) Watch(peer string) {
 			p.entry.server.Watch(peer)
 		}
 	}
-	rec, _, err := c.store.CheckAllowed(peer)
-	if err != nil || rec.Role != rendezvous.RoleHost || len(plan.Routes) == 0 {
+	rec, _, err := c.store.outbound(peer)
+	if err != nil || !rec.CanControlHost() || len(plan.Routes) == 0 {
 		return
 	}
 	if plan.Routes[0].Kind == rendezvous.PathSignalServer {
@@ -267,6 +290,9 @@ func (c *RouteCoordinator) PeerPresence(peer string) rendezvous.PeerPresence {
 		if s := c.pool.byProfile[r.ProfileID]; s != nil {
 			return s.entry.server.PeerPresence(peer)
 		}
+	}
+	if server := c.groupRelay(peer); server != nil && server.server != nil {
+		return server.server.PeerPresence(peer)
 	}
 	return c.directSignalClient.PeerPresence(peer)
 }

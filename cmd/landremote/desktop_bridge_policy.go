@@ -159,13 +159,17 @@ func (b *desktopBridge) handleManaged(ctx context.Context, q desktopRequest) (re
 			reply.ServiceStatus = "draining"
 		}
 		if reply.ServiceStatus == "recovery-required" || reply.ServiceStatus == "upgrade-required" || reply.ServiceStatus == "maintenance" {
-			if q.Op != "quit" {
+			if q.Group == nil && q.Op != "quit" {
 				reply.Code = reply.ServiceStatus
 			}
 		}
 	}()
 	if q.Op == "quit" {
 		return idleDesktopReply("ok", "工作台已退出")
+	}
+	if q.Group != nil {
+		ready = m.observation() != nil
+		return b.handleGroup(ctx, q)
 	}
 	if m.mode != ManagedClient || b.model == nil {
 		if m.mode == Maintenance && b.installed && q.Op == "snapshot" {
@@ -196,6 +200,12 @@ func (b *desktopBridge) handleManaged(ctx context.Context, q desktopRequest) (re
 		draining = code == "ok"
 		return idleDesktopReply(code, "")
 	}
+	if s := m.observation(); s != nil && s.managedOperator &&
+		(q.Op == "unpair-device" || q.Op == "host-block-controller" || q.Op == "clear-all-peers") {
+		reply = b.handleManagedPeerRemoval(ctx, q)
+		draining = reply.OK
+		return reply
+	}
 	if m.serviceMode() != ManagedClient {
 		b.fenceViewer()
 		return reply
@@ -219,7 +229,7 @@ func (b *desktopBridge) handleManaged(ctx context.Context, q desktopRequest) (re
 		m.pollApproval(ctx)
 	}
 	switch {
-	case q.Op == "unpair-device" || q.Op == "clear-all-peers":
+	case q.Op == "unpair-device" || q.Op == "host-block-controller" || q.Op == "clear-all-peers":
 		return b.handleManagedPeerRemoval(ctx, q)
 	case q.Op == "get-cache-info" || q.Op == "clear-cache":
 		return b.handleCache(ctx, q.Op == "clear-cache")

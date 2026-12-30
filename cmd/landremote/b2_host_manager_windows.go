@@ -196,14 +196,14 @@ func (m *b2HostManager) grant(ctx context.Context, frame managedViewFrame, q b2H
 		return false
 	}
 	paired, control, _ := controllerCeiling(w.state, q.peer)
-	if !paired || d.BlockedPeers[q.peer] || q.op == hostControl && (!control || d.Policy.Policies[managedstate.ControllerPolicy].Revoked) {
+	if !paired || d.controllerBlocked(q.peer) || q.op == hostControl && (!control || d.Policy.Policies[managedstate.ControllerPolicy].Revoked) {
 		return false
 	}
 	reconnect := q.op == hostRenew
 	if !reconnect {
 		// A worker is retired after its sole binding. The observed ordinary
 		// desktop and worker lifetime cannot be reused for a second session.
-		s = ExecutionSnapshot{Actor: w.user.UserSID, Session: q.session, Peer: q.peer,
+		s = ExecutionSnapshot{Actor: w.user.UserSID, Session: q.session, Peer: q.peer, ActiveSince: time.Now().Unix(),
 			ServiceEpoch: w.serviceEpoch, WorkerEpoch: w.worker.WorkerEpoch, ConsoleEpoch: w.consoleEpoch,
 			DesktopEpoch: uint64(s.Lease.IssuedAt), Desktop: hostaccess.UserDesktop,
 			PolicyRevision: d.Policy.Revision, SharingRevision: 1, PeerRevision: w.state.Peers.Revision,

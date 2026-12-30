@@ -15,6 +15,9 @@
 class Bridge final : public QObject {
     Q_OBJECT
     Q_PROPERTY(QVariantList devices READ devices NOTIFY devicesChanged)
+    Q_PROPERTY(QVariantList controllers READ controllers NOTIFY hostAccessChanged)
+    Q_PROPERTY(QVariantMap activeInbound READ activeInbound NOTIFY hostAccessChanged)
+    Q_PROPERTY(QVariantMap groupState READ groupState NOTIFY hostAccessChanged)
     Q_PROPERTY(QVariantMap pairState READ pairState NOTIFY changed)
     Q_PROPERTY(QVariantMap assistState READ assistState NOTIFY assistStateChanged)
     Q_PROPERTY(QVariantMap transfer READ transfer NOTIFY changed)
@@ -119,6 +122,23 @@ public:
     Q_INVOKABLE void cancelPair();
     Q_INVOKABLE void resetPair();
     Q_INVOKABLE void unpairDevice(const QString &deviceId);
+    QVariantList controllers() const { return controllerRows; }
+    QVariantMap activeInbound() const { return inboundInfo; }
+    QVariantMap groupState() const { return groupInfo; }
+    Q_INVOKABLE void unpairDeviceDirection(const QString &deviceId, const QString &direction);
+    Q_INVOKABLE void blockController(const QString &deviceId);
+    Q_INVOKABLE void unblockController(const QString &deviceId);
+    Q_INVOKABLE void createGroup(const QString &name, const QString &passphrase);
+    Q_INVOKABLE void joinGroup(const QString &groupId);
+    Q_INVOKABLE void addGroupMember(const QString &deviceId, const QString &publicKey, const QString &name,
+                                    bool canHost, bool canController);
+    Q_INVOKABLE void changeGroupMember(const QString &deviceId, const QString &name, bool canHost, bool canController);
+    Q_INVOKABLE void removeGroupMember(const QString &deviceId);
+    Q_INVOKABLE void changeGroupPassphrase(const QString &oldPassphrase, const QString &secretKey, const QString &newPassphrase);
+    Q_INVOKABLE void exportGroupVault();
+    Q_INVOKABLE bool saveGroupVault(const QString &vaultJson);
+    Q_INVOKABLE void revokeGroupAdmin(const QString &targetDeviceId, const QString &passphrase, const QString &secretKey);
+    Q_INVOKABLE void syncGroupNow();
     Q_INVOKABLE void clearAllPeers();
     Q_INVOKABLE void resetLocalIdentity();
     QVariantMap assistState() const { return assistInfo; }
@@ -269,6 +289,9 @@ signals:
     void firewallActionFinished(bool ok, const QString &message);
     void serviceActionFinished(bool ok, const QString &message);
     void peerActionFinished(const QString &op, bool ok, const QString &message);
+    void hostAccessChanged();
+    void groupVaultCreated(const QString &secretKey, const QString &vaultJson);
+    void groupActionFinished(const QString &op, bool ok, const QString &message);
     void bridgeRestarted();
     void viewerSessionStarted(QVariantMap descriptor);
     void viewerSessionEnded();
@@ -345,6 +368,9 @@ private:
     bool negotiated() const { return updateInfo.value("updateNegotiated").toBool(); }
     bool queuedRequiresInbound = false;
     QVariantList rows;
+    QVariantList controllerRows;
+    QVariantMap inboundInfo, groupInfo;
+    void setHostAccess(const QJsonObject &reply = {});
     QVariantMap transferInfo;
     QVariantMap fileManagerInfo;
     QQueue<QJsonObject> fileManagerQueue;

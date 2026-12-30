@@ -36,6 +36,10 @@ type desktopPairRequest struct {
 	Label      string `json:"label"`
 }
 
+func (p desktopPairRequest) opensSlot() bool {
+	return p.Role == rendezvous.RoleHost || p.Role == rendezvous.RoleBoth && p.Code == ""
+}
+
 type desktopPairState struct {
 	Active          bool     `json:"active"`
 	Phase           string   `json:"phase"`
@@ -73,10 +77,10 @@ func parseDesktopPair(line []byte, op string) (desktopRequest, bool) {
 		return q, false
 	}
 	p.Label = strings.TrimSpace(p.Label)
-	switch p.Role {
-	case rendezvous.RoleHost:
+	switch {
+	case p.opensSlot():
 		return q, fields["directAddr"] == nil && fields["code"] == nil && (fields["listenPort"] == nil || p.Transport == "direct" && p.ListenPort > 0 && p.ListenPort <= 65535)
-	case rendezvous.RoleController:
+	case p.Role == rendezvous.RoleController || p.Role == rendezvous.RoleBoth:
 		if _, err := rendezvous.NormalizePairCode(p.Code); err != nil || len(p.Code) > 64 || fields["listenPort"] != nil {
 			return q, false
 		}
@@ -366,6 +370,7 @@ func directPairError(err error, fallback string) error {
 
 func desktopPairController(ctx context.Context, profile rendezvous.SignalProfile, id *rendezvous.Identity, p desktopPairRequest) (rendezvous.DirectPairControllerConfig, error) {
 	cfg := pairControllerConfig(profile, id, p.DirectAddr, p.Code, p.Label)
+	cfg.Role = p.Role
 	if strings.TrimSpace(p.DirectAddr) != "" {
 		return cfg, nil
 	}
@@ -400,14 +405,14 @@ func (m *trayModel) runPair(ctx context.Context, p desktopPairRequest, id *rende
 		if e != nil {
 			return result, e
 		}
-		if p.Role == rendezvous.RoleHost {
+		if p.opensSlot() {
 			host, e := pairHostConfig(profile, id, lanListenAddr(p.ListenPort))
 			if e != nil {
 				return result, directPairError(e, "无法监听配对端口，请检查可用网卡或更换端口后重试。")
 			}
 			beaconCtx, stop := context.WithCancel(ctx)
 			var advertiser sync.WaitGroup
-			host.Label = p.Label
+			host.Label, host.Role = p.Label, p.Role
 			host.OnListening = func(addr net.Addr, code string) {
 				if lanDiscoveryEnabled {
 					advertiser.Go(func() { advertisePair(beaconCtx, profile, addr, code) })
@@ -451,14 +456,14 @@ func (m *trayModel) runPair(ctx context.Context, p desktopPairRequest, id *rende
 		m.mu.Unlock()
 		r.close()
 	}
-	if p.Role == rendezvous.RoleHost {
+	if p.opensSlot() {
 		code, e := rendezvous.GeneratePairCode()
 		if e != nil {
 			return result, errors.New("无法生成配对码。")
 		}
-		result, err = rendezvous.RunPairHostWithWait(ctx, cfg, code, p.Label, pairLifetime, func() { waiting(code, nil) })
+		result, err = rendezvous.Pair(ctx, cfg, rendezvous.PairOptions{Open: true, Role: p.Role, Code: code, Label: p.Label, TTL: pairLifetime, OnWait: func() { waiting(code, nil) }})
 	} else {
-		result, err = rendezvous.RunPairController(ctx, cfg, p.Code, p.Label)
+		result, err = rendezvous.Pair(ctx, cfg, rendezvous.PairOptions{Role: p.Role, Code: p.Code, Label: p.Label})
 	}
 	if err != nil {
 		return result, errors.New(serverPairFailure(err))
@@ -501,7 +506,7 @@ func streamWorkbenchPair(ctx context.Context, dial workbenchDialer, p desktopPai
 	if c.SetReadDeadline(time.Now().Add(pairLifetime+workbenchTimeout)) != nil {
 		return failure
 	}
-	expectWait := p.Role == rendezvous.RoleHost
+	expectWait := p.opensSlot()
 	for {
 		var frame workbenchPairFrame
 		if readWorkbench(c, &frame, 4096, "Phase") != nil {

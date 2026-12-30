@@ -15,6 +15,7 @@ Views.KleinDialog {
     readonly property bool paired: phase === "paired"
     readonly property bool terminal: phase === "cancelled" || phase === "failed"
     property bool host: false
+    property bool both: false
     property bool direct: true
     property bool submitted: false
     readonly property var endpoints: info.directEndpoints || []
@@ -44,6 +45,7 @@ Views.KleinDialog {
         checkCode = false
         retrying = false
         host = false
+        both = false
         direct = !info.canPairServer
         addressIndex = 0
         submitted = false
@@ -75,7 +77,7 @@ Views.KleinDialog {
             else if (host && direct && !portValid) port.forceActiveFocus()
             return
         }
-        const params = {role: host ? "host" : "controller", transport: direct ? "direct" : "signal_server"}
+        const params = {role: both ? "both" : host ? "host" : "controller", transport: direct ? "direct" : "signal_server"}
         if (!host) {
             params.code = normalizedCode
             if (direct && address.text.trim()) params.directAddr = address.text.trim()
@@ -127,15 +129,30 @@ Views.KleinDialog {
                 spacing: Views.Theme.spaceSM
                 Views.KleinSegmented {
                     Layout.fillWidth: true
+                    currentValue: dialog.both ? "both" : dialog.host ? "host" : "controller"
+                    model: [
+                        {objectName: "pairRoleController", label: qsTr("连接设备"), value: "controller"},
+                        {objectName: "pairRoleHost", label: qsTr("允许被控"), value: "host"},
+                        {objectName: "pairRoleBoth", label: qsTr("双向互控（互为主被控）"), shortLabel: qsTr("双向互控"), value: "both"}
+                    ]
+                    onChosen: role => {
+                        dialog.both = role === "both"
+                        dialog.host = role === "host"
+                    }
+                }
+                Views.KleinSegmented {
+                    visible: dialog.both
+                    Layout.fillWidth: true
                     currentValue: dialog.host
                     model: [
-                        {objectName: "pairRoleController", label: qsTr("连接设备"), value: false},
-                        {objectName: "pairRoleHost", label: qsTr("允许被控"), value: true}
+                        {objectName: "pairBothJoin", label: qsTr("输入配对码"), value: false},
+                        {objectName: "pairBothGenerate", label: qsTr("生成配对码"), value: true}
                     ]
                     onChosen: host => dialog.host = host
                 }
                 Hint {
-                    text: dialog.host ? qsTr("生成一次性配对码，允许另一台设备连接本机。")
+                    text: dialog.both ? qsTr("双向互控（互为主被控）。两端均选择双向互控，一端生成配对码，另一端输入。")
+                        : dialog.host ? qsTr("生成一次性配对码，允许另一台设备连接本机。")
                                       : qsTr("输入对方设备生成的一次性配对码。")
                 }
                 Views.KleinSegmented {

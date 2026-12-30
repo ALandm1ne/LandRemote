@@ -110,9 +110,9 @@ func applyApprovedChange(s *managedstate.Snapshot, d *denyJournal, t approvalTic
 		}
 		s.Policy = policy
 	case "pair.confirm":
-		sas, ok := strings.CutPrefix(x.After, "controller "+x.PeerID+", SAS ")
-		if !ok || len(sas) != 6 || strings.Trim(sas, "0123456789") != "" || !manageipc.ValidID(x.Target) || x.Before != "unpaired" ||
-			x.PeerID == s.DeviceID || x.PairedAt <= 0 || x.PeerEpoch != 0 || d.BlockedPeers[x.PeerID] {
+		role, sas, ok := strings.Cut(x.After, " "+x.PeerID+", SAS ")
+		if !ok || !rendezvous.CanBeControlledBy(role) || len(sas) != 6 || strings.Trim(sas, "0123456789") != "" || !manageipc.ValidID(x.Target) || x.Before != "unpaired" ||
+			x.PeerID == s.DeviceID || x.PairedAt <= 0 || x.PeerEpoch != 0 || d.controllerBlocked(x.PeerID) {
 			return manageipc.ErrAccessDenied
 		}
 		if _, err := (rendezvous.PeerRecord{DeviceID: x.PeerID, PubKey: x.PublicKey}).PublicKey(); err != nil {
@@ -128,7 +128,7 @@ func applyApprovedChange(s *managedstate.Snapshot, d *denyJournal, t approvalTic
 			return managedstate.ErrExhausted
 		}
 		s.Peers.Revision++
-		s.Peers.Peers[x.PeerID] = managedstate.Peer{DeviceID: x.PeerID, PubKey: x.PublicKey, PairedAt: x.PairedAt, Role: rendezvous.RoleController}
+		s.Peers.Peers[x.PeerID] = managedstate.Peer{DeviceID: x.PeerID, PubKey: x.PublicKey, PairedAt: x.PairedAt, Role: role}
 		s.History.History[x.PeerID] = managedstate.PeerHistory{DeviceID: x.PeerID, PairRevision: s.Peers.Revision}
 	default:
 		return manageipc.ErrAccessDenied
@@ -262,7 +262,7 @@ func saveStandalonePair(dir string, peer rendezvous.PeerRecord) error {
 	if !standaloneDomain() {
 		return errManagedUnavailable
 	}
-	return openPeerStore(dir).Upsert(peer)
+	return openPeerStore(dir).UpsertMerged(peer)
 }
 
 func (m *managedBackend) pairProjection() *desktopPairState {
@@ -611,7 +611,7 @@ func (s *managedPairService) run(ctx context.Context, a *managedPairAttempt) {
 			return err
 		}
 		peer := result.Peer
-		if _, seen := snapshot.History.History[peer.DeviceID]; seen || peer.DeviceID == snapshot.DeviceID || peer.Role != rendezvous.RoleController ||
+		if _, seen := snapshot.History.History[peer.DeviceID]; seen || peer.DeviceID == snapshot.DeviceID || !peer.CanBeControlledBy() ||
 			peer.IsRevoked() || peer.PairedAt <= 0 || result.SAS == "" {
 			return manageipc.ErrAccessDenied
 		}

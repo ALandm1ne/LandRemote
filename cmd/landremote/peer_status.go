@@ -20,6 +20,7 @@ const peerStatusLease = 2 * peerStatusRefresh
 type PeerStatus struct {
 	rendezvous.HostStatusPayload
 	ID, Label             string
+	GroupAccess           bool `json:"groupAccess,omitempty"`
 	Online, PresenceKnown bool
 	epoch                 uint64
 	expires               time.Time
@@ -145,14 +146,14 @@ func (t *PeerStatusTracker) request(id string) {
 func (t *PeerStatusTracker) reload() error { return t.reloadPeers(false) }
 
 func (t *PeerStatusTracker) reloadPeers(keepFresh bool) error {
-	peers, e := t.store.List()
+	peers, e := t.store.accessList(rendezvous.RoleHost)
 	if e != nil {
 		return e
 	}
 	t.mu.Lock()
 	next := make(map[string]PeerStatus)
 	for _, p := range peers {
-		if p.Role == rendezvous.RoleHost && !p.IsRevoked() {
+		if p.CanControlHost() && !p.IsRevoked() {
 			row := t.rows[p.DeviceID]
 			if row.pair != generationOf(p) {
 				row = PeerStatus{}
@@ -169,6 +170,7 @@ func (t *PeerStatusTracker) reloadPeers(keepFresh bool) error {
 			}
 			row.ID = p.DeviceID
 			row.Label = p.Label
+			row.GroupAccess = accessSource(p) == "group"
 			next[row.ID] = row
 		}
 	}
@@ -176,7 +178,7 @@ func (t *PeerStatusTracker) reloadPeers(keepFresh bool) error {
 	t.initialized = true
 	t.mu.Unlock()
 	for _, p := range peers {
-		if p.Role == rendezvous.RoleHost && !p.IsRevoked() {
+		if p.CanControlHost() && !p.IsRevoked() {
 			t.c.Watch(p.DeviceID)
 			if t.c.PeerOnline(p.DeviceID) {
 				t.request(p.DeviceID)
@@ -246,8 +248,8 @@ func (t *PeerStatusTracker) accept(m rendezvous.RelayMessage) {
 	if e.SessionID != statusSession || m.From != e.From || !t.c.Connected() || !t.c.PeerOnline(m.From) {
 		return
 	}
-	rec, pub, err := t.store.CheckAllowed(m.From)
-	if err != nil || rec.Role != rendezvous.RoleHost {
+	rec, pub, err := t.store.outbound(m.From)
+	if err != nil || !rec.CanControlHost() {
 		return
 	}
 	now := time.Now()

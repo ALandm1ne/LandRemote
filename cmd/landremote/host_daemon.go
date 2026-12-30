@@ -49,6 +49,7 @@ const (
 )
 
 type hostCommand struct {
+	peer  string // optional target checked by the host loop at disconnect time
 	kind  hostAction
 	allow bool
 	reply chan error
@@ -117,6 +118,10 @@ type HostDaemon struct {
 	sessionActivityClock
 	inboundState      string
 	activePeerID      string
+	activePeerName    string
+	activePeerSource  string
+	activeSince       int64
+	activePair        rendezvous.PeerRecord
 	superScreenActive bool
 }
 
@@ -446,7 +451,11 @@ func (d *HostDaemon) reserveManagedInbound(lease *func()) error {
 }
 
 func (d *HostDaemon) command(ctx context.Context, kind hostAction, allow bool) error {
-	c := hostCommand{kind, allow, make(chan error, 1)}
+	return d.submitCommand(ctx, hostCommand{kind: kind, allow: allow})
+}
+
+func (d *HostDaemon) submitCommand(ctx context.Context, c hostCommand) error {
+	c.reply = make(chan error, 1)
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
@@ -502,11 +511,47 @@ func (d *HostDaemon) ActivePeerID() string {
 	return d.activePeerID
 }
 
+// The full local identity never enters HostStatusPayload or a remote reply.
+func (d *HostDaemon) ActiveInbound() *desktopActiveInbound {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if d.activePeerID == "" {
+		return nil
+	}
+	policy := "read-only"
+	if d.status.ControlMode != "" && !d.blockControl.Load() {
+		policy = "allowed"
+	}
+	return &desktopActiveInbound{DeviceID: d.activePeerID, Name: d.activePeerName, Source: d.activePeerSource, ConnectedAt: d.activeSince, ControlPolicy: policy}
+}
+
+func (d *HostDaemon) revalidateInbound(ctx context.Context) {
+	d.mu.RLock()
+	id, original := d.activePeerID, d.activePair
+	d.mu.RUnlock()
+	if id == "" {
+		return
+	}
+	current, _, err := d.store.inbound(id)
+	if err == nil && (original.DeviceID == "" || sameControllerPair(original, current)) {
+		return
+	}
+	if d.ActivePeerID() == id {
+		wait, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		_ = d.disconnectPeer(wait, id)
+	}
+}
+
 func (d *HostDaemon) DisconnectSession(ctx context.Context) error {
+	return d.disconnectPeer(ctx, "")
+}
+
+func (d *HostDaemon) disconnectPeer(ctx context.Context, peer string) error {
 	if d.execution != nil {
 		return d.execution.Restrict(revokeSession, d.persistRestriction)
 	}
-	return d.command(ctx, hostDisconnect, false)
+	return d.submitCommand(ctx, hostCommand{kind: hostDisconnect, peer: peer})
 }
 
 func (d *HostDaemon) notifyPolicy() {
@@ -541,7 +586,7 @@ func (d *HostDaemon) desktopState() string {
 
 // report is observational only. Neither a status request nor recovery of the
 // desktop may grant input to a session that was read-only or revoked.
-func (d *HostDaemon) report(state, peer, mode string, desktopReady, superActive bool) {
+func (d *HostDaemon) report(state, peer, mode string, desktopReady, superActive bool, rec rendezvous.PeerRecord) {
 	d.desktopReady, d.offeredMode = desktopReady, mode
 	available := desktopReady && d.lanIP != ""
 	if !available {
@@ -552,7 +597,15 @@ func (d *HostDaemon) report(state, peer, mode string, desktopReady, superActive 
 	d.status.SessionState = state
 	d.status.LANIP = d.lanIP
 	d.status.Busy = peer != ""
-	d.activePeerID = peer
+	if d.activePeerID != peer {
+		d.activePeerID, d.activePair = peer, rec
+		d.activePeerName, d.activePeerSource, d.activeSince = "", "", 0
+		if peer != "" {
+			d.activePeerName = statusDeviceName(PeerStatus{ID: peer, Label: rec.Label})
+			d.activePeerSource = accessSource(rec)
+			d.activeSince = time.Now().Unix()
+		}
+	}
 	d.status.ActivePeer = rendezvous.ShortID(peer)
 	if old.Busy != d.status.Busy || old.ActivePeer != d.status.ActivePeer || d.superScreenActive != superActive {
 		d.activityChangedLocked(peer != "" && old.ActivePeer != d.status.ActivePeer)
@@ -576,9 +629,9 @@ func privateIP(ip netip.Addr) string {
 }
 
 func (d *HostDaemon) watchControllers() {
-	recs, _ := d.store.List()
+	recs, _ := d.store.accessList(rendezvous.RoleController)
 	for _, rec := range recs {
-		if !rec.IsRevoked() && rec.Role == rendezvous.RoleController {
+		if !rec.IsRevoked() && rec.CanBeControlledBy() {
 			d.client.Watch(rec.DeviceID)
 		}
 	}
@@ -588,7 +641,7 @@ func (d *HostDaemon) watchControllers() {
 // Only the host loop calls this, and it never changes local control policy.
 func (d *HostDaemon) peerAddress(peer string) string {
 	if c := coordinatorFor(d.client); c != nil {
-		if a := c.active(directKey{peer, statusSession}); a.valid() {
+		if a := c.active(directKey{peer, inboundStatusKey}); a.valid() {
 			return a.ApprovedEgress.Source.String()
 		}
 		for _, s := range c.bindings() {
@@ -615,16 +668,16 @@ func (d *HostDaemon) publish(peer string) {
 		return
 	}
 	if peer == "" {
-		recs, _ := d.store.List()
+		recs, _ := d.store.accessList(rendezvous.RoleController)
 		for _, rec := range recs {
-			if rec.Role == rendezvous.RoleController && !rec.IsRevoked() && d.client.PeerOnline(rec.DeviceID) {
+			if rec.CanBeControlledBy() && !rec.IsRevoked() && d.client.PeerOnline(rec.DeviceID) {
 				d.publish(rec.DeviceID)
 			}
 		}
 		return
 	}
-	rec, pub, err := d.store.CheckAllowed(peer)
-	if err != nil || rec.Role != rendezvous.RoleController {
+	rec, pub, err := d.store.inbound(peer)
+	if err != nil || !rec.CanBeControlledBy() {
 		return
 	}
 	address := d.peerAddress(peer)
