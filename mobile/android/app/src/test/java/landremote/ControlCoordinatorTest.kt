@@ -569,11 +569,13 @@ class ControlCoordinatorTest : ControlPort {
             owner.event(FrameGeometryEvent(1uL, 7, seq, 1uL, false, 2uL, 3uL,
                 0, 0, 100, 100, 100, 100, PixelRect(0, 0, 100, 100)))
         }
-        assertNull(stopped)
+        assertEquals(0, clears)
         owner.rendered(PresentReceipt(true, true, true, 100, 100, 80uL, -1, 9, 1uL, 7), now, layout)
-        assertNull(stopped)
+        assertEquals(0, clears)
+        assertEquals(80uL, owner.shown?.id?.auSeq)
         owner.event(FrameGeometryEvent(1uL, 7, 80uL, 1uL, false, 2uL, 3uL,
             0, 0, 100, 100, 100, 100, PixelRect(0, 0, 100, 100)))
-        assertEquals("画面标识异常，已停止控制", stopped)
+        assertEquals(1, clears)
+        assertEquals("已停止控制", owner.ui.status)
     }
 }
