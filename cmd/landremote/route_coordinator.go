@@ -240,6 +240,18 @@ func (c *RouteCoordinator) bindings() []*SessionBinding {
 	return list
 }
 
+func (c *RouteCoordinator) withdrawBinding(s *SessionBinding) {
+	c.mu.Lock()
+	for k, current := range c.sessions {
+		if current == s {
+			delete(c.sessions, k)
+		}
+	}
+	c.mu.Unlock()
+	s.terminate("permission_changed")
+	pulse(c.changed)
+}
+
 func (c *RouteCoordinator) withdrawPeer(peer string) {
 	c.mu.Lock()
 	var retired []*SessionBinding
@@ -526,7 +538,7 @@ func (c *RouteCoordinator) prepare(ctx context.Context, s *SessionBinding, epoch
 		}
 		return nil, err
 	}
-	rec, _, check := c.store.CheckAllowed(s.PeerID)
+	rec, _, check := c.store.resolve(s.PeerID, s.Pair.Role)
 	switch {
 	case check != nil || generationOf(rec) != s.Pair:
 		err = rendezvous.ErrPeerRevoked
@@ -554,16 +566,49 @@ func (c *RouteCoordinator) SendRelay(peer string, env rendezvous.Envelope) error
 	return c.sendRelay(c.ctx, peer, env)
 }
 
+// The two independent status conversations share a wire session ID.
+// Keep their route leases separate, just as for opposite media sessions.
+const inboundStatusKey = "\x00inbound-status"
+
+func (c *RouteCoordinator) sessionRole(k directKey) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if s := c.sessions[k]; s != nil {
+		return s.Pair.Role
+	}
+	return ""
+}
+
 func (c *RouteCoordinator) sendRelay(ctx context.Context, peer string, env rendezvous.Envelope) error {
+	if env.Kind == rendezvous.KindGroupSync {
+		if entry := c.groupRelay(peer); entry != nil {
+			return entry.send(peer, env)
+		}
+		return errDirectDial
+	}
+	if env.SessionID == inboundStatusKey {
+		return rendezvous.ErrWrongRecipient
+	}
 	if (env.SessionID == statusSession) != (env.Kind == rendezvous.KindHostStatus || env.Kind == rendezvous.KindStatusReq) {
 		return rendezvous.ErrWrongRecipient
 	}
-	rec, _, err := c.store.CheckAllowed(peer)
+	initiate := env.Kind == rendezvous.KindHello || env.Kind == rendezvous.KindStatusReq
+	k := directKey{peer, env.SessionID}
+	if env.Kind == rendezvous.KindHostStatus {
+		k.session = inboundStatusKey
+	}
+	role := rendezvous.RoleHost
+	if !initiate {
+		role = c.sessionRole(k)
+		if role == "" {
+			return rendezvous.ErrSessionClosed
+		}
+	}
+	rec, _, err := c.store.resolve(peer, role)
 	if err != nil {
 		return err
 	}
-	initiate := env.Kind == rendezvous.KindHello || env.Kind == rendezvous.KindStatusReq
-	s, err := c.binding(directKey{peer, env.SessionID}, generationOf(rec), initiate)
+	s, err := c.binding(k, generationOf(rec), initiate)
 	if err != nil {
 		return err
 	}
@@ -576,7 +621,7 @@ func (c *RouteCoordinator) sendRelay(ctx context.Context, peer string, env rende
 	}
 	a := s.current()
 	if initiate {
-		if rec.Role != rendezvous.RoleHost {
+		if !rec.CanControlHost() {
 			return rendezvous.ErrPeerUnknown
 		}
 		if env.Kind == rendezvous.KindHello {

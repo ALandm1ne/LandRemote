@@ -13,8 +13,8 @@ import (
 )
 
 type assistOffer struct {
-	SDP string `json:"sdp"`
-	ReadOnly bool `json:"readOnly"`
+	SDP      string `json:"sdp"`
+	ReadOnly bool   `json:"readOnly"`
 }
 
 // Exchange complete SDP inside the authenticated channel. No trickle
@@ -48,7 +48,7 @@ func assistRemoteSDP(pc *webrtc.PeerConnection, eps []endpoint, sdp string, offe
 	if offer {
 		typ, direction = webrtc.SDPTypeOffer, "recvonly"
 	}
-	desc := webrtc.SessionDescription{Type:typ, SDP:sdp}
+	desc := webrtc.SessionDescription{Type: typ, SDP: sdp}
 	parsed, err := desc.Unmarshal()
 	if err != nil {
 		return err
@@ -67,7 +67,7 @@ func assistRemoteSDP(pc *webrtc.PeerConnection, eps []endpoint, sdp string, offe
 	if video != 1 || data > 1 || (data == 0) != readOnly {
 		return assist.ErrProtocol
 	}
-	if err := verifyVideoSDP(nil, rendezvous.SDPPayload{SDP:sdp}, direction); err != nil {
+	if err := verifyVideoSDP(nil, rendezvous.SDPPayload{SDP: sdp}, direction); err != nil {
 		return err
 	}
 	if err := checkAssistSDP(eps, sdp, false); err != nil {
@@ -76,7 +76,7 @@ func assistRemoteSDP(pc *webrtc.PeerConnection, eps []endpoint, sdp string, offe
 	return pc.SetRemoteDescription(desc)
 }
 
-func readAssistFrame(ctx context.Context, c *assist.Channel, want byte) ([]byte,error) {
+func readAssistFrame(ctx context.Context, c *assist.Channel, want byte) ([]byte, error) {
 	f, err := c.ReadFrame(ctx)
 	if err != nil {
 		return nil, err
@@ -92,7 +92,7 @@ func assistExchangeOffer(ctx context.Context, c *assist.Channel, pc *webrtc.Peer
 	if err != nil {
 		return err
 	}
-	body, err := json.Marshal(assistOffer{SDP:sdp, ReadOnly:readOnly})
+	body, err := json.Marshal(assistOffer{SDP: sdp, ReadOnly: readOnly})
 	if err != nil {
 		return err
 	}
@@ -136,6 +136,9 @@ func assistExchangeAnswer(ctx context.Context, c *assist.Channel, pc *webrtc.Pee
 }
 
 func (a *assistRuntime) runAssistSession(parent context.Context, signal assistSignal, c *assist.Channel, in *assistInbound, v *assistViewer, readOnly bool) error {
+	if err := a.authorizeAssist(c, in != nil); err != nil {
+		return err
+	}
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	mediaCtx, cancelMedia := context.WithCancel(ctx)
@@ -268,7 +271,7 @@ func watchAssist(parent context.Context, c *assist.Channel, in *assistInbound, v
 		go func() {
 			defer close(done)
 			defer cancel()
-			tick := time.NewTicker(8*time.Second)
+			tick := time.NewTicker(8 * time.Second)
 			defer tick.Stop()
 			for {
 				var typ byte
@@ -279,7 +282,7 @@ func watchAssist(parent context.Context, c *assist.Channel, in *assistInbound, v
 				case <-in.revoked:
 					typ, payload = assist.FrameControlPolicy, []byte{0}
 				case t := <-tick.C:
-					typ, payload = assist.FrameHeartbeat, binary.BigEndian.AppendUint64(nil,uint64(t.UnixNano()))
+					typ, payload = assist.FrameHeartbeat, binary.BigEndian.AppendUint64(nil, uint64(t.UnixNano()))
 				}
 				write, stop := context.WithTimeout(ctx, 2*time.Second)
 				err := c.WriteFrame(write, typ, payload)

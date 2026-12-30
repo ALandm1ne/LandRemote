@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -209,6 +210,10 @@ func TestManagedEmergencyUsesObservedSession(t *testing.T) {
 			}}}, nil
 		case "peers.list":
 			return manageipc.Reply{Code: "access-denied"}, nil
+		case "inbound.list":
+			return manageipc.Reply{Code: "ok", ServiceEpoch: service, Revision: 2, Body: manageipc.ReplyBody{Page: []manageipc.Projection{
+				{ID: session, Status: "active", Revision: 3},
+			}}}, nil
 		case "inbound.disconnect":
 			if !observed || q.TargetSession != session || !manageipc.ValidID(q.OperationID) || *m.emergency.Load() != (emergencyBinding{service, worker, session}) {
 				t.Fatal("disconnect not bound to exact authenticated observation")
@@ -227,6 +232,87 @@ func TestManagedEmergencyUsesObservedSession(t *testing.T) {
 	observed = true
 	if code := m.command(t.Context(), workbenchRequest{Op: "disconnect"}); code != "ok" {
 		t.Fatal(code)
+	}
+}
+
+func TestManagedControllerIdentityAndEmergencyRevoke(t *testing.T) {
+	for _, role := range []string{rendezvous.RoleController, rendezvous.RoleBoth} {
+		t.Run(role, func(t *testing.T) {
+			host, worker, session, service := manageipc.NewNonce(), manageipc.NewID(), manageipc.NewID(), manageipc.NewID()
+			key, err := rendezvous.NewEphemeralIdentity()
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := rendezvous.PeerRecord{DeviceID: key.DeviceID, PubKey: base64.StdEncoding.EncodeToString(key.Public),
+				Role: role, Label: "Studio", PairedAt: 123, Revoked: new(bool), RevokedEpoch: 5}
+			record, _ := json.Marshal(p)
+			active := desktopActiveInbound{DeviceID: p.DeviceID, Name: p.Label, Source: "pairwise", ControlPolicy: "read-only", ConnectedAt: 456}
+			detail, _ := json.Marshal(active)
+			m := &managedBackend{mode: ManagedClient, installationID: manageipc.NewID()}
+			var observed, revoked bool
+			m.exchange = func(_ context.Context, ch manageipc.Channel, q manageipc.Request) (manageipc.Reply, error) {
+				if observed && ch != manageipc.Emergency {
+					t.Fatal("normal query before emergency revoke", q.Operation)
+				}
+				r := manageipc.Reply{Code: "ok", Phase: "management-ready", Generation: 2, Revision: 8, ServiceEpoch: service}
+				switch q.Operation {
+				case "state.snapshot":
+					r.Body.Page = []manageipc.Projection{{ID: host, Status: "allowed"}, {ID: worker, Status: "worker", Revision: 8}, {ID: session, Status: "active", Revision: 7}}
+				case "inbound.list":
+					r.Body.Page = []manageipc.Projection{{ID: session, Status: string(detail), Revision: 7}}
+				case "peers.list", "controllers.list":
+					if q.Operation == "controllers.list" || p.CanControlHost() {
+						r.Body.Page = []manageipc.Projection{{ID: p.DeviceID, Status: string(record)}}
+					}
+				case "peers.revoke":
+					var target manageipc.PeerTarget
+					if !observed || !manageipc.ValidID(q.OperationID) || json.Unmarshal(q.Body, &target) != nil ||
+						target.DeviceID != p.DeviceID || target.PublicKey != p.PubKey || target.Role != rendezvous.RoleController ||
+						target.PairedAt != "123" || target.RevokedEpoch == nil || *target.RevokedEpoch != p.RevokedEpoch {
+						t.Fatal("unbound managed revocation")
+					}
+					r.Committed, revoked = true, true
+				default:
+					t.Fatal("unexpected operation", q.Operation)
+				}
+				return r, nil
+			}
+			b := newManagedBridge(t.Context(), m, t.TempDir())
+			defer b.Close()
+			r := b.handle(t.Context(), desktopRequest{Version: 1, Op: "snapshot"})
+			if !r.OK || len(r.Controllers) != 1 || r.ActiveInbound == nil || *r.ActiveInbound != active ||
+				r.Controllers[0].DeviceID != p.DeviceID || r.Controllers[0].Role != role || !r.Controllers[0].Active ||
+				r.Group == nil || !r.Group.ManagedBlocked {
+				t.Fatalf("missing managed projection: %s %+v %+v", r.Code, r.Controllers, r.ActiveInbound)
+			}
+			observed = true
+			m.approvalID = manageipc.NewID()
+			req := desktopRequest{Version: 1, Op: "host-block-controller", DeviceID: p.DeviceID}
+			if role == rendezvous.RoleBoth {
+				req.Op, req.Direction = "unpair-device", "inbound"
+			}
+			if r := b.handle(t.Context(), req); !r.OK || !revoked {
+				t.Fatal("emergency revoke failed", r.Code)
+			}
+		})
+	}
+}
+
+func TestManagedInboundRejectsReplacement(t *testing.T) {
+	s := &workbenchSnapshot{DeviceID: manageipc.NewNonce(), Busy: true}
+	obs := manageipc.Reply{ServiceEpoch: manageipc.NewID(), Revision: 1, Generation: 1}
+	obs.Body.Page = []manageipc.Projection{{}, {}, {ID: manageipc.NewID(), Status: "active", Revision: 2}}
+	m := &managedBackend{mode: ManagedClient, installationID: manageipc.NewID()}
+	m.exchange = func(_ context.Context, _ manageipc.Channel, _ manageipc.Request) (manageipc.Reply, error) {
+		r := obs
+		active, _ := json.Marshal(desktopActiveInbound{DeviceID: manageipc.NewNonce(), Name: "Other", Source: "pairwise", ControlPolicy: "allowed", ConnectedAt: 20})
+		r.Code = "ok"
+		r.Body.Page = []manageipc.Projection{{ID: manageipc.NewID(), Revision: 2, Status: string(active)}}
+		return r, nil
+	}
+	m.inbound(t.Context(), obs, s)
+	if s.ActivePeerID != "" || !s.Busy {
+		t.Fatal("an unrelated controller was shown for the observed session")
 	}
 }
 

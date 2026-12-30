@@ -7,6 +7,7 @@ AssistWorkspace 1.0 AssistWorkspace.qml
 AudioOutputSelector 1.0 AudioOutputSelector.qml
 ControlCenterContent 1.0 ControlCenterContent.qml
 DeviceWorkspace 1.0 DeviceWorkspace.qml
+HostGroupWorkspace 1.0 HostGroupWorkspace.qml
 DisplayControls 1.0 DisplayControls.qml
 InboundBanner 1.0 InboundBanner.qml
 KleinGroup 1.0 KleinGroup.qml

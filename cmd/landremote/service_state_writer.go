@@ -16,22 +16,28 @@ import (
 
 	"landremote/internal/managedstate"
 	"landremote/internal/manageipc"
+	"landremote/internal/rendezvous"
 )
 
 // This installation-scoped journal can only subtract authority from CURRENT.
 // A new generation must explicitly reconcile it under the maintenance fence.
 // Never treat absence (even after SCM removal) as a clean installation.
 type denyJournal struct {
-	Current      managedstate.CurrentGeneration `json:"current"`
-	Floor        uint64                         `json:"deny_floor,string"`
-	Pending      string                         `json:"pending_operation"`
-	PendingScope revocationScope                `json:"pending_scope"`
-	PendingPeer  string                         `json:"pending_peer"`
-	Policy       managedstate.PolicyDocument    `json:"policy"`
-	BlockSharing bool                           `json:"block_sharing"`
-	BlockedPeers map[string]bool                `json:"blocked_peers"`
-	Key          [32]byte                       `json:"replay_key"`
-	Receipts     []manageipc.Receipt            `json:"receipts"`
+	Current            managedstate.CurrentGeneration `json:"current"`
+	Floor              uint64                         `json:"deny_floor,string"`
+	Pending            string                         `json:"pending_operation"`
+	PendingScope       revocationScope                `json:"pending_scope"`
+	PendingPeer        string                         `json:"pending_peer"`
+	Policy             managedstate.PolicyDocument    `json:"policy"`
+	BlockSharing       bool                           `json:"block_sharing"`
+	BlockedPeers       map[string]bool                `json:"blocked_peers"`
+	BlockedControllers map[string]bool                `json:"blocked_controllers,omitempty"`
+	Key                [32]byte                       `json:"replay_key"`
+	Receipts           []manageipc.Receipt            `json:"receipts"`
+}
+
+func (d *denyJournal) controllerBlocked(id string) bool {
+	return d.BlockedPeers[id] || d.BlockedControllers[id]
 }
 
 type denyStore interface {
@@ -145,6 +151,11 @@ func openServiceWriter(store denyStore, c managedstate.CurrentGeneration, s mana
 			return nil, managedstate.ErrRecovery
 		}
 	}
+	for peer, blocked := range d.BlockedControllers {
+		if !blocked || s.Peers.Peers[peer].Role != rendezvous.RoleBoth {
+			return nil, managedstate.ErrRecovery
+		}
+	}
 	// A well-formed receipt page alone does not establish that the selected
 	// policy incorporates its denials. The final receipt is never evicted.
 	floor := s.History.DenyRevision
@@ -167,7 +178,7 @@ func openServiceWriter(store denyStore, c managedstate.CurrentGeneration, s mana
 				return nil, managedstate.ErrFloor
 			}
 		case "peers.revoke":
-			if len(d.BlockedPeers) == 0 {
+			if len(d.BlockedPeers) == 0 && len(d.BlockedControllers) == 0 {
 				return nil, managedstate.ErrFloor
 			}
 		case "peers.revoke-all":
@@ -182,7 +193,7 @@ func openServiceWriter(store denyStore, c managedstate.CurrentGeneration, s mana
 		floor = receipt.Revision
 	}
 	if floor != d.Floor || d.Policy.Revision-s.Policy.Revision > d.Floor-s.History.DenyRevision ||
-		len(d.Receipts) == 0 && (d.BlockSharing || len(d.BlockedPeers) != 0) {
+		len(d.Receipts) == 0 && (d.BlockSharing || len(d.BlockedPeers) != 0 || len(d.BlockedControllers) != 0) {
 		return nil, managedstate.ErrFloor
 	}
 	ledger, err := manageipc.NewReplay(d.Key, d.Receipts)
@@ -264,13 +275,22 @@ func (w *serviceStateWriter) restrict(attempt *manageipc.Attempt, cmd manageipc.
 	case revokeSharing:
 		d.BlockSharing = true
 	case revokePair:
-		d.BlockedPeers = maps.Clone(d.BlockedPeers)
-		if all {
-			for id := range state.Peers.Peers {
-				d.BlockedPeers[id] = true
+		if !all && state != nil && cmd.Body.(manageipc.PeerTarget).Role == rendezvous.RoleController &&
+			state.Peers.Peers[d.PendingPeer].Role == rendezvous.RoleBoth {
+			d.BlockedControllers = maps.Clone(d.BlockedControllers)
+			if d.BlockedControllers == nil {
+				d.BlockedControllers = make(map[string]bool)
 			}
+			d.BlockedControllers[d.PendingPeer] = true
 		} else {
-			d.BlockedPeers[d.PendingPeer] = true
+			d.BlockedPeers = maps.Clone(d.BlockedPeers)
+			if all {
+				for id := range state.Peers.Peers {
+					d.BlockedPeers[id] = true
+				}
+			} else {
+				d.BlockedPeers[d.PendingPeer] = true
+			}
 		}
 	case revokeSession:
 		// Session grants are ephemeral. The durable floor prevents reuse.

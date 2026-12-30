@@ -1,16 +1,17 @@
 package main
 
 import (
+	"strconv"
+
 	"landremote/internal/managedstate"
 	"landremote/internal/manageipc"
 	"landremote/internal/rendezvous"
-	"strconv"
 )
 
 // A device ID is insufficient to identify a specific pairing after re-pair.
 // Callers hold an immutable, validated generation from ReadCommitted.
 func matchesController(s managedstate.Snapshot, target manageipc.PeerTarget) bool {
-	return target.Role == rendezvous.RoleController && matchesPairing(s, target)
+	return rendezvous.CanBeControlledBy(target.Role) && matchesPairing(s, target)
 }
 
 func matchesPairing(s managedstate.Snapshot, target manageipc.PeerTarget) bool {
@@ -18,9 +19,27 @@ func matchesPairing(s managedstate.Snapshot, target manageipc.PeerTarget) bool {
 	h, recorded := s.History.History[target.DeviceID]
 	return present && recorded && !h.Deleted &&
 		target.DeviceID == p.DeviceID && h.DeviceID == p.DeviceID &&
-		(p.Role == rendezvous.RoleController || p.Role == rendezvous.RoleHost) && p.Role == target.Role &&
+		rendezvous.ValidPeerRole(p.Role) && p.Role == target.Role &&
 		p.PubKey == target.PublicKey && strconv.FormatInt(p.PairedAt, 10) == target.PairedAt &&
 		target.RevokedEpoch != nil && *target.RevokedEpoch == p.RevokedEpoch && h.RevokedEpoch == p.RevokedEpoch
+}
+
+// The role in peers.revoke selects the grant being withdrawn. A "both"
+// pairing can lose just its controller grant. Once narrowed, the remaining
+// host grant can be removed using the exact record shown by peers.list.
+// Do not apply these rules to grants or to pairing approvals.
+func matchesRevocation(s managedstate.Snapshot, d *denyJournal, target manageipc.PeerTarget) bool {
+	if s.Peers.Peers[target.DeviceID].Role == rendezvous.RoleBoth {
+		switch target.Role {
+		case rendezvous.RoleController:
+			target.Role = rendezvous.RoleBoth
+		case rendezvous.RoleHost:
+			if d.BlockedControllers[target.DeviceID] {
+				target.Role = rendezvous.RoleBoth
+			}
+		}
+	}
+	return matchesPairing(s, target)
 }
 
 // Only the verified machine writer can narrow these ceilings. A positive
@@ -30,7 +49,7 @@ func controllerCeiling(s managedstate.Snapshot, peer string) (paired, control, l
 	h, found := s.History.History[peer]
 	row, known := s.Policy.Policies[managedstate.ControllerPolicy]
 	paired = peer != "" && ok && found && p.DeviceID == peer && h.DeviceID == peer &&
-		p.Role == rendezvous.RoleController && !h.Deleted && !h.ReviewRequired &&
+		rendezvous.CanBeControlledBy(p.Role) && !h.Deleted && !h.ReviewRequired &&
 		!p.Revoked && p.RevokedEpoch == h.RevokedEpoch
 	control = paired && known && !row.Revoked && !s.Receipt.Policy.NeedsReview
 	return paired, control, control && row.UnattendedLogin

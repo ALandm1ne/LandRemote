@@ -633,6 +633,9 @@ int main(int argc, char **argv)
     bool inbound = scenario != "empty" && !showcase && !readyUpdate && !scenario.startsWith("service-action");
     if (scenario == "matrix-inbound") inbound = true;
     AssistFixture assist;
+    const bool hostGroup = scenario.endsWith("host-group");
+    bool revokedInbound = false, groupDenied = false, created = false;
+    const QString memberId(64, 'c');
     if (scenario.startsWith("assist")) inbound = false;
     if (scenario == "assist-inbound") {
         assist.state["inboundActive"] = assist.state["inboundCanRevoke"] = assist.state["inboundCanDisconnect"] = true;
@@ -677,6 +680,8 @@ int main(int argc, char **argv)
         } else if (b2 && op == "start-pair") {
             if (req.size() != 4 || req["role"] != "host" || req["transport"] != "signal_server") return 7;
             record(QByteArray::fromStdString(line));
+        } else if (op.startsWith("group-")) {
+            record(QJsonDocument(QJsonObject{{"op", op}}).toJson(QJsonDocument::Compact));
         } else if (signaling || op.endsWith("-pair")) {
             record(QJsonDocument(QJsonObject{{"op",op}}).toJson(QJsonDocument::Compact));
         } else if (op == "assist-connect") {
@@ -717,7 +722,7 @@ int main(int argc, char **argv)
             if (b2) {
                 pairing["active"] = true;
                 pairing["phase"] = "connecting";
-            } else if (req["role"] == "host") {
+            } else if (req["role"] == "host" || (req["role"] == "both" && !req.contains("code"))) {
                 if (req.contains("code") || req.contains("directAddr")) return 7;
                 pairing["active"] = true;
                 pairing["phase"] = "waiting";
@@ -1010,8 +1015,14 @@ int main(int argc, char **argv)
         }
         if (op == "unpair-device") {
             const auto target = req["deviceId"].toString();
-            if (req.size() != 3 || target.isEmpty()) return 7;
-            removedPeers.insert(target);
+            if (hostGroup && req["direction"] == "inbound") {
+                if (req.size() != 4 || target != "synthetic-id") return 7;
+                revokedInbound = true;
+                inbound = false;
+            } else {
+                if (req.size() != 3 || target.isEmpty()) return 7;
+                removedPeers.insert(target);
+            }
         } else if (op == "clear-all-peers") {
             if (req.size() != 2) return 7;
             removedPeers.insert("synthetic-id");
@@ -1037,6 +1048,50 @@ int main(int argc, char **argv)
                 if (!removedPeers.contains(entry.toObject()["deviceId"].toString())) filtered.append(entry);
             }
             reply["devices"] = filtered;
+        }
+        if (hostGroup || scenario == "group-create") {
+            if (op == "host-block-controller" || op == "host-unblock-controller") {
+                if (req["deviceId"] == memberId) groupDenied = op == "host-block-controller";
+                else if (req["deviceId"] == "synthetic-id") {
+                    revokedInbound = true;
+                    inbound = false;
+                } else return 7;
+            }
+            if (op == "group-create") {
+                if (req["name"] != "我的设备" || req["passphrase"] != "test-recovery") return 7;
+                created = true;
+                reply["secretKey"] = QString(32, 'f');
+                reply["vaultJson"] = R"({"ciphertext":"encrypted"})";
+            }
+            const bool initialized = (hostGroup || created) && !b2;
+            QJsonArray controllers, members;
+            const bool active = inbound && hostGroup;
+            if (hostGroup && !revokedInbound && !removedPeers.contains("synthetic-id"))
+                controllers.append(QJsonObject{{"deviceId", "synthetic-id"}, {"name", "办公室电脑"},
+                    {"role", "both"}, {"source", "pairwise"}, {"canHost", true}, {"canController", true},
+                    {"active", active}, {"denied", false}});
+            if (initialized) {
+                members.append(QJsonObject{{"deviceId", QString(64, 'e')}, {"name", "工作笔记本"}, {"canHost", true},
+                    {"canController", true}, {"isAdmin", true}, {"isLocal", true}, {"syncStatus", "synced"}});
+                if (hostGroup) {
+                    QJsonObject member{{"deviceId", memberId}, {"name", "客厅电脑"}, {"canHost", false},
+                        {"canController", true}, {"syncStatus", "pending"}};
+                    members.append(member);
+                    member["source"] = "group";
+                    member["role"] = "controller";
+                    member["denied"] = groupDenied;
+                    controllers.append(member);
+                }
+            }
+            reply["controllers"] = controllers;
+            reply["canDisconnect"] = active;
+            if (active) reply["activeInbound"] = QJsonObject{{"deviceId", "synthetic-id"}, {"name", "办公室电脑"},
+                {"source", "pairwise"}, {"controlPolicy", b2 ? QStringLiteral("read-only") : policy}, {"connectedAt", 1720000000}};
+            reply["group"] = QJsonObject{{"initialized", initialized}, {"managedBlocked", b2},
+                {"groupId", QString(64, 'a')}, {"groupName", "我的设备"}, {"isAdmin", initialized},
+                {"localDeviceId", QString(64, 'e')}, {"localPublicKey", "public-key"}, {"hasVault", initialized},
+                {"rosterRevision", 3}, {"adminRevision", 1}, {"members", members}, {"pendingCount", hostGroup ? 1 : 0},
+                {"secretKey", "must-not-leak"}};
         }
         if (signaling) {
             const bool managed = service || resident;

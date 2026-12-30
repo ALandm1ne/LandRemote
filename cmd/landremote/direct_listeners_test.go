@@ -18,6 +18,140 @@ type directPipeListener struct{ net.Conn }
 func (p directPipeListener) Addr() net.Addr            { return p.LocalAddr() }
 func (p directPipeListener) Accept() (net.Conn, error) { return nil, net.ErrClosed }
 
+func TestBidirectionalDirectStatusPresence(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	local, err := rendezvous.NewEphemeralIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer, err := rendezvous.NewEphemeralIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, _ := pairStores(t, local, peer)
+	rec, err := store.Get(peer.DeviceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.Role = rendezvous.RoleBoth
+	if err := store.Upsert(rec); err != nil {
+		t.Fatal(err)
+	}
+	base, err := newDirectSignalClient(ctx, local, store, rendezvous.ProfileConfig{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, policy := egressFixture()
+	plan := RoutePlan{Kind: rendezvous.PathDirectLAN, MediaPolicy: policy}
+	const listenerKey = "direct:primary"
+	c := &RouteCoordinator{
+		directSignalClient: base, allowInbound: true, runtime: &signalRuntimeSnapshot{revision: "fixture"},
+		history: rendezvous.NewDirectHistory(), guard: rendezvous.NewReplayGuard(),
+		inbound:  InboundDispatchTable{{listenerKey, peer.DeviceID, rendezvous.RoleController}: plan},
+		sessions: make(map[directKey]*SessionBinding),
+		resolveMedia: func(p rendezvous.EgressPolicyV2) (EgressBinding, error) {
+			return snap.selectEgress(p, "", netip.Addr{}, netip.Addr{})
+		},
+	}
+	t.Cleanup(c.shutdown)
+	remote := rendezvous.DirectConfig{Identity: peer, History: rendezvous.NewDirectHistory(), AuthorizePeer: func(id string) bool { return id == local.DeviceID }}
+	open := func(inbound bool, epoch uint64) (*rendezvous.DirectConn, func()) {
+		t.Helper()
+		left, right := net.Pipe()
+		t.Cleanup(func() { left.Close(); right.Close() })
+		listen, dial, key := remote, c.directConfig(rendezvous.RoleHost, ""), "out:lan"
+		if inbound {
+			listen, dial, key = c.directConfig(rendezvous.RoleController, listenerKey), remote, listenerKey
+		}
+		ln, err := rendezvous.NewDirectListener(directPipeListener{left}, listen)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dialer, err := rendezvous.NewDirectDialer(dial)
+		if err != nil {
+			t.Fatal(err)
+		}
+		accepted := make(chan error, 1)
+		var theirs *rendezvous.DirectConn
+		go func() {
+			var acceptErr error
+			theirs, acceptErr = ln.Handshake(ctx, left)
+			accepted <- acceptErr
+		}()
+		ours, err := dialer.Handshake(ctx, right, listen.Identity.DeviceID, statusSession, epoch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := simAwait(t, ctx, accepted); err != nil {
+			t.Fatal(err)
+		}
+		if inbound {
+			ours, theirs = theirs, ours
+		}
+		e := &signalEntry{key: key, direct: ours, source: rendezvous.NextSourceInstanceID()}
+		if !inbound {
+			pin, _, err := store.outbound(peer.DeviceID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, err := c.binding(directKey{peer.DeviceID, statusSession}, generationOf(pin), true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a := c.newAttempt(s, plan, epoch)
+			a.entry = e
+			if err := s.install(a, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		done := make(chan struct{})
+		c.workers.Go(func() { defer close(done); c.readDirect(e) })
+		return theirs, func() { theirs.Close(); simAwait(t, ctx, done) }
+	}
+	send := func(dc *rendezvous.DirectConn, env rendezvous.Envelope, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := dc.WriteEnvelope(env); err != nil {
+			t.Fatal(err)
+		}
+		if m := simAwait(t, ctx, c.Incoming()); m.Envelope.Nonce != env.Nonce || !c.accepts(m) {
+			t.Fatal("status message used the opposite direction's lease")
+		}
+	}
+	view, stopView := open(false, 1)
+	reply, err := rendezvous.SignHostStatus(peer, local.Public, statusSession, 2, rendezvous.HostStatusPayload{Ready: true}, time.Now())
+	send(view, reply, err)
+	before := c.PeerPresence(peer.DeviceID)
+	host, stopHost := open(true, 3)
+	probe, err := rendezvous.SignEnvelope(peer, local.DeviceID, rendezvous.KindStatusReq, statusSession, 4, 0, rendezvous.StatusReqPayload{}, time.Now())
+	send(host, probe, err)
+	if !before.Online || c.PeerPresence(peer.DeviceID) != before {
+		t.Fatal("inbound probe changed outbound status presence")
+	}
+	stopHost()
+	if c.PeerPresence(peer.DeviceID) != before {
+		t.Fatal("inbound teardown cleared outbound presence")
+	}
+	stopView()
+	if c.PeerOnline(peer.DeviceID) {
+		t.Fatal("closed viewer retained presence")
+	}
+	host, stopHost = open(true, 5)
+	probe, err = rendezvous.SignEnvelope(peer, local.DeviceID, rendezvous.KindStatusReq, statusSession, 6, 0, rendezvous.StatusReqPayload{}, time.Now())
+	send(host, probe, err)
+	if !c.PeerOnline(peer.DeviceID) {
+		t.Fatal("listener-only status cannot push updates")
+	}
+	c.active(directKey{peer.DeviceID, inboundStatusKey}).Session.terminate("permission_changed")
+	stopHost()
+	if c.PeerOnline(peer.DeviceID) {
+		t.Fatal("closed listener retained presence")
+	}
+}
+
 func TestInboundDispatchDirectSession(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()

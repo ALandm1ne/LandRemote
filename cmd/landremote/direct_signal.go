@@ -96,12 +96,12 @@ func validateDirectTLSListeners(dir string, cfg rendezvous.ProfileConfig) error 
 	if len(tlsProfiles) == 0 {
 		return nil
 	}
-	peers, err := openPeerStore(dir).List()
+	peers, err := openPeerStore(dir).accessList(rendezvous.RoleController)
 	if err != nil {
 		return errors.New("无法读取已配对设备列表，请检查后再保存。")
 	}
 	for _, rec := range peers {
-		if rec.Role == rendezvous.RoleController && !rec.IsRevoked() && tlsProfiles[peerProfile(cfg, rec.DeviceID).ID] {
+		if rec.CanBeControlledBy() && !rec.IsRevoked() && tlsProfiles[peerProfile(cfg, rec.DeviceID).ID] {
 			return checkCert()
 		}
 	}
@@ -112,8 +112,8 @@ func newDirectSignalClient(parent context.Context, id *rendezvous.Identity, stor
 	config := func(role string) rendezvous.DirectConfig {
 		return rendezvous.DirectConfig{Identity: id, HandshakeTimeout: 4 * time.Second, IOTimeout: 2 * time.Second, ReadTimeout: 24 * time.Hour,
 			AuthorizePeer: func(peer string) bool {
-				rec, _, err := store.CheckAllowed(peer)
-				return err == nil && rec.DeviceID == peer && rec.Role == role
+				rec, _, err := store.resolve(peer, role)
+				return err == nil && rec.DeviceID == peer
 			}}
 	}
 	// A peer binding can select a different interface policy from the
@@ -248,7 +248,7 @@ func (c *directSignalClient) read(k directKey, dc *rendezvous.DirectConn) {
 		if err != nil {
 			return
 		}
-		if (k.session == statusSession) != (env.Kind == rendezvous.KindStatusReq || env.Kind == rendezvous.KindHostStatus) {
+		if env.Kind == rendezvous.KindGroupSync || (k.session == statusSession) != (env.Kind == rendezvous.KindStatusReq || env.Kind == rendezvous.KindHostStatus) {
 			return
 		}
 		c.mu.Lock()
@@ -361,6 +361,9 @@ func (c *directSignalClient) connect(k directKey, epoch uint64) (*rendezvous.Dir
 }
 
 func (c *directSignalClient) SendRelay(peer string, env rendezvous.Envelope) error {
+	if env.Kind == rendezvous.KindGroupSync {
+		return errDirectDial
+	}
 	k := directKey{peer, env.SessionID}
 	dc := c.connection(k)
 	if dc == nil {
@@ -414,8 +417,8 @@ func (c *directSignalClient) watchDirect(peer string) {
 	if !directMode(peerProfile(c.cfg, peer)) && !c.hint(peer).IsValid() {
 		return
 	}
-	rec, _, err := c.store.CheckAllowed(peer)
-	if err != nil || rec.Role != rendezvous.RoleHost {
+	rec, _, err := c.store.outbound(peer)
+	if err != nil || !rec.CanControlHost() {
 		return
 	}
 	c.mu.Lock()
@@ -541,12 +544,12 @@ func (r runtimeSignal) listen(store *localPeerStore) (net.Listener, error) {
 		address = lanListenAddr(p.ListenPort)
 	}
 	if address == "" {
-		peers, err := store.List()
+		peers, err := store.accessList(rendezvous.RoleController)
 		if err != nil {
 			return nil, err
 		}
 		for _, rec := range peers {
-			if rec.Role != rendezvous.RoleController || rec.IsRevoked() {
+			if !rec.CanBeControlledBy() || rec.IsRevoked() {
 				continue
 			}
 			if bound := peerProfile(r.profiles, rec.DeviceID); directMode(bound) {

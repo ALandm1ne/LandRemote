@@ -36,7 +36,7 @@ func (m *managedBackend) CheckAllowed(deviceID string) (rendezvous.PeerRecord, e
 		return rendezvous.PeerRecord{}, nil, err
 	}
 	for _, p := range peers {
-		if p.DeviceID == deviceID && p.Role == rendezvous.RoleHost && !p.IsRevoked() {
+		if p.DeviceID == deviceID && p.CanControlHost() && !p.IsRevoked() {
 			key, err := p.PublicKey()
 			return p, key, err
 		}

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"time"
 
 	"landremote/internal/rendezvous"
@@ -37,8 +38,8 @@ func (c *RouteCoordinator) directConfig(role, entry string) rendezvous.DirectCon
 	return rendezvous.DirectConfig{Identity: c.id, History: c.history, HandshakeTimeout: 4 * time.Second,
 		IOTimeout: 2 * time.Second, ReadTimeout: 24 * time.Hour,
 		AuthorizePeer: func(peer string) bool {
-			rec, _, err := c.store.CheckAllowed(peer)
-			if err != nil || rec.Role != role {
+			_, _, err := c.store.resolve(peer, role)
+			if err != nil {
 				return false
 			}
 			if entry == "" {
@@ -143,16 +144,22 @@ func (c *RouteCoordinator) closeListeners() {
 func (c *RouteCoordinator) readDirect(e *signalEntry) {
 	dc := e.direct
 	k := directKey{dc.PeerDeviceID(), dc.SessionID()}
+	status := k.session == statusSession
+	if status && strings.HasPrefix(e.key, "direct:") {
+		k.session = inboundStatusKey
+	}
 	stop := context.AfterFunc(c.ctx, e.closeDirect)
 	defer func() {
 		stop()
 		e.closeDirect()
-		if k.session == statusSession {
-			if a := c.active(k); a != nil && a.entry == e {
-				c.directSignalClient.mu.Lock()
+		if status {
+			// A revoked lease may already be gone. Only the entry that
+			// published the current observation may withdraw it.
+			c.directSignalClient.mu.Lock()
+			if p := c.presence[k.peer]; p.Online && p.PresenceToken.SourceInstanceID == e.source {
 				c.markLocked(k.peer, false)
-				c.directSignalClient.mu.Unlock()
 			}
+			c.directSignalClient.mu.Unlock()
 		}
 	}()
 	for {
@@ -163,7 +170,7 @@ func (c *RouteCoordinator) readDirect(e *signalEntry) {
 			}
 			return
 		}
-		if (k.session == statusSession) != (env.Kind == rendezvous.KindHostStatus || env.Kind == rendezvous.KindStatusReq) {
+		if status != (env.Kind == rendezvous.KindHostStatus || env.Kind == rendezvous.KindStatusReq) {
 			return
 		}
 		c.receive(e, rendezvous.RelayMessage{From: k.peer, Envelope: env})
@@ -198,20 +205,55 @@ func (c *RouteCoordinator) receive(e *signalEntry, m rendezvous.RelayMessage) {
 		return
 	}
 	env := m.Envelope
+	if env.Kind == rendezvous.KindGroupSync {
+		// Group messages have their own pinned trust root and replay guard.
+		// They cannot acquire a media lease, even for a known controller.
+		if e.server != nil && c.groupRelay(m.From) == e {
+			select {
+			case c.in <- m:
+			case <-c.ctx.Done():
+			}
+		}
+		return
+	}
+	if env.SessionID == inboundStatusKey {
+		return
+	}
 	k := directKey{m.From, env.SessionID}
 	if (k.session == statusSession) != (env.Kind == rendezvous.KindHostStatus || env.Kind == rendezvous.KindStatusReq) {
 		return
 	}
-	rec, pub, err := c.store.CheckAllowed(k.peer)
+	initiate := env.Kind == rendezvous.KindHello || env.Kind == rendezvous.KindOffer || env.Kind == rendezvous.KindStatusReq
+	if env.Kind == rendezvous.KindStatusReq {
+		k.session = inboundStatusKey
+	}
+	role := rendezvous.RoleController
+	if !initiate {
+		role = c.sessionRole(k)
+		if role == "" {
+			return
+		}
+	}
+	rec, pub, err := c.store.resolve(k.peer, role)
 	if err != nil || rendezvous.VerifyEnvelope(env, pub, k.peer, c.id.DeviceID, time.Now()) != nil ||
 		gen != networkGeneration() || c.pendingChanges.Load() != 0 {
 		return
 	}
 	pair := generationOf(rec)
 	var a *AttemptLease
-	if env.Kind == rendezvous.KindHello || env.Kind == rendezvous.KindOffer || env.Kind == rendezvous.KindStatusReq {
-		r, ok := c.inbound[inboundKey{e.key, k.peer, pair.Role}]
-		if !c.allowInbound || !ok || pair.Role != rendezvous.RoleController || c.guard.IsTerminal(k.peer, k.session) {
+	if initiate {
+		r, ok := c.inbound[inboundKey{e.key, k.peer, rendezvous.RoleController}]
+		// A newly joined group has no migrated per-peer entry. Restrict it
+		// to the configured default server. Explicit denies still win.
+		if _, explicit := c.config.PeerPolicies[k.peer]; !ok && !explicit && e.server != nil && accessSource(rec) == "group" {
+			id := c.config.DefaultProfileID
+			if slot := c.pool.byProfile[id]; slot != nil && slot.entry == e {
+				r = c.route(c.profiles[id])
+				r.Kind = rendezvous.PathSignalServer
+				ok = true
+			}
+		}
+		if !c.allowInbound || !ok || !rec.CanBeControlledBy() || c.guard.IsTerminal(k.peer, env.SessionID) {
 			return
 		}
 		s, err := c.binding(k, pair, true)
@@ -250,18 +292,25 @@ func (c *RouteCoordinator) receive(e *signalEntry, m rendezvous.RelayMessage) {
 			}
 		}
 	}
-	if k.session == statusSession && e.direct != nil {
+	if env.SessionID == statusSession && e.direct != nil {
+		// A controller-only listener still supplies presence for host pushes.
+		// When both directions are live, the viewer owns the presence token.
+		// An incoming probe must not invalidate its signed Ready observation.
+		viewer := c.active(directKey{k.peer, statusSession})
+		publish := env.Kind == rendezvous.KindHostStatus || viewer == nil || !viewer.entry.live()
 		c.directSignalClient.mu.Lock()
 		if env.Epoch <= uint64(time.Now().Add(rendezvous.MaxClockSkew).UnixNano()) {
 			c.clocks[k.peer] = max(c.clocks[k.peer], statusClock(env.Epoch))
 		}
-		if p := c.presence[k.peer]; !p.Online || p.PresenceToken.SourceInstanceID != e.source {
-			c.markLocked(k.peer, true)
+		if publish {
+			if p := c.presence[k.peer]; !p.Online || p.PresenceToken.SourceInstanceID != e.source {
+				c.markLocked(k.peer, true)
+			}
+			p := c.presence[k.peer]
+			p.PresenceToken = rendezvous.PresenceToken{SourceInstanceID: e.source, PolicyGen: c.policyGen, Seq: p.Version}
+			c.presence[k.peer] = p
+			m.PresenceVersion, m.PresenceToken = p.Version, p.PresenceToken
 		}
-		p := c.presence[k.peer]
-		p.PresenceToken = rendezvous.PresenceToken{SourceInstanceID: e.source, PolicyGen: c.policyGen, Seq: p.Version}
-		c.presence[k.peer] = p
-		m.PresenceVersion, m.PresenceToken = p.Version, p.PresenceToken
 		c.directSignalClient.mu.Unlock()
 	}
 	m.Inbound, m.BindingID, m.RouteGen = e.key, a.Session.ID, a.RouteGen

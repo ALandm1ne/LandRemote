@@ -47,6 +47,9 @@ func peerManageRPC(t *testing.T, b *desktopBridge, raw string) desktopReply {
 func TestPeerManageValidation(t *testing.T) {
 	validID := strings.Repeat("ab", 32)
 	for _, bad := range []string{
+		`{"v":1,"op":"unpair-device","deviceId":"` + validID + `","direction":"outbound"}`,
+		`{"v":1,"op":"unpair-device","deviceId":"` + validID + `","direction":null}`,
+		`{"v":1,"op":"host-block-controller","deviceId":"` + validID + `","direction":"all"}`,
 		`{"v":2,"op":"clear-all-peers"}`,
 		`{"v":1,"op":"clear-all-peers","deviceId":"` + validID + `"}`,
 		`{"v":1,"op":"reset-local-identity","extra":true}`,
@@ -60,6 +63,8 @@ func TestPeerManageValidation(t *testing.T) {
 		}
 	}
 	for _, good := range []string{
+		`{"v":1,"op":"unpair-device","deviceId":"` + validID + `","direction":"inbound"}`,
+		`{"v":1,"op":"host-unblock-controller","deviceId":"` + validID + `"}`,
 		`{"v":1,"op":"unpair-device","deviceId":"` + validID + `"}`,
 		`{"v":1,"op":"clear-all-peers"}`,
 		`{"v":1,"op":"reset-local-identity"}`,

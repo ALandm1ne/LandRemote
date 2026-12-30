@@ -1478,7 +1478,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 		if sessionPeerID != "" && (sessionInput == nil || !sessionInput.controlAvailable() || activeEp == nil || !activeEp.verified.Load() || !activeEp.inputBound.Load()) {
 			mode = ""
 		}
-		d.report(desktop, sessionPeerID, mode, desktopReady, superScreen != nil && superScreen.Active())
+		d.report(desktop, sessionPeerID, mode, desktopReady, superScreen != nil && superScreen.Active(), reservedPair)
 		return desktopReady
 	}
 	state := func(peer string) bool {
@@ -1537,7 +1537,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 		if bye == rendezvous.ByeReconnectTimeout {
 			// Teardown can block on capture and display restoration. Recheck
 			// the original grant afterwards, before allowing a fresh HELLO.
-			rec, _, err := cfg.Store.CheckAllowed(sessionPeerID)
+			rec, _, err := cfg.Store.inbound(sessionPeerID)
 			if sessionInput != nil {
 				sessionInput.refreshAccess()
 			}
@@ -1651,7 +1651,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 			clear(hellos)
 			reset("update_maintenance", "")
 			status = d.MaintenanceStatus()
-			current, _, pairErr := cfg.Store.CheckAllowed(g.peer)
+			current, _, pairErr := cfg.Store.inbound(g.peer)
 			err = errRemoteUpdateUnavailable
 			if status.Active && status.ID == request.id && status.DisplayRestored && status.LeaseReleased &&
 				status.State == "drained" && pairErr == nil && sameControllerPair(original, current) &&
@@ -1680,7 +1680,9 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 			var err error
 			switch c.kind {
 			case hostDisconnect:
-				reset("local_disconnect", rendezvous.ByeLocalClose)
+				if c.peer == "" || c.peer == sessionPeerID {
+					reset("local_disconnect", rendezvous.ByeLocalClose)
+				}
 			case hostReserveIdle:
 				if sessionID != "" || maintenanceActive() {
 					err = errors.New("host is busy")
@@ -1804,25 +1806,25 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 		case <-policyTick.C:
 			refresh("")
 			if sessionPeerID != "" {
-				if rec, _, err := cfg.Store.CheckAllowed(sessionPeerID); err != nil || !sameControllerPair(reservedPair, rec) || (sessionInput != nil && sessionInput.peerRemoved()) {
+				if rec, _, err := cfg.Store.inbound(sessionPeerID); err != nil || !sameControllerPair(reservedPair, rec) || (sessionInput != nil && sessionInput.peerRemoved()) {
 					reset("local_revoked", rendezvous.ByeRevoked)
 				}
 			}
 		case msg := <-cfg.Client.Incoming():
 			env := msg.Envelope
-			rec, peerPub, err := cfg.Store.CheckAllowed(msg.From)
+			rec, peerPub, err := cfg.Store.inbound(msg.From)
 			if msg.From == sessionPeerID && sessionID != "" && (err != nil || !sameControllerPair(reservedPair, rec)) {
 				// The local store independently revoked our existing lease.
 				reset("local_revoked", rendezvous.ByeRevoked)
 				continue
 			}
+			if err != nil && !rec.IsRevoked() && !rec.CanBeControlledBy() {
+				reject("wrong_role")
+				continue
+			}
 			if err != nil {
 				reject("peer_not_allowed")
 				continue // Silent drop: zero oracle for unknown/revoked devices.
-			}
-			if rec.Role != rendezvous.RoleController {
-				reject("wrong_role")
-				continue
 			}
 			if err := rendezvous.VerifyEnvelope(env, peerPub, msg.From, cfg.Identity.DeviceID, cfg.Now()); err != nil {
 				reject("bad_envelope:" + err.Error())
@@ -2512,7 +2514,7 @@ func RunPairedVideoHost(parent context.Context, cfg PairedVideoHostConfig) error
 					case <-gatherDone:
 					}
 					full := pc.LocalDescription()
-					current, _, checkErr := cfg.Store.CheckAllowed(s.peerID)
+					current, _, checkErr := cfg.Store.inbound(s.peerID)
 					if checkErr != nil || !sameControllerPair(rec, current) || maintenanceActive() || cfg.Resident.admissionBlocked(dir, s.peerID, s.sessionID) {
 						s.admissionDenied = true
 						return
@@ -2881,7 +2883,7 @@ func (cfg *PairedVideoControllerConfig) peerSource() ControllerPeerSource {
 	if cfg.Peers != nil {
 		return cfg.Peers
 	}
-	return cfg.Store
+	return outboundPeers{cfg.Store}
 }
 
 func (cfg *PairedVideoControllerConfig) sendControllerPath(ctx context.Context, peer, session string, epoch uint64, path videoPath, input bool) error {
@@ -3076,7 +3078,7 @@ func RunPairedVideoController(parent context.Context, cfg PairedVideoControllerC
 	if err != nil {
 		return err
 	}
-	if rec.Role != rendezvous.RoleHost {
+	if !rec.CanControlHost() {
 		return fmt.Errorf("paired peer %s has role %q, expected host", rendezvous.ShortID(rec.DeviceID), rec.Role)
 	}
 	if !cfg.AllowLoopback {

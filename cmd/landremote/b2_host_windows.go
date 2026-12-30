@@ -427,7 +427,7 @@ func (r *b2HostRun) serve() {
 		cfg, profile = singleServerConfig(id, p, token), signalDestinationV1(p)
 		for peer, row := range state.Peers.Peers {
 			paired, _, _ := controllerCeiling(state, peer)
-			if route, ok := singleSignalRoute(v2, peer); ok && paired && !d.BlockedPeers[peer] && route.ID == p.ID {
+			if route, ok := singleSignalRoute(v2, peer); ok && paired && !d.controllerBlocked(peer) && route.ID == p.ID {
 				peers.controllers[peer] = row
 			}
 		}
@@ -445,7 +445,7 @@ func (r *b2HostRun) serve() {
 		cfg = serverConfig(id, profile, token)
 		for peer, row := range state.Peers.Peers {
 			paired, _, _ := controllerCeiling(state, peer)
-			if paired && !d.BlockedPeers[peer] && peerProfile(profiles, peer).ID == profile.ID {
+			if paired && !d.controllerBlocked(peer) && peerProfile(profiles, peer).ID == profile.ID {
 				peers.controllers[peer] = row
 			}
 		}
@@ -469,7 +469,7 @@ func (r *b2HostRun) serve() {
 	daemon.managedHello, daemon.managedAdmission, daemon.managedDrained = r.hello, r.admit, r.drained
 	daemon.managedResume = func(peer, operation, session string) bool {
 		if !r.live() || !r.displayClean() || residentDesktopState() != hostOrdinaryDesktop || !serviceRemoteAllowed() ||
-			!currentMatches(store, current) || d.BlockedPeers[peer] {
+			!currentMatches(store, current) || d.controllerBlocked(peer) {
 			return false
 		}
 		login, err := winservice.ActiveConsoleUser()
@@ -487,7 +487,7 @@ func (r *b2HostRun) serve() {
 			return false, false
 		}
 		paired, control, _ := controllerCeiling(state, peer)
-		return paired && !d.BlockedPeers[peer], control && !d.Policy.Policies[managedstate.ControllerPolicy].Revoked
+		return paired && !d.controllerBlocked(peer), control && !d.Policy.Policies[managedstate.ControllerPolicy].Revoked
 	}
 	daemon.managedTerminal = func() {
 		r.mu.Lock()

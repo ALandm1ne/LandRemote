@@ -58,7 +58,7 @@ foreach(group IN ITEMS protocol lifecycle viewer updater update_controls signal 
     elseif(group STREQUAL file_manager)
         set(cases fileManager)
     elseif(group STREQUAL signal)
-        set(cases signalDraft signalICE signalDiagnostics pairWizard signalHotReload peerManagement)
+        set(cases signalDraft signalICE signalDiagnostics pairWizard signalHotReload peerManagement hostGroupWorkspace bidirectionalPairing)
     elseif(group STREQUAL managed)
         set(cases managedBlocked managedApproval managedPair managedViewer managedMaintenance managedSignalNotice)
     elseif(group STREQUAL updater)

@@ -23,6 +23,7 @@
     <file alias="components/AudioOutputSelector.qml">../components/AudioOutputSelector.qml</file>
     <file alias="components/ControlCenterContent.qml">../components/ControlCenterContent.qml</file>
     <file alias="components/DeviceWorkspace.qml">../components/DeviceWorkspace.qml</file>
+    <file alias="components/HostGroupWorkspace.qml">../components/HostGroupWorkspace.qml</file>
     <file alias="components/DisplayControls.qml">../components/DisplayControls.qml</file>
     <file alias="components/PlainLabel.qml">../components/PlainLabel.qml</file>
     <file alias="components/ViewButton.qml">../components/ViewButton.qml</file>

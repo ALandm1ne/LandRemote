@@ -279,7 +279,7 @@ func pairCommand(ctx context.Context, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if err := store.Upsert(res.Peer); err != nil {
+	if err := store.UpsertMerged(res.Peer); err != nil {
 		return err
 	}
 	fmt.Fprintf(out, "PAIRED peer=%s role=%s sas=%s\n", rendezvous.ShortID(res.Peer.DeviceID), res.Peer.Role, res.SAS)
@@ -549,18 +549,18 @@ func pairedConnectCommand(ctx context.Context, args []string, out io.Writer) err
 	store := openPeerStore(*stateDir)
 	var targetPeer rendezvous.PeerRecord
 	if strings.TrimSpace(*peerArg) != "" {
-		targetPeer, err = store.Get(*peerArg)
+		targetPeer, err = store.hostByID(*peerArg)
 		if err != nil {
 			return err
 		}
 	} else {
-		peers, err := store.List()
+		peers, err := store.accessList(rendezvous.RoleHost)
 		if err != nil {
 			return err
 		}
 		var hosts []rendezvous.PeerRecord
 		for _, p := range peers {
-			if p.Role == rendezvous.RoleHost && !p.IsRevoked() {
+			if p.CanControlHost() && !p.IsRevoked() {
 				hosts = append(hosts, p)
 			}
 		}
@@ -601,15 +601,15 @@ func pairedConnectCommand(ctx context.Context, args []string, out io.Writer) err
 
 func resolveSinglePairedHost(store *localPeerStore, peerArg string) (rendezvous.PeerRecord, error) {
 	if strings.TrimSpace(peerArg) != "" {
-		return store.Get(peerArg)
+		return store.hostByID(peerArg)
 	}
-	peers, err := store.List()
+	peers, err := store.accessList(rendezvous.RoleHost)
 	if err != nil {
 		return rendezvous.PeerRecord{}, err
 	}
 	var hosts []rendezvous.PeerRecord
 	for _, p := range peers {
-		if p.Role == rendezvous.RoleHost && !p.IsRevoked() {
+		if p.CanControlHost() && !p.IsRevoked() {
 			hosts = append(hosts, p)
 		}
 	}
@@ -703,17 +703,17 @@ func pairedStreamCommand(ctx context.Context, args []string, policy pairPolicy, 
 		AudioPolicy:       newHostAudioPolicy(),
 		CertifyTextTarget: defaultMobileTextCertifier(),
 		DisableAudio:      *noAudio,
-		Identity:        id,
-		Store:           store,
-		Client:          client,
-		SampleEndpoint:  makeEndpointSampler(want),
-		LocalIP:         want,
-		Source:          *source,
-		ControlMode:     mode,
-		Policy:          policy,
-		Redact:          *redact,
-		ExitOnPeerClose: true,
-		Out:             out,
+		Identity:          id,
+		Store:             store,
+		Client:            client,
+		SampleEndpoint:    makeEndpointSampler(want),
+		LocalIP:           want,
+		Source:            *source,
+		ControlMode:       mode,
+		Policy:            policy,
+		Redact:            *redact,
+		ExitOnPeerClose:   true,
+		Out:               out,
 	}
 	if mode == "desktop" && isDisplaySource(*source) {
 		cfg.LiveDevice = func() input.Device { return wininput.NewSendInput() }

@@ -109,7 +109,7 @@ func (b *desktopBridge) bindViewerIdentity(s *workbenchSnapshot) bool {
 // The shell passes through extra descriptor keys. Only sessions advertised
 // through the bridge offer v2. Older viewers continue to send Hello v1.
 type qtViewerSession struct {
-	Ephemeral bool `json:"ephemeral,omitempty"`
+	Ephemeral           bool                    `json:"ephemeral,omitempty"`
 	HostUpdateControls  bool                    `json:"hostUpdateControls,omitempty"`
 	RemoteHostUpdate    *remoteHostUpdateStatus `json:"remoteHostUpdate,omitempty"`
 	UpdateGeneration    uint64                  `json:"updateGeneration,string,omitempty"`
@@ -284,10 +284,10 @@ func (b *desktopBridge) modelReply(snapshot bool, started *qtViewerSession, code
 	s := m.snapshotLocked()
 	// A serverless installation may not have a status tracker yet.
 	if b.managed == nil && m.r == nil && m.external == nil && m.id != nil && m.o.dir != "" {
-		records, _ := openPeerStore(m.o.dir).List()
+		records, _ := openPeerStore(m.o.dir).accessList(rendezvous.RoleHost)
 		for _, rec := range records {
-			if rec.Role == rendezvous.RoleHost && !rec.IsRevoked() {
-				s.peers = append(s.peers, PeerStatus{ID: rec.DeviceID, Label: rec.Label})
+			if rec.CanControlHost() && !rec.IsRevoked() {
+				s.peers = append(s.peers, PeerStatus{ID: rec.DeviceID, Label: rec.Label, GroupAccess: accessSource(rec) == "group"})
 			}
 		}
 	}
@@ -350,7 +350,7 @@ func (b *desktopBridge) modelReply(snapshot bool, started *qtViewerSession, code
 		}
 		display, displayErr := loadPeerDisplayConfig(dir, row.DeviceID)
 		devices = append(devices, desktopDevice{
-			statusDevice: row, CanAttemptViewer: canAttempt && row.Phase == "unknown",
+			statusDevice: row, GroupAccess: p.GroupAccess, CanAttemptViewer: canAttempt && row.Phase == "unknown",
 			LastConnectedAt: metadata.LastConnectedAt, LastRoute: metadata.LastRoute, LastRTTMs: metadata.LastRTTMs,
 			FirewallBlocked:      p.Online && p.UpdatedAt != 0 && p.InboundFirewallOK != nil && !*p.InboundFirewallOK,
 			SuperScreenOnConnect: displayErr == nil && display.SuperScreenOnConnect,

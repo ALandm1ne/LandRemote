@@ -18,7 +18,14 @@ Pane {
     property bool settingsEnabled: true
     property bool updateAvailable: false
     property Component assistanceContent: null
-    readonly property Item assistanceItem: assistanceLoader.item
+    property Component hostGroupContent: null
+    readonly property Item hostGroupItem: hostGroupLoader.item as Item
+    property bool showingHostGroup: false
+    onShowingHostGroupChanged: if (showingHostGroup) {
+        showingAssistance = false
+        hostGroupLoader.active = true
+    }
+    readonly property Item assistanceItem: assistanceLoader.item as Item
     property bool assistanceEnabled: !managedContent
     property bool showingAssistance: false
     onAssistanceEnabledChanged: if (!assistanceEnabled) {
@@ -26,6 +33,7 @@ Pane {
         assistanceLoader.active = false
     }
     onShowingAssistanceChanged: if (showingAssistance) {
+        showingHostGroup = false
         // Create the form on first use, then keep edits across page switches.
         assistanceLoader.active = true
         assistanceOpened()
@@ -224,8 +232,11 @@ Pane {
                 horizontalPadding: Theme.spacingSm
                 text: qsTr("我的设备")
                 role: "quiet"
-                enabled: page.showingAssistance
-                onClicked: page.showingAssistance = false
+                enabled: page.showingAssistance || page.showingHostGroup
+                onClicked: {
+                    page.showingAssistance = false
+                    page.showingHostGroup = false
+                }
                 contentItem: Row {
                     spacing: Theme.spacingSm
                     PlainLabel {
@@ -264,7 +275,7 @@ Pane {
             ViewButton {
                 id: refresh
                 objectName: "refreshDevices"
-                anchors.right: page.horizontalList ? assistance.left : parent.right
+                anchors.right: page.horizontalList ? hostGroup.left : parent.right
                 anchors.rightMargin: page.horizontalList ? Theme.spacingXs : Theme.spacingSm
                 y: page.horizontalList && list.count ? 17 : 6
                 width: 28; height: 28
@@ -395,6 +406,18 @@ Pane {
                 onClicked: page.showingAssistance = true
             }
             NavigationButton {
+                id: hostGroup
+                objectName: "openHostGroup"
+                x: page.horizontalList ? assistance.x - width - Theme.spacingXs : Theme.spacingSm
+                y: page.horizontalList ? settings.y : settings.y - height - Theme.spacingXs
+                glyph: "shield"
+                text: qsTr("本机与设备组")
+                Accessible.checkable: true; Accessible.checked: selected
+                enabled: !!page.hostGroupContent
+                selected: page.showingHostGroup
+                onClicked: page.showingHostGroup = true
+            }
+            NavigationButton {
                 id: settings
                 objectName: "openSettings"
                 x: page.horizontalList ? sidebar.width - width - Theme.spacingSm : Theme.spacingSm
@@ -413,13 +436,13 @@ Pane {
                 width: page.horizontalList ? addDevice.x - x - 4 : sidebar.width - 16
                 // Leave the area immediately below a short list to the assistance entry.
                 readonly property int deviceRowHeight: 50
-                readonly property int listLimit: settings.y - y - assistanceHeading.height - assistance.height - 2 * Theme.groupSpacing
+                readonly property int listLimit: hostGroup.y - y - assistanceHeading.height - assistance.height - 2 * Theme.groupSpacing
                 height: Math.max(0, page.horizontalList ? sidebar.height - 2 * y
                     : Math.min(listLimit, count * (deviceRowHeight + spacing) - spacing))
                 orientation: page.horizontalList ? ListView.Horizontal : ListView.Vertical
                 clip: true; spacing: 4
-                // Fit whole rows in the narrow switcher. At 540 px four peers still fit.
-                readonly property int stripSlots: Math.max(1, Math.min(count, Math.floor((width + spacing) / (94 + spacing))))
+                // Keep four whole rows visible at the 540 px minimum width.
+                readonly property int stripSlots: Math.max(1, Math.min(count, Math.floor((width + spacing) / (84 + spacing))))
                 readonly property int stripWidth: Math.min(150, Math.floor((width + spacing) / stripSlots) - spacing)
                 enabled: page.actionsEnabled
                 model: page.devices || []
@@ -444,7 +467,7 @@ Pane {
                     width: page.horizontalList ? list.stripWidth : list.width
                     height: list.deviceRowHeight
                     padding: 0; leftPadding: 14; rightPadding: 10
-                    selected: !page.showingAssistance && modelData.deviceId === page.selectedId
+                    selected: !page.showingAssistance && !page.showingHostGroup && modelData.deviceId === page.selectedId
                     enabled: !!modelData.deviceId
                     text: modelData.name || qsTr("未命名设备")
                     Accessible.name: text + "，" + page.phaseName(modelData)
@@ -466,6 +489,7 @@ Pane {
                     }
                     onClicked: {
                         page.showingAssistance = false
+                        page.showingHostGroup = false
                         page.selectionRequested(modelData.deviceId)
                     }
                     TapHandler {
@@ -483,6 +507,7 @@ Pane {
                 objectName: "deviceContextMenu"
                 property string targetId: ""
                 property string targetName: ""
+                readonly property bool groupAccess: page.devices.some(row => row.deviceId === targetId && row.groupAccess)
                 padding: 4
                 background: Rectangle {
                     implicitWidth: 132
@@ -493,13 +518,13 @@ Pane {
                 MenuItem {
                     id: contextUnpair
                     objectName: "contextUnpairAction"
-                    text: qsTr("解除配对")
+                    text: deviceContextMenu.groupAccess ? qsTr("管理设备组") : qsTr("解除配对")
                     enabled: page.actionsEnabled && !!deviceContextMenu.targetId
                     contentItem: PlainLabel {
                         leftPadding: 8; rightPadding: 8
                         text: contextUnpair.text
                         font.pixelSize: Theme.compact
-                        color: contextUnpair.enabled ? Theme.danger : Theme.muted
+                        color: !contextUnpair.enabled ? Theme.muted : deviceContextMenu.groupAccess ? Theme.ink : Theme.danger
                         verticalAlignment: Text.AlignVCenter
                     }
                     background: Rectangle {
@@ -507,7 +532,10 @@ Pane {
                         radius: Theme.smallRadius
                         color: contextUnpair.down ? Theme.dangerBg : contextUnpair.highlighted ? Theme.hoverSurface : "transparent"
                     }
-                    onTriggered: page.unpairRequested(deviceContextMenu.targetId, deviceContextMenu.targetName)
+                    onTriggered: {
+                        if (deviceContextMenu.groupAccess) page.showingHostGroup = true
+                        else page.unpairRequested(deviceContextMenu.targetId, deviceContextMenu.targetName)
+                    }
                 }
             }
             Rectangle {
@@ -544,7 +572,15 @@ Pane {
 
             Loader {
                 anchors.fill: parent
+                visible: !page.showingHostGroup
                 sourceComponent: page.managedContent
+            }
+            Loader {
+                id: hostGroupLoader
+                active: false
+                visible: page.showingHostGroup
+                anchors.fill: parent
+                sourceComponent: page.hostGroupContent
             }
             Item {
                 objectName: "assistancePanel"
@@ -578,7 +614,7 @@ Pane {
                 }
             }
             ColumnLayout {
-                visible: !page.device && !page.managedContent && !page.showingAssistance
+                visible: !page.device && !page.managedContent && !page.showingAssistance && !page.showingHostGroup
                 anchors.centerIn: parent
                 width: Math.max(0, Math.min(parent.width - 32, 360)); spacing: 8
                 PlainLabel {
@@ -606,7 +642,7 @@ Pane {
             }
             ScrollView {
                 id: details
-                visible: !!page.device && !page.managedContent && !page.showingAssistance
+                visible: !!page.device && !page.managedContent && !page.showingAssistance && !page.showingHostGroup
                 enabled: page.actionsEnabled
                 anchors.fill: parent
                 clip: true; contentWidth: availableWidth
@@ -799,15 +835,18 @@ Pane {
                             wrapMode: Text.Wrap
                             font.pixelSize: Theme.caption
                             color: Theme.secondary
-                            text: qsTr("解除配对将断开连接并移除本机信任")
+                            text: page.device?.groupAccess ? qsTr("此设备通过「我的设备组」授权") : qsTr("解除配对将断开连接并移除本机配对")
                         }
                         ViewButton {
                             objectName: "unpairDeviceButton"
-                            text: qsTr("解除配对")
-                            variant: "danger"
+                            text: page.device?.groupAccess ? qsTr("管理设备组") : qsTr("解除配对")
+                            variant: page.device?.groupAccess ? "secondary" : "danger"
                             implicitHeight: 30
                             enabled: page.actionsEnabled && !!page.device
-                            onClicked: page.unpairRequested(page.device.deviceId, page.device.name || qsTr("未命名设备"))
+                            onClicked: {
+                                if (page.device?.groupAccess) page.showingHostGroup = true
+                                else page.unpairRequested(page.device.deviceId, page.device.name || qsTr("未命名设备"))
+                            }
                         }
                     }
                 }

@@ -175,9 +175,9 @@ func (c *RouteCoordinator) watchPairChanges() {
 				if s.current() == nil {
 					continue
 				}
-				rec, _, err := c.store.CheckAllowed(s.PeerID)
+				rec, _, err := c.store.resolve(s.PeerID, s.Pair.Role)
 				if err != nil || generationOf(rec) != s.Pair {
-					c.withdrawPeer(s.PeerID)
+					c.withdrawBinding(s)
 				}
 			}
 		}
@@ -338,6 +338,16 @@ func startResident(parent context.Context, o residentOptions, cfg runtimeSignal)
 			}
 		}
 	})
+	if standaloneDomain() {
+		mux.group = newGroupSync(o.dir, cfg.Identity, c, func() {
+			d.revalidateInbound(ctx)
+			t.Refresh()
+			d.notifyPolicy()
+		})
+		if mux.group != nil {
+			r.workers.Go(func() { mux.group.run(ctx) })
+		}
+	}
 	r.workers.Add(4)
 	if diagOut != nil && !o.disableInboundHost {
 		r.workers.Go(r.watchHostTeardown)
@@ -692,10 +702,13 @@ func (r *residentRun) observation() *workbenchSnapshot {
 	n := int(localSessions.Load())
 	s := &workbenchSnapshot{
 		Peers: peers, Host: residentTrayLabel(p, connected), Busy: p.Busy,
-		ActivePeerID:   r.host.ActivePeerID(),
 		ControlAllowed: r.host.configuredControlAllowed(),
 		ActiveSessions: n, SessionBusy: n > 0 || p.Busy,
 		local: p, connected: connected,
+	}
+	if active := r.host.ActiveInbound(); active != nil && p.Busy {
+		s.ActivePeerID, s.ActivePeerName, s.ActivePeerSource = active.DeviceID, active.Name, active.Source
+		s.ActiveSince, s.ActiveControlPolicy = active.ConnectedAt, active.ControlPolicy
 	}
 	if client := defaultPairClient(r.client); client != nil {
 		s.ServerConfigured = true
@@ -730,10 +743,10 @@ func (r *residentRun) command(ctx context.Context, q workbenchRequest) string {
 			return "policy-failed"
 		}
 	case "disconnect":
-		if !r.host.Snapshot().Busy {
+		if !r.host.Snapshot().Busy || q.Peer != "" && q.Peer != r.host.ActivePeerID() {
 			return "not-controlled"
 		}
-		if r.host.DisconnectSession(ctx) != nil {
+		if r.host.disconnectPeer(ctx, q.Peer) != nil {
 			return "disconnect-failed"
 		}
 	}

@@ -247,7 +247,7 @@ func (op *serviceOperation) authorize() error {
 	}
 	d := w.writer.latest.Load()
 	if d.Pending != "" || d.PendingScope != 0 || d.Floor != op.grant.GrantDenyFloor || !currentMatches(a.store, d.Current) ||
-		op.owner == nil && (d.Policy.Revision != op.grant.PolicyRevision || d.BlockedPeers[op.grant.Peer] ||
+		op.owner == nil && (d.Policy.Revision != op.grant.PolicyRevision || d.controllerBlocked(op.grant.Peer) ||
 			d.Policy.Policies[managedstate.ControllerPolicy].Revoked || a.public.Load() != &w.state) {
 		return manageipc.ErrAccessDenied
 	}

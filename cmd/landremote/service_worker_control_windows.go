@@ -137,7 +137,7 @@ func (w *workerControl) admit(store *winsecurestore.Store, updates *serviceUpdat
 		d := w.writer.latest.Load()
 		paired, control, login := controllerCeiling(w.state, s.Peer)
 		row := d.Policy.Policies[managedstate.ControllerPolicy]
-		if !paired || d.BlockedPeers[s.Peer] || s.Control && (!control || row.Revoked) ||
+		if !paired || d.controllerBlocked(s.Peer) || s.Control && (!control || row.Revoked) ||
 			s.Login && (!login || !s.Control || !row.UnattendedLogin) || s.Sharing && (!s.Control || d.BlockSharing) ||
 			s.Actor != w.user.UserSID || !manageipc.ValidID(s.Session) || s.ConsoleEpoch != w.consoleEpoch ||
 			s.WorkerEpoch != w.worker.WorkerEpoch || s.ServiceEpoch != w.serviceEpoch ||

@@ -267,7 +267,7 @@ func activateMedia(ep endpoint) bool {
 	// Re-read the grant after asynchronous Gather and DTLS. Never hold
 	// the activation lock while consulting the credential store.
 	if a.store != nil {
-		current, _, err := a.store.CheckAllowed(a.Session.PeerID)
+		current, _, err := a.store.resolve(a.Session.PeerID, a.Session.Pair.Role)
 		if err != nil || generationOf(current) != a.Session.Pair {
 			a.Session.fail(a, rendezvous.ErrPeerRevoked)
 			return false

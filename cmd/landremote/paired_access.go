@@ -70,7 +70,7 @@ func (cfg PairedVideoHostConfig) desktopState() string {
 }
 
 func sameControllerPair(original, current rendezvous.PeerRecord) bool {
-	return current.Role == rendezvous.RoleController && samePair(original, current)
+	return current.CanBeControlledBy() && samePair(original, current)
 }
 
 func (h *pairedHostInput) configureAccess(cfg PairedVideoHostConfig, rec rendezvous.PeerRecord) {
@@ -81,7 +81,7 @@ func (h *pairedHostInput) configureAccess(cfg PairedVideoHostConfig, rec rendezv
 		s := a.execution.Snapshot()
 		a.instance = s.Session
 		a.state.GrantDenyFloor = s.GrantDenyFloor
-		a.peerLost = rec.Role != rendezvous.RoleController || rec.IsRevoked() || rec.DeviceID != s.Peer
+		a.peerLost = !rec.CanBeControlledBy() || rec.IsRevoked() || rec.DeviceID != s.Peer
 		h.observeManagedLocked()
 		return
 	}
@@ -94,7 +94,7 @@ func (h *pairedHostInput) configureAccess(cfg PairedVideoHostConfig, rec rendezv
 	}
 	a.instance = a.session()
 	a.paired = func() bool {
-		record, _, err := cfg.Store.CheckAllowed(rec.DeviceID)
+		record, _, err := cfg.Store.inbound(rec.DeviceID)
 		return err == nil && sameControllerPair(rec, record)
 	}
 	readPolicy := h.policy.accessReader()

@@ -126,7 +126,7 @@ func waitViewerDiscovery(ctx context.Context, changes, presence <-chan struct{},
 func startViewerDiscovery(c *directSignalClient, rec rv.PeerRecord) <-chan struct{} {
 	found := make(chan struct{}, 1)
 	service := rv.NewLANDiscoveryService(c.id, func() ([]rv.PeerRecord, error) {
-		current, _, err := c.store.CheckAllowed(rec.DeviceID)
+		current, _, err := c.store.outbound(rec.DeviceID)
 		if err != nil {
 			return nil, err
 		}
@@ -296,11 +296,11 @@ func viewerSession(ctx context.Context, dir, peer string, readOnly bool, rate ui
 		return errors.New("identity")
 	}
 	store := openPeerStore(dir)
-	rec, _, err := store.CheckAllowed(peer)
+	rec, _, err := store.outbound(peer)
 	if errors.Is(err, peerstate.ErrStateUnavailable) {
 		return errors.New("state_busy")
 	}
-	if err != nil || rec.Role != rv.RoleHost || rec.DeviceID != peer {
+	if err != nil || !rec.CanControlHost() || rec.DeviceID != peer {
 		return errors.New("unpaired")
 	}
 	ctx, cancel := context.WithCancel(ctx)

@@ -32,6 +32,7 @@ target_compile_definitions(desktop_shell PUBLIC
     LANDREMOTE_VERSION="${LANDREMOTE_VERSION}" LANDREMOTE_COMMIT="${LANDREMOTE_COMMIT}")
 target_link_libraries(desktop_shell PUBLIC Qt6::Widgets Qt6::Quick Qt6::Qml LandRemote::QtSurfaceDecoder d3d11 user32 imm32 shcore gdi32 dwmapi comctl32 advapi32 wtsapi32 shell32)
 qt_add_executable(landremote-qt WIN32 app.rc main.cpp shell.qrc ui/DiagPane.qml ui/SignalPane.qml ui/FileManagerDialog.qml ui/PairDeviceDialog.qml)
+target_sources(landremote-qt PRIVATE ../components/HostGroupWorkspace.qml)
 target_link_libraries(landremote-qt PRIVATE desktop_shell Qt6::QuickControls2)
 if(LANDREMOTE_BUILD_TESTS)
     target_compile_definitions(landremote-qt PRIVATE LANDREMOTE_BUILD_TESTS)

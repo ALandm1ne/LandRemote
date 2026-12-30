@@ -1140,6 +1140,35 @@ func TestWorkbenchServerPairLive(t *testing.T) {
 	}
 }
 
+func TestWorkbenchBidirectionalServerPair(t *testing.T) {
+	url, pin, _, stop := startLocalRendezvous(t, "")
+	t.Cleanup(stop)
+	left, opener := livePairWorker(t, url, pin)
+	right, joiner := livePairWorker(t, url, pin)
+	if r := pairRPC(t, opener, "start-pair", map[string]any{"role": "both", "transport": "signal_server", "label": "Desktop"}); !r.OK {
+		t.Fatal(r.Message)
+	}
+	code := pairPhase(t, opener, "waiting").PairState.Code
+	if r := pairRPC(t, joiner, "start-pair", map[string]any{"role": "both", "transport": "signal_server", "code": code, "label": "Laptop"}); !r.OK {
+		t.Fatal(r.Message)
+	}
+	a := pairPhase(t, opener, "paired").PairState
+	b := pairPhase(t, joiner, "paired").PairState
+	if a.SAS != b.SAS || len(a.SAS) != 6 || a.PeerName != "Laptop" || b.PeerName != "Desktop" {
+		t.Fatal("mismatched bidirectional result")
+	}
+	for local, remote := range map[*residentRun]*residentRun{left: right, right: left} {
+		rec, _, err := local.host.store.CheckAllowed(remote.host.id.DeviceID)
+		if err != nil || rec.Role != rendezvous.RoleBoth {
+			t.Fatal("missing both role", err)
+		}
+		sharingWait(t, "bidirectional host watch", func() bool {
+			rows, _ := local.tracker.Snapshot()
+			return len(rows) == 1 && rows[0].ID == rec.DeviceID && local.client.PeerOnline(rec.DeviceID)
+		})
+	}
+}
+
 func TestWorkbenchServerPairAuthorization(t *testing.T) {
 	f := newWorkbenchFixture(t)
 	var calls atomic.Int32
