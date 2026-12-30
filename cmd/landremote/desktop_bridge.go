@@ -25,6 +25,7 @@ import (
 // read-only status pipe, it is NOT a public control listener. No cache, lease or
 // new signaling connection is created for each poll.
 type desktopRequest struct {
+	assistTarget, assistCode string
 	shortcuts       prefs.ViewerShortcuts
 	ServiceAction   string `json:"-"`
 	launch          *qtViewerLaunch
@@ -89,6 +90,7 @@ func (d desktopDevice) MarshalJSON() ([]byte, error) {
 }
 
 type desktopReply struct {
+	Assist *desktopAssistState `json:"assist,omitempty"`
 	ViewerShortcuts prefs.ViewerShortcuts `json:"viewerShortcuts"`
 	CacheInfo       *cacheInfo            `json:"cacheInfo,omitempty"`
 	Firewall        *firewallHealth       `json:"firewall,omitempty"`
@@ -161,6 +163,9 @@ func parseDesktopRequest(line []byte) (desktopRequest, bool) {
 		return q, false
 	}
 	switch header.Op {
+	case "assist-set-enabled", "assist-refresh-code", "assist-set-refresh-policy", "assist-connect",
+		"assist-disconnect-outbound", "assist-set-inbound-control", "assist-disconnect-inbound", "assist-remove-recent", "assist-clear-recent":
+		return parseDesktopAssist(line, header.Op)
 	case "request_host_update":
 		intent, err := decodeHostUpdateIntent(line)
 		return desktopRequest{Version: 1, Op: header.Op, hostUpdate: &intent}, err == nil
@@ -379,6 +384,7 @@ func serveDesktopRequests(ctx context.Context, in io.ReadCloser, out io.Writer, 
 			reduced := idleDesktopReply("reply-too-large", "工作台状态超出大小限制")
 			reduced.desktopPolicyStatus, reduced.Mode = reply.desktopPolicyStatus, reply.Mode
 			reduced.HostClipboardAllowed = false
+			reduced.Assist = reply.Assist
 			frame, err = json.Marshal(reduced)
 			if err != nil || len(frame)+1 > 1<<20 {
 				return errors.New("invalid desktop reply")
@@ -470,6 +476,8 @@ func serveDesktopModelWithLock(ctx context.Context, m *trayModel, in io.ReadClos
 }
 
 type desktopBridge struct {
+	assist *assistRuntime
+	assistClosed bool
 	launch           *qtViewerLaunch
 	viewport         *viewportService
 	managed          *managedBackend
@@ -521,7 +529,7 @@ func (u *appUpdater) Active() bool {
 func (b *desktopBridge) activeSessionForServiceChange() bool {
 	if m := b.model; m != nil {
 		m.mu.Lock()
-		busy := m.viewer != nil || m.pairing || m.maintenance
+		busy := m.viewer != nil || m.assistInbound || m.pairing || m.maintenance
 		if backend := m.backendLocked(); !busy && backend != nil {
 			s := backend.observation()
 			busy = s != nil && (s.Busy || s.SessionBusy || s.ActiveSessions > 0)
@@ -619,6 +627,7 @@ func (b *desktopBridge) manageService(ctx context.Context, action string) deskto
 }
 
 func (b *desktopBridge) Close() {
+	b.closeAssist()
 	if b.diagJob != nil {
 		b.diagJob.cancel()
 		select {
@@ -715,19 +724,20 @@ func (b *desktopBridge) readUI(reply *desktopReply) error {
 	return errors.Join(uiErr, closeErr)
 }
 
-func (b *desktopBridge) handle(ctx context.Context, q desktopRequest) desktopReply {
+func (b *desktopBridge) handle(ctx context.Context, q desktopRequest) (reply desktopReply) {
+	defer func() { b.projectAssist(q.Op, &reply) }()
 	if q.launch != nil && b.launch == nil {
 		if err := b.bindQtLaunch(q.launch); err != nil {
 			return idleDesktopReply("setting-failed", "无法验证查看器启动设置")
 		}
 	}
-	if b.launch != nil && (b.launch.enhanced || q.Op == "start") && !b.launch.parent.live() {
+	if b.launch != nil && (b.launch.enhanced || q.Op == "start" || q.Op == "assist-connect") && !b.launch.parent.live() {
+		b.closeAssist()
 		return idleDesktopReply("identity-changed", "无法验证工作台进程")
 	}
 	if q.Op == "request_host_update" {
 		return b.requestHostUpdate(q.hostUpdate)
 	}
-	var reply desktopReply
 	if b.managed != nil {
 		// Reuse the managed observation and identity fence for global edits
 		// without consuming asynchronous results reserved for a real poll.
@@ -756,6 +766,9 @@ func (b *desktopBridge) handleStandalone(ctx context.Context, q desktopRequest) 
 	}
 	if b.dir == "" && b.model != nil {
 		b.dir = b.model.o.dir
+	}
+	if strings.HasPrefix(q.Op, "assist-") || q.Op == "stop-viewer" && b.assist != nil && b.assist.hasViewer() {
+		return b.handleAssist(q)
 	}
 	if q.Diag != nil {
 		return b.handleDiag(ctx, *q.Diag)
@@ -880,7 +893,7 @@ func (b *desktopBridge) handleStandalone(ctx context.Context, q desktopRequest) 
 			reply.ControllerAvailable = true
 			reply.AudioMuted = m.audioMuted.Load()
 			if v.qt != nil {
-				session := v.qt.snapshot()
+				session := snapshotDesktopViewer(v.qt)
 				reply.ViewerSession = &session
 			}
 			if reply.Code == "service-unavailable" {
