@@ -6,11 +6,30 @@ import (
 	"bytes"
 	"encoding/json"
 	"runtime"
+	"strings"
 	"testing"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
+
+func TestAV1DecoderRegistration(t *testing.T) {
+	s := CodecSupport{
+		EncodeHardware: true, DecodeHardware: true, Supports10Bit: true, Supports444: true,
+		EncodeFormats: CodecFormats{NV12: true}, DecodeFormats: CodecFormats{NV12: true, P010: true, YUV444: true},
+	}
+	for _, codec := range []VideoCodec{CodecAV1, CodecHEVC} {
+		got := applyDecoderRegistration(s, codec, false)
+		if got.DecodeHardware || got.DecodeFormats != (CodecFormats{}) || got.Supports10Bit || got.Supports444 ||
+			!got.EncodeHardware || got.EncodeFormats != s.EncodeFormats || len(got.Notes) != 1 ||
+			!strings.Contains(got.Notes[0], string(codec)+" decoder MFT") {
+			t.Fatalf("%s, no MFT: %+v", codec, got)
+		}
+		if got := applyDecoderRegistration(s, codec, true); !got.DecodeHardware || got.DecodeFormats != s.DecodeFormats {
+			t.Fatalf("%s with MFT: %+v", codec, got)
+		}
+	}
+}
 
 // Real hardware, no display changes, capture session, picker or codec input.
 // Check the caller's COM state, including the already initialized STA case.

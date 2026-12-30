@@ -152,9 +152,16 @@ struct LRUploadSlot {
     }
 };
 
+static GUID codedType(int codec) {
+    if (codec == LR_VIDEO_CODEC_AV1) return MFVideoFormat_AV1;
+    if (codec == LR_VIDEO_CODEC_HEVC) return MFVideoFormat_HEVC;
+    return MFVideoFormat_H264;
+}
+
 struct LRCodec {
     int level = 52;
-    bool hevc = false, ayuv = false;
+    int codec = LR_VIDEO_CODEC_H264;
+    bool ayuv = false;
     DXGI_FORMAT surfaceFormat() const { return ayuv ? DXGI_FORMAT_AYUV : DXGI_FORMAT_NV12; }
     GUID rawType() const { return ayuv ? MFVideoFormat_AYUV : MFVideoFormat_NV12; }
     Ptr<ID3D11Device> device;
@@ -180,7 +187,7 @@ struct LRCodec {
     UINT32 bitrate = 0, bitrateLimit = 0;
     bool enc = false, started = false, dxva = false, surfaceMode = false;
     bool hardware = false, outputAYUV = false;
-    bool software444() const { return surfaceMode && hevc && ayuv && !dxva; }
+    bool software444() const { return surfaceMode && codec == LR_VIDEO_CODEC_HEVC && ayuv && !dxva; }
     bool mixedInterlace = false;
     bool supportsExplicitColor = false;
     LRColorMatrix matrix = LR_COLOR_MATRIX_UNKNOWN;
@@ -282,17 +289,19 @@ struct LRCodec {
         HRESULT hr = device->QueryInterface(__uuidof(ID3D11VideoDevice), video.out());
         if (hr == E_NOINTERFACE) return MF_E_TOPO_CODEC_NOT_FOUND;
         CHECK(hr);
-        // DXVA_ModeHEVC_VLD_Main and DXVA_ModeHEVC_VLD_Main_444. The
+        // HEVC Main, HEVC Main 4:4:4 and DXVA_ModeAV1_VLD_Profile0. The
         // Qt MinGW UUID library does not export all DXVA profile GUIDs.
         constexpr GUID main420{0x5b11d51b,0x2f4c,0x4452,{0xbc,0xc3,0x09,0xf2,0xa1,0x16,0x0c,0xc0}};
         constexpr GUID main444{0x4008018f,0xf537,0x4b36,{0x98,0xcf,0x61,0xaf,0x8a,0x2c,0x1a,0x33}};
+        constexpr GUID av1Main{0xb8be4ccb,0xcf53,0x46ba,{0x8d,0x59,0xd6,0xb8,0xa6,0xda,0x5d,0x2a}};
         bool matched = false;
         for (UINT i = 0; i < video->GetVideoDecoderProfileCount(); ++i) {
             GUID profile{};
             CHECK(video->GetVideoDecoderProfile(i, &profile));
-            if (hevc ? profile == (ayuv ? main444 : main420)
-                     : profile == D3D11_DECODER_PROFILE_H264_VLD_NOFGT ||
-                       profile == D3D11_DECODER_PROFILE_H264_VLD_FGT) {
+            if ((codec == LR_VIDEO_CODEC_AV1 && profile == av1Main) ||
+                (codec == LR_VIDEO_CODEC_HEVC && profile == (ayuv ? main444 : main420)) ||
+                (codec == LR_VIDEO_CODEC_H264 && (profile == D3D11_DECODER_PROFILE_H264_VLD_NOFGT ||
+                                                 profile == D3D11_DECODER_PROFILE_H264_VLD_FGT))) {
                 BOOL supported = FALSE;
                 CHECK(video->CheckVideoDecoderFormat(&profile, surfaceFormat(), &supported));
                 if (supported) {
@@ -307,7 +316,7 @@ struct LRCodec {
         CHECK(mf().deviceManager(&resetToken, manager.put()));
         CHECK(manager->ResetDevice(device.p, resetToken));
         CHECK(m->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, reinterpret_cast<ULONG_PTR>(manager.p)));
-        if (!hevc) option(CODECAPI_AVDecVideoAcceleration_H264, 1, true);
+        if (codec == LR_VIDEO_CODEC_H264) option(CODECAPI_AVDecVideoAcceleration_H264, 1, true);
         dxva = true;
         return S_OK;
     }
@@ -415,7 +424,7 @@ struct LRCodec {
         HRESULT hr = trySubtype(rawType());
         // Before receiving a 4:4:4 SPS, Microsoft's H.265 MFT often advertises only NV12.
         // Allow NV12 solely during pre-stream setup; once started (stream change), require AYUV.
-        if (hr == MF_E_NO_MORE_TYPES && hevc && ayuv && !started)
+        if (hr == MF_E_NO_MORE_TYPES && codec == LR_VIDEO_CODEC_HEVC && ayuv && !started)
             return trySubtype(MFVideoFormat_NV12);
         return hr;
     }
@@ -424,17 +433,14 @@ static HRESULT type(IMFMediaType **dst, const LRCodec &c, bool coded) {
     CHECK(mf().mediaType(dst));
     auto t = *dst;
     CHECK(t->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video));
-    CHECK(t->SetGUID(MF_MT_SUBTYPE, coded ? (c.hevc ? MFVideoFormat_HEVC : MFVideoFormat_H264) : c.rawType()));
+    CHECK(t->SetGUID(MF_MT_SUBTYPE, coded ? codedType(c.codec) : c.rawType()));
     CHECK(t->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive));
-    if (!c.enc) {
-        if (c.hevc && coded) {
-            const UINT32 w = c.width > 0 ? UINT32(c.width) : 1280u;
-            const UINT32 h = c.height > 0 ? UINT32(c.height) : 720u;
-            CHECK(t->SetUINT64(MF_MT_FRAME_SIZE, (UINT64(w) << 32) | h));
-        }
-        return S_OK; // The SPS determines the decoder format.
-    }
-    CHECK(t->SetUINT64(MF_MT_FRAME_SIZE, (UINT64(c.width) << 32) | c.height));
+    if (!c.enc && (!coded || c.codec == LR_VIDEO_CODEC_H264)) return S_OK;
+    // HEVC and AV1 require an initial size before the in-band sequence header.
+    const UINT32 w = c.width > 0 ? UINT32(c.width) : 1280u;
+    const UINT32 h = c.height > 0 ? UINT32(c.height) : 720u;
+    CHECK(t->SetUINT64(MF_MT_FRAME_SIZE, (UINT64(w) << 32) | h));
+    if (!c.enc && c.codec == LR_VIDEO_CODEC_HEVC) return S_OK;
     CHECK(t->SetUINT64(MF_MT_FRAME_RATE, (UINT64(c.fps) << 32) | 1));
     CHECK(t->SetUINT64(MF_MT_PIXEL_ASPECT_RATIO, (UINT64(1) << 32) | 1));
     CHECK(t->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709));
@@ -466,7 +472,8 @@ static HRESULT setup(LRCodec *c, IMFActivate *act, bool tryDXVA, bool requireDXV
     Ptr<IMFMediaType> compressed, raw;
     CHECK(type(compressed.put(), *c, true));
     if (c->enc) {
-        if (!c->hevc) CHECK(compressed->SetUINT32(MF_MT_MPEG2_LEVEL, c->level));
+        const bool hevc = c->codec == LR_VIDEO_CODEC_HEVC;
+        if (!hevc) CHECK(compressed->SetUINT32(MF_MT_MPEG2_LEVEL, c->level));
         CHECK(type(raw.put(), *c, false));
         c->option(CODECAPI_AVEncMPVGOPSize, c->fps * 10);
         c->option(CODECAPI_AVEncMPVDefaultBPictureCount, 0);
@@ -474,11 +481,11 @@ static HRESULT setup(LRCodec *c, IMFActivate *act, bool tryDXVA, bool requireDXV
         HRESULT hr = MF_E_INVALIDMEDIATYPE;
         const std::initializer_list<UINT32> hevcProfiles{1u}; // HEVC Main
         const std::initializer_list<UINT32> avcProfiles{100u, 77u, 66u};
-        for (UINT32 profile : c->hevc ? hevcProfiles : avcProfiles) {
+        for (UINT32 profile : hevc ? hevcProfiles : avcProfiles) {
             // SDP and the SPS validator admit at most High 5.2. Annex A gives
             // MaxBR=240000, times 1250 for High VCL or 1000 for Main/Baseline.
             // Without a level, a 500M request produces a 6.1 SPS on NVENC.
-            c->bitrateLimit = (c->hevc || profile == 100) ? 300000000u : 240000000u;
+            c->bitrateLimit = (hevc || profile == 100) ? 300000000u : 240000000u;
             c->bitrate = std::min(target, c->bitrateLimit);
             CHECK(compressed->SetUINT32(MF_MT_AVG_BITRATE, c->bitrate));
             c->option(CODECAPI_AVEncCommonMeanBitRate, c->bitrate);
@@ -505,7 +512,7 @@ static HRESULT setup(LRCodec *c, IMFActivate *act, bool tryDXVA, bool requireDXV
             c->useDevice(shared);
             CHECK(c->protectContext(true));
         }
-        if (!c->hevc && !c->dxva)
+        if (c->codec == LR_VIDEO_CODEC_H264 && !c->dxva)
             c->option(CODECAPI_AVDecVideoAcceleration_H264, 0, true);
         CHECK(c->m->SetInputType(c->in, compressed.p, 0));
         CHECK(c->setDecodedType());
@@ -534,9 +541,10 @@ static HRESULT openCodec(int encode, int width, int height, int fps, uint32_t bi
                          ID3D11Device *shared, bool supportsExplicitColor = false,
                          int codec = LR_VIDEO_CODEC_H264, int chroma = LR_CHROMA_420) {
     const bool hevc = codec == LR_VIDEO_CODEC_HEVC;
+    const bool av1 = codec == LR_VIDEO_CODEC_AV1;
     const bool ayuv = chroma == LR_CHROMA_444;
     if (!out || !name || cap < 1 || !hw_fallback || !bitrate_limit ||
-        (!hevc && codec != LR_VIDEO_CODEC_H264) ||
+        (!hevc && !av1 && codec != LR_VIDEO_CODEC_H264) || (av1 && encode) ||
         (chroma != LR_CHROMA_420 && !(hevc && ayuv && shared && !encode))) return E_INVALIDARG;
     *out = nullptr;
     *hw_fallback = S_OK;
@@ -544,7 +552,7 @@ static HRESULT openCodec(int encode, int width, int height, int fps, uint32_t bi
     if (encode && (!frameBytes(width, height) || width > 16384 || height > 16384 ||
                    fps <= 0 || fps > INT_MAX / 10 || !bitrate || bitrate > 500000000u || peak < bitrate))
         return E_INVALIDARG;
-    const GUID coded = hevc ? MFVideoFormat_HEVC : MFVideoFormat_H264;
+    const GUID coded = codedType(codec);
     MFT_REGISTER_TYPE_INFO in{MFMediaType_Video, encode ? MFVideoFormat_NV12 : coded},
         dest{MFMediaType_Video, encode ? coded : MFVideoFormat_NV12};
     HRESULT last = MF_E_TOPO_CODEC_NOT_FOUND;
@@ -552,23 +560,25 @@ static HRESULT openCodec(int encode, int width, int height, int fps, uint32_t bi
     // First dedicated hardware MFTs, then synchronous decoders using a
     // DXVA device manager, and only then a fresh pure software transform.
     enum Path { Dedicated, DXVA, Software };
+    // HEVC and AV1 extensions may use synchronous or asynchronous DXVA and
+    // need not register every output subtype. SetOutputType is decisive.
+    const bool extensionDecoder = (hevc || av1) && !encode;
+    const bool probeDXVA = av1 || (hevc && shared);
     // Validation above admits AYUV only for a shared-device HEVC decoder.
-    const Path lastPath = shared && !ayuv ? DXVA : Software;
-    for (int path = allow_hw ? Dedicated : Software; path <= lastPath; ++path) {
+    // AV1 always requires a D3D11-aware MFT and DXVA, even for byte-output tests.
+    const Path firstPath = !allow_hw ? Software : probeDXVA ? DXVA : Dedicated;
+    const Path lastPath = av1 || (shared && !ayuv) ? DXVA : Software;
+    for (int path = firstPath; path <= lastPath; ++path) {
         if (encode && path == DXVA) continue;
         bool hw = path == Dedicated;
         IMFActivate **a = nullptr;
         UINT32 n = 0;
         UINT32 f = hw ? MFT_ENUM_FLAG_HARDWARE : MFT_ENUM_FLAG_SYNCMFT;
-        // HEVC extensions may use synchronous or asynchronous DXVA and
-        // need not register every output subtype. SetOutputType is decisive.
-        const bool probeSurface = hevc && shared;
-        if (probeSurface && hw) continue;
-        if (hevc && !encode && !hw) f |= MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_LOCALMFT;
-        if (probeSurface && path == DXVA) f |= MFT_ENUM_FLAG_HARDWARE;
-        if (!probeSurface) f |= MFT_ENUM_FLAG_SORTANDFILTER;
+        if (extensionDecoder && !hw) f |= MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_LOCALMFT;
+        if (probeDXVA && path == DXVA) f |= MFT_ENUM_FLAG_HARDWARE;
+        if (!probeDXVA) f |= MFT_ENUM_FLAG_SORTANDFILTER;
         HRESULT hr = mf().enumerate(encode ? MFT_CATEGORY_VIDEO_ENCODER : MFT_CATEGORY_VIDEO_DECODER,
-                                    f, &in, hevc && !encode ? nullptr : &dest, &a, &n);
+                                    f, &in, extensionDecoder ? nullptr : &dest, &a, &n);
         if (FAILED(hr)) {
             last = hr;
             if (path != Software && hr != MF_E_TOPO_CODEC_NOT_FOUND) hardwareError = hr;
@@ -580,17 +590,17 @@ static HRESULT openCodec(int encode, int width, int height, int fps, uint32_t bi
                 last = E_OUTOFMEMORY;
                 break;
             }
-            c->hevc = hevc;
+            c->codec = codec;
             c->ayuv = ayuv;
             c->enc = encode;
             c->surfaceMode = shared != nullptr;
             c->supportsExplicitColor = supportsExplicitColor || (ayuv && path == Software);
-            if (encode) {
+            if (encode || av1) {
                 c->width = width;
                 c->height = height;
-                c->fps = fps;
-                c->level = level;
+                if (fps > 0) c->fps = fps;
             }
+            if (encode) c->level = level;
             const bool tryDXVA = !encode && path != Software;
             last = setup(c, a[i], tryDXVA, tryDXVA && (shared || path == DXVA), shared, bitrate, peak);
             if (path != Software && FAILED(last) && last != MF_E_TOPO_CODEC_NOT_FOUND)
@@ -722,6 +732,10 @@ static HRESULT decodedTexture(const LRCodec &c, IMFDXGIBuffer *surface, Ptr<ID3D
         desc.MipLevels != 1 || subresource >= desc.ArraySize || desc.SampleDesc.Count != 1 ||
         desc.Width < UINT(c.codedW) || desc.Height < UINT(c.codedH))
         return MF_E_INVALIDMEDIATYPE;
+    // DXGI wrapping alone does not guarantee a hardware decoder target.
+    if ((c.surfaceMode || c.codec == LR_VIDEO_CODEC_AV1) &&
+        (!(desc.BindFlags & D3D11_BIND_DECODER) || desc.Usage != D3D11_USAGE_DEFAULT || desc.CPUAccessFlags))
+        return MF_E_INVALIDMEDIATYPE;
     return S_OK;
 }
 static HRESULT copySurface(LRCodec &c, IMFDXGIBuffer *surface, BYTE *dst) {
@@ -812,6 +826,7 @@ static HRESULT copyDecoded(LRCodec &c, BYTE *dst, int cap, int *len, int64_t *sa
     Ptr<IMFMediaBuffer> bytes;
     DWORD count;
     CHECK(c.decoded->GetBufferCount(&count));
+    if (c.codec == LR_VIDEO_CODEC_AV1 && count != 1) return MF_E_INVALIDMEDIATYPE;
     if (count == 1) {
         CHECK(c.decoded->GetBufferByIndex(0, bytes.put()));
     } else {
@@ -823,7 +838,7 @@ static HRESULT copyDecoded(LRCodec &c, BYTE *dst, int cap, int *len, int64_t *sa
         CHECK(copySurface(c, surface.p, dst));
         return LR_DXGI_FRAME;
     }
-    if (query != E_NOINTERFACE) return query;
+    if (query != E_NOINTERFACE || c.codec == LR_VIDEO_CODEC_AV1) return query;
     Ptr<IMF2DBuffer> twod;
     query = bytes->QueryInterface(__uuidof(IMF2DBuffer), twod.out());
     if (SUCCEEDED(query)) return copy2D(c, twod.p, dst);
@@ -870,7 +885,7 @@ static HRESULT nextSample(LRCodec *c, Ptr<IMFSample> &sample) {
         if (!(info.dwFlags &
               (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES))) {
             const bool upload = c->software444();
-            if (c->surfaceMode && !upload) return MF_E_INVALIDMEDIATYPE;
+            if ((c->surfaceMode && !upload) || c->codec == LR_VIDEO_CODEC_AV1) return MF_E_INVALIDMEDIATYPE;
             DWORD bytes = info.cbSize;
             const DWORD alignment = info.cbAlignment ? info.cbAlignment - 1 : 0;
             if (upload) {
@@ -1108,8 +1123,6 @@ extern "C" int32_t lr_pop_surface(LRCodec *c, LRDecodedSurface *out) {
 #endif
         CHECK(buffer->QueryInterface(__uuidof(IMFDXGIBuffer), dxgi.out()));
         CHECK(decodedTexture(*c, dxgi.p, texture, slice, desc));
-        if (!(desc.BindFlags & D3D11_BIND_DECODER) || desc.Usage != D3D11_USAGE_DEFAULT || desc.CPUAccessFlags)
-            return MF_E_INVALIDMEDIATYPE; // DXGI container alone isn't a decoder target
         *out = {sample.p, texture.p, slice, c->apX, c->apY, c->width, c->height, time, c->matrix, c->range, nullptr};
         sample.p = nullptr;
         texture.p = nullptr;

@@ -56,8 +56,10 @@ void RemoteVideoDecoder::setViewport(ViewportRequest request)
 
 bool VideoStreamConfig::supported() const
 {
-    if (!configId || !epoch || !maxAU || maxAU > 4194304 || framing != "annexb" || bitDepth != 8)
+    if (!configId || !epoch || !maxAU || maxAU > 4194304 || bitDepth != 8)
         return false;
+    if (codec == "av1") return framing == "obu-size" && chroma == "4:2:0" && profile == "main";
+    if (framing != "annexb") return false;
     if (codec == "h264") return chroma == "4:2:0" && profile == "high";
     return codec == "hevc" && ((chroma == "4:2:0" && profile == "main")
                            || (chroma == "4:4:4" && profile == "main_444"));

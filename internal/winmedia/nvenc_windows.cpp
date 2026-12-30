@@ -2,6 +2,7 @@
 
 #include "common.hpp"
 #include "nvenc_probe.hpp"
+#include "nvenc_av1_abi.hpp"
 #include <dxgi.h>
 #include <mferror.h>
 #include <algorithm>
@@ -13,7 +14,7 @@ static HRESULT nvStatus(int status) {
     return status ? MAKE_HRESULT(SEVERITY_ERROR, FACILITY_ITF, 0x500 + status) : S_OK;
 }
 
-static HRESULT chooseDevice(ID3D11Device *shared, Ptr<ID3D11Device> &device) {
+static HRESULT chooseDevice(ID3D11Device *shared, Ptr<ID3D11Device> &device, UINT flags) {
     if (shared) {
         Ptr<IDXGIDevice> dxgi;
         Ptr<IDXGIAdapter> adapter;
@@ -36,7 +37,7 @@ static HRESULT chooseDevice(ID3D11Device *shared, Ptr<ID3D11Device> &device) {
         DXGI_ADAPTER_DESC1 desc{};
         CHECK(adapter->GetDesc1(&desc));
         if (desc.VendorId == 0x10de)
-            return D3D11CreateDevice(adapter.p, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0,
+            return D3D11CreateDevice(adapter.p, D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags, nullptr, 0,
                                      D3D11_SDK_VERSION, device.put(), nullptr, nullptr);
     }
 }
@@ -55,6 +56,7 @@ struct LRNVEncoder {
     Ptr<ID3D11Device> device;
     Ptr<ID3D11DeviceContext> ctx;
     Ptr<ID3D11Texture2D> cached, upload;
+    std::unique_ptr<nv12av1::Encoder> av1;
     nv::Init init{};
     nv::Config config{};
     uint8_t *packet = nullptr;
@@ -72,8 +74,13 @@ struct LRNVEncoder {
     }
 
     HRESULT open(ID3D11Device *shared, int codec, int chroma, UINT w, UINT h, UINT fps, UINT rate, UINT peak, UINT level) {
-        CHECK(chooseDevice(shared, device));
+        CHECK(chooseDevice(shared, device, codec == LR_VIDEO_CODEC_AV1 ? D3D11_CREATE_DEVICE_VIDEO_SUPPORT : 0));
         device->GetImmediateContext(ctx.put());
+        if (codec == LR_VIDEO_CODEC_AV1) {
+            av1.reset(new(std::nothrow) nv12av1::Encoder);
+            if (!av1) return E_OUTOFMEMORY;
+            return av1->open(device.p, w, h, fps, rate, peak);
+        }
         dll = LoadLibraryExW(L"nvEncodeAPI64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!dll) return DXGI_ERROR_UNSUPPORTED;
         auto maximum = reinterpret_cast<nv::Call<UINT *>>(GetProcAddress(dll, "NvEncodeAPIGetMaxSupportedVersion"));
@@ -198,6 +205,7 @@ struct LRNVEncoder {
 
     HRESULT push(ID3D11Texture2D *tex, int64_t ts, bool key) {
         if (bytes) return LR_NOT_ACCEPTING;
+        if (av1) return av1->push(tex, ts, key, {packet, capacity, bytes, timestamp});
         CHECK(registerTexture(tex));
         nv::Map map{};
         map.version = nv::ver(4);
@@ -228,7 +236,7 @@ extern "C" int32_t lr_nvenc_open_ex(void *device, int codec, int chroma, int w, 
                                     uint32_t rate, uint32_t peak, int level, LRNVEncoder **out) {
     if (!out) return E_POINTER;
     *out = nullptr;
-    if ((codec != LR_VIDEO_CODEC_H264 && codec != LR_VIDEO_CODEC_HEVC) ||
+    if ((codec != LR_VIDEO_CODEC_H264 && codec != LR_VIDEO_CODEC_HEVC && codec != LR_VIDEO_CODEC_AV1) ||
         (chroma != LR_CHROMA_420 && !(codec == LR_VIDEO_CODEC_HEVC && chroma == LR_CHROMA_444)))
         return E_INVALIDARG;
     if (sizeof(void *) != 8) return DXGI_ERROR_UNSUPPORTED;
@@ -244,14 +252,16 @@ extern "C" void *lr_nvenc_device(LRNVEncoder *e) { return e ? e->device.p : null
 
 static HRESULT uploadFrame(LRNVEncoder *e, const uint8_t *data, size_t length, int64_t ts, int key, bool bgra) {
     if (!e || !data || e->bgra != bgra) return E_INVALIDARG;
-    const UINT pitch = e->init.width * (bgra ? 4 : 1);
-    if (length != (bgra ? size_t(pitch) * e->init.height : frameBytes(e->init.width, e->init.height)))
+    const UINT width = e->av1 ? e->av1->width() : e->init.width;
+    const UINT height = e->av1 ? e->av1->height() : e->init.height;
+    const UINT pitch = width * (bgra ? 4 : 1);
+    if (length != (bgra ? size_t(pitch) * height : frameBytes(width, height)))
         return E_INVALIDARG;
     if (e->bytes) return LR_NOT_ACCEPTING;
     if (!e->upload.p) {
         D3D11_TEXTURE2D_DESC desc{};
-        desc.Width = e->init.width;
-        desc.Height = e->init.height;
+        desc.Width = width;
+        desc.Height = height;
         desc.Format = e->format();
         desc.SampleDesc.Count = desc.MipLevels = desc.ArraySize = 1;
         desc.Usage = D3D11_USAGE_DEFAULT;
@@ -283,6 +293,10 @@ extern "C" int32_t lr_nvenc_pop(LRNVEncoder *e, uint8_t *out, int capacity, int 
 }
 extern "C" int32_t lr_nvenc_header(LRNVEncoder *e, uint8_t *out, int capacity, int *length) {
     if (!e || !out || capacity <= 0 || !length) return E_INVALIDARG;
+    if (e->av1) {
+        *length = 0; // AV1 random access requires an in-band sequence header.
+        return S_OK;
+    }
     nv::Sequence seq{};
     seq.version = nv::ver(1);
     seq.data = out;
@@ -295,6 +309,7 @@ extern "C" int32_t lr_nvenc_header(LRNVEncoder *e, uint8_t *out, int capacity, i
 }
 extern "C" int32_t lr_nvenc_reconfigure(LRNVEncoder *e, int fps, uint32_t rate, uint32_t peak) {
     if (!e || fps <= 0 || !rate || peak < rate) return E_INVALIDARG;
+    if (e->av1) return e->av1->reconfigure(fps, rate, peak);
     auto config = e->config;
     setRate(config.rc, fps, rate, peak);
     nv::Reconfigure change{};

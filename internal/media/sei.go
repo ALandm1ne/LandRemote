@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"iter"
+
+	"landremote/internal/av1"
 )
 
 // user_data_unregistered: the UUID is a format identifier, never an authorization secret.
@@ -294,23 +296,28 @@ func hevcTag(b []byte, insert *FrameTag) ([]byte, FrameTag, bool, error) {
 	return append(out, b[copied:]...), tag, true, nil
 }
 
-func AttachFrameTagForCodec(codec string, annexB []byte, tag FrameTag) ([]byte, error) {
+func AttachFrameTagForCodec(codec string, au []byte, tag FrameTag) ([]byte, error) {
 	switch codec {
 	case "", "h264":
-		return AttachFrameTag(annexB, tag)
+		return AttachFrameTag(au, tag)
 	case "hevc":
-		b, _, _, err := hevcTag(annexB, &tag)
+		b, _, _, err := hevcTag(au, &tag)
 		return b, err
+	case "av1":
+		return av1.AttachFrameTag(au, frameUUID, tag.Epoch, tag.Serial, tag.Proof)
 	}
 	return nil, errors.New("unsupported frame receipt codec")
 }
 
-func ExtractFrameTagForCodec(codec string, annexB []byte) (clean []byte, tag FrameTag, ok bool, err error) {
+func ExtractFrameTagForCodec(codec string, au []byte) (clean []byte, tag FrameTag, ok bool, err error) {
 	switch codec {
 	case "", "h264":
-		return ExtractFrameTag(annexB)
+		return ExtractFrameTag(au)
 	case "hevc":
-		return hevcTag(annexB, nil)
+		return hevcTag(au, nil)
+	case "av1":
+		clean, tag.Epoch, tag.Serial, tag.Proof, ok, err = av1.ExtractFrameTag(au, frameUUID)
+		return
 	}
 	return nil, FrameTag{}, false, errors.New("unsupported frame receipt codec")
 }

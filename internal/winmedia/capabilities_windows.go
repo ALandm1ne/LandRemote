@@ -50,6 +50,19 @@ func codecSupport(nv, dx, mfEnc, mfDec C.uint32_t) CodecSupport {
 	return s
 }
 
+// DXVA profiles alone are insufficient for codecs that need an installed
+// decoder extension. Keep the per-adapter probe data for diagnostics.
+func applyDecoderRegistration(s CodecSupport, codec VideoCodec, registered bool) CodecSupport {
+	if !registered && (codec == CodecHEVC || codec == CodecAV1) {
+		s.DecodeFormats = CodecFormats{}
+		s.DecodeHardware = false
+		s.Supports10Bit = s.EncodeFormats.P010
+		s.Supports444 = s.EncodeFormats.YUV444
+		s.Notes = append(s.Notes, fmt.Sprintf("No %s decoder MFT is registered on this system", codec))
+	}
+	return s
+}
+
 func probeNote(notes *[]string, name string, hr C.int32_t) {
 	if hr < 0 {
 		*notes = append(*notes, fmt.Sprintf("%s probe incomplete (HRESULT 0x%08x)", name, uint32(hr)))
@@ -124,19 +137,8 @@ func ProbeHardwareCapabilities() (HardwareCapabilities, error) {
 	}
 	for i, codec := range codecs {
 		caps.MediaFoundation[codec] = codecSupport(0, 0, raw.mfEncode[i], raw.mfDecode[i])
-		caps.Codecs[codec] = codecSupport(nv[i], dx[i], raw.mfEncode[i], raw.mfDecode[i])
-	}
-	// DXVA alone cannot decode HEVC without an installed decoder MFT
-	// (e.g. Microsoft HEVC Video Extensions). Filter without activating MFTs
-	// so ProbeHardwareCapabilities never alters COM apartment or thread pools.
-	if raw.mfDecodeRegistered[1] == 0 {
-		s := caps.Codecs[CodecHEVC]
-		s.DecodeFormats = CodecFormats{}
-		s.DecodeHardware = false
-		s.Supports10Bit = s.EncodeFormats.P010
-		s.Supports444 = s.EncodeFormats.YUV444
-		s.Notes = append(s.Notes, "No HEVC decoder MFT is registered on this system")
-		caps.Codecs[CodecHEVC] = s
+		s := codecSupport(nv[i], dx[i], raw.mfEncode[i], raw.mfDecode[i])
+		caps.Codecs[codec] = applyDecoderRegistration(s, codec, raw.mfDecodeRegistered[i] != 0)
 	}
 	return caps, nil
 }

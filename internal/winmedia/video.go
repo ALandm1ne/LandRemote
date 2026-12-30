@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"landremote/internal/av1"
 	"landremote/internal/hostaccess"
 	"landremote/internal/input"
 	"landremote/internal/media"
@@ -189,7 +190,7 @@ func (k *keyRecovery) emitted(now time.Time, au []byte) bool {
 	return k.emittedForCodec(now, "", au)
 }
 func sourceKeyFrame(codec string, au []byte) bool {
-	if codec == "hevc" {
+	if codec == "hevc" || codec == "av1" {
 		_, usable := InspectKeyFrame(codec, au)
 		return usable
 	}
@@ -237,7 +238,7 @@ var ErrSelectionRequired = errors.New("screen selection required")
 // contract without conflating a desktop transition with a resized display.
 var ErrOrdinaryDesktopUnavailable = fmt.Errorf("%w: ordinary desktop unavailable", ErrSelectionRequired)
 
-// A sample contains a complete H.264 or HEVC Annex B access unit, not an RTP packet.
+// A sample contains a complete Annex B access unit or AV1 low-overhead temporal unit.
 type Sample struct {
 	Data  []byte
 	Stamp uint32
@@ -299,6 +300,7 @@ type SourceControl struct {
 	FPSCap, EncoderMode *atomic.Uint32
 	Bitrate             func() uint32 // nil or zero uses the source pixel-rate curve
 	AutoBitrateCap      func() uint32 // optional limit on Auto only; zero means uncapped
+	AutoFPSCap          func() uint32 // optional adaptive FPS limit from BWE; zero means uncapped
 	Mode                ViewerMode
 	Selected            func(input.Rect, input.CursorOwner) error
 	// SelectedDesktop, when non-nil, attests the exact captured desktop kind
@@ -534,15 +536,18 @@ func validHEVCNAL(u []byte) bool {
 	return len(u) >= 3 && u[0]&0x81 == 0 && u[1]>>3 == 0 && u[1]&7 != 0
 }
 
-// InspectKeyFrame requires in-band configuration before the first slice.
-func InspectKeyFrame(codec string, annexB []byte) (isKey, usable bool) {
-	if codec == "" || codec == "h264" {
-		return InspectIDR(annexB)
+// InspectKeyFrame requires in-band configuration before the first picture.
+func InspectKeyFrame(codec string, au []byte) (isKey, usable bool) {
+	if codec == "av1" {
+		return av1.InspectKeyFrame(au)
 	}
-	if codec != "hevc" || len(annexB) > MaxAU {
+	if codec == "" || codec == "h264" {
+		return InspectIDR(au)
+	}
+	if codec != "hevc" || len(au) > MaxAU {
 		return false, false
 	}
-	units, err := splitAnnexB(annexB)
+	units, err := splitAnnexB(au)
 	if err != nil {
 		return false, false
 	}
@@ -618,6 +623,10 @@ func (n *normalizer) remember(u []byte) error {
 	return nil
 }
 func (n *normalizer) header(b []byte) error {
+	if n.codec == "av1" {
+		// Never use an out-of-band sequence header to repair a random access point.
+		return nil
+	}
 	n.avc4 = false // Native byte-stream samples unless the sequence header specifies AVC.
 	if len(b) == 0 {
 		return nil
@@ -669,6 +678,17 @@ func (n *normalizer) header(b []byte) error {
 	return nil
 }
 func (n *normalizer) sample(b []byte) ([]byte, error) {
+	if n.codec == "av1" {
+		key, usable, err := av1.InspectTemporalUnit(b)
+		if err != nil {
+			return nil, err
+		}
+		if key && !usable {
+			return nil, errors.New("AV1 keyframe missing in-band sequence header")
+		}
+		// The next encoder pop overwrites b. The consumer owns each sample.
+		return bytes.Clone(b), nil
+	}
 	split := splitAnnexB
 	if n.avc4 {
 		split = splitAVC4

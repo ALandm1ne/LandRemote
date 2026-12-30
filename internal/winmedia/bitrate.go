@@ -28,6 +28,21 @@ func ParseEncoderMode(name string) (uint32, bool) {
 	}
 }
 func ValidFPSCap(cap uint32) bool { return cap == 0 || (cap >= MinFPSCap && cap <= MaxFPSCap) }
+
+func (ctl SourceControl) requestedFPS(fps int) int {
+	if ctl.FPSCap != nil {
+		if cap := ctl.FPSCap.Load(); cap != 0 {
+			fps = min(fps, int(cap))
+		}
+	}
+	if ctl.AutoFPSCap != nil {
+		if cap := ctl.AutoFPSCap(); cap != 0 {
+			fps = min(fps, max(MinFPSCap, int(cap)))
+		}
+	}
+	return fps
+}
+
 func EffectiveCaptureFPS(w, h int, cap uint32) int {
 	return EffectiveCaptureFPSForLevel(w, h, cap, MaxH264Level)
 }
@@ -41,6 +56,7 @@ func EffectiveCaptureFPSForLevel(w, h int, cap uint32, maxLevel int) int {
 
 const Mbps = 1_000_000
 const MaxBitrate = 500 * Mbps
+const MinAdaptiveBitrate = 300_000
 
 func ParseBitrate(s string) (uint32, error) {
 	text := strings.ToLower(strings.TrimSpace(s))
@@ -59,8 +75,13 @@ func ParseBitrate(s string) (uint32, error) {
 	return uint32(n) * Mbps, nil
 }
 func FormatBitrate(b uint32) string {
-	if b == 0 {
+	switch {
+	case b == 0:
 		return "auto"
+	case b < Mbps:
+		return fmt.Sprintf("%d kbps", b/1000)
+	case b%Mbps != 0:
+		return fmt.Sprintf("%.1f Mbps", float64(b)/Mbps)
 	}
 	return fmt.Sprintf("%d Mbps", b/Mbps)
 }
@@ -96,7 +117,7 @@ func resolveBitrate(auto, manual uint32) uint32 {
 	if manual == 0 {
 		return auto
 	}
-	return min(max(manual, Mbps), MaxBitrate)
+	return min(max(manual, MinAdaptiveBitrate), MaxBitrate)
 }
 
 // AutoBitrateFloor preserves desktop detail without raising a small source target.
@@ -112,6 +133,19 @@ func ResolveAutoBitrate(baseAuto, cap uint32) uint32 {
 	return min(baseAuto, max(cap, AutoBitrateFloor(baseAuto)))
 }
 
+// AdaptiveAutoBitrateFloor allows the bandwidth controller to keep a
+// constrained link usable without raising a smaller source target.
+func AdaptiveAutoBitrateFloor(baseAuto uint32) uint32 {
+	return min(baseAuto, MinAdaptiveBitrate)
+}
+
+func ResolveAdaptiveAutoBitrate(baseAuto, cap uint32) uint32 {
+	if cap == 0 {
+		return baseAuto
+	}
+	return min(baseAuto, max(cap, AdaptiveAutoBitrateFloor(baseAuto)))
+}
+
 func (ctl SourceControl) requestedBitrate(baseAuto uint32) (bps uint32, uncappedAuto bool) {
 	if ctl.Bitrate != nil {
 		if manual := ctl.Bitrate(); manual != 0 {
@@ -119,7 +153,7 @@ func (ctl SourceControl) requestedBitrate(baseAuto uint32) (bps uint32, uncapped
 		}
 	}
 	if ctl.AutoBitrateCap != nil {
-		bps = ResolveAutoBitrate(baseAuto, ctl.AutoBitrateCap())
+		bps = ResolveAdaptiveAutoBitrate(baseAuto, ctl.AutoBitrateCap())
 		return bps, bps == baseAuto
 	}
 	return baseAuto, true

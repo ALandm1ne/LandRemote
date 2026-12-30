@@ -60,17 +60,21 @@ type streamFormat struct {
 }
 
 func (f streamFormat) native() (C.int, C.int) {
-	if f.codec == "hevc" {
-		if f.bgra {
-			return C.LR_VIDEO_CODEC_HEVC, C.LR_CHROMA_444
-		}
-		return C.LR_VIDEO_CODEC_HEVC, C.LR_CHROMA_420
+	chroma := C.int(C.LR_CHROMA_420)
+	if f.bgra {
+		chroma = C.LR_CHROMA_444
 	}
-	return C.LR_VIDEO_CODEC_H264, C.LR_CHROMA_420
+	switch f.codec {
+	case "av1":
+		return C.LR_VIDEO_CODEC_AV1, chroma
+	case "hevc":
+		return C.LR_VIDEO_CODEC_HEVC, chroma
+	}
+	return C.LR_VIDEO_CODEC_H264, chroma
 }
 
 func (f streamFormat) maxFPS(w, h, level int) int {
-	if f.codec != "hevc" {
+	if f.codec != "hevc" && f.codec != "av1" {
 		return CaptureFPSForLevel(w, h, level)
 	}
 	if w > 3840 || h > 2160 || FrameBytes(w, h) == 0 {
@@ -101,19 +105,29 @@ type transform struct {
 }
 
 func (w *window) surfaceDecoder() (*transform, error) {
-	dev := C.lr_viewer_video_device(w.p)
+	return (streamFormat{codec: "h264"}).openSurfaceDecoder(unsafe.Pointer(C.lr_viewer_video_device(w.p)))
+}
+
+func (f streamFormat) openSurfaceDecoder(dev unsafe.Pointer) (*transform, error) {
 	if dev == nil {
 		return nil, errors.New("hardware video processor unavailable")
 	}
 	var name [640]C.char
 	var p *C.LRCodec
-	if err := status("open shared-device decoder", C.lr_open_surface_decoder(dev, &p, &name[0], C.int(len(name)))); err != nil {
+	codec, chroma := f.native()
+	if err := status("open shared-device decoder", C.lr_open_surface_decoder_ex((*C.struct_ID3D11Device)(dev), codec, chroma, &p, &name[0], C.int(len(name)))); err != nil {
 		return nil, err
+	}
+	if f.codec == "av1" && C.lr_codec_is_hardware(p) == 0 {
+		C.lr_free_codec(p)
+		return nil, errors.New("AV1 requires a DXVA decoder")
 	}
 	return &transform{p: p, Name: C.GoString(&name[0]), surfaceMode: true}, nil
 }
 
 type surfaceLease = C.LRDecodedSurface
+
+func releaseSurface(lease *surfaceLease) { C.lr_release_surface(lease) }
 
 func (e *transform) readFrame(b []byte, lease *surfaceLease) (decodedFrame, error) {
 	if !e.surfaceMode {
@@ -150,9 +164,15 @@ func openNVEncoder(w, h, fps int, bitrate uint32, level int, device unsafe.Point
 	return (streamFormat{}).openNVEncoder(w, h, fps, bitrate, level, device)
 }
 func (f streamFormat) openNVEncoder(w, h, fps int, bitrate uint32, level int, device unsafe.Pointer) (*transform, error) {
-	limit := uint32(300 * Mbps) // H.264 High 5.1/5.2
+	if f.codec == "av1" {
+		if f.bgra {
+			return nil, errors.New("AV1 requires NV12 input")
+		}
+		level = 0 // AV1 selects its own level, independent of MaxH264Level.
+	}
+	limit := uint32(300 * Mbps)
 	maxFPS := f.maxFPS(w, h, encoderLevel(level))
-	if f.codec != "hevc" && level == 42 && maxFPS > 0 {
+	if (f.codec == "" || f.codec == "h264") && level == 42 && maxFPS > 0 {
 		limit = 62_500_000
 		blocks := ((w + 15) / 16) * ((h + 15) / 16)
 		if blocks > 8704 {
@@ -175,7 +195,7 @@ func (f streamFormat) openNVEncoder(w, h, fps int, bitrate uint32, level int, de
 	if err := status("open NVENC", hr); err != nil {
 		return nil, err
 	}
-	if level == 0 && f.codec != "hevc" {
+	if level == 0 && (f.codec == "" || f.codec == "h264") {
 		level = MaxH264Level
 	}
 	return &transform{bgra: f.bgra, nv: p, device: C.lr_nvenc_device(p), Name: "hardware (NVENC)", Level: level, FPS: fps,
@@ -188,7 +208,7 @@ func openEncoderWithDevice(w, h, fps int, bitrate uint32, allowHW bool, level in
 
 func (f streamFormat) openEncoderWithDevice(w, h, fps int, bitrate uint32, allowHW bool, level int, device unsafe.Pointer) (*transform, error) {
 	if allowHW {
-		if enc, err := f.openNVEncoder(w, h, fps, bitrate, level, device); err == nil || f.bgra {
+		if enc, err := f.openNVEncoder(w, h, fps, bitrate, level, device); err == nil || f.bgra || f.codec == "av1" {
 			return enc, err
 		}
 	}
@@ -196,6 +216,9 @@ func (f streamFormat) openEncoderWithDevice(w, h, fps int, bitrate uint32, allow
 }
 
 func (f streamFormat) openMFT(w, h, fps int, bitrate uint32, allowHW bool, level int) (*transform, error) {
+	if f.codec == "av1" {
+		return nil, errors.New("AV1 encoding requires hardware NVENC")
+	}
 	if f.bgra {
 		return nil, errors.New("HEVC 4:4:4 requires NVENC BGRA input")
 	}

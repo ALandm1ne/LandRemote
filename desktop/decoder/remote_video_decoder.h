@@ -22,7 +22,9 @@ struct VideoStreamConfig {
     quint32 maxAU = 0;
 
     int codecId() const {
-        return codec == "hevc" ? LR_VIDEO_CODEC_HEVC : codec == "h264" ? LR_VIDEO_CODEC_H264 : 0;
+        if (codec == "av1") return LR_VIDEO_CODEC_AV1;
+        if (codec == "hevc") return LR_VIDEO_CODEC_HEVC;
+        return codec == "h264" ? LR_VIDEO_CODEC_H264 : 0;
     }
     int chromaId() const { return chroma == "4:4:4" ? LR_CHROMA_444 : LR_CHROMA_420; }
     bool supported() const;

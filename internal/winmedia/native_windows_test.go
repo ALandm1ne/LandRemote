@@ -11,6 +11,84 @@ import (
 	"time"
 )
 
+func TestAV1FormatConstraints(t *testing.T) {
+	f := streamFormat{codec: "av1"}
+	if f.maxFPS(3840, 2160, 42) != 240 || f.maxFPS(3842, 2160, 0) != 0 ||
+		f.maxFPS(1280, 721, 0) != 0 || f.maxFPS(1280, 2162, 0) != 0 {
+		t.Fatal("AV1 capture limits")
+	}
+	if enc, err := f.openEncoderWithDevice(Width, Height, FPS, 8*Mbps, false, 0, nil); err == nil {
+		enc.close()
+		t.Fatal("AV1 software encoding accepted")
+	}
+	f.bgra = true
+	if enc, err := f.openNVEncoder(Width, Height, FPS, 8*Mbps, 0, nil); err == nil {
+		enc.close()
+		t.Fatal("AV1 BGRA accepted")
+	}
+	if err := SourceWithControl(t.Context(), "pattern", &atomic.Bool{}, nil, nil,
+		SourceControl{VideoCodec: "av1", Chroma444: true}); err == nil {
+		t.Fatal("AV1 4:4:4 source accepted")
+	}
+}
+
+func TestAV1SourceAdaptive(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var userFPS, mode atomic.Uint32
+	userFPS.Store(60)
+	autoFPS, autoRate := uint32(90), uint32(600_000)
+	var force atomic.Bool
+	var s ActiveMediaStatus
+	var tag = FrameTag{Epoch: 7, Proof: [16]byte{1, 2, 3}}
+	ctl := SourceControl{
+		VideoCodec: "av1", FPSCap: &userFPS, EncoderMode: &mode,
+		AutoFPSCap:     func() uint32 { return autoFPS },
+		AutoBitrateCap: func() uint32 { return autoRate },
+		OnMediaStatus:  func(status ActiveMediaStatus) { s = status },
+		Issue: func() (FrameTag, bool) {
+			tag.Serial++
+			return tag, true
+		},
+	}
+	changed := false
+	err := SourceWithControl(ctx, "pattern", &force, func(sample Sample) error {
+		if s.EncoderName != "hardware (NVENC)" || s.Codec != "av1" || s.Chroma != "4:2:0" ||
+			s.H264Level != 0 || s.MaxFPSForRes != MaxFPSCap {
+			t.Fatal("unexpected source format", s)
+		}
+		clean, got, found, err := ExtractFrameTagForCodec("av1", sample.Data)
+		if err != nil || !found || got != tag {
+			t.Fatal("invalid AV1 source tag", got, err)
+		}
+		if tag.Serial == 1 {
+			if !sourceKeyFrame("av1", clean) || s.EffectiveFPS != 60 || s.BitrateBps != 600_000 {
+				t.Fatal("first AV1 sample", s)
+			}
+			autoFPS, autoRate = 30, 100_000
+		} else if !changed && s.EffectiveFPS == 30 {
+			if s.BitrateBps != MinAdaptiveBitrate {
+				t.Fatal("adaptive floor", s)
+			}
+			changed = true
+			force.Store(true)
+		} else if changed && mode.Load() == EncoderModeAuto {
+			if !sourceKeyFrame("av1", clean) {
+				t.Fatal("missing forced key after adaptive change")
+			}
+			// An incompatible live preference must escape to the session layer.
+			mode.Store(EncoderModeSoftware)
+		}
+		return nil
+	}, func(line string) { t.Log(line) }, ctl)
+	if errors.Is(err, errNVENCUnsupported) {
+		t.Skip(err)
+	}
+	if !changed || err == nil || !strings.Contains(err.Error(), "AV1 encoding requires hardware NVENC") {
+		t.Fatalf("AV1 software transition, status=%+v err=%v", s, err)
+	}
+}
+
 // Exercise the native entry points without opening a display or capture session.
 // An exact frame reaches the next guard (missing handle); every other size is
 // rejected at the ABI before the handle or frame memory is dereferenced.
