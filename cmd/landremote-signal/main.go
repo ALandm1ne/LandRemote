@@ -35,6 +35,12 @@ func main() {
 	maxIP := flag.Int("max-conns-per-ip", 16, "maximum concurrent WebSockets per IP including authentication")
 	slotsIP := flag.Int("max-pair-slots-per-ip", 4, "maximum waiting hosts per IP")
 	msgRate := flag.Int("msg-rate-per-min", 600, "authenticated WebSocket messages per minute per connection")
+	assistEnable := flag.Bool("assist-enable", false, "enable temporary assistance on /v1/assist/ws")
+	assistConns := flag.Int("assist-max-conns", 256, "maximum concurrent assistance WebSockets")
+	assistSlots := flag.Int("assist-max-slots", 128, "maximum published assistance slots")
+	assistReservations := flag.Int("assist-max-reservations", 64, "maximum simultaneous assistance reservations")
+	assistCreate := flag.Int("assist-create-rate", 3, "assistance slot creations per IP per minute")
+	assistJoin := flag.Int("assist-join-rate", 10, "assistance join attempts per IP per minute")
 	flag.Parse()
 
 	if *genCert {
@@ -83,15 +89,24 @@ func main() {
 		os.Exit(1)
 	}
 
+	if *assistConns <= 0 {
+		*assistConns = 256
+	}
 	srv := rendezvous.NewServer(rendezvous.ServerConfig{
-		EnrollmentToken:   token,
-		MaxConns:          *maxConns,
-		PairRatePerMin:    *pairRate,
-		MaxConnsPerIP:     *maxIP,
-		MaxPairSlotsPerIP: *slotsIP,
-		MsgRatePerMin:     *msgRate,
-		RatePerMin:        *ratePerMin,
-		Log:               os.Stdout,
+		EnrollmentToken:        token,
+		MaxConns:               *maxConns,
+		PairRatePerMin:         *pairRate,
+		MaxConnsPerIP:          *maxIP,
+		MaxPairSlotsPerIP:      *slotsIP,
+		MsgRatePerMin:          *msgRate,
+		RatePerMin:             *ratePerMin,
+		AssistEnable:           *assistEnable,
+		AssistMaxConns:         *assistConns,
+		AssistMaxSlots:         *assistSlots,
+		AssistMaxReservations:  *assistReservations,
+		AssistCreateRatePerMin: *assistCreate,
+		AssistJoinRatePerMin:   *assistJoin,
+		Log:                    os.Stdout,
 	})
 	hs := &http.Server{
 		Handler:           srv.Handler(),
@@ -106,8 +121,13 @@ func main() {
 	}
 
 	// Bound even sockets still negotiating TLS or sending HTTP headers.
-	ln := tls.NewListener(netutil.LimitListener(tcp, max(64, *maxConns)+32), tlsCfg)
+	listenerLimit := max(64, *maxConns) + 32
+	if *assistEnable {
+		listenerLimit += *assistConns
+	}
+	ln := tls.NewListener(netutil.LimitListener(tcp, listenerLimit), tlsCfg)
 	fmt.Printf("landremote-signal listening on %s (TLS 1.3)\n", *listenAddr)
+	fmt.Printf("temporary assistance /v1/assist/ws enabled=%t\n", *assistEnable)
 	fmt.Printf("cert-pin: %s\n", pin)
 
 	ctx, stop := ossignal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

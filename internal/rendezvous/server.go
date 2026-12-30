@@ -27,9 +27,19 @@ type ServerConfig struct {
 	MaxPairSlotsPerIP int
 	MsgRatePerMin     int
 	Log               io.Writer
+
+	AssistEnable             bool
+	AssistMaxConns           int
+	AssistMaxSlots           int
+	AssistMaxReservations    int
+	AssistCreateRatePerMin   int
+	AssistJoinRatePerMin     int
+	AssistMaxFailuresPerSlot uint8
+	AssistReservationTTL     time.Duration
 }
 
 func (c *ServerConfig) defaults() {
+	c.assistDefaults()
 	if c.MaxConns <= 0 {
 		c.MaxConns = 64
 	}
@@ -198,6 +208,7 @@ type pairSlot struct {
 // It never relays media/input and cannot forge end-to-end signed envelopes.
 type Server struct {
 	cfg         ServerConfig
+	assist      *assistDirectory
 	limiter     *rateLimiter
 	pairLimiter *rateLimiter
 	activeByIP  map[string]int
@@ -213,6 +224,7 @@ func NewServer(cfg ServerConfig) *Server {
 	cfg.defaults()
 	return &Server{
 		cfg:         cfg,
+		assist:      newAssistDirectory(cfg),
 		limiter:     newRateLimiter(cfg.RatePerMin),
 		pairLimiter: newRateLimiter(cfg.PairRatePerMin),
 		activeByIP:  make(map[string]int),
@@ -228,7 +240,7 @@ func (s *Server) logf(format string, args ...any) {
 	}
 }
 
-// Handler returns an HTTP handler exposing /v1/ws and /healthz.
+// Handler exposes /v1/ws, /healthz and, when enabled, /v1/assist/ws.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -236,6 +248,9 @@ func (s *Server) Handler() http.Handler {
 		_, _ = w.Write([]byte("ok\n"))
 	})
 	mux.HandleFunc("/v1/ws", s.handleWS)
+	if s.assist != nil {
+		mux.HandleFunc("/v1/assist/ws", s.assist.handleWS)
+	}
 	return mux
 }
 
@@ -248,6 +263,9 @@ func (s *Server) OnlineCount() int {
 
 // CloseAll closes all active hijacked WebSocket connections (e.g. on server shutdown).
 func (s *Server) CloseAll() {
+	if s.assist != nil {
+		s.assist.closeAll()
+	}
 	s.mu.Lock()
 	conns := make([]*serverClient, 0, len(s.clients))
 	for _, c := range s.clients {
