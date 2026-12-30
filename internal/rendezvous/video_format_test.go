@@ -104,14 +104,18 @@ func TestNegotiateVideoFormat(t *testing.T) {
 	if got, v2 := NegotiateVideoFormat(&h, host, true); !v2 || got != want || h.Formats[0].MaxWidth != 3840 {
 		t.Fatal(got, v2, h)
 	}
-	// An invalid 10-bit 444 and an unsupported NV12 precede valid P010.
+	// An invalid 10-bit 444 and an unsupported NV12 precede valid SDR P010.
 	h.Formats[0].BitDepth = 10
-	h.Formats[2].ColorSpace = ColorSpaceHDR10
 	h.Formats[2].MaxAU = 0
 	if got, v2 := NegotiateVideoFormat(&h, host, true); !v2 || got.Profile != "main10" || got.BitDepth != 10 || got.Chroma != Chroma420 || got.MaxAU != 4<<20 {
 		t.Fatal(got, v2)
 	}
 	h.Formats = h.Formats[2:3]
+	// P010 and proof alone cannot authorize HDR, even with valid bounds.
+	hdr := VideoHelloV2{Formats: []VideoFormat{HDR10VideoFormat(), base}}
+	if got, v2 := NegotiateVideoFormat(&hdr, host, true); !v2 || got != base {
+		t.Fatal("legacy negotiation accepted HDR", got, v2)
+	}
 	for _, proof := range []bool{true, false} {
 		h.Formats[0].FrameProof = proof
 		host.Codecs["hevc"] = VideoCodecCaps{P010: true, FrameProof: !proof}
@@ -124,6 +128,30 @@ func TestNegotiateVideoFormat(t *testing.T) {
 	}
 	if got, v2 := NegotiateVideoFormat(&h, VideoEndpointCaps{}, false); !v2 || got != base {
 		t.Fatal(got, v2)
+	}
+}
+
+func TestVideoFormatWireGolden(t *testing.T) {
+	sdr := BaselineH264VideoFormat()
+	sdr.Codec, sdr.Profile, sdr.Chroma = VideoCodecHEVC, "main_444", Chroma444
+	for _, tc := range []struct {
+		format       VideoFormat
+		wire, digest string
+	}{
+		{sdr, `{"codec":"hevc","profile":"main_444","level":52,"chroma":"4:4:4","bit_depth":8,"color_space":"sdr_bt709","framing":"annexb","max_width":3840,"max_height":2160,"max_fps":240,"max_au":4194304,"frame_proof":true}`,
+			"662738a94b0c4c17d6cd1d18d9743aaf7e70496af7e0e6c0d596c4ade5738305"},
+		{HDR10VideoFormat(), `{"codec":"hevc","profile":"main10","level":51,"chroma":"4:2:0","bit_depth":10,"color_space":"hdr10_pq_bt2020","framing":"annexb","max_width":3840,"max_height":2160,"max_fps":60,"max_au":4194304,"frame_proof":true}`,
+			"823606ef4b5e56588e4c119ee8bdc9db68bb4545b1c05362402d0a2b6486dfcd"},
+	} {
+		raw, err := json.Marshal(tc.format)
+		if err != nil || string(raw) != tc.wire || tc.format.Digest() != tc.digest {
+			t.Fatalf("wire = %s, digest = %s, err = %v", raw, tc.format.Digest(), err)
+		}
+		ready := VideoReadyV2{SelectionID: "epoch-1", Format: tc.format, Digest: tc.digest}
+		echo := VideoSDPV2(ready)
+		if err := VerifyVideoSDPAgreement(&ready, &echo); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

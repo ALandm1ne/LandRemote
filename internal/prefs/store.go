@@ -114,8 +114,10 @@ func checkFields(object map[string]any, schema reflect.Type) error {
 		if schema == reflect.TypeFor[ViewerShortcuts]() || (field == reflect.TypeFor[ViewerShortcuts]() && value == nil) {
 			continue
 		}
-		// v1 used an explicit null endpoint to resume global inheritance.
-		if value == nil && !(schema == reflect.TypeFor[AudioOverride]() && key == "outputDeviceId") {
+		// Historical v1 peers could use null for endpoint or HDR inheritance.
+		// Keep null invalid for global settings and sharing permissions.
+		if value == nil && !(schema == reflect.TypeFor[AudioOverride]() && key == "outputDeviceId") &&
+			!(schema == reflect.TypeFor[MediaOverride]() && key == "hdr") {
 			return ErrCorrupt
 		}
 		if nested, ok := value.(map[string]any); ok {
@@ -145,35 +147,34 @@ var storeMu sync.Mutex
 func (s *Store) Load() (Config, error) {
 	storeMu.Lock()
 	defer storeMu.Unlock()
-	return s.load()
-}
 
-func (s *Store) load() (Config, error) {
 	fallback := DefaultConfig()
 	fallback.Global.Transfer.ClipboardSync = false
 	fallback.Global.Transfer.FileDropEnabled = false
-	if s.path == "" {
-		return fallback, errors.New("prefs: empty path")
-	}
-	data, err := os.ReadFile(s.path)
+	snapshot, err := s.openSnapshot(false)
 	if errors.Is(err, os.ErrNotExist) {
 		return DefaultConfig(), nil
 	}
 	if err != nil {
 		return fallback, err
 	}
-	c, err := decode(data)
+	defer snapshot.dir.Close()
+	if snapshot.original.info == nil {
+		return DefaultConfig(), nil
+	}
+	c, err := decode(snapshot.original.data)
 	if err == nil {
 		return c, nil
 	}
 	if errors.Is(err, ErrVersion) {
 		return fallback, err
 	}
-	backup, backupErr := writeTemp(s.path+".corrupt-", data)
+	name, backupErr := snapshot.stage(".corrupt-", snapshot.original.data)
 	if backupErr != nil {
 		return fallback, fmt.Errorf("%w: backup failed: %w", ErrCorrupt, backupErr)
 	}
-	if repairErr := s.save(fallback); repairErr != nil {
+	backup := filepath.Join(snapshot.dir.Name(), name)
+	if repairErr := snapshot.publish(fallback); repairErr != nil {
 		return fallback, fmt.Errorf("%w: backed up to %s, repair failed: %w", ErrCorrupt, backup, repairErr)
 	}
 	return fallback, fmt.Errorf("%w: %v (backed up to %s)", ErrCorrupt, err, backup)
@@ -220,15 +221,26 @@ func ValidJSONUnicode(data []byte) bool {
 	}
 }
 
+// Reject future and ambiguous versions before the permissive v1 decoder can
+// hide an earlier value behind a duplicate, case alias or escaped field name.
+type storedVersion int
+
+func (v *storedVersion) UnmarshalJSON(data []byte) error {
+	if *v != 0 || string(data) != strconv.Itoa(SchemaVersion) {
+		return ErrVersion
+	}
+	*v = SchemaVersion
+	return nil
+}
+
 func decode(data []byte) (Config, error) {
 	var header struct {
-		Version int `json:"version"`
+		Version storedVersion `json:"version"`
 	}
-	if err := json.Unmarshal(data, &header); err != nil {
+	// Preserve v1 field matching, but report version errors immediately,
+	// before a later syntax error in a truncated document can hide them.
+	if err := jsonv2.Unmarshal(data, &header, json.DefaultOptionsV1(), json.ReportErrorsWithLegacySemantics(false)); err != nil {
 		return Config{}, err
-	}
-	if header.Version > SchemaVersion {
-		return Config{}, ErrVersion
 	}
 	if header.Version != SchemaVersion || !ValidJSONUnicode(data) {
 		return Config{}, ErrCorrupt
@@ -262,18 +274,16 @@ func decode(data []byte) (Config, error) {
 	return c, c.Validate()
 }
 
-// Save replaces the complete snapshot. Validate before touching the existing
-// file, and check its version before replacing it.
+// Save replaces the complete snapshot. Editors must never invoke Load's
+// recovery path or discard unknown fields during a read-modify-write.
 func (s *Store) Save(c Config) error {
 	if err := c.Validate(); err != nil {
 		return err
 	}
-	storeMu.Lock()
-	defer storeMu.Unlock()
-	if _, err := s.load(); err != nil {
-		return err
-	}
-	return s.save(c)
+	return s.Update(func(current *Config) error {
+		*current = c
+		return nil
+	})
 }
 
 // Update publishes only if edit and validation both succeed. The callback runs
@@ -281,9 +291,17 @@ func (s *Store) Save(c Config) error {
 func (s *Store) Update(edit func(*Config) error) error {
 	storeMu.Lock()
 	defer storeMu.Unlock()
-	c, err := s.load()
+	snapshot, err := s.openSnapshot(true)
 	if err != nil {
 		return err
+	}
+	defer snapshot.dir.Close()
+	c := DefaultConfig()
+	if snapshot.original.info != nil {
+		c, err = decodeEditable(snapshot.original.data)
+		if err != nil {
+			return err
+		}
 	}
 	if err := edit(&c); err != nil {
 		return err
@@ -291,44 +309,5 @@ func (s *Store) Update(edit func(*Config) error) error {
 	if err := c.Validate(); err != nil {
 		return err
 	}
-	return s.save(c)
-}
-
-func (s *Store) save(c Config) error {
-	data, err := json.MarshalIndent(c, "", "  ")
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(s.path), 0700); err != nil {
-		return err
-	}
-	name, err := writeTemp(s.path+".tmp-", append(data, '\n'))
-	if err != nil {
-		return err
-	}
-	if err := os.Rename(name, s.path); err != nil {
-		os.Remove(name)
-		return err
-	}
-	return nil
-}
-
-// Keep the temporary file on the destination filesystem. Close before renaming
-// so the replacement also works on platforms with mandatory file sharing.
-func writeTemp(prefix string, data []byte) (string, error) {
-	f, err := os.CreateTemp(filepath.Dir(prefix), filepath.Base(prefix))
-	if err != nil {
-		return "", err
-	}
-	if _, err = f.Write(data); err == nil {
-		err = f.Sync()
-	}
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		os.Remove(f.Name())
-		return "", err
-	}
-	return f.Name(), nil
+	return snapshot.publish(c)
 }

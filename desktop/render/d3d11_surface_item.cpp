@@ -95,6 +95,16 @@ std::optional<SurfaceFrame> D3D11SurfaceFeed::take()
     return std::exchange(pending_, std::nullopt);
 }
 
+void D3D11SurfaceFeed::discardPending()
+{
+    std::optional<SurfaceFrame> discard; // release the lease outside the lock
+    std::lock_guard lock(mutex_);
+    if (pending_ && pending_->texture.Get()) {
+        ++stats_.superseded;
+        pending_.swap(discard);
+    }
+}
+
 void D3D11SurfaceFeed::close()
 {
     std::optional<SurfaceFrame> discard;
@@ -143,6 +153,8 @@ public:
     }
 
     const auto &viewport() const { return native_.viewport; }
+    // Even an uncropped, legacy texture belongs to the epoch that imported it.
+    std::uint64_t windowGeneration{}, visibilityEpoch{};
     void setSource(const QRectF &rect) { image_->setSourceRect(rect); }
     void setRect(const QRectF &rect) { image_->setRect(rect); }
     void setFiltering(QSGTexture::Filtering f) { image_->setFiltering(f); }
@@ -327,7 +339,7 @@ D3D11SurfaceItem::D3D11SurfaceItem(QQuickItem *parent, AdapterPolicy policy, boo
     connect(this, &QQuickItem::windowChanged, this, &D3D11SurfaceItem::attachWindow);
     connect(this, &QQuickItem::visibleChanged, this, [this] {
         if (isVisible()) updatePhysicalGeometry();
-        else resetPresentation();
+        else invalidatePresentation();
     });
     connect(this, &D3D11SurfaceItem::surfaceLost, this, [this] { state_->clear(false); });
     attachWindow(window());
@@ -344,17 +356,20 @@ void D3D11SurfaceItem::attachWindow(QQuickWindow *w)
     state_->windowGeneration = generation;
     state_->visibilityEpoch = epoch;
     trackedWindow_ = w;
-    resetPresentation();
+    invalidatePresentation();
     updatePhysicalGeometry();
     if (!w) return;
     w->installEventFilter(this);
     screen_ = connect(w, &QWindow::screenChanged, this, &D3D11SurfaceItem::updatePhysicalGeometry);
     visibility_ = connect(w, &QWindow::visibilityChanged, this, [this,w] {
-        if (!w->isVisible() || w->visibility() == QWindow::Minimized) resetPresentation();
+        if (!w->isVisible() || w->visibility() == QWindow::Minimized) invalidatePresentation();
         else updatePhysicalGeometry();
     });
     invalidated_ = connect(w, &QQuickWindow::sceneGraphInvalidated, this,
-                           [state = state_] { state->clear(); }, Qt::DirectConnection);
+                           [state = state_, feed = feed_] {
+        state->clear();
+        feed->discardPending();
+    }, Qt::DirectConnection);
     lostGui_ = connect(w, &QQuickWindow::sceneGraphInvalidated, this, [this,state = state_] {
         if (state == state_ && state->vacant(canvasIdentity().visibilityEpoch)) lost();
     }, Qt::QueuedConnection);
@@ -424,10 +439,14 @@ QSGNode *D3D11SurfaceItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData
 {
     auto *node = static_cast<SurfaceNode *>(oldNode);
     auto pending = feed_->take();
+    const auto id = canvasIdentity();
+    if (node && (node->windowGeneration != id.windowGeneration || node->visibilityEpoch != id.visibilityEpoch)) {
+        delete node;
+        node = nullptr;
+    }
     if (pending && pending->viewport) {
         // An old producer can finish after reattachment or revocation. Never
         // replace a current node with a texture from the previous generation.
-        const auto id = canvasIdentity();
         if (pending->viewport->windowGeneration != id.windowGeneration ||
             pending->viewport->visibilityEpoch != id.visibilityEpoch) {
             feed_->record(SyncResult::UnsupportedLayout);
@@ -447,11 +466,13 @@ QSGNode *D3D11SurfaceItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData
             delete node;
             return nullptr;
         }
+        node->windowGeneration = id.windowGeneration;
+        node->visibilityEpoch = id.visibilityEpoch;
     }
     if (node) {
         const auto meta = node->meta();
         const auto texture = node->textureSize();
-        auto v = canvasIdentity();
+        auto v = id;
         if (node->viewport()) {
             const auto &applied = *node->viewport();
             if (applied.windowGeneration != v.windowGeneration || applied.visibilityEpoch != v.visibilityEpoch ||
@@ -510,15 +531,16 @@ void D3D11SurfaceItem::updatePhysicalGeometry()
     refreshViewport();
 }
 
-void D3D11SurfaceItem::resetPresentation()
+void D3D11SurfaceItem::invalidatePresentation()
 {
-    state_->clear();
+    revokePresentation();
     lost();
 }
 
 void D3D11SurfaceItem::revokePresentation()
 {
     state_->clear();
+    feed_->discardPending();
     delivered_.reset();
     update();
 }

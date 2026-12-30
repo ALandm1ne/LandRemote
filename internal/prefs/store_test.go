@@ -245,11 +245,12 @@ func TestStoreCorruptRecovery(t *testing.T) {
 func TestPublicationFailureRemovesTemporaryFile(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "destination")
-	if err := os.Mkdir(path, 0700); err != nil {
-		t.Fatal(err)
-	}
-	// Force the final rename to fail after the temporary file has synced.
-	if err := NewStore(path).save(DefaultConfig()); err == nil {
+	// The destination changes after the edit starts. Refuse publication
+	// after syncing the staged file, and clean it up.
+	err := NewStore(path).Update(func(*Config) error {
+		return os.Mkdir(path, 0700)
+	})
+	if err == nil {
 		t.Fatal("replaced a directory")
 	}
 	entries, err := os.ReadDir(dir)
@@ -284,5 +285,189 @@ func TestStoreConcurrentUpdates(t *testing.T) {
 	files, err := os.ReadDir(filepath.Dir(path))
 	if err != nil || len(files) != 1 {
 		t.Fatalf("left temporary files: %v %v", files, err)
+	}
+}
+
+func TestStoreV1HDRIntent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "prefs.json")
+	const old = `{"version":1,"global":{"media":{"encoderMode":"software","chroma444":true}},
+		"peers":{"a":{"media":{"hdr":null,"fpsCap":30},"transfer":{"fileDropEnabled":false}}}}`
+	if err := os.WriteFile(path, []byte(old), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := NewStore(path)
+	for _, load := range []func() (Config, error){s.Load, s.LoadExisting} {
+		c, err := load()
+		if err != nil || c.Global.Media.HDR || c.Peers["a"].Media.HDR != nil || string(readFile(t, path)) != old {
+			t.Fatalf("v1 load changed intent or rewrote the file: %+v %v", c, err)
+		}
+	}
+	for _, mode := range []HDRPreferenceMode{HDROff, HDROn, HDRInherit} {
+		if err := s.Update(func(c *Config) error {
+			return mode.ApplyTo(c, "a")
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Each explicit choice matches the old global value. Change the
+		// global value and make an unrelated legacy edit before reading.
+		if err := s.Update(func(c *Config) error {
+			c.Global.Media.HDR = !c.Global.Media.HDR
+			o := c.Peers["a"]
+			o.Audio.Volume, o.Media.BitrateMbps = new(42), new(25)
+			c.SetPeer("a", o)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		c, err := NewStore(path).LoadExisting()
+		got, pin := c.ForPeer("a"), c.Peers["a"].Media.HDR
+		want := mode == HDROn || mode == HDRInherit && c.Global.Media.HDR
+		if err != nil || c.Version != 1 || (pin == nil) != (mode == HDRInherit) ||
+			got.Media.HDR != want || c.ForPeer("b").Media.HDR != c.Global.Media.HDR ||
+			!got.Media.Chroma444 || got.Media.EncoderMode != "software" || got.Media.FPSCap != 30 ||
+			got.Audio.Volume != 42 || got.Media.BitrateMbps != 25 || got.Transfer.FileDropEnabled {
+			t.Fatalf("%q lost intent: %s, %v", mode, readFile(t, path), err)
+		}
+	}
+	if bytes.Count(readFile(t, path), []byte(`"hdr"`)) != 1 {
+		t.Fatal("inherit must omit the peer field")
+	}
+	before := readFile(t, path)
+	for _, mode := range []HDRPreferenceMode{"", "auto", "null"} {
+		if err := s.Update(func(c *Config) error { return mode.ApplyTo(c, "a") }); !errors.Is(err, ErrInvalidPatch) {
+			t.Fatalf("accepted %q: %v", mode, err)
+		}
+	}
+	if !bytes.Equal(before, readFile(t, path)) {
+		t.Fatal("invalid edit changed preferences")
+	}
+}
+
+func TestStoreRefusesUnsafeEdits(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "prefs.json")
+	s := NewStore(path)
+	for raw, want := range map[string]error{
+		`{"version":2,"global":`:                            ErrVersion,
+		`{"version":0}`:                                     ErrVersion,
+		`{"version":-1}`:                                    ErrVersion,
+		`{"version":2,"global":{"media":"new"}}`:            ErrVersion,
+		`{"version":99999999999999999999999}`:               ErrVersion,
+		`{"version":2,"Version":1}`:                         ErrVersion,
+		`{"version":1,"\u0076ersion":1}`:                    ErrVersion,
+		`{"version":null}`:                                  ErrVersion,
+		`{`:                                                 ErrCorrupt,
+		`{"version":1,"global":{"media":{"hdr":null}}}`:     ErrCorrupt,
+		`{"version":1,"global":{"media":{"newFlag":true}}}`: ErrCorrupt,
+		`{"version":1,"peers":{"x":{"media":{"hdr":false,"hdr":true}}}}`: ErrCorrupt,
+	} {
+		if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if want == ErrVersion {
+			if _, err := s.Load(); !errors.Is(err, want) {
+				t.Fatalf("Load(%s): %v", raw, err)
+			}
+		}
+		if _, err := s.LoadExisting(); !errors.Is(err, want) {
+			t.Fatalf("LoadExisting(%s): %v", raw, err)
+		}
+		if err := s.Save(DefaultConfig()); !errors.Is(err, want) {
+			t.Fatalf("Save over %s: %v", raw, err)
+		}
+		if err := s.Update(func(*Config) error {
+			t.Fatal("unsafe snapshot reached an editor")
+			return nil
+		}); !errors.Is(err, want) {
+			t.Fatalf("Update over %s: %v", raw, err)
+		}
+		if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 || string(readFile(t, path)) != raw {
+			t.Fatalf("edit repaired or replaced %s: %v %v", raw, entries, err)
+		}
+	}
+}
+
+func TestStoreDetectsChangesDuringUpdate(t *testing.T) {
+	for _, change := range []string{"created", "replaced", "rewritten", "deleted"} {
+		t.Run(change, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "prefs.json")
+			const old, future = `{"version":1}`, `{"version":2}`
+			write := func(path, value string) {
+				t.Helper()
+				if err := os.WriteFile(path, []byte(value), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if change != "created" {
+				write(path, old)
+			}
+			err := NewStore(path).Update(func(c *Config) error {
+				c.Global.Media.HDR = true
+				switch change {
+				case "replaced":
+					// Identical content, different file ID.
+					other := filepath.Join(dir, "other")
+					write(other, old)
+					return os.Rename(other, path)
+				case "deleted":
+					return os.Remove(path)
+				default:
+					write(path, future)
+					return nil
+				}
+			})
+			if !errors.Is(err, errStoreChanged) {
+				t.Fatalf("missed change: %v", err)
+			}
+			entries, err := os.ReadDir(dir)
+			if err != nil || change == "deleted" && len(entries) != 0 || change != "deleted" && len(entries) != 1 {
+				t.Fatalf("unexpected files: %v, %v", entries, err)
+			}
+			if change == "deleted" {
+				return
+			}
+			want := future
+			if change == "replaced" {
+				want = old
+			}
+			if string(readFile(t, path)) != want {
+				t.Fatal("changed file was overwritten")
+			}
+		})
+	}
+}
+
+func TestStoreRejectsLinks(t *testing.T) {
+	for _, kind := range []string{"hardlink", "symlink", "directory"} {
+		t.Run(kind, func(t *testing.T) {
+			dir := t.TempDir()
+			src := filepath.Join(dir, "prefs.json")
+			const old = `{"version":1}`
+			if err := os.WriteFile(src, []byte(old), 0600); err != nil {
+				t.Fatal(err)
+			}
+			dest := filepath.Join(dir, "link")
+			var err error
+			switch kind {
+			case "hardlink":
+				err = os.Link(src, dest)
+			case "symlink":
+				err = os.Symlink(src, dest)
+			case "directory":
+				err = os.Symlink(dir, dest)
+				dest = filepath.Join(dest, "prefs.json")
+			}
+			if err != nil {
+				t.Skipf("creating %s unavailable: %v", kind, err)
+			}
+			s := NewStore(dest)
+			if _, err := s.LoadExisting(); err == nil {
+				t.Fatal("read unexpected link")
+			}
+			if err := s.Save(DefaultConfig()); err == nil || string(readFile(t, src)) != old {
+				t.Fatal("published through an unexpected link")
+			}
+		})
 	}
 }

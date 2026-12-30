@@ -321,6 +321,23 @@ void exerciseD3D11(Device &d, D3D_DRIVER_TYPE driver)
         check(feed->stats().lastNearest == !at125, "filter must use physical pixels at fractional DPR");
     }
 
+    // RenderControl has no system swap. Simulate only that signal and inspect
+    // the commit directly, without authorizing the hidden window for input.
+    item->setSize({width, height});
+    check(feed->submit(plain, {0, 5, 42, true, 8, 4, 2, 1}) == SubmitResult::Queued, "pre-invalidation frame");
+    scene.frame();
+    scene.window.frameSwapped();
+    const auto shown = item->shownCommit();
+    check(shown && shown->meta.seq == 42, "swap must publish the submitted metadata");
+    auto lease = std::make_shared<int>(1);
+    check(feed->submit(plain, {}, lease) == SubmitResult::Queued, "queued before invalidation");
+    item->invalidatePresentation();
+    check(!item->shownCommit(true) && !item->frameWidth() && lease.use_count() == 1 &&
+          item->canvasIdentity().visibilityEpoch > shown->viewport.visibilityEpoch, "retire queued and shown");
+    scene.frame().expect(12, 12, black);
+    scene.window.frameSwapped();
+    check(!item->shownCommit(), "late swap cannot resurrect an uncropped texture");
+
     check(feed->submit(plain) == SubmitResult::Queued, "pending notification at destruction");
     item.reset();
     QCoreApplication::sendPostedEvents(nullptr, QEvent::MetaCall);

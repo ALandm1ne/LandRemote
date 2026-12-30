@@ -1,6 +1,10 @@
 package prefs
 
-import "errors"
+import (
+	"encoding/json"
+	"errors"
+	"strings"
+)
 
 type PatchAction uint8
 
@@ -36,6 +40,43 @@ func (p TriStatePatch[T]) Apply(dst **T) error {
 }
 
 var ErrInvalidPatch = errors.New("prefs: invalid preference patch")
+
+// HDRPreferenceMode is a device edit. Its stored form stays a sparse *bool
+// so v1 readers distinguish a pinned choice from global inheritance.
+type HDRPreferenceMode string
+
+const (
+	HDRInherit HDRPreferenceMode = "inherit"
+	HDROff     HDRPreferenceMode = "off"
+	HDROn      HDRPreferenceMode = "on"
+)
+
+func (m HDRPreferenceMode) valid() bool {
+	return m == HDRInherit || m == HDROff || m == HDROn
+}
+
+func (m *HDRPreferenceMode) UnmarshalJSON(data []byte) error {
+	var v string
+	if err := json.Unmarshal(data, &v); err != nil || !HDRPreferenceMode(v).valid() {
+		return ErrInvalidPatch
+	}
+	*m = HDRPreferenceMode(v)
+	return nil
+}
+
+func (m HDRPreferenceMode) ApplyTo(c *Config, peer string) error {
+	if !m.valid() || strings.TrimSpace(peer) == "" {
+		return ErrInvalidPatch
+	}
+	o := c.Peers[peer]
+	if m == HDRInherit {
+		o.Media.HDR = nil
+	} else {
+		o.Media.HDR = new(m == HDROn)
+	}
+	c.SetPeer(peer, o)
+	return nil
+}
 
 // ViewportPatch is the legacy sparse wire form. Convert resetFields into
 // typed actions before editing either a global or a device snapshot.

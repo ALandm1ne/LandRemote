@@ -34,6 +34,9 @@ const (
 	KindInputPath  = "input-path"
 	KindGroupSync  = "group_sync"
 
+	KindVideoFormatLost = "video-format-lost"
+	KindVideoResume     = "video-resume"
+
 	GroupSyncState   = "state"
 	GroupSyncAck     = "ack"
 	GroupSyncRequest = "request"
@@ -98,6 +101,7 @@ type VideoHelloPayload struct {
 	VideoV2             *VideoHelloV2 `json:"video_v2,omitempty"`
 	FrameGeometryV1     bool          `json:"frame_geometry_v1,omitempty"`
 	SourceLeaseV1       bool          `json:"source_lease_v1,omitempty"`
+	VideoColorEvents    uint8         `json:"video_color_events,omitempty"`
 }
 
 // VideoReadyPayload carries the host's authoritative control mode ("" | "sim" | "desktop").
@@ -112,6 +116,7 @@ type VideoReadyPayload struct {
 	VideoV2             *VideoReadyV2 `json:"video_v2,omitempty"`
 	FrameGeometryV1     bool          `json:"frame_geometry_v1,omitempty"`
 	SourceLeaseV1       bool          `json:"source_lease_v1,omitempty"`
+	VideoColorEvents    uint8         `json:"video_color_events,omitempty"`
 }
 
 // PathPayload carries the observed ICE endpoints (legacy host pairs omit all v2 fields) for
@@ -227,7 +232,8 @@ func SignEnvelope(id *Identity, to, kind, sessionID string, epoch uint64, attemp
 	return env, nil
 }
 
-// VerifyEnvelope checks recipient, sender, timestamp window, and Ed25519 signature.
+// VerifyEnvelope checks addressing, timestamp, Ed25519 signature and the
+// signed Hello/Ready color capability version before session-specific checks.
 func VerifyEnvelope(env Envelope, peerPub ed25519.PublicKey, expectedFrom, expectedTo string, now time.Time) error {
 	if env.Version != EnvelopeVersion {
 		return ErrBadSignature
@@ -249,8 +255,11 @@ func VerifyEnvelope(env Envelope, peerPub ed25519.PublicKey, expectedFrom, expec
 	if err != nil || len(sig) != ed25519.SignatureSize {
 		return ErrBadSignature
 	}
-	if !ed25519.Verify(peerPub, canonicalEnvelopeBytes(env), sig) {
+	if len(peerPub) != ed25519.PublicKeySize || !ed25519.Verify(peerPub, canonicalEnvelopeBytes(env), sig) {
 		return ErrBadSignature
+	}
+	if env.Kind == KindHello || env.Kind == KindReady {
+		return checkVideoColorCapability(env.Payload)
 	}
 	return nil
 }
@@ -343,9 +352,19 @@ func (g *ReplayGuard) recordLocked(e nonceEntry) error {
 
 // CheckNonce records a fresh nonce and rejects duplicates within the replay window.
 func (g *ReplayGuard) CheckNonce(peerID, sessionID, nonce string, now time.Time) error {
+	return g.checkNonce(peerID, sessionID, nonce, now, false)
+}
+
+// Active-session controls must check terminal state and consume their nonce
+// atomically without advancing the highest consumed Offer.
+func (g *ReplayGuard) checkNonce(peerID, sessionID, nonce string, now time.Time, requireOpen bool) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	e, err := g.checkLocked(g.key(peerID, sessionID), nonce, now)
+	key := g.key(peerID, sessionID)
+	if requireOpen && g.terminalLocked(key) {
+		return ErrSessionClosed
+	}
+	e, err := g.checkLocked(key, nonce, now)
 	if err != nil {
 		return err
 	}
@@ -409,7 +428,11 @@ func (g *ReplayGuard) MarkTerminal(peerID, sessionID string, epoch uint64) {
 func (g *ReplayGuard) IsTerminal(peerID, sessionID string) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	st, exists := g.sessions[g.key(peerID, sessionID)]
+	return g.terminalLocked(g.key(peerID, sessionID))
+}
+
+func (g *ReplayGuard) terminalLocked(key replayKey) bool {
+	st, exists := g.sessions[key]
 	return st.terminal || (!exists && len(g.sessions) >= maxReplaySessions)
 }
 
