@@ -234,7 +234,7 @@ func runSourceWithBackend(ctx context.Context, mode string, force *atomic.Bool, 
 	}
 	begin := time.Now()
 	summaryStart := begin
-	var emitted, encoderBusy uint64
+	var emitted, encoderBusy, submitted, reconfigured, reopened uint64
 	var sendTime, encodeTime time.Duration
 	var frame uint32
 	var stalled time.Time
@@ -242,6 +242,7 @@ func runSourceWithBackend(ctx context.Context, mode string, force *atomic.Bool, 
 	var restarted bool
 	errIDRTimeout := errors.New("no IDR after repeated ForceKeyFrame requests")
 	install := func(next *transform) {
+		reopened++
 		if desktop != nil {
 			desktop.pacer.pending.clear()
 			if desktop.lastGPUTex != nil && !next.supportsZeroCopy(desktop.d3dDevice()) {
@@ -416,6 +417,7 @@ func runSourceWithBackend(ctx context.Context, mode string, force *atomic.Bool, 
 			return nil
 		}
 		frame++
+		submitted++
 		keys.accepted(enc.forceErr, log)
 		if desktop != nil {
 			desktop.accepted(time.Now(), ts, pixels)
@@ -449,6 +451,7 @@ func runSourceWithBackend(ctx context.Context, mode string, force *atomic.Bool, 
 				ok, err := enc.reconfigure(desired.fps, desired.bitrate)
 				reopen = !ok
 				if ok {
+					reconfigured++
 					resetTickers(desired.fps)
 					log(fmt.Sprintf("encoder reconfigured: %s @%d, %.1f Mbps", enc.Name, desired.fps, float64(min(desired.bitrate, enc.bitrateLimit))/Mbps))
 				} else if err != nil {
@@ -564,14 +567,18 @@ func runSourceWithBackend(ctx context.Context, mode string, force *atomic.Bool, 
 		}
 		if now := time.Now(); desktop != nil && now.Sub(summaryStart) >= 5*time.Second {
 			s := &desktop.stats
+			seconds := now.Sub(summaryStart).Seconds()
 			log(fmt.Sprintf("capture stats (%s): emitted=%d enc_busy=%d path=%s dxgi-vp=%d dxgi-cpu=%d gdi-dib=%d wgc-vp=%d wgc-cpu=%d skips=%d avg_grab=%.2fms avg_encode=%.2fms avg_send=%.2fms "+
-				"grabs=%d wake_late=%d max_wake=%.2fms dxgi_timeout=%d dxgi_accum=%d chg=%d eq=%d chg_due=%d chg_acc=%d chg_busy=%d trl_due=%d trl_acc=%d trl_busy=%d no_credit=%d not_accepting=%d zc=%d",
+				"grabs=%d wake_late=%d max_wake=%.2fms dxgi_timeout=%d dxgi_accum=%d chg=%d eq=%d chg_due=%d chg_acc=%d chg_busy=%d trl_due=%d trl_acc=%d trl_busy=%d no_credit=%d not_accepting=%d zc=%d "+
+				"target_fps=%d grab_hz=%.2f submitted_fps=%.2f emitted_fps=%.2f reconfigured=%d reopened=%d",
 				now.Sub(summaryStart).Round(time.Second), emitted, encoderBusy, desktop.path,
 				s.frames[CaptureDXGIVP], s.frames[CaptureDXGICPU], s.frames[CaptureGDIDIB], s.frames[CaptureWGCVP], s.frames[CaptureWGCCPU], s.skips,
 				float64(s.grabNs)/float64(max(1, s.grabs))/1e6, float64(encodeTime)/float64(max(1, emitted))/1e6, float64(sendTime)/float64(max(1, emitted))/1e6,
 				s.grabs, s.wakeLate, float64(s.maxWake)/1e6, s.dxgiTimeout, s.dxgiAccum, s.changed, s.equal,
-				s.changedInputs.due, s.changedInputs.accepted, s.changedInputs.busy, s.repeatInputs.due, s.repeatInputs.accepted, s.repeatInputs.busy, s.noCredit, s.notAccepting, s.zeroCopy))
+				s.changedInputs.due, s.changedInputs.accepted, s.changedInputs.busy, s.repeatInputs.due, s.repeatInputs.accepted, s.repeatInputs.busy, s.noCredit, s.notAccepting, s.zeroCopy,
+				active.fps, float64(s.grabs)/seconds, float64(submitted)/seconds, float64(emitted)/seconds, reconfigured, reopened))
 			desktop.stats = captureStats{}
+			submitted, reconfigured, reopened = 0, 0, 0
 			summaryStart, emitted, encoderBusy, encodeTime, sendTime = now, 0, 0, 0, 0
 		}
 	}

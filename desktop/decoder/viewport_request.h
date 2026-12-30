@@ -26,6 +26,16 @@ struct ViewportRequest {
     quint64 sourceRevision = 0, displayRevision = 0;
     render::FPoint canvasOriginPx;
 
+    // A proof may outlive a viewport update. Compare the applied view against
+    // the current request before publishing the original draw identity.
+    bool matches(const render::AppliedViewport &view) const {
+        return view.windowGeneration == windowGeneration && view.visibilityEpoch == visibilityEpoch &&
+               view.frame.sourceRevision == sourceRevision && view.frame.displayRevision == displayRevision &&
+               view.layout.revision == revision &&
+               view.canvasOriginPx.x == canvasOriginPx.x && view.canvasOriginPx.y == canvasOriginPx.y &&
+               render::sameMapping(view.layout, layoutFor({view.frame.encodedWidth, view.frame.encodedHeight}));
+    }
+
     render::ViewportLayout layoutFor(QSize frame) const {
         const bool same = remote.isEmpty() || remote == frame;
         const auto size = canvas.isEmpty() ? frame : canvas;

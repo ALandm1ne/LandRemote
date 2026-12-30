@@ -3,6 +3,9 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include "decode_metrics.h"
+#include "quick_soft_output.h"
+#include <future>
 #include <functional>
 #include <thread>
 
@@ -12,6 +15,14 @@ QString quickHevc444Support(ID3D11Device *device);
 HRESULT openQuickSurfaceDecoderEx(ID3D11Device *, int, int, LRCodec **, char *, int);
 
 namespace landremote::decoder {
+// Only the protocol adapter can supply these after verifying the stream's
+// limits and recovery barrier. Legacy VideoConfig remains unchanged.
+struct DecodeGuard {
+    DecodeLimits limits;
+    uint64_t connectionGeneration = 0;
+    uint32_t recoveryId = 0;
+};
+
 struct VideoStreamConfig {
     quint32 configId = 0;
     quint64 epoch = 0;
@@ -20,6 +31,7 @@ struct VideoStreamConfig {
     quint32 codedW = 0, codedH = 0, visibleX = 0, visibleY = 0, visibleW = 0, visibleH = 0;
     QString primaries, transfer, matrix, range;
     quint32 maxAU = 0;
+    std::optional<DecodeGuard> guard;
 
     int codecId() const {
         if (codec == "av1") return LR_VIDEO_CODEC_AV1;
@@ -39,6 +51,8 @@ struct VideoAU {
     uint64_t epoch = 0;
     uint8_t codec = 1;
     uint32_t rtpTimestamp90k = 0;
+    uint32_t recoveryId = 0;
+    bool strictRestart = false; // set only by the verified HEVC inspector path
 };
 
 enum class DecoderFailure { Recovering, Terminal };
@@ -54,55 +68,51 @@ struct DecoderClock {
     }
 };
 
+
+struct ConfigureTicket {
+    uint64_t connectionGeneration = 0, epoch = 0;
+    uint32_t configId = 0, recoveryId = 0;
+    uint64_t decoderGeneration = 0, deviceGeneration = 0;
+};
+struct ConfigureResult {
+    ConfigureTicket ticket;
+    bool ok = false;
+    DecodePath path = DecodePath::Unsupported;
+    HRESULT hr = E_ABORT;
+    QString reason = QStringLiteral("decoder_open_failed");
+};
+
+// The frozen recovery fixture supplies a surface-only MFT implementation.
+// Keep its link boundary independent of the real Media Foundation library.
+#ifdef LANDREMOTE_RECOVERY_TEST_METADATA
+inline constexpr OpenQuickDecoder defaultQuickDecoder = nullptr;
+#else
+inline constexpr OpenQuickDecoder defaultQuickDecoder = openQuickDecoder;
+#endif
+
 class RemoteVideoDecoder final {
 public:
     RemoteVideoDecoder(ID3D11Device *device, std::shared_ptr<render::D3D11SurfaceFeed> feed,
                        std::function<void()> requestKey, std::function<void(HRESULT, DecoderFailure)> error,
-                       std::shared_ptr<DecoderClock> clock = std::make_shared<DecoderClock>());
+                       std::shared_ptr<DecoderClock> clock = std::make_shared<DecoderClock>(),
+                       OpenQuickDecoder open = defaultQuickDecoder);
     ~RemoteVideoDecoder();
-    HRESULT deviceStatus() const { return device_ ? device_->GetDeviceRemovedReason() : E_NOINTERFACE; }
+    HRESULT deviceStatus() const;
     QString hevc444Support() const { return quickHevc444Support(device_.Get()); }
     QString activeDecoderMode() const;
-    // False after terminal failure, or when the AU cannot start a valid reference chain.
+    DecodeWindow metrics(bool rotate = false) const;
+    std::future<ConfigureResult> configureAsync(const VideoStreamConfig &, ConfigureTicket *ticket = nullptr);
     bool configure(const VideoStreamConfig &cfg, QString *reasonOut);
     bool submit(VideoAU au);
     void reset();
+    void requestStop();
     void setTargetSize(QSize size);
     void setViewport(ViewportRequest request);
     void setFrameRate(int fps);
 private:
-    // Bind source identity on AU admission, before any MFT buffering. Window
-    // and visibility epochs, in contrast, belong to each local repaint.
-    struct SourceIdentity {
-        quint64 sourceRevision = 0, displayRevision = 0;
-        bool matches(const ViewportRequest &request) const {
-            return sourceRevision == request.sourceRevision && displayRevision == request.displayRevision;
-        }
-    };
-    struct QueuedAU {
-        VideoAU unit;
-        SourceIdentity source;
-    };
-    void run();
-    void dropQueueLocked();
+    struct State;
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
-    std::shared_ptr<render::D3D11SurfaceFeed> feed_;
-    std::function<void()> requestKey_;
-    std::function<void(HRESULT, DecoderFailure)> error_;
-    std::shared_ptr<DecoderClock> clock_;
-    mutable std::mutex mutex_;
-    ViewportRequest viewport_;
-    bool viewportDirty_ = false;
-    int frameRate_ = LR_FPS;
-    std::condition_variable wake_;
-    std::deque<QueuedAU> queue_;
-    std::optional<VideoStreamConfig> requested_, active_;
-    std::condition_variable configured_;
-    QString configError_, decoderMode_;
-    bool version2_ = false;
-    bool stopping_ = false, needIdr_ = true;
-    unsigned generation_ = 0;
-    unsigned overflowEpoch_ = 0;
+    std::shared_ptr<State> state_;
     std::thread worker_;
 };
 }

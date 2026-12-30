@@ -1,5 +1,6 @@
 #pragma once
 #include "media.h"
+#include "ayuv_contract.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -21,14 +22,6 @@ int32_t lr_open_surface_decoder_ex(struct ID3D11Device *device, int codec, int c
 // For consumers whose video processor cannot take a DXVA AYUV texture.
 int32_t lr_open_software_hevc444_decoder(struct ID3D11Device *device, LRCodec **out, char *name, int capacity);
 int lr_codec_is_hardware(const LRCodec *codec);
-
-typedef enum LRColorMatrix {
-    LR_COLOR_MATRIX_UNKNOWN = 0, LR_COLOR_MATRIX_BT709 = 1,
-    LR_COLOR_MATRIX_BT601 = 2, LR_COLOR_MATRIX_BT2020 = 3, LR_COLOR_MATRIX_RGB = 4
-} LRColorMatrix;
-typedef enum LRColorRange {
-    LR_COLOR_RANGE_UNKNOWN = 0, LR_COLOR_RANGE_LIMITED = 1, LR_COLOR_RANGE_FULL = 2
-} LRColorRange;
 
 typedef struct LRDecodedSurface {
     struct IMFSample *sample;          // owns a DXVA decoder slot, null for uploads
@@ -73,7 +66,9 @@ void lr_viewer_transfers(LRWindow *window, LRViewerTransfers *out);
 #ifdef __cplusplus
 }
 
+#include <atomic>
 #include <memory>
+#include <utility>
 struct IMFMediaBuffer;
 struct ID3D11DeviceContext;
 
@@ -82,22 +77,134 @@ namespace landremote::decoder {
 void convertAyuvToRgba(const uint8_t *scan0, int pitch, int x, int y, int width, int height,
                        LRColorMatrix matrix, LRColorRange range, uint8_t *rgba);
 
-struct AyuvLayout {
-    int codedW, codedH, pitch, apX, apY, width, height;
-    LRColorMatrix matrix;
-    LRColorRange range;
+// Shared by the codec, upload and presentation pools. Charges follow the
+// storage through retirement, including leases that outlive a codec.
+class PixelBudget final {
+    friend class PixelReservation;
+    std::atomic<uint64_t> used{0};
+public:
+    static constexpr uint64_t limit = 512ull << 20;
+    uint64_t bytes() const { return used.load(std::memory_order_relaxed); }
 };
+
+class PixelReservation final {
+    std::shared_ptr<PixelBudget> budget;
+    uint64_t bytes = 0;
+public:
+    PixelReservation() = default;
+    PixelReservation(const PixelReservation &) = delete;
+    PixelReservation &operator=(const PixelReservation &) = delete;
+    PixelReservation(PixelReservation &&other) noexcept { *this = std::move(other); }
+    PixelReservation &operator=(PixelReservation &&other) noexcept {
+        if (this != &other) {
+            reset();
+            budget = std::move(other.budget);
+            bytes = std::exchange(other.bytes, 0);
+        }
+        return *this;
+    }
+    ~PixelReservation() { reset(); }
+    bool reserve(const std::shared_ptr<PixelBudget> &owner, uint64_t size) {
+        if (budget || !owner || !size) return false;
+        uint64_t current = owner->bytes();
+        do {
+            if (size > PixelBudget::limit - current) return false;
+        } while (!owner->used.compare_exchange_weak(current, current + size, std::memory_order_relaxed));
+        budget = owner;
+        bytes = size;
+        return true;
+    }
+    void reset() {
+        if (budget) budget->used.fetch_sub(bytes, std::memory_order_relaxed);
+        budget.reset();
+        bytes = 0;
+    }
+};
+
+struct DecoderTuningV1 {
+    uint32_t size = sizeof(DecoderTuningV1), version = 1;
+    int32_t workerThreads = 0;
+    uint32_t lowLatency = 1, diagnostics = 0, reserved = 0;
+    bool valid() const {
+        return size == sizeof(*this) && version == 1 && !reserved && lowLatency <= 1 &&
+               (workerThreads == 0 || workerThreads == 1 || workerThreads == 2 ||
+                workerThreads == 4 || workerThreads == 6 || workerThreads == 8);
+    }
+};
+
+enum class PumpResult : uint8_t {
+    Picture, NeedInput, NeedOutputCredit, EventOnly, FormatChanged,
+    StreamEnded, UnsupportedOutput, Failed
+};
+struct PumpStatus {
+    PumpResult result;
+    int32_t hr;
+    bool incomplete = false;
+    bool consumedCredit = false;
+};
+
+enum class SoftOutputStorage : uint8_t { None, MftProvided, CallerProvided, OwnedContiguous };
+struct AyuvSlot;
+struct SoftPicture {
+    std::shared_ptr<PixelBudget> budget;
+    std::shared_ptr<AyuvSlot> slot;
+    PixelReservation reservation;
+    // Type-erased Release keeps MF headers and link dependencies out of
+    // consumers that only move, retain or discard a picture.
+    std::unique_ptr<IMFSample, void (*)(IMFSample *)> sample{nullptr, nullptr};
+    std::unique_ptr<IMFMediaBuffer, void (*)(IMFMediaBuffer *)> buffer{nullptr, nullptr};
+    AyuvLayout layout{};
+    int64_t pts100ns = 0;
+    SoftOutputStorage storage = SoftOutputStorage::None;
+    mutable bool invalidated = false;
+    mutable uint64_t convertUs = 0, uploadCpuUs = 0, cpuRowCopyBytes = 0;
+    SoftPicture() = default;
+    SoftPicture(const SoftPicture &) = delete;
+    SoftPicture &operator=(const SoftPicture &) = delete;
+    SoftPicture(SoftPicture &&) noexcept = default;
+    SoftPicture &operator=(SoftPicture &&other) noexcept {
+        if (this != &other) {
+            // Release COM owners before returning their storage and budget.
+            buffer = std::move(other.buffer);
+            sample = std::move(other.sample);
+            slot = std::move(other.slot);
+            reservation = std::move(other.reservation);
+            budget = std::move(other.budget);
+            layout = other.layout;
+            pts100ns = other.pts100ns;
+            storage = other.storage;
+            invalidated = other.invalidated;
+            convertUs = other.convertUs;
+            uploadCpuUs = other.uploadCpuUs;
+            cpuRowCopyBytes = other.cpuRowCopyBytes;
+        }
+        return *this;
+    }
+};
+
+std::shared_ptr<PixelBudget> pixelBudget(LRCodec *codec);
+int32_t setDecodeLimits(LRCodec *codec, uint32_t maxWidth, uint32_t maxHeight, uint32_t maxAU,
+                        const std::shared_ptr<PixelBudget> &budget = {});
+// Private output consumer. Never alternate with lr_pop_surface on one codec.
+PumpStatus popSoftwarePicture(LRCodec *codec, SoftPicture &out);
+// The view is valid only for the synchronous duration of the callback.
+int32_t withLockedAyuv(const SoftPicture &picture, AyuvReadFn read, void *opaque);
+int32_t uploadSoftwarePicture(LRCodec *codec, const SoftPicture &picture, LRDecodedSurface *out,
+                              AyuvConvertFn convert = nullptr);
 
 // Single producer on one immediate context. The caller owns the output lease.
 class AyuvUploader final {
     LRUploadSlot *pool[6]{}; // four in-flight blits, retained picture, incoming frame
+    std::shared_ptr<PixelBudget> budget;
+    PixelReservation scratch;
     std::unique_ptr<uint8_t[]> rgba;
     size_t capacity = 0;
 public:
     AyuvUploader() = default;
     ~AyuvUploader();
     int32_t upload(ID3D11DeviceContext *context, IMFMediaBuffer *buffer, const AyuvLayout &layout,
-                   int64_t time, LRDecodedSurface *out);
+                   int64_t time, LRDecodedSurface *out, AyuvConvertFn convert = nullptr,
+                   const SoftPicture *picture = nullptr);
 };
 
 struct SurfaceLease final {
