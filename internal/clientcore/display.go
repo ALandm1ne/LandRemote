@@ -100,7 +100,9 @@ func (c *control) planFrame(au media.AccessUnit, config uint32, changed bool) (b
 			if !au.Keyframe || c.focused && !au.Tagged {
 				return false, errDisplayFrame
 			}
-			changed = true
+			// An IDR can age out after ConfigAck but before geometry.
+			// Reuse that config if it already clears this switch's floor.
+			changed = changed || config <= d.configFloor
 		}
 		if d.source != 0 && au.Tagged {
 			g := au.SourceGeometry

@@ -30,9 +30,12 @@ type receiveQueue struct {
 	slots    [2]receivedAU
 	n, bytes int
 	decoding bool
+	wake     chan struct{}
+
+	// Only the stream worker manages PLI timing.
 	lastPLI  time.Time
 	sentPLI  bool
-	wake     chan struct{}
+	retryPLI <-chan time.Time
 }
 
 func (q *receiveQueue) signal() {
@@ -86,9 +89,16 @@ func (q *receiveQueue) pop(now time.Time) (u receivedAU, ok, pli bool) {
 			ok = true
 		}
 	}
-	if !q.decoding && (!q.sentPLI || now.Sub(q.lastPLI) >= pliInterval) {
-		q.lastPLI, q.sentPLI = now, true
+	switch {
+	case q.decoding:
+		q.retryPLI = nil
+	case !q.sentPLI || now.Sub(q.lastPLI) >= pliInterval:
+		q.lastPLI, q.sentPLI, q.retryPLI = now, true, nil
 		pli = true
+	case q.retryPLI == nil:
+		// A dropped recovery IDR may be the last packet until we request
+		// another. Recheck at the throttle boundary even on a quiet link.
+		q.retryPLI = time.After(pliInterval - now.Sub(q.lastPLI))
 	}
 	more := q.n > 0
 	q.mu.Unlock()
@@ -273,6 +283,9 @@ func (s *Session) stream(peer Peer, b DecodeBudget, pub ed25519.PublicKey) error
 				}
 				deadline.Reset(5 * time.Second)
 			}
+		case <-q.retryPLI:
+			q.retryPLI = nil
+			q.signal()
 		case <-q.wake:
 			u, ok, pli := q.pop(clock.Now())
 			if pli {
@@ -312,7 +325,9 @@ func (s *Session) stream(peer Peer, b DecodeBudget, pub ed25519.PublicKey) error
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if !u.recovery && clock.Now().Sub(u.at) > maxDwell {
+			// Keep the acknowledged config, but leave time to decode and
+			// present even the first IDR against its original arrival.
+			if dwell := clock.Now().Sub(u.at); dwell < 0 || dwell > maxDwell {
 				q.drop()
 				continue
 			}

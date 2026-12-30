@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"landremote/internal/hid"
@@ -30,7 +31,9 @@ func (f *controlFixture) SendInput(b []byte) error {
 	f.sent = append(f.sent, bytes.Clone(b))
 	return nil
 }
-func (f *controlFixture) Probe(media.SourceLease) error { return nil }
+func (f *controlFixture) Probe(media.SourceLease) error        { return nil }
+func (f *controlFixture) Guards() <-chan inputwire.MobileGuard { return nil }
+func (f *controlFixture) Leases() <-chan media.SourceLease     { return nil }
 func checkControl(t *testing.T, err error) {
 	t.Helper()
 	if err != nil {
@@ -199,6 +202,112 @@ func TestControlGenerationCannotAdoptNewSession(t *testing.T) {
 		t.Fatal("stale producer")
 	}
 }
+
+func TestControlRecoveryIDRAfterConfigAck(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		delay         time.Duration
+		switchDisplay bool
+		wantSeq       uint64
+	}{
+		{"fast", 40 * time.Millisecond, false, 1},
+		{"slow", 600 * time.Millisecond, false, 2},
+		{"switch_with_prior_pli", 450 * time.Millisecond, true, 2},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r, l, req := newTestLink(t)
+				v := req.Sink.(*testSink)
+				v.stall = true
+				var geometry []ControlEvent
+				req.ControlMode = "desktop"
+				req.OnControl = func(e ControlEvent) {
+					if e.Event == "frame_geometry" {
+						geometry = append(geometry, e)
+					}
+				}
+				s := &Session{runtime: r, req: req, epoch: 3, done: make(chan struct{}), workerDone: make(chan struct{})}
+				s.ctx, s.cancel = context.WithCancel(t.Context())
+				s.control = newControl(s, 0, 0)
+				checkControl(t, s.control.bind(&controlFixture{Session: s}, false))
+				if tt.switchDisplay {
+					s.control.display = &displayTransition{changed: make(chan struct{}, 1)}
+					checkControl(t, s.control.switchDisplay(true, 0, 0))
+					checkControl(t, s.control.switchDisplay(false, 6, 8))
+				}
+				defer s.BeginClose()
+				go func() {
+					defer close(s.workerDone)
+					s.finish(s.stream(l, media.ProductBudget(), l.host.Public))
+				}()
+				send := func(data []byte) {
+					l.units <- media.AccessUnit{Data: data}
+					synctest.Wait()
+				}
+				if tt.switchDisplay {
+					send(nil)
+					if l.plis.Load() != 1 {
+						t.Fatal("missing initial PLI")
+					}
+				}
+				send(testIDR(t))
+				if s.State() != Configuring || len(v.configs) != 1 {
+					t.Fatal("missing initial config", s.State())
+				}
+				time.Sleep(tt.delay)
+				v.events <- ViewerEvent{Ack: &viewerwire.ConfigAck{OK: true, Epoch: s.epoch, ConfigID: 1}}
+				synctest.Wait()
+				if tt.wantSeq == 2 {
+					if s.State() != AwaitPresent || len(geometry) != 0 || len(v.received) != 0 {
+						t.Fatal("stale IDR reached the viewer", s.State(), geometry, len(v.received))
+					}
+					if tt.switchDisplay {
+						if l.plis.Load() != 1 {
+							t.Fatal("ignored PLI throttle")
+						}
+						time.Sleep(pliInterval - tt.delay)
+						synctest.Wait()
+						if l.plis.Load() != 2 {
+							t.Fatal("throttled PLI lost on quiet link")
+						}
+					} else if l.plis.Load() != 1 {
+						t.Fatal("missing replacement PLI")
+					}
+					send(testIDR(t))
+				} else if l.plis.Load() != 0 {
+					t.Fatal("unnecessary PLI for fresh IDR")
+				}
+				if len(v.configs) != 1 || len(geometry) != 1 || len(v.received) != 1 ||
+					v.received[0].ID.Seq != tt.wantSeq || v.received[0].ID.ConfigID != 1 ||
+					geometry[0].AUSeq != tt.wantSeq || geometry[0].ConfigID != 1 || !geometry[0].Provisional {
+					t.Fatal("incorrect config or frame geometry", v.configs, geometry, len(v.received))
+				}
+				present := func(i int) {
+					g := geometry[i]
+					id := viewerwire.PresentationID{AUSeq: g.AUSeq, PresentID: uint64(i + 1), GeometryRevision: g.Epoch,
+						SourceRevision: g.Geometry.SourceRevision, DisplayRevision: g.Geometry.DisplayRevision,
+						WindowGeneration: 1, VisibilityEpoch: 1, FocusGeneration: 1}
+					v.events <- ViewerEvent{Present3: &viewerwire.Present3{PresentReceipt: *testReceipt(v.received[i]), PresentationID: id}}
+					synctest.Wait()
+				}
+				present(0)
+				if s.State() != Streaming || !s.control.focused {
+					t.Fatal("fresh Present3 failed", s.State(), s.control.reason)
+				}
+				send(testIDR(t))
+				if len(geometry) != 2 || len(v.received) != 2 {
+					t.Fatal("missing next frame")
+				}
+				time.Sleep(500 * time.Millisecond)
+				present(1)
+				if err := s.Wait(); !errors.Is(err, ErrRetired) || s.control.reason != "invalid_present" {
+					t.Fatal("stale Present3 accepted", err, s.control.reason)
+				}
+			})
+		})
+	}
+}
+
 func TestControlFreshness500And1500ms(t *testing.T) {
 	f := activeControl(t)
 	c := f.control
