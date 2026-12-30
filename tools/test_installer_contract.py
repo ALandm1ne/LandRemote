@@ -583,17 +583,49 @@ class InstallerContract(unittest.TestCase):
             self.assert_order(code, 'function InteractiveUpgrade',
                               'IsUpgrade and not WizardSilent and not IsSupervisedUpdate',
                               'procedure InitializeWizard', 'if not InteractiveUpgrade then exit;',
-                              'CreateInputOptionPage(wpWelcome', "CustomMessage('UpgradeInPlace')",
-                              "CustomMessage('CleanReinstall')", 'UpgradeModePage.SelectedValueIndex := 0;',
+                              'CreateCustomPage(wpWelcome', "CustomMessage('UpgradeInPlace')",
+                              "CustomMessage('CleanReinstall')", 'UpgradeInPlaceRadio.Checked := True;',
                               'function CleanRequested', 'Result := False;',
                               'if WizardSilent or IsSupervisedUpdate or (UpgradeModePage = nil) then exit;',
-                              'UpgradeModePage.SelectedValueIndex = 1;', 'and CleanRequested then begin',
+                              'Result := CleanReinstallRadio.Checked;', 'and CleanRequested then begin',
                               'WizardForm.TasksList.Checked[0] := True;')
             self.assertIn("HasSetupSwitch('/SUPERVISEDUPDATE')", code)
         chinese = (TOOLS / 'installer/Languages/ChineseSimplified.isl').read_text(encoding='utf-8-sig')
         for text in ('UpgradeInPlace=在原基础上升级（推荐）', 'CleanReinstall=完全卸载后全新安装',
                      '永久清除本机已有配对关系与配置', '安装后需要重新配对', 'CleanConfirm=', 'CleanFailed='):
             self.assertIn(text, chinese)
+
+    def test_upgrade_mode_layout_uses_wrapped_note_height(self):
+        for b2 in (False, True):
+            code = installer_source(b2).split('[Code]', 1)[1]
+            layout = code.split('function CreateUpgradeRadio', 1)[1].split('function CleanRequested', 1)[0]
+            self.assertNotIn('#13#10', layout)
+            self.assert_order(layout, 'TNewRadioButton.Create(UpgradeModePage)',
+                              'Result.Parent := UpgradeModePage.Surface;',
+                              'Result.Width := UpgradeModePage.SurfaceWidth;', 'Result.Height := ScaleY(22);',
+                              'Result.Font.Style := [fsBold];', 'Result.Caption := Title;',
+                              'TNewStaticText.Create(UpgradeModePage)', 'Result.Parent := UpgradeModePage.Surface;',
+                              'Result.WordWrap := True;', 'Result.AutoSize := True;', 'Result.Left := ScaleX(22);',
+                              'Result.Top := Radio.Top + Radio.Height + ScaleY(4);',
+                              'Result.Width := UpgradeModePage.SurfaceWidth - Result.Left;', 'Result.Caption := Text;')
+            self.assert_order(layout, "Prompt := CreateUpgradeText(CustomMessage('UpgradeModePrompt'), nil);",
+                              "UpgradeInPlaceRadio := CreateUpgradeRadio(CustomMessage('UpgradeInPlace'));",
+                              'UpgradeInPlaceRadio.Top := Prompt.Top + Prompt.Height + ScaleY(16);',
+                              'UpgradeInPlaceNote := CreateUpgradeText(',
+                              "CleanReinstallRadio := CreateUpgradeRadio(CustomMessage('CleanReinstall'));",
+                              'CleanReinstallRadio.Top := UpgradeInPlaceNote.Top + UpgradeInPlaceNote.Height + ScaleY(20);',
+                              "CreateUpgradeText(CustomMessage('CleanReinstallNote'),")
+
+    def test_upgrade_mode_notes_select_their_own_radio(self):
+        for b2 in (False, True):
+            code = installer_source(b2).split('[Code]', 1)[1]
+            self.assert_order(code, 'procedure UpgradeNoteClick(Sender: TObject);',
+                              'Radio := TNewRadioButton(TNewStaticText(Sender).FocusControl);',
+                              'Radio.Checked := True;', 'WizardForm.ActiveControl := Radio;',
+                              'function CreateUpgradeText', 'if Radio <> nil then begin',
+                              'Result.FocusControl := Radio;', 'Result.OnClick := @UpgradeNoteClick;')
+            for option in ('UpgradeInPlace', 'CleanReinstall'):
+                self.assertIn(f"CreateUpgradeText(CustomMessage('{option}Note'), {option}Radio);", code)
 
     def test_clean_reinstall_cancellation_and_logging(self):
         chinese = (TOOLS / 'installer/Languages/ChineseSimplified.isl').read_bytes()
