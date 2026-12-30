@@ -38,6 +38,7 @@ const (
 	ByeRevoked          = "revoked"
 	ByeFailedAuth       = "failed_auth"
 	ByeModeMismatch     = "mode_mismatch"
+	ByeHostUpdating     = "host_updating"
 
 	MaxClockSkew = 120 * time.Second
 )
@@ -124,10 +125,13 @@ type StalePayload struct {
 	CurrentEpoch uint64 `json:"current_epoch"`
 }
 
-// ByePayload always terminates this session ID. Only ByeReconnectTimeout
-// permits a viewer to automatically negotiate a different session.
+// ByePayload always terminates this session ID. A planned update is only
+// reconnectable when bound to a separately acknowledged operation.
 type ByePayload struct {
-	Reason string `json:"reason"`
+	Reason        string `json:"reason"`
+	UpdateID      string `json:"update_id,omitempty"`
+	TargetVersion string `json:"target_version,omitempty"`
+	RetryAfterMS  uint32 `json:"retry_after_ms,omitempty"`
 }
 
 func RandomHex(nBytes int) (string, error) {

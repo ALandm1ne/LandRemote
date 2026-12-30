@@ -12,11 +12,6 @@ import (
 	"landremote/internal/rendezvous"
 )
 
-// ReleasePublicKeys is set at build time by the official packaging pipeline.
-// Neither a caller-supplied digest nor the application's key list authorizes
-// the privileged copy.
-var ReleasePublicKeys string
-
 func (e *B2Evidence) verify(version string) (releasesig.B2Release, error) {
 	keys, err := releasesig.ParsePublicKeys(ReleasePublicKeys)
 	if err != nil || e == nil {
@@ -25,7 +20,11 @@ func (e *B2Evidence) verify(version string) (releasesig.B2Release, error) {
 	if order, err := rendezvous.CompareAppVersion(version, managedstate.MinimumVersion); err != nil || order < 0 {
 		return releasesig.B2Release{}, errors.New("B2 target below minimum version")
 	}
-	return releasesig.VerifyB2Release(keys, version, e.Sums, e.Signature, e.Descriptor)
+	d, err := releasesig.VerifyB2Release(keys, version, e.Sums, e.Signature, e.Descriptor)
+	if err == nil {
+		return d, nil
+	}
+	return VerifyServiceBundle(keys, version, e.Sums, e.Signature, e.Descriptor)
 }
 
 // The returned handle denies writes and deletes. Keep it alive until the

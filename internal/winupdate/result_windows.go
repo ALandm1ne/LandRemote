@@ -110,7 +110,7 @@ func validResult(r ResultRecord) bool {
 		return false
 	}
 	switch r.Phase {
-	case "preparing", "commit_pending", "committed", "retired":
+	case "preparing", "commit_pending", "committed", "retired", "login_pending":
 		return r.Outcome == "unknown" && r.SetupExitCode == nil && !r.RebootRequired && !r.WorkerReady && !r.ServiceRestored
 	case "install_done":
 		if r.RebootRequired != (r.SetupExitCode != nil && *r.SetupExitCode == 3010) {

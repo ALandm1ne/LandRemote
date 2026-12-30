@@ -58,6 +58,7 @@ type desktopUpdatePreflight struct {
 // A permit belongs to this bridge connection only. Nothing from the client
 // can supply an activity revision, path, session identity or consent scope.
 type installPermit struct {
+	ServiceIntent              bool
 	ID, ReleaseID, BridgeEpoch string
 	SourceRev                  uint64
 	Activity                   installActivityScope
@@ -468,6 +469,21 @@ func (b *desktopBridge) startUpdate(q desktopRequest) (DesktopUpdateStatus, erro
 	}
 	supervisor := b.supervisor
 	if supervisor == nil {
+		route := b.serviceInstallRoute(u.ctx, u.Snapshot())
+		if route.blocked {
+			return DesktopUpdateStatus{}, u.rejectApply(route.reason)
+		}
+		if route.eligible() {
+			issued := permit.Activity.Managed
+			issued.ModelID, issued.ModelRevision, issued.ModelAdmissionRevision = "", 0, 0
+			if route.scope != issued {
+				return DesktopUpdateStatus{}, u.rejectApply(errActivityChanged.Error())
+			}
+			supervisor = serviceInstallSupervisor{backend: b.managed, route: route}
+			permit.ServiceIntent = true
+		}
+	}
+	if supervisor == nil {
 		supervisor, err = installedUpdateSupervisor()
 		if b2ReleaseEnabled() && (supervisor == nil || err != nil) {
 			return DesktopUpdateStatus{}, b.updateRecoveryRequired()
@@ -475,8 +491,9 @@ func (b *desktopBridge) startUpdate(q desktopRequest) (DesktopUpdateStatus, erro
 		if err != nil {
 			return DesktopUpdateStatus{}, u.rejectApply(err.Error())
 		}
-		// Consume the permit and classify a missing B2 helper before
-		// rechecking the target and recovery package at apply time.
+	}
+	if b.supervisor == nil {
+		// Both production routes retain the audio recovery preflight.
 		if err := verifyAudioUpdatePreflight(u); err != nil {
 			return DesktopUpdateStatus{}, u.rejectApply(err.Error())
 		}
@@ -592,7 +609,7 @@ func (b *desktopBridge) recheckB2Permit(p installPermit) (func(), error) {
 	issued := b.install.permit
 	bound := b.install.epoch == p.BridgeEpoch && issued != nil && issued.ID == p.ID && issued.Consumed && p.Consumed &&
 		issued.BridgeEpoch == p.BridgeEpoch && issued.SourceRev == p.SourceRev && issued.ReleaseID == p.ReleaseID &&
-		issued.ExpiresAt == p.ExpiresAt && time.Now().Before(p.ExpiresAt)
+		issued.ExpiresAt == p.ExpiresAt && (time.Now().Before(p.ExpiresAt) || p.ServiceIntent && time.Now().Before(p.ExpiresAt.Add(15*time.Minute)))
 	b.install.mu.Unlock()
 	u := b.updater
 	u.mu.Lock()
@@ -635,6 +652,9 @@ func (b *desktopBridge) superviseUpdate(ctx context.Context, supervisor updateSu
 	if errors.Is(err, winupdate.ErrElevationCancelled) {
 		return errors.New("已取消管理员授权，当前远程会话未中断")
 	}
+	if permit.ServiceIntent && (err != nil || tx == nil || ctx.Err() != nil) {
+		return errors.New("系统服务未能安全准备更新，请检查官方发行、活动会话和显示恢复状态")
+	}
 	if req.B2Evidence != nil && (errors.Is(err, managedstate.ErrRecovery) || errors.Is(err, winupdate.ErrUnsupported)) {
 		return b.updateRecoveryRequired()
 	}
@@ -669,7 +689,11 @@ func (b *desktopBridge) superviseUpdate(ctx context.Context, supervisor updateSu
 	if ctx.Err() != nil {
 		return errors.New("更新操作已取消")
 	}
-	commitCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	commitTimeout := 15 * time.Second
+	if permit.ServiceIntent {
+		commitTimeout = time.Minute
+	}
+	commitCtx, cancel := context.WithTimeout(ctx, commitTimeout)
 	defer cancel()
 	u.setTransactionPhase("commit_sent")
 	err = tx.Commit(commitCtx, nil)

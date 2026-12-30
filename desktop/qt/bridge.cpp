@@ -371,6 +371,9 @@ QVariantMap updateSnapshot(const QJsonObject &info, const QString &version, cons
     result["releaseRepo"] = !info.contains("releaseRepo") && !info["updateNegotiated"].toBool()
         ? info["repo"].toString() : info["releaseRepo"].toString();
     const bool v4 = info["updateSchema"] == 4;
+    result["uacFreeEligible"] = v4 && info["state"] == "ready" && info["signatureVerified"].toBool()
+        && info["uacFreeEligible"].toBool();
+    result["uacFreeReason"] = info["uacFreeReason"].toString().left(160);
     result["updateSchema"] = v4 ? 4 : 0;
     for (const auto *key : {"updateNegotiated", "automationSupported", "boundInstallSupported", "sourceProbeSupported",
                             "cacheSupported", "configValid", "autoCheck", "autoDownload", "autoCheckEffective",
@@ -1041,6 +1044,54 @@ void Bridge::startDevice(const QString &id, bool readOnly) {
     if (readOnly) req.insert("readOnly", true);
     action(req);
 }
+void Bridge::setViewerUpdate(const QJsonObject &descriptor)
+{
+    const auto raw = descriptor["remoteHostUpdate"].toObject();
+    const auto serial = descriptor["updateGeneration"].toString();
+    const auto generation = serial.toLongLong();
+    const auto offer = descriptor["updateOfferId"].toString();
+    QVariantMap status;
+    QString nextOffer;
+    if (!viewerId.isEmpty() && descriptor["sessionId"] == viewerId && descriptor["hostUpdateControls"] == true
+        && oneOf(raw["state"], {"", "available", "requesting", "updating", "reconnecting", "failed"})
+        && raw["eligible"].isBool() && raw["securityCritical"].isBool()
+        && raw["hostVersion"].isString() && raw["targetVersion"].isString() && raw["message"].isString()) {
+        const bool eligible = raw["eligible"].toBool() && raw["state"] == "available"
+            && descriptor["readOnly"] == false && descriptor["state"] == "connected"
+            && generation > 0 && QString::number(generation) == serial && hexId(offer)
+            && !raw["targetVersion"].toString().isEmpty();
+        if (eligible) nextOffer = offer;
+        status = {{"eligible", eligible}, {"hostVersion", raw["hostVersion"].toString().left(128)},
+                  {"targetVersion", raw["targetVersion"].toString().left(128)},
+                  {"securityCritical", raw["securityCritical"].toBool()},
+                  {"state", raw["state"].toString()}, {"message", raw["message"].toString().left(256)}};
+    }
+    if (status == remoteUpdateInfo && nextOffer == remoteOffer && generation == remoteGeneration) return;
+    remoteOffer = nextOffer;
+    remoteGeneration = generation;
+    remoteUpdateInfo = status;
+    emit remoteHostUpdateChanged();
+    emit viewerUpdateChanged(viewerId, generation, status);
+}
+
+bool Bridge::requestRemoteHostUpdate()
+{
+    return requestViewerUpdate(viewerId, remoteGeneration);
+}
+
+bool Bridge::requestViewerUpdate(const QString &session, qint64 generation)
+{
+    if (session != viewerId || generation != remoteGeneration || busy() || flushing) return false;
+    auto req = request("request_host_update");
+    req["sessionId"] = session;
+    req["generation"] = QString::number(generation);
+    req["offerId"] = remoteOffer;
+    req["targetVersion"] = remoteUpdateInfo.value("targetVersion").toString();
+    if (!allowed(req)) return false;
+    action(req);
+    return true;
+}
+
 void Bridge::stopViewer() {
     if (!controllerAvailable() || viewerId.isEmpty()) return;
     stopId = viewerId;
@@ -1418,6 +1469,12 @@ bool Bridge::allowed(const QJsonObject &req) const
 {
     const QString op = req.value("op").toString();
     const bool blocked = recoveryRequired() || upgradeRequired() || serviceStatus() == "maintenance";
+    if (op == "request_host_update")
+        return controllerAvailable() && !blocked && stopId.isEmpty() && !viewerId.isEmpty()
+            && remoteUpdateInfo.value("eligible").toBool() && !remoteOffer.isEmpty()
+            && req["sessionId"] == viewerId && req["offerId"] == remoteOffer
+            && req["generation"] == QString::number(remoteGeneration)
+            && req["targetVersion"] == remoteUpdateInfo.value("targetVersion").toString();
     if (op == "request-operator")
         return managedMode() && controllerAvailable() && !blocked && !approvalPending() && !pairInfo.value("canPairServer").toBool();
     if (op == "confirm-pair")
@@ -1639,7 +1696,7 @@ void Bridge::readReply()
         || reply["upgradeRequired"] == true || reply["serviceStatus"] == "maintenance");
     const bool partial = managed && (!info.contains("updateSchema") || info["updateSchema"] == 0)
         && (fenced || (pending != "snapshot" && !isUpdateRequest(pending)));
-    const bool metadata = serviceRequest || maintenanceCommand(pending) || pending == "viewport.update" || diagCommand(pending) || signalCommand(pending)
+    const bool metadata = serviceRequest || maintenanceCommand(pending) || pending == "viewport.update" || pending == "request_host_update" || diagCommand(pending) || signalCommand(pending)
         || reply["code"] == "bad-request" || partial;
     auto nextUpdate = metadata || (!reply.contains("update") && !schemaOffered) ? updateInfo
         : updateSnapshot(info, reply["appVersion"].toString(version), configSecret);
@@ -1848,7 +1905,9 @@ bool Bridge::applyAppInfo(const QJsonObject &reply, const QVariantMap &nextUpdat
 
 void Bridge::updatePollInterval() {
     const auto state = updateInfo.value("state").toString();
-    const bool activeUpdate = state == "checking" || state == "downloading" || state == "authorizing"
+    const auto remote = remoteUpdateInfo.value("state").toString();
+    const bool activeUpdate = remote == "requesting" || remote == "updating" || remote == "reconnecting"
+        || state == "checking" || state == "downloading" || state == "authorizing"
         || state == "draining" || state == "launching" || state == "applying"
         || updateInfo.value("automationPending").toBool() || updateInfo.value("checkingInBackground").toBool()
         || updateInfo.value("revalidating").toBool() || updateInfo.value("mirrorProbe").toMap().value("state") == "probing"
@@ -1865,6 +1924,16 @@ void Bridge::updatePollInterval() {
 
 bool Bridge::applyReply(const QJsonObject &reply, bool committing, const QVariantMap &nextUpdate)
 {
+    if (pending == "request_host_update") {
+        remoteOffer.clear();
+        remoteUpdateInfo["eligible"] = false;
+        remoteUpdateInfo["state"] = reply["ok"].toBool() ? "requesting" : "failed";
+        remoteUpdateInfo["message"] = reply["message"].toString().left(256);
+        emit remoteHostUpdateChanged();
+        emit viewerUpdateChanged(viewerId, remoteGeneration, remoteUpdateInfo);
+        updatePollInterval();
+        return true;
+    }
     if (reply.contains("viewportState")) {
         const auto state = reply["viewportState"].toObject();
         if (!viewer::validViewportState(state) || !state["override"].toObject().isEmpty()) return false;
@@ -2003,7 +2072,7 @@ bool Bridge::applyReply(const QJsonObject &reply, bool committing, const QVarian
     if (replaceFileManager) fileManagerInfo = nextFileManager;
     if (!fresh) {
         transferInfo.clear();
-        if (!viewerId.isEmpty() && !committing) { viewerId.clear(); stopId.clear(); emit viewerSessionEnded(); }
+        if (!viewerId.isEmpty() && !committing) { viewerId.clear(); stopId.clear(); setViewerUpdate({}); emit viewerSessionEnded(); }
         if (!rows.isEmpty()) { rows.clear(); emit devicesChanged(); }
     }
     if (!show && !manage && !fresh) {
@@ -2033,6 +2102,10 @@ bool Bridge::applyReply(const QJsonObject &reply, bool committing, const QVarian
             {"canFileManager", item.value("canFileManager").toBool(false)}, {"deviceId", id},
             {"name", item.value("name").toString()}, {"phase", item.value("phase").toString()}};
         if (item.contains("canAttemptViewer")) row["canAttemptViewer"] = item["canAttemptViewer"].toBool();
+        row["lastConnectedAt"] = std::max<qint64>(0, item["lastConnectedAt"].toInteger());
+        row["lastRoute"] = oneOf(item["lastRoute"], {"lan", "mesh", "direct", "signal"})
+            ? item["lastRoute"].toString() : QString{};
+        row["lastRttMs"] = std::max(0, item["lastRttMs"].toInt());
         next.append(row);
     }
     const QString host = reply.value("host").toString();
@@ -2066,6 +2139,7 @@ bool Bridge::applyReply(const QJsonObject &reply, bool committing, const QVarian
             if (!viewerId.isEmpty()) emit viewerSessionEnded();
             stopId.clear();
             viewerId = id;
+            setViewerUpdate({});
             if (!id.isEmpty()) {
                 if (!reserved) return false;
                 auto session = descriptor.toVariantMap();
@@ -2074,6 +2148,7 @@ bool Bridge::applyReply(const QJsonObject &reply, bool committing, const QVarian
                 emit viewerSessionStarted(session);
             }
         }
+        setViewerUpdate(descriptor);
     }
     transferInfo = nextTransfer;
     muted = nextMuted; policy = nextPolicy; hostText = host; disconnectAllowed = can; statusText = message;
@@ -2102,7 +2177,7 @@ void Bridge::fail(const QString &message)
     failed = true; valid = false;
     diagUploading = false;
     configSecret.clear();
-    if (!viewerId.isEmpty()) { viewerId.clear(); emit viewerSessionEnded(); }
+    if (!viewerId.isEmpty()) { viewerId.clear(); setViewerUpdate({}); emit viewerSessionEnded(); }
     const auto op = queued.isEmpty() ? pending : queued.value("op").toString();
     const bool closeWaiting = !deferredClose.isEmpty() && op != "set-close-mode";
     resetUpdateSession("rejected");

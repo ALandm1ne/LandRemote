@@ -147,6 +147,8 @@ type message struct {
 	ProtocolVersion uint32              `json:",omitempty"`
 	ExitDeadline    int64               `json:",omitempty"`
 	Outcome         string              `json:",omitempty"`
+	RemoteOperation string              `json:",omitempty"`
+	RemoteSubject   string              `json:",omitempty"`
 	ServiceRequired bool                `json:",omitempty"`
 	ServiceRestored bool                `json:",omitempty"`
 	WorkerReady     bool                `json:",omitempty"`
@@ -219,6 +221,9 @@ func receive(r io.Reader) (message, error) {
 	// legacy transaction or substitute its target after validation.
 	if err := jsonv2.Unmarshal(b, &m, jsonv2.RejectUnknownMembers(true)); err != nil {
 		return message{}, err
+	}
+	if m.Kind != "prepare" && (m.RemoteOperation != "" || m.RemoteSubject != "") {
+		return message{}, errors.New("unexpected update subject")
 	}
 	if m.FailureKind != 0 && (m.FailureKind != failureRecovery || m.Kind != "error" || m.Detail != "") {
 		return message{}, errors.New("invalid update failure kind")

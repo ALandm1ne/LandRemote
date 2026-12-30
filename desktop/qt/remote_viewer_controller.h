@@ -13,10 +13,13 @@ namespace media {
 bool validAudioRoute(const QJsonObject &route);
 }
 
+class Bridge;
+
 class RemoteViewerController : public QObject {
     Q_OBJECT
     Q_PROPERTY(QVariantMap shortcuts READ shortcuts WRITE setShortcuts NOTIFY shortcutsChanged)
     Q_PROPERTY(QVariantMap session READ session NOTIFY changed)
+    Q_PROPERTY(QVariantMap remoteHostUpdate READ remoteHostUpdate NOTIFY changed)
     Q_PROPERTY(QVariantMap display READ display NOTIFY changed)
     Q_PROPERTY(bool superScreenSupported READ superScreenSupported NOTIFY changed)
     Q_PROPERTY(bool superScreenActive READ superScreenActive NOTIFY changed)
@@ -61,6 +64,8 @@ public:
     static void registerTypes();
     Q_INVOKABLE bool open(QQuickWindow *window, landremote::render::D3D11SurfaceItem *surface, QVariantMap descriptor);
     Q_INVOKABLE void closeSession(bool forUpdate = false);
+    Q_INVOKABLE bool requestRemoteHostUpdate();
+    QVariantMap remoteHostUpdate() const;
     Q_INVOKABLE void toggleFullscreen();
     Q_INVOKABLE void syncTheme();
     Q_INVOKABLE void pointer(QString kind, QPointF point, int button=0, bool down=false, int wheelX=0, int wheelY=0);
@@ -229,6 +234,10 @@ private:
     landremote::render::FrameMeta last_;
     QJsonObject pendingPrefs_; // Latest full edit until Go echoes it or reports a failure.
     QJsonObject media_, session_, display_, telemetry_, chosenPreference_;
+    QPointer<Bridge> updateBridge_;
+    QString viewerSessionId_;
+    qint64 updateGeneration_ = 0;
+    QVariantMap remoteUpdate_;
     QString error_;
     QRect windowed_, windowedPx_;
     bool wasMaximized_ = false;

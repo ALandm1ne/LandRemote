@@ -167,6 +167,7 @@ type fileManagerChannel interface {
 }
 
 type pairedTransferV2 struct {
+	receiving      atomic.Bool
 	epoch          *sharingEpoch
 	dc             fileManagerChannel
 	ctx            context.Context
@@ -1015,6 +1016,12 @@ func (r *fileManagerReceive) close(cause error) error {
 	})
 }
 
+func (v *pairedTransferV2) updateBusy() bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.receiving.Load() || len(v.receive) > 0 || v.sending.Load() != nil || len(v.hostPulls) > 0 || v.active != nil || v.download != nil || len(v.queued) > 0
+}
+
 func (v *pairedTransferV2) runReceiver() {
 	var r *fileManagerReceive
 	saved := make(map[uint64]fileManagerCheckpoint)
@@ -1036,6 +1043,7 @@ func (v *pairedTransferV2) runReceiver() {
 			delete(saved, r.id)
 		}
 		r = nil
+		v.receiving.Store(false)
 	}
 	defer func() {
 		if r != nil {
@@ -1099,8 +1107,10 @@ func (v *pairedTransferV2) runReceiver() {
 					continue
 				}
 				var err error
+				v.receiving.Store(true)
 				r, err = v.newReceiver(f, saved)
 				if err != nil {
+					v.receiving.Store(false)
 					_ = v.dc.Send(fileManagerPacket(transfer.ResumeRejectFrame, f.id, nil))
 					if a := f.download; a != nil {
 						a.finish(transfer.ResumeResult{}, errFileManagerFailed)

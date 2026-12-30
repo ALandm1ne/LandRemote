@@ -101,11 +101,35 @@ func (w *workerControl) serve(ctx context.Context, loc installationLocator, cons
 	}
 }
 
+// reserve publishes an update under this same mutex. The reservation stays
+// exclusive even after the retiring host releases S0. Existing-session
+// cleanup and emergency restrictions deliberately bypass this check.
+func (w *workerControl) tryAdmission(updates *serviceUpdates) bool {
+	if !w.admission.TryLock() {
+		return false
+	}
+	if updates != nil && updates.active.Load() != nil {
+		w.admission.Unlock()
+		return false
+	}
+	return true
+}
+
 // The service owns S0. The verified session owner supplies the grant without
 // a lease. Only the independent heartbeat pump can issue or renew one.
-func (w *workerControl) admit(store *winsecurestore.Store, s ExecutionSnapshot, reconnect bool, drain func() error) error {
-	if !w.admission.TryLock() {
+func (w *workerControl) admit(store *winsecurestore.Store, updates *serviceUpdates, s ExecutionSnapshot, reconnect bool, drain func() error) error {
+	fence := func() {
+		current := w.gate.Snapshot()
+		if reconnect && current.Session != "" && current.Session == s.Session && current.Peer == s.Peer {
+			w.gate.ApplyDenial(current.GrantDenyFloor, revokeSession)
+			return
+		}
 		w.gate.Invalidate()
+	}
+	if !w.tryAdmission(updates) {
+		if reconnect {
+			fence()
+		}
 		return manageipc.ErrBusy
 	}
 	defer w.admission.Unlock()
@@ -125,7 +149,7 @@ func (w *workerControl) admit(store *winsecurestore.Store, s ExecutionSnapshot, 
 	}
 	if reconnect {
 		if w.activity == nil || drain == nil {
-			w.gate.Invalidate()
+			fence()
 			return manageipc.ErrAccessDenied
 		}
 		return winservice.ReconnectAdmissionTryOnly(ownedActivity{w.activity, w}, func() error {
@@ -136,7 +160,7 @@ func (w *workerControl) admit(store *winsecurestore.Store, s ExecutionSnapshot, 
 				return manageipc.ErrAccessDenied
 			}
 			return nil
-		}, w.gate.Invalidate, func() error {
+		}, fence, func() error {
 			if err := drain(); err != nil {
 				return err
 			}
@@ -217,6 +241,8 @@ func (w *workerControl) controlPump(ctx context.Context, c *winmanage.Conn, a *w
 		}
 		var payload any = s
 		if a != nil {
+			frameData.Host = a.host.frame(s, frameData.Viewer != nil)
+			frameData.Update = a.updates.frame(frameData)
 			payload = frameData
 		}
 		raw, err := json.Marshal(payload)
@@ -259,6 +285,9 @@ func (w *workerControl) controlPump(ctx context.Context, c *winmanage.Conn, a *w
 			default:
 				return winmanage.ErrIdentity
 			}
+		}
+		if a != nil && (!a.host.accept(ctx, frameData, &ack) || !a.updates.accept(frameData, &ack)) {
+			return winmanage.ErrIdentity
 		}
 		if w.audio != nil {
 			// The old snapshot and response remain wire compatible. A legacy

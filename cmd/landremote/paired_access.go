@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"sync/atomic"
 	"time"
@@ -109,6 +110,7 @@ func (h *pairedHostInput) configureAccess(cfg PairedVideoHostConfig, rec rendezv
 }
 
 func (h *pairedHostInput) invalidateLocked() {
+	h.presentation = remotePresentation{}
 	a := &h.access
 	if !a.exhausted {
 		a.state.Revision++
@@ -457,6 +459,12 @@ func (h *pairedHostInput) issue() (winmedia.FrameTag, bool) {
 		return winmedia.FrameTag{}, false
 	}
 	f, ok := h.active.IssueFrame()
+	if ok {
+		if h.presentation.epoch != f.Epoch {
+			h.presentation = remotePresentation{epoch: f.Epoch}
+		}
+		h.presentation.issued = f.Serial
+	}
 	if ok && h.scope.OrdinaryOnly {
 		m := h.mobile
 		if m == nil || m.execution.Closed() || m.source.reply(m.now(), 1).State != media.LeaseRunning {
@@ -558,6 +566,16 @@ func (h *pairedHostInput) dispatch(ih *input.Host, bound bool, m webrtc.DataChan
 		return input.ErrPaused
 	}
 	err := dispatchDesktopInput(ih, true, m)
+	// The input host has already authenticated the issued proof. Never
+	// advance the update barrier on a heartbeat, replay, or stale receipt.
+	if err == nil && len(m.Data) == 33 && m.Data[0] == inputwire.MsgPresented {
+		p := &h.presentation
+		serial := binary.BigEndian.Uint64(m.Data[9:])
+		if p.epoch == binary.BigEndian.Uint64(m.Data[1:]) && serial > p.presented && serial <= p.issued {
+			p.presented = serial
+			p.at = time.Now()
+		}
+	}
 	if err == nil && len(m.Data) != 0 && m.Data[0] == inputwire.MsgInput {
 		h.lastInputNano.Store(time.Now().UnixNano())
 	}

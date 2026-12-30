@@ -319,6 +319,8 @@ func bindWorkbench(ctx context.Context, m *serviceManager, process winservice.Wo
 		return err
 	}
 	authority.pair.start = authority.startPairing
+	authority.updates = newServiceUpdates(ctx, authority)
+	authority.host = newB2HostManager(authority, serviceRemoteAllowed, serviceDisplayDir())
 	authority.serveWorkbench(ctx, m.loc, &m.console)
 	return nil
 }
@@ -384,6 +386,8 @@ type workbenchAuthority struct {
 	client   winmanage.Image
 	pair     managedPairService
 	viewers  managedServiceViewers
+	host     *b2HostManager
+	updates  *serviceUpdates
 	store    *winsecurestore.Store
 	guard    ApprovalGuard
 	writerMu sync.Mutex
@@ -468,7 +472,7 @@ func (a *workbenchAuthority) watchApproval(ctx context.Context) {
 
 func (a *workbenchAuthority) startPairing(parent context.Context, p approvalPrincipal, run func(context.Context, managedstate.Snapshot) error) (result error) {
 	w := a.control
-	if !w.admission.TryLock() {
+	if !w.tryAdmission(a.updates) {
 		return manageipc.ErrBusy
 	}
 	defer w.admission.Unlock()
@@ -581,7 +585,7 @@ func (a *workbenchAuthority) pause() (func(), error) {
 	w := a.control
 	// A standby Worker is physically quiescent. Never display a sensitive
 	// confirmation over a live session or presume a missing ACK is a drain.
-	if !w.admission.TryLock() {
+	if !w.tryAdmission(a.updates) {
 		return nil, manageipc.ErrBusy
 	}
 	check := func() error {
@@ -922,6 +926,9 @@ func (a *workbenchAuthority) Execute(ctx context.Context, c winmanage.Caller, cm
 			}
 			r.Body.Page = []manageipc.Projection{{ID: d.Current.InstallationID, Status: status, Revision: a.activity.Load()}}
 			w.admission.Unlock()
+			if status == "idle" && a.updates != nil {
+				a.updates.offer(p, &r)
+			}
 		}
 	case "inbound.list":
 		if s := w.gate.Snapshot(); s.Session != "" {
@@ -1004,9 +1011,11 @@ type managedViewGrant struct {
 
 type managedViewFrame struct {
 	ExecutionSnapshot
-	Viewer       *managedViewGrant `json:"viewer,omitempty"`
-	TicketHandle uint64            `json:"viewer_ticket_handle,string,omitempty"`
-	Stop         bool              `json:"viewer_stop,omitempty"`
+	Host         *b2HostFrame       `json:"host,omitempty"`
+	Update       *workerUpdateFrame `json:"update,omitempty"`
+	Viewer       *managedViewGrant  `json:"viewer,omitempty"`
+	TicketHandle uint64             `json:"viewer_ticket_handle,string,omitempty"`
+	Stop         bool               `json:"viewer_stop,omitempty"`
 }
 
 type managedServiceViewers struct {
@@ -1064,7 +1073,7 @@ func (a *workbenchAuthority) viewerRequest(ctx context.Context, c winmanage.Call
 			return manageipc.Reply{Code: "ok"}
 		}
 	}
-	if !w.admission.TryLock() {
+	if !w.tryAdmission(a.updates) {
 		return busy
 	}
 	locked := true
@@ -1278,6 +1287,10 @@ func runManagedViewWorker(ctx context.Context, loc installationLocator, args []s
 		defer h.audio.close()
 	}
 	endpoint := &managedWorkerEndpoint{workerEndpoint: h, ctx: ctx, loc: loc, console: &console, login: login}
+	endpoint.updates = newWorkerUpdates(endpoint)
+	defer endpoint.updates.close()
+	endpoint.host = newB2HostWorker(endpoint, endpoint.updates.service(), serviceDisplayDir())
+	defer endpoint.host.close()
 	defer func() {
 		if endpoint.live != nil {
 			endpoint.live.cancel()
@@ -1304,7 +1317,7 @@ func runManagedViewWorker(ctx context.Context, loc installationLocator, args []s
 		done()
 		if err != nil {
 			h.gate.Invalidate()
-			if ctx.Err() != nil || h.gate.Snapshot().Session == "" {
+			if ctx.Err() != nil || h.gate.Snapshot().Session == "" || h.gate.Snapshot().Receipts.Complete() {
 				return nil
 			}
 			return err
@@ -1317,6 +1330,8 @@ func runManagedViewWorker(ctx context.Context, loc installationLocator, args []s
 // listener drain run independently of the boot-clock lease renewal.
 type managedWorkerEndpoint struct {
 	*workerEndpoint
+	host    *b2HostWorker
+	updates *workerUpdates
 	ctx     context.Context
 	loc     installationLocator
 	console *winmanage.Console
@@ -1366,6 +1381,9 @@ func (h *managedWorkerEndpoint) Execute(ctx context.Context, c winmanage.Caller,
 	r := h.workerEndpoint.Execute(ctx, c, cmd)
 	if r.Code != "ok" {
 		return r
+	}
+	if !h.updates.apply(f, &r) || !h.host.apply(f, &r) {
+		return deny
 	}
 	if l := h.live; l != nil && (f.Viewer == nil || *f.Viewer != l.grant) {
 		select {
@@ -1520,6 +1538,9 @@ func (v *managedViewHandler) Execute(ctx context.Context, c winmanage.Caller, cm
 // additional S0 covers the signaling client and any pending synchronous I/O.
 func (h *managedWorkerEndpoint) runViewer(ctx context.Context, l *managedWorkerViewer, c *winmanage.Conn) (clean bool) {
 	clean = true
+	if !h.host.waitIdle(ctx) {
+		return false
+	}
 	store, err := openMachineStore(h.loc)
 	if err != nil {
 		return

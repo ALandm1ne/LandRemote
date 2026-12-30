@@ -68,6 +68,7 @@ type managedBackend struct {
 	viewer         managedViewerSlot
 	dialViewer     func(context.Context, manageipc.Reply) (managedViewConnection, error)
 	exchange       managedExchange
+	openUpdate     func(context.Context, serviceUpdateRoute, serviceInstallIntent) (updateTransaction, error)
 	elevate        func(string) error
 	approvalID     string
 	approvalStatus string

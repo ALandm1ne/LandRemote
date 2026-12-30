@@ -330,6 +330,10 @@ func (b *desktopBridge) beginDesktopUpdate(ctx context.Context, q desktopRequest
 			reply.Update = initial
 		}
 		reply.Update.UpdateNegotiated = b.updateNegotiated
+		if reply.Update.State == "ready" {
+			route := b.serviceInstallRoute(ctx, reply.Update)
+			reply.Update.UACFreeEligible, reply.Update.UACFreeReason = route.eligible(), route.reason
+		}
 		if b.updateNegotiated {
 			b.updater.mu.Lock()
 			cfg := b.updater.config

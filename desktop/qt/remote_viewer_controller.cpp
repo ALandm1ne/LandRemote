@@ -1,4 +1,5 @@
 #include "remote_viewer_controller.h"
+#include "bridge.h"
 #include "viewer_shortcuts.h"
 #include "viewer_surface.h"
 #include "frameless_win.h"
@@ -204,6 +205,22 @@ void RemoteViewerController::workspaceChanged(bool pending)
     emit viewportChanged();
 }
 
+QVariantMap RemoteViewerController::remoteHostUpdate() const
+{
+    auto result = remoteUpdate_;
+    if (!result.isEmpty() && (!updateBridge_ || closing_ || !control() || generation_ != updateGeneration_))
+        result["eligible"] = false;
+    return result;
+}
+
+bool RemoteViewerController::requestRemoteHostUpdate()
+{
+    if (!remoteHostUpdate().value("eligible").toBool() || generation_ <= 0 || !pipe_ || !last_.seq
+        || safetyVeil() || !window_ || !window_->isActive() || !window_->isExposed()) return false;
+    setLocalUiActive(false);
+    return active() && updateBridge_ && updateBridge_->requestViewerUpdate(viewerSessionId_, generation_);
+}
+
 bool RemoteViewerController::open(QQuickWindow *w, render::D3D11SurfaceItem *surface, QVariantMap descriptor)
 {
     if (window_ || !w || !surface) return false;
@@ -212,6 +229,17 @@ bool RemoteViewerController::open(QQuickWindow *w, render::D3D11SurfaceItem *sur
     window_ = w;
     surface_ = surface;
     requestedReadOnly_ = descriptor.value("readOnly").toBool();
+    viewerSessionId_ = descriptor.value("sessionId").toString();
+    updateBridge_ = qobject_cast<Bridge *>(descriptor.value("_viewerBridge").value<QObject *>());
+    if (updateBridge_ && !viewerSessionId_.isEmpty()) {
+        connect(updateBridge_, &Bridge::viewerUpdateChanged, this,
+                [this](const QString &id, qint64 generation, const QVariantMap &status) {
+            if (closing_ || viewerSessionId_ != id || generation < updateGeneration_) return;
+            updateGeneration_ = generation;
+            remoteUpdate_ = status;
+            emit changed();
+        });
+    }
     pipeV2_ = QJsonValue::fromVariant(descriptor.value("pipeVersions")).toArray().contains(2);
     if (pipeV2_) media::mergeVideoPrefs(media_, {});
     audioOutputControls_ = QJsonValue::fromVariant(descriptor.value("audioOutputControls")).toBool();

@@ -122,6 +122,8 @@ type DesktopUpdateStatus struct {
 	ReleaseID             string              `json:"releaseId"`
 	DownloadID            string              `json:"downloadId"`
 	SignatureVerified     bool                `json:"signatureVerified"`
+	UACFreeEligible       bool                `json:"uacFreeEligible"`
+	UACFreeReason         string              `json:"uacFreeReason,omitempty"`
 	SecurityCritical      bool                `json:"securityCritical"`
 	DownloadDeferred      bool                `json:"downloadDeferred"`
 	CheckingInBackground  bool                `json:"checkingInBackground"`
@@ -1024,7 +1026,11 @@ func (u *appUpdater) startInstall(permit installPermit, run func(context.Context
 	op := u.beginLocked("install", originManual, 0)
 	u.installing = op
 	u.transactionPhase = "preparing"
-	initial := u.setInstallPhaseLocked("authorizing", "正在请求 Windows 管理员授权…", false)
+	message := "正在请求 Windows 管理员授权…"
+	if permit.ServiceIntent {
+		message = "系统服务正在独立下载并校验官方更新…"
+	}
+	initial := u.setInstallPhaseLocked("authorizing", message, false)
 	u.workers.Go(func() {
 		defer u.finish(op)
 		run(op.ctx)
