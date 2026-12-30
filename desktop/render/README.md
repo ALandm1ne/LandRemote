@@ -1,6 +1,6 @@
 # Windows Qt Quick：同设备 D3D11 纹理呈现
 
-`LandRemote::QtD3D11Surface` 是独立的 **C++ Qt Quick item 静态库**（Windows、C++17、Qt 6.8+）。它把已经准备好的不透明 RGBA8 纹理交给 scene graph 的 image node。没有解码器、窗口/交换链创建、CPU 图片上传或跨进程句柄协议；也不会替宿主选择其他图形后端。不是可单独 `import` 的 QML 模块。原生接口按当前 Qt SDK 重编；此处实测版本是 6.8.3，不承诺跨版本二进制兼容。
+`LandRemote::QtD3D11Surface` 是独立的 **C++ 静态库**（Windows、C++17、Qt 6.8+）。默认 SDR 路径由 `D3D11SurfaceItem` 把已经准备好的不透明 RGBA8 纹理交给 scene graph 的 image node，窗口和交换链归 Quick 管理。独立的 `HdrPresenter` 需要宿主显式接入。原生接口按当前 Qt SDK 重编；此处实测版本是 6.8.3，不承诺跨版本二进制兼容。
 
 ## 接入与线程契约
 
@@ -46,6 +46,19 @@ auto hit = ClientPxToRemoteNormalized(layout, point.x, point.y);
 
 `feed->stats()` 给出线程安全快照：`submitted`（非空入槽）、`superseded`（尚未导入就被覆盖）、`wrapped`（已装到 image node）、`rejected`（sync 拒绝）、`discardedOnClose`（销毁时丢弃的待处理帧）。`lastSync` 给出最近一次处理结果，如 `ForeignDevice`、`UnsupportedFormat`、`SoftwareAdapter`、`Cleared`。提交与 sync 异步；**`wrapped` 不是 `Present()`，也不计解码、扫描输出或物理帧率**。
 
+## 独立 HDR 呈现器
+
+现有查看器仍走 SDR。换代时，GUI 线程调用 `invalidatePresentation()` 清空 SDR 的已显示回执、尺寸和待导入纹理。仅撤销回执并保留布局尺寸时沿用 `revokePresentation()`。两者都会推进可见性代际，旧节点在下次同步时退役。
+
+新窗口通过 `<landremote/render/hdr_presenter.h>` 使用专属 HWND。窗口、离屏 Quick、解码复制池和呈现器共享同一个 D3D11 设备，宿主串行提交 immediate context 命令。
+
+1. 窗口曝光、显示器变化、全屏、DPI 或尺寸变化时，在 GUI 线程调用 `configure`。它核对实际输出、适配器、PQ 模式和白电平。返回 `S_FALSE` 时暂停并等待重新探测。输出不支持或设备失效时隐藏旧画面，交由会话层恢复 SDR。
+2. 配置确认成功后调用 `acknowledge`。用 `setLayout` 提交物理像素布局及画布原点，解码前保存 `ticket()`。调用方负责校验码流、时间戳和 P010 复制结果，迟到帧不得换用新 ticket。
+3. 在 Quick 的 `endFrame()` 之后调用 `present`。视频由 P010 解包到线性 BT.2020 FP16，合成预乘 sRGB RGBA8 界面后写入 RGB10A2 PQ 交换链。静态画面仍需轮询 `refreshOutput`，白电平变化时用最新界面调用 `redraw`。失焦、隐藏、取消配置和关闭时立即 `invalidate`。
+4. `presented()` 只返回当代实际提交成功的帧。输入授权另查焦点、FrameTag 和权限。即使提交失败，也必须保留纹理租约至返回的非空 `SamplingDone` 查询完成。设备丢失时隔离旧池。
+
+独立测试在下方 CMake 配置中加 `-DLANDREMOTE_HDR_SELFTEST=ON`，再执行 `ctest --test-dir $out -L hdr -V --no-tests=error`。默认关闭。回执测试无需 HDR 屏。WARP 和硬件合成测试使用合成 P010 与真实离屏 Quick 纹理。原生窗口测试只在已启用 PQ 的输出上核验交换链，环境不支持时返回 77，不更改系统 HDR 开关。
+
 ## 离屏自检与复现
 
 `viewport_geometry_test` 独立验证几何、输入往返、平移、窗口和偏好。仅运行纯 C++ 测试时可传 `-DLANDREMOTE_RENDER_GEOMETRY_ONLY=ON -DBUILD_TESTING=ON`，无需 Qt 或图形设备。完整离屏自检还在 WARP 和硬件设备上检查 1:1 奇数偏移裁剪后的像素与过滤方式。
@@ -81,6 +94,6 @@ ctest --test-dir $out -V --no-tests=error
 
 ## 与产品硬解器的接缝
 
-`LandRemote::QtD3D11Surface` 仍只接独立的 RGBA8 纹理，不接 NV12 或跨设备句柄。上游 [QtSurfaceDecoder 与同码流验收](../decoder/README.md) 已把产品 MFT 的 NV12 sample/slice 在同一 device 上转换成这种纹理，并用 60 个固定 AU 通过了离屏对照。桌面查看器已通过本地管道接收 Go 网络 Sink 的 AU，在实际窗口交换后发送回执。两份自检各自限定了证据范围，不把 Qt 导入算作 `Present()`。
+`D3D11SurfaceItem` 仍只接独立的 RGBA8 纹理，不接 NV12 或跨设备句柄。上游 [QtSurfaceDecoder 与同码流验收](../decoder/README.md) 已把产品 MFT 的 NV12 sample/slice 在同一 device 上转换成这种纹理，并用 60 个固定 AU 通过了离屏对照。桌面查看器已通过本地管道接收 Go 网络 Sink 的 AU，在实际窗口交换后发送回执。两份自检各自限定了证据范围，不把 Qt 导入算作 `Present()`。
 
 Qt 6.8 公共契约：[D3D11 纹理导入](https://doc.qt.io/qt-6.8/qnativeinterface-qsgd3d11texture.html)（仅 2D RGBA；不接管原纹理，仅在渲染线程调用）、[指定已有设备与 context](https://doc.qt.io/qt-6.8/qquickgraphicsdevice.html#fromDeviceAndContext)、[item 渲染线程回调](https://doc.qt.io/qt-6.8/qquickitem.html#updatePaintNode)、[离屏 RenderControl](https://doc.qt.io/qt-6.8/qquickrendercontrol.html)。

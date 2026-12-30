@@ -64,6 +64,7 @@ private:
     explicit D3D11SurfaceFeed(QQuickItem *item) : receiver_(item) {}
     SubmitResult enqueue(SurfaceFrame frame);
     std::optional<SurfaceFrame> take();
+    void discardPending();
     void record(SyncResult result);
     void close();
 
@@ -100,7 +101,10 @@ public:
 
     Commit shownCommit(bool forInput = false) const;
     AppliedViewport canvasIdentity() const;
+    // Both retire the current visibility epoch on the GUI thread. Revocation
+    // keeps size hints for relayout. Invalidation also forgets the old source.
     void revokePresentation();
+    void invalidatePresentation();
     QRectF viewportRect() const;
     QSize physicalSize() const;
     int frameWidth() const { return presented_.width; }
@@ -154,7 +158,6 @@ private:
     QMetaObject::Connection swap_, swappedGui_, invalidated_, lostGui_, visibility_, screen_;
     void attachWindow(QQuickWindow *w);
     void updatePhysicalGeometry();
-    void resetPresentation();
     const AdapterPolicy adapterPolicy_;
     const std::shared_ptr<D3D11SurfaceFeed> feed_;
 };

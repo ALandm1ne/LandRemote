@@ -135,8 +135,8 @@ func ValidateVideoFormat(f VideoFormat) error {
 		!media.FitsVideoDimensions(max(2, f.MaxWidth), max(2, f.MaxHeight), top.MaxWidth, top.MaxHeight) {
 		return errors.New("video: invalid dimension limit")
 	}
-	if f.ColorSpace != ColorSpaceSDR && !(f.ColorSpace == ColorSpaceHDR10 && f.BitDepth == 10) {
-		return errors.New("video: unsupported color space or depth")
+	if _, err := ResolveVideoColor(f); err != nil {
+		return err
 	}
 	mode := videoMode{f.Codec, f.Profile, f.Chroma, f.BitDepth, f.Framing}
 	if !slices.Contains(videoModes[:], mode) {
@@ -157,17 +157,19 @@ func (c VideoCodecCaps) supports(f VideoFormat) bool {
 	}
 }
 
-func (f VideoFormat) limitedBy(c VideoEndpointCaps) VideoFormat {
-	limit := func(a, b uint32) uint32 {
-		if a == 0 || b == 0 {
-			return max(a, b)
-		}
-		return min(a, b)
+// A missing upper bound never removes a bound set by the other endpoint.
+func videoLimit(a, b uint32) uint32 {
+	if a == 0 || b == 0 {
+		return max(a, b)
 	}
-	f.MaxWidth = limit(f.MaxWidth, c.MaxWidth)
-	f.MaxHeight = limit(f.MaxHeight, c.MaxHeight)
-	f.MaxFPS = limit(f.MaxFPS, c.MaxFPS)
-	f.MaxAU = limit(f.MaxAU, maxVideoAU)
+	return min(a, b)
+}
+
+func (f VideoFormat) limitedBy(c VideoEndpointCaps) VideoFormat {
+	f.MaxWidth = videoLimit(f.MaxWidth, c.MaxWidth)
+	f.MaxHeight = videoLimit(f.MaxHeight, c.MaxHeight)
+	f.MaxFPS = videoLimit(f.MaxFPS, c.MaxFPS)
+	f.MaxAU = videoLimit(f.MaxAU, maxVideoAU)
 	return f
 }
 
@@ -210,13 +212,14 @@ func BuildControllerVideoOffer(caps VideoEndpointCaps, preferredCodec string, pr
 }
 
 // NegotiateVideoFormat reports whether the result needs a v2 echo, including
-// when a nonempty offer has to fall back to baseline.
+// when a nonempty offer has to fall back to baseline. These legacy codec
+// flags cannot establish HDR support. Use SelectVideoMode for that path.
 func NegotiateVideoFormat(hello *VideoHelloV2, hostEncodeCaps VideoEndpointCaps, controlMode bool) (VideoFormat, bool) {
 	if hello == nil || len(hello.Formats) == 0 {
 		return BaselineH264VideoFormat(), false
 	}
 	for _, f := range hello.Formats {
-		if ValidateVideoFormat(f) != nil {
+		if f.ColorSpace != ColorSpaceSDR || ValidateVideoFormat(f) != nil {
 			continue
 		}
 		support := hostEncodeCaps.Codecs[f.Codec]
@@ -241,7 +244,11 @@ func VerifyVideoSDPAgreement(ready *VideoReadyV2, sdp *VideoSDPV2) error {
 	if ready == nil || sdp == nil || strings.TrimSpace(ready.SelectionID) == "" || ready.SelectionID != sdp.SelectionID {
 		return errors.New("video: missing or mismatched selection")
 	}
-	if err := ValidateVideoFormat(ready.Format); err != nil {
+	if ready.Format.ColorSpace == ColorSpaceHDR10 {
+		if err := ValidateLiveVideoFormat(ready.Format); err != nil {
+			return err
+		}
+	} else if err := ValidateVideoFormat(ready.Format); err != nil {
 		return err
 	}
 	if ready.Format != sdp.Format || ready.Digest != sdp.Digest || ready.Digest != ready.Format.Digest() {

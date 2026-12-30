@@ -247,10 +247,18 @@ func (p Prefs) Validate() error {
 func (s *Store) LoadExisting() (Config, error) {
 	storeMu.Lock()
 	defer storeMu.Unlock()
-	data, err := os.ReadFile(s.path)
+	snapshot, err := s.openSnapshot(false)
 	if err != nil {
 		return Config{}, err
 	}
+	defer snapshot.dir.Close()
+	if snapshot.original.info == nil {
+		return Config{}, &os.PathError{Op: "open", Path: s.path, Err: os.ErrNotExist}
+	}
+	return decodeEditable(snapshot.original.data)
+}
+
+func decodeEditable(data []byte) (Config, error) {
 	c, err := decode(data)
 	if err == nil {
 		err = checkEditable(data)

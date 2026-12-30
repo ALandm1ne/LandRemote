@@ -23,6 +23,28 @@ func TestTriStatePatchZeroAndInherit(t *testing.T) {
 	}
 }
 
+func TestHDRDeviceEdit(t *testing.T) {
+	c := DefaultConfig()
+	var mode HDRPreferenceMode
+	if err := json.Unmarshal([]byte(`"on"`), &mode); err != nil || mode != HDROn {
+		t.Fatal("valid mode rejected", mode, err)
+	}
+	for _, bad := range []string{`null`, `""`, `"unknown"`, `false`, `{"mode":"on"}`} {
+		if err := json.Unmarshal([]byte(bad), &mode); !errors.Is(err, ErrInvalidPatch) || mode != HDROn {
+			t.Fatalf("invalid HDR mode %s: %v", bad, err)
+		}
+	}
+	if !errors.Is(mode.ApplyTo(&c, ""), ErrInvalidPatch) || !reflect.DeepEqual(c, DefaultConfig()) {
+		t.Fatal("device edit reached global preferences")
+	}
+	if err := mode.ApplyTo(&c, "a"); err != nil || !c.ForPeer("a").Media.HDR {
+		t.Fatal(err)
+	}
+	if err := HDRInherit.ApplyTo(&c, "a"); err != nil || len(c.Peers) != 0 {
+		t.Fatal("HDR reset kept a wholly inherited device")
+	}
+}
+
 func TestViewportPatchExplicitChoices(t *testing.T) {
 	c := DefaultConfig()
 	edit := func(peer string, p ViewportPatch) {
