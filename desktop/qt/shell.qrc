@@ -19,6 +19,7 @@
     <file>ui/SignalPane.qml</file>
     <file>ui/DiagPane.qml</file>
     <file>ui/RemoteViewerWindow.qml</file>
+    <file alias="components/AssistWorkspace.qml">../components/AssistWorkspace.qml</file>
     <file alias="components/AudioOutputSelector.qml">../components/AudioOutputSelector.qml</file>
     <file alias="components/ControlCenterContent.qml">../components/ControlCenterContent.qml</file>
     <file alias="components/DeviceWorkspace.qml">../components/DeviceWorkspace.qml</file>

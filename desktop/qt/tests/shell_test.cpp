@@ -13,6 +13,7 @@
 #include <QtEndian>
 #include <QUuid>
 #include <QApplication>
+#include <QClipboard>
 #include <QDesktopServices>
 #include <QFontInfo>
 #include <QFontDatabase>
@@ -3385,6 +3386,315 @@ private slots:
         QCOMPARE(f.trace().count("opened"), 1); QVERIFY(f.trace().endsWith("closed\n"));
         QCOMPARE(f.trace().count("\"deviceId\":\"synthetic-id\""), 2); QVERIFY(f.trace().contains("\"mode\":\"exit\""));
     }
+    void assistState_data() {
+        QTest::addColumn<QByteArray>("scenario");
+        QTest::newRow("omitted") << QByteArray("assist-omitted");
+        QTest::newRow("controller-unavailable") << QByteArray("assist-offline");
+        const auto invalid = [](const char *name, const QString &field, const QJsonValue &value) {
+            QTest::newRow(name) << "assist-state" + QJsonDocument(QJsonObject{{field, value}}).toJson(QJsonDocument::Compact);
+        };
+        for (auto name : {"available", "allowIncoming", "inboundActive", "inboundCanRevoke", "inboundCanDisconnect"})
+            invalid(name, name, 1);
+        for (auto name : {"reason", "hostError", "outboundError"}) invalid(name, name, QString(257, 'x'));
+        invalid("id", "deviceId", "12345678");
+        invalid("id-newline", "deviceId", "123456789\n");
+        invalid("id-numeric", "deviceId", 123456789);
+        invalid("formatted", "formattedDeviceId", QString(17, '0'));
+        invalid("code", "code", "ABCD1234");
+        invalid("lowercase", "code", "wuq4hacf");
+        invalid("code-newline", "code", "WUQ4HACF\n");
+        invalid("policy", "refreshPolicy", "daily");
+        invalid("host", "hostPhase", "idle");
+        invalid("control", "inboundControlPolicy", "on");
+        invalid("outbound", "outboundPhase", "active");
+        invalid("target", "outboundTargetId", "976 035 642");
+        invalid("history-type", "recentIds", "123456789");
+        invalid("history-number", "recentIds", QJsonArray{123456789});
+        invalid("history-code", "recentIds", QJsonArray{"123456789","WUQ4HACF"});
+        QJsonArray recent;
+        for (int i = 0; i < 11; ++i) recent.append(QString::number(100000000 + i));
+        invalid("history-length", "recentIds", recent);
+    }
+    void assistState() {
+        QFETCH(QByteArray, scenario);
+        Fixture f(scenario);
+        Bridge b;
+        const QVariantMap defaults{
+            {"available",false},{"reason",""},{"allowIncoming",false},{"deviceId",""},{"formattedDeviceId",""},
+            {"code",""},{"refreshPolicy","after_session"},{"hostPhase","disabled"},{"hostError",""},
+            {"inboundActive",false},{"inboundControlPolicy","allowed"},{"inboundCanRevoke",false},
+            {"inboundCanDisconnect",false},{"outboundPhase","idle"},{"outboundTargetId",""},
+            {"outboundError",""},{"recentIds",QVariantList{}}};
+        QCOMPARE(b.assistState(), defaults);
+        QSignalSpy changed(&b, &Bridge::assistStateChanged);
+        b.open(f.dir.path());
+        QTRY_VERIFY(b.available());
+        auto expected = defaults;
+        expected["available"] = true;
+        expected["allowIncoming"] = true;
+        expected["deviceId"] = "123456789";
+        expected["formattedDeviceId"] = "123 456 789";
+        expected["code"] = "QWER2345";
+        expected["hostPhase"] = "ready";
+        expected["recentIds"] = QVariantList{"677949564","012345678"};
+        QCOMPARE(b.assistState(), expected); // Unknown object from the backend is stripped.
+        QVERIFY(!changed.isEmpty());
+        changed.clear();
+        b.refresh();
+        QTRY_VERIFY(!b.busy());
+        QCOMPARE(b.available(), scenario == "assist-omitted");
+        QCOMPARE(b.assistState(), defaults);
+        QVERIFY(!changed.isEmpty());
+        if (scenario.startsWith("assist-state")) {
+            QVERIFY(b.devices().isEmpty());
+            QVERIFY(!b.updateEnabled());
+        }
+        b.shutdown();
+        QVERIFY(b.waitForShutdown());
+    }
+    void assistViewer_data() {
+        QTest::addColumn<QJsonObject>("patch");
+        QTest::newRow("ephemeral") << QJsonObject{};
+        QTest::newRow("paired-flag") << QJsonObject{{"ephemeral",false}};
+        QTest::newRow("string-flag") << QJsonObject{{"ephemeral","true"}};
+        QTest::newRow("unprefixed") << QJsonObject{{"deviceId","976035642"}};
+        QTest::newRow("paired-id") << QJsonObject{{"deviceId","synthetic-id"}};
+        QTest::newRow("wrong-length") << QJsonObject{{"deviceId","assist:97603564"}};
+        QTest::newRow("trailing-newline") << QJsonObject{{"deviceId","assist:976035642\n"}};
+        QTest::newRow("host-update") << QJsonObject{{"hostUpdateControls",true}};
+        QTest::newRow("clipboard") << QJsonObject{{"clipboardControls",true}};
+        QTest::newRow("pipe") << QJsonObject{{"pipeName","untrusted"}};
+        QTest::newRow("token") << QJsonObject{{"token",QString(63,'a')}};
+    }
+    void assistViewer() {
+        QFETCH(QJsonObject, patch);
+        Fixture f("assist-viewer" + QJsonDocument(patch).toJson(QJsonDocument::Compact));
+        Bridge b;
+        QSignalSpy started(&b, &Bridge::viewerSessionStarted);
+        b.open(f.dir.path());
+        QTRY_VERIFY(b.available());
+        b.startAssistConnect("976035642", "WUQ4HACF", true);
+        QTRY_VERIFY(!b.busy());
+        if (patch.isEmpty()) {
+            QCOMPARE(started.size(), 1);
+            const auto session = started.first().first().toMap();
+            QCOMPARE(session["deviceId"].toString(), "assist:976035642");
+            QVERIFY(session["ephemeral"].toBool() && session["readOnly"].toBool());
+            QVERIFY(!session["hostUpdateControls"].toBool() && !session["clipboardControls"].toBool());
+            QVERIFY(b.hasActiveViewer());
+            QCOMPARE(b.devices().size(), 1);
+            QCOMPARE(b.devices().first().toMap()["deviceId"].toString(), "synthetic-id");
+            QVERIFY(!b.requestRemoteHostUpdate());
+            b.stopViewer();
+            QTRY_VERIFY(!b.hasActiveViewer());
+            QCOMPARE(f.requests("assist-disconnect-outbound").size(), 1);
+            QVERIFY(f.requests("stop-viewer").isEmpty());
+        } else {
+            QVERIFY(started.isEmpty());
+            QVERIFY(!b.available() && !b.hasActiveViewer());
+        }
+        b.shutdown();
+        QVERIFY(b.waitForShutdown());
+    }
+    void assistActions() {
+        Fixture f("assist-inbound");
+        Bridge b;
+        b.open(f.dir.path());
+        QTRY_VERIFY(b.available());
+        b.setAssistRefreshPolicy("daily");
+        b.startAssistConnect("97603564", "WUQ4HACF");
+        b.startAssistConnect("976035642", "WUQ1HACF");
+        b.setAssistInboundControl("allowed");
+        b.removeAssistRecent("WUQ4HACF");
+        QVERIFY(!b.busy());
+        b.setAssistInboundControl("read-only"); QTRY_VERIFY(!b.busy());
+        b.disconnectAssistInbound(); QTRY_VERIFY(!b.busy());
+        b.setAssistEnabled(false); QTRY_VERIFY(!b.busy());
+        b.setAssistEnabled(true); QTRY_VERIFY(!b.busy());
+        b.refreshAssistCode(); QTRY_VERIFY(!b.busy());
+        for (auto policy : {"hourly","every_12h","every_24h","off","after_session"}) {
+            b.setAssistRefreshPolicy(policy);
+            QTRY_VERIFY(!b.busy());
+            QCOMPARE(b.assistState()["refreshPolicy"].toString(), policy);
+        }
+        b.startAssistConnect("976 035 642", "wuq4-ha cf"); QTRY_VERIFY(!b.busy());
+        b.disconnectAssistOutbound(); QTRY_VERIFY(!b.busy());
+        b.removeAssistRecent("677 949 564"); QTRY_VERIFY(!b.busy());
+        b.clearAssistRecent(); QTRY_VERIFY(!b.busy());
+        QVERIFY(b.available());
+        b.shutdown();
+        QVERIFY(b.waitForShutdown());
+        const auto check = [&f](const QString &op, QJsonObject fields = {}) {
+            fields["v"] = 1;
+            fields["op"] = op;
+            QCOMPARE(f.requests(op), QList<QJsonObject>{fields});
+        };
+        check("assist-set-inbound-control", {{"mode","read-only"}});
+        check("assist-disconnect-inbound");
+        QCOMPARE(f.requests("assist-set-enabled"), (QList<QJsonObject>{
+            {{"v",1},{"op","assist-set-enabled"},{"enabled",false}},
+            {{"v",1},{"op","assist-set-enabled"},{"enabled",true}}}));
+        check("assist-refresh-code");
+        const auto policies = f.requests("assist-set-refresh-policy");
+        QCOMPARE(policies.size(), 5);
+        QCOMPARE(policies.first(), (QJsonObject{{"v",1},{"op","assist-set-refresh-policy"},{"policy","hourly"}}));
+        // The synthetic peer checks the exact normalized code and redacts it before tracing.
+        check("assist-connect", {{"targetId","976035642"},{"code",""},{"readOnly",false}});
+        check("assist-disconnect-outbound");
+        check("assist-remove-recent", {{"targetId","677949564"}});
+        check("assist-clear-recent");
+    }
+    void assistWorkspace() {
+        // The offscreen QPA clipboard is local to this synthetic test process.
+        QCOMPARE(QGuiApplication::platformName(), "offscreen");
+        auto *clipboard = QGuiApplication::clipboard();
+        QVERIFY(clipboard);
+        const auto cleanup = qScopeGuard([&] { clipboard->clear(); });
+        const auto invite = QStringLiteral("【LandRemote】请协助我\n设备ID：976 035 642\n设备验证码: wuq4-hacf");
+        clipboard->setText(invite);
+        Workbench ui("assist");
+        auto *w = ui.window;
+        QVERIFY(w);
+        w->resize(960, 640);
+        auto &b = ui.bridge;
+        QTRY_VERIFY(b.available() && w->isActive());
+        const auto item = [w](const QString &name) {
+            return visibleItem(w->contentItem(), [&](QQuickItem *row) { return row->objectName() == name; });
+        };
+        const auto text = [&](const QString &name) {
+            auto *control = item(name);
+            return control ? control->property("text").toString() : QString{};
+        };
+        const auto activate = [&](const QString &name) {
+            auto *control = item(name);
+            return control && control->isEnabled() && QMetaObject::invokeMethod(control, "click");
+        };
+        const auto edit = [&](const QString &name, const QString &value) {
+            auto *input = item(name);
+            return input && input->setProperty("text", value) && QMetaObject::invokeMethod(input, "textEdited");
+        };
+        const auto refocus = [w] {
+            QWindow other;
+            other.show();
+            other.requestActivate();
+            QTRY_VERIFY(!w->isActive());
+            w->requestActivate();
+            QTRY_VERIFY(w->isActive());
+        };
+        QVERIFY(!ui.visible("assistancePanel"));
+        QVERIFY(click(w, "startAssistance"));
+        QTRY_VERIFY(ui.visible("assistClipboardHint"));
+        QCOMPARE(text("assistTargetIdInput"), "976 035 642");
+        QCOMPARE(text("assistTargetCodeInput"), "WUQ4HACF");
+        QCOMPARE(text("assistSelfId"), "123 456 789");
+        QCOMPARE(text("assistSelfCode"), "••••••••");
+        QVERIFY(item("assistConnectButton") && item("assistConnectButton")->isEnabled());
+        QVERIFY(ui.fixture.requests("assist-connect").isEmpty());
+        saveFixtureImage(w, "assist.png");
+        QVERIFY(edit("assistTargetIdInput", ""));
+        QVERIFY(!ui.visible("assistClipboardHint"));
+        QVERIFY(edit("assistTargetCodeInput", ""));
+        QVERIFY(!item("assistConnectButton")->isEnabled());
+        refocus();
+        QVERIFY(text("assistTargetIdInput").isEmpty() && text("assistTargetCodeInput").isEmpty());
+        QVERIFY(click(w, "myDevices") && click(w, "startAssistance"));
+        QVERIFY(!ui.visible("assistClipboardHint"));
+        QVERIFY(text("assistTargetIdInput").isEmpty() && text("assistTargetCodeInput").isEmpty());
+        // The same parsed values in changed text constitute a new invitation, but only on activation.
+        clipboard->setText(invite + "\n");
+        QCoreApplication::processEvents();
+        QVERIFY(text("assistTargetIdInput").isEmpty());
+        refocus();
+        QTRY_VERIFY(ui.visible("assistClipboardHint"));
+        QVERIFY(click(w, "assistReadOnlyButton"));
+        QVERIFY(!ui.visible("assistClipboardHint"));
+        QTRY_VERIFY(ui.visible("assistDisconnectButton") && !b.busy());
+        QCOMPARE(ui.fixture.requests("assist-connect").size(), 1);
+        QVERIFY(ui.fixture.requests("assist-connect").first()["readOnly"].toBool());
+        QVERIFY(click(w, "assistDisconnectButton"));
+        QTRY_VERIFY(!b.busy() && !ui.visible("assistOutboundStatus"));
+        QVERIFY(edit("assistTargetCodeInput", "WUQ1HACF"));
+        QVERIFY(!item("assistConnectButton")->isEnabled());
+        QVERIFY(edit("assistTargetCodeInput", "wuq4-hacf"));
+        QVERIFY(click(w, "assistConnectButton"));
+        QTRY_VERIFY(ui.visible("assistDisconnectButton") && !b.busy());
+        QCOMPARE(ui.fixture.requests("assist-connect").size(), 2);
+        QVERIFY(!ui.fixture.requests("assist-connect").last()["readOnly"].toBool());
+        QVERIFY(click(w, "assistDisconnectButton"));
+        QTRY_VERIFY(!b.busy());
+
+        QVERIFY(click(w, "assistToggleCodeVisibility"));
+        QCOMPARE(text("assistSelfCode"), "QWER2345");
+        QVERIFY(click(w, "assistCopyInviteButton"));
+        QVERIFY(text("assistCopyInviteButton").contains("已复制"));
+        QCOMPARE(clipboard->text(), QStringLiteral("【LandRemote】完整复制本消息，打开 LandRemote「远程协助」即可对我发起远程协助\n"
+                                                   "设备ID：123 456 789\n设备验证码：QWER2345"));
+        const QVariantMap unmatched{{"matched",false}};
+        QCOMPARE(b.inspectAssistClipboard(), unmatched);
+        QVERIFY(edit("assistTargetIdInput", "") && edit("assistTargetCodeInput", ""));
+        QVERIFY(click(w, "myDevices") && click(w, "startAssistance"));
+        QVERIFY(!ui.visible("assistClipboardHint"));
+        QVERIFY(text("assistTargetIdInput").isEmpty() && text("assistTargetCodeInput").isEmpty());
+        clipboard->setText(QString(invite).replace("976 035 642", "123456789"));
+        QCOMPARE(b.inspectAssistClipboard(), unmatched);
+        auto *htmlOnly = new QMimeData;
+        htmlOnly->setHtml("<p>【LandRemote】</p>\n设备ID：976035642\n设备验证码：WUQ4HACF");
+        clipboard->setMimeData(htmlOnly);
+        QCOMPARE(b.inspectAssistClipboard(), unmatched);
+
+        QVERIFY(click(w, "assistRefreshMenuButton"));
+        QTRY_VERIFY(item("assistRefreshNow") && item("assistPolicy_after_session"));
+        QVERIFY(item("assistPolicy_after_session")->property("checked").toBool());
+        saveFixtureImage(w, "assist-menu.png");
+        QVERIFY(activate("assistRefreshNow"));
+        QTRY_VERIFY(!b.busy() && b.assistState()["code"] == "ABCD6789");
+        QCOMPARE(ui.fixture.requests("assist-refresh-code").size(), 1);
+        QVERIFY(click(w, "assistRefreshMenuButton"));
+        QTRY_VERIFY(item("assistPolicy_hourly"));
+        QVERIFY(activate("assistPolicy_hourly"));
+        QTRY_VERIFY(!b.busy() && b.assistState()["refreshPolicy"] == "hourly");
+        QCOMPARE(ui.fixture.requests("assist-set-refresh-policy").size(), 1);
+        QVERIFY(activate("assistRecent_677949564"));
+        QCOMPARE(text("assistTargetIdInput"), "677 949 564");
+        QVERIFY(item("assistTargetCodeInput")->hasActiveFocus());
+        QVERIFY(activate("assistRemove_677949564"));
+        QTRY_VERIFY(!b.busy() && !item("assistRecent_677949564"));
+        QCOMPARE(ui.fixture.requests("assist-remove-recent").size(), 1);
+        QCOMPARE(ui.fixture.requests("assist-remove-recent").first()["targetId"].toString(), "677949564");
+        QVERIFY(click(w, "assistClearRecentButton"));
+        QTRY_VERIFY(!b.busy() && !ui.visible("assistRecentSection"));
+        QCOMPARE(ui.fixture.requests("assist-clear-recent").size(), 1);
+        QVERIFY(click(w, "assistAllowSwitch"));
+        QTRY_VERIFY(!b.busy() && !b.assistState()["allowIncoming"].toBool());
+        QVERIFY(!item("assistCopyInviteButton")->isEnabled());
+        QVERIFY(!b.copyAssistInvite());
+        b.shutdown();
+        QTRY_COMPARE(ui.stopped.count(), 1);
+    }
+    void assistInbound() {
+        Workbench ui("assist-inbound");
+        auto *w = ui.window;
+        QVERIFY(w);
+        QTRY_VERIFY(ui.visible("assistInboundStatus"));
+        QVERIFY(!ui.bridge.canDisconnect());
+        const auto status = [w] {
+            return w->findChild<QObject *>("assistInboundStatus")->property("text").toString();
+        };
+        QCOMPARE(status(), "临时远程协助中 · 允许键鼠");
+        QVERIFY(click(w, "startAssistance"));
+        QVERIFY(ui.visible("assistRevokeInbound") && ui.visible("assistEndInbound"));
+        saveFixtureImage(w, "assist-inbound.png");
+        QVERIFY(click(w, "assistRevokeInbound"));
+        QTRY_COMPARE(status(), "临时远程协助中 · 仅观看");
+        QCOMPARE(ui.fixture.requests("assist-set-inbound-control").size(), 1);
+        QVERIFY(click(w, "myDevices"));
+        QVERIFY(click(w, "assistEndInbound"));
+        QTRY_VERIFY(!ui.visible("assistInboundStatus"));
+        QCOMPARE(ui.fixture.requests("assist-disconnect-inbound").size(), 1);
+        QVERIFY(ui.fixture.requests("set-control").isEmpty() && ui.fixture.requests("disconnect").isEmpty());
+        ui.bridge.shutdown();
+        QTRY_COMPARE(ui.stopped.count(), 1);
+    }
     void transfers() {
         Fixture f("transfer"); Bridge b; QSignalSpy done(&b, &Bridge::shutdownComplete);
         b.open(f.dir.path()); QTRY_VERIFY(b.available());
@@ -3464,8 +3774,18 @@ private slots:
                 capture(w, "workbench-light-" + suffix);
                 QVERIFY(click(w, "startAssistance"));
                 capture(w, "assistance-light-" + suffix);
+                const auto captureAssistSizes = [&](const QString &mode) {
+                    if (scenario != "matrix-four") return;
+                    w->resize(560, 600);
+                    capture(w, "assistance-" + mode + "-narrow");
+                    w->resize(1280, 800);
+                    capture(w, "assistance-" + mode + "-wide");
+                    w->resize(960, 640);
+                };
+                captureAssistSizes("light");
                 theme(app, true);
                 capture(w, "assistance-dark-" + suffix);
+                captureAssistSizes("dark");
                 QVERIFY(click(w, "myDevices"));
                 capture(w, "workbench-dark-" + suffix);
             }

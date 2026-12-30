@@ -500,6 +500,70 @@ static int hostAudioControl()
     return 0;
 }
 
+struct AssistFixture {
+    QJsonObject state{
+        {"available",true},{"reason",""},{"allowIncoming",true},{"deviceId","123456789"},
+        {"formattedDeviceId","123 456 789"},{"code","QWER2345"},{"refreshPolicy","after_session"},
+        {"hostPhase","ready"},{"hostError",""},{"inboundActive",false},{"inboundControlPolicy","allowed"},
+        {"inboundCanRevoke",false},{"inboundCanDisconnect",false},{"outboundPhase","idle"},
+        {"outboundTargetId",""},{"outboundError",""},{"recentIds",QJsonArray{"677949564","012345678"}},
+        {"unexpected",QJsonObject{{"private","must not reach QML"}}}
+    };
+    QJsonObject viewer;
+
+    void reply(const QByteArray &scenario, const QJsonObject &req, QJsonObject &result)
+    {
+        const auto op = req["op"].toString();
+        // Negative cases patch one field of a known-good reply after initial synchronization.
+        const auto patch = [&](QJsonObject &obj) {
+            const auto fields = QJsonDocument::fromJson(scenario.sliced(scenario.indexOf('{'))).object();
+            for (auto it = fields.begin(); it != fields.end(); ++it) obj[it.key()] = it.value();
+        };
+        if (op == "refresh") {
+            if (scenario == "assist-omitted") return;
+            if (scenario == "assist-offline") result["controllerAvailable"] = false;
+            if (scenario.startsWith("assist-state{")) patch(state);
+        } else if (op == "assist-set-enabled") {
+            state["allowIncoming"] = req["enabled"];
+            state["hostPhase"] = req["enabled"].toBool() ? "ready" : "disabled";
+            state["code"] = req["enabled"].toBool() ? "QWER2345" : "";
+        } else if (op == "assist-refresh-code") {
+            state["code"] = "ABCD6789";
+        } else if (op == "assist-set-refresh-policy") {
+            state["refreshPolicy"] = req["policy"];
+        } else if (op == "assist-remove-recent") {
+            auto recent = state["recentIds"].toArray();
+            for (int i = recent.size()-1; i >= 0; --i)
+                if (recent.at(i) == req["targetId"]) recent.removeAt(i);
+            state["recentIds"] = recent;
+        } else if (op == "assist-clear-recent") {
+            state["recentIds"] = QJsonArray{};
+        } else if (op == "assist-set-inbound-control") {
+            state["inboundControlPolicy"] = req["mode"];
+            state["inboundCanRevoke"] = false;
+        } else if (op == "assist-disconnect-inbound") {
+            state["inboundActive"] = state["inboundCanRevoke"] = state["inboundCanDisconnect"] = false;
+            state["hostPhase"] = "ready";
+        } else if (op == "assist-connect") {
+            state["outboundTargetId"] = req["targetId"];
+            state["outboundPhase"] = "connected";
+            if (scenario.startsWith("assist-viewer{")) {
+                viewer = {{"sessionId","assist-session"},{"deviceId","assist:" + req["targetId"].toString()},
+                    {"deviceName","QA"},{"state","connecting"},{"readOnly",req["readOnly"]},{"token",QString(64,'a')},
+                    {"pipeName",QStringLiteral("\\\\.\\pipe\\landremote-qt-viewer-")+QString::number(QCoreApplication::applicationPid())},
+                    {"ephemeral",true},{"hostUpdateControls",false},{"clipboardControls",false}};
+                patch(viewer);
+            }
+        } else if (op == "assist-disconnect-outbound") {
+            viewer = {};
+            state["outboundPhase"] = "idle";
+            state["outboundTargetId"] = "";
+        }
+        if (!viewer.isEmpty()) result["viewerSession"] = viewer;
+        result["assist"] = state;
+    }
+};
+
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
@@ -568,6 +632,12 @@ int main(int argc, char **argv)
         update["releaseUrl"] = "https://github.com/test/desktop/releases/tag/1.3.0";
     bool inbound = scenario != "empty" && !showcase && !readyUpdate && !scenario.startsWith("service-action");
     if (scenario == "matrix-inbound") inbound = true;
+    AssistFixture assist;
+    if (scenario.startsWith("assist")) inbound = false;
+    if (scenario == "assist-inbound") {
+        assist.state["inboundActive"] = assist.state["inboundCanRevoke"] = assist.state["inboundCanDisconnect"] = true;
+        assist.state["hostPhase"] = "active";
+    }
     QJsonObject home{{"id","home"},{"name","家庭"},{"mode","signal_server"},{"url","wss://home.invalid/v1/ws"},
         {"tls_policy","system_ca"},{"token_required",true},{"hasToken",true},{"tokenRef","unexpected-secret"}};
     if (scenario == "campus") home["id"] = "builtin-default";
@@ -609,6 +679,11 @@ int main(int argc, char **argv)
             record(QByteArray::fromStdString(line));
         } else if (signaling || op.endsWith("-pair")) {
             record(QJsonDocument(QJsonObject{{"op",op}}).toJson(QJsonDocument::Compact));
+        } else if (op == "assist-connect") {
+            if (req["code"] != "WUQ4HACF") return 7;
+            auto redacted = req;
+            redacted["code"] = "";
+            record(QJsonDocument(redacted).toJson(QJsonDocument::Compact));
         } else if (op == "set-update-config") {
             auto redacted = req;
             redacted["token"] = "";
@@ -834,6 +909,7 @@ int main(int argc, char **argv)
             reply["viewerSession"] = QJsonObject{{"sessionId","fixture-session"},{"deviceId","synthetic-id"},
                 {"deviceName","QA"},{"state","connecting"},{"readOnly",true},{"token",QString(64,'a')},
                 {"pipeName",QStringLiteral("\\\\.\\pipe\\landremote-qt-viewer-")+QString::number(QCoreApplication::applicationPid())}};
+        if (scenario.startsWith("assist") || scenario == "matrix-four") assist.reply(scenario, req, reply);
         if (scenario == "file-manager") fileManager.reply(req, files && phase == "connected", reply);
         if (transfer) reply["transfer"] = QJsonObject{{"active", true}, {"state", "sending"},
             {"bytesTransferred", 12}, {"bytesTotal", 24}, {"currentFile", "样本.txt"}};

@@ -16,6 +16,7 @@ class Bridge final : public QObject {
     Q_OBJECT
     Q_PROPERTY(QVariantList devices READ devices NOTIFY devicesChanged)
     Q_PROPERTY(QVariantMap pairState READ pairState NOTIFY changed)
+    Q_PROPERTY(QVariantMap assistState READ assistState NOTIFY assistStateChanged)
     Q_PROPERTY(QVariantMap transfer READ transfer NOTIFY changed)
     Q_PROPERTY(QVariantMap fileManager READ fileManager NOTIFY changed)
     Q_PROPERTY(QString appVersion READ appVersion CONSTANT)
@@ -120,6 +121,19 @@ public:
     Q_INVOKABLE void unpairDevice(const QString &deviceId);
     Q_INVOKABLE void clearAllPeers();
     Q_INVOKABLE void resetLocalIdentity();
+    QVariantMap assistState() const { return assistInfo; }
+    Q_INVOKABLE void setAssistEnabled(bool enabled);
+    Q_INVOKABLE void refreshAssistCode();
+    Q_INVOKABLE void setAssistRefreshPolicy(const QString &policy);
+    Q_INVOKABLE void startAssistConnect(const QString &targetId, const QString &code, bool readOnly = false);
+    Q_INVOKABLE void disconnectAssistOutbound();
+    Q_INVOKABLE void setAssistInboundControl(const QString &mode);
+    Q_INVOKABLE void disconnectAssistInbound();
+    Q_INVOKABLE void removeAssistRecent(const QString &targetId);
+    Q_INVOKABLE void clearAssistRecent();
+    Q_INVOKABLE bool copyAssistInvite();
+    Q_INVOKABLE QVariantMap inspectAssistClipboard();
+    Q_INVOKABLE QVariantMap takeNewAssistInvite();
     QVariantMap signalProbe() const { return probeInfo; }
     QVariantMap diagConfig() const { return diagInfo; }
     QVariantMap diagState() const;
@@ -225,7 +239,7 @@ public:
     bool hideOnWindowClose() const { return preferencesAvailable() && configured && mode == "hide"; }
     bool busy() const;
     bool refreshing() const;
-    bool hasActiveViewer() const { return !viewerId.isEmpty() || pending == "start"; }
+    bool hasActiveViewer() const { return !viewerId.isEmpty() || pending == "start" || pending == "assist-connect"; }
     bool canDisconnect() const { return hostManageable() && disconnectAllowed; }
     bool canRevokeControl() const { return canDisconnect() && policy == "allowed"; }
     QString controlPolicy() const { return hostManageable() ? policy : QStringLiteral("unavailable"); }
@@ -268,6 +282,7 @@ signals:
     void signalOperationFailed(const QString &error);
     void preferenceFinished(const QString &op, bool ok);
     void devicesChanged();
+    void assistStateChanged();
     void fileManagerDirReady(QVariantMap listing);
     void fileManagerOpFinished(QString op, bool ok, QString message);
     void updatePreflightReady(QVariantMap preflight);
@@ -315,6 +330,7 @@ private:
     std::optional<bool> shutdownVerdict;
     QByteArray buffer;
     QString pending, viewerId, stopId;
+    bool ephemeralViewer_ = false;
     QString remoteOffer;
     qint64 remoteGeneration = 0;
     QVariantMap remoteUpdateInfo;
@@ -349,6 +365,10 @@ private:
     bool cachePending = false, firewallPending = false;
     QVariantMap signalInfo, probeInfo;
     QVariantMap pairInfo;
+    QVariantMap assistInfo;
+    void setAssistState(const QJsonObject &state = {});
+    QVariantMap readAssistClipboard(bool newOnly);
+    QString lastSelfCopiedInvite_, lastSelfCopiedId_, lastSelfCopiedCode_, lastAppliedInvite_;
     bool cancelPairPending = false;
     QTimer probePoll;
     bool cancelProbePending = false, getSignalPending = false;

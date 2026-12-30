@@ -21,6 +21,7 @@ endif()
 include(CTest)
 add_subdirectory(../decoder decoder)
 add_library(desktop_shell STATIC bridge.cpp bridge.h shell.cpp shell.h
+    assist_invite.cpp assist_invite.h
     desktop_instance_win.cpp desktop_instance_win.h
     frameless_win.cpp frameless_win.h theme_reveal_overlay.cpp theme_reveal_overlay.h
     remote_viewer_controller.cpp remote_viewer_win.cpp viewer_shortcuts.cpp viewer_pipe_client.cpp viewer_surface.cpp)

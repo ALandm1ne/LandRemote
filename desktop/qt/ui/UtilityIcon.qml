@@ -25,6 +25,10 @@ Item {
             }
             return path + "ZM13 10a3 3 0 1 0-6 0 3 3 0 1 0 6 0"
         case "refresh": return "M17 10a7 7 0 1 1-1-3.6M16 2v4.5h-4.5"
+        case "eye": return "M1.5 10Q5 4 10 4T18.5 10Q15 16 10 16T1.5 10ZM13 10a3 3 0 1 1-6 0 3 3 0 1 1 6 0"
+        case "eyeOff": return "M2.5 2.5l15 15M5 5.8Q3 7.4 1.5 10Q5 16 10 16Q12.1 16 14 14.9"
+            + "M8.5 4.2Q9.2 4 10 4Q15 4 18.5 10Q17.6 11.6 16.5 12.7M7.9 7.9a3 3 0 0 0 4.2 4.2"
+        case "check": return "M3.5 10l4.5 4.5 8.5-9"
         case "plus": return "M3.5 10h13M10 3.5v13"
         case "minimize": return "M5 10h10"
         case "maximize": return "M5.5 5.5h9v9h-9Z"

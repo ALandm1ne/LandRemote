@@ -17,9 +17,20 @@ Pane {
     property bool actionsEnabled: true
     property bool settingsEnabled: true
     property bool updateAvailable: false
+    property Component assistanceContent: null
+    readonly property Item assistanceItem: assistanceLoader.item
     property bool assistanceEnabled: !managedContent
     property bool showingAssistance: false
-    onAssistanceEnabledChanged: if (!assistanceEnabled) showingAssistance = false
+    onAssistanceEnabledChanged: if (!assistanceEnabled) {
+        showingAssistance = false
+        assistanceLoader.active = false
+    }
+    onShowingAssistanceChanged: if (showingAssistance) {
+        // Create the form on first use, then keep edits across page switches.
+        assistanceLoader.active = true
+        assistanceOpened()
+    }
+    signal assistanceOpened()
     property bool refreshEnabled: actionsEnabled
     property bool refreshing: false
     signal refreshRequested()
@@ -535,25 +546,35 @@ Pane {
                 anchors.fill: parent
                 sourceComponent: page.managedContent
             }
-            ColumnLayout {
+            Item {
                 objectName: "assistancePanel"
                 visible: page.showingAssistance
-                anchors.centerIn: parent
-                width: Math.min(360, parent.width - 2 * page.gutter)
-                spacing: Theme.spacingMd
-                PlainLabel {
-                    Layout.alignment: Qt.AlignHCenter
-                    font.pixelSize: Theme.heading; font.weight: Font.DemiBold
-                    text: qsTr("远程协助")
+                anchors.fill: parent
+                Loader {
+                    id: assistanceLoader
+                    anchors.fill: parent
+                    active: false
+                    sourceComponent: page.assistanceContent
                 }
-                PlainLabel {
-                    objectName: "assistanceDescription"
-                    Layout.fillWidth: true
-                    horizontalAlignment: Text.AlignHCenter
-                    wrapMode: Text.Wrap
-                    lineHeight: 1.3
-                    color: Theme.secondary
-                    text: qsTr("临时远程协助将在下一版本（v0.3.7）上线，\n支持一键复制口令与剪贴板自动识别。")
+                ColumnLayout {
+                    visible: !page.assistanceContent
+                    anchors.centerIn: parent
+                    width: Math.min(360, parent.width - 2 * page.gutter)
+                    spacing: Theme.spacingMd
+                    PlainLabel {
+                        Layout.alignment: Qt.AlignHCenter
+                        font.pixelSize: Theme.heading; font.weight: Font.DemiBold
+                        text: qsTr("远程协助")
+                    }
+                    PlainLabel {
+                        objectName: "assistanceDescription"
+                        Layout.fillWidth: true
+                        horizontalAlignment: Text.AlignHCenter
+                        wrapMode: Text.Wrap
+                        lineHeight: 1.3
+                        color: Theme.secondary
+                        text: qsTr("请使用支持临时远程协助的 LandRemote（v0.3.7 或更高版本）。")
+                    }
                 }
             }
             ColumnLayout {
