@@ -696,6 +696,38 @@ type PairResult struct {
 	SAS  string
 }
 
+// PairOptions applies to a single attempt. Open selects the slot opener (host)
+// or joiner (controller), including SAS ordering. Role defaults to that side's
+// one-way role. Both sides must explicitly choose RoleBoth to pair both ways.
+type PairOptions struct {
+	Open   bool
+	Role   string
+	Code   string
+	Label  string
+	TTL    time.Duration
+	OnWait func()
+}
+
+type pairRoles struct {
+	open        bool
+	local, peer string
+}
+
+func rolesForPair(open bool, role string) (pairRoles, error) {
+	local, peer := RoleController, RoleHost
+	if open {
+		local, peer = peer, local
+	}
+	switch role {
+	case "", local:
+		return pairRoles{open, local, peer}, nil
+	case RoleBoth:
+		return pairRoles{open, RoleBoth, RoleBoth}, nil
+	default:
+		return pairRoles{}, errors.New("pair: invalid role for this side")
+	}
+}
+
 // RunPairHost opens a one-time pairing slot on the rendezvous server and waits for
 // the controller to join with the matching out-of-band pairing code.
 func RunPairHost(ctx context.Context, cfg ClientConfig, code, label string, ttl time.Duration) (PairResult, error) {
@@ -704,19 +736,24 @@ func RunPairHost(ctx context.Context, cfg ClientConfig, code, label string, ttl 
 
 // RunPairHostWithWait publishes the code only once the server owns the slot.
 func RunPairHostWithWait(ctx context.Context, cfg ClientConfig, code, label string, ttl time.Duration, onWait func()) (PairResult, error) {
-	return runPair(ctx, cfg, RoleHost, RoleController, code, label, ttl, onWait)
+	return Pair(ctx, cfg, PairOptions{Open: true, Code: code, Label: label, TTL: ttl, OnWait: onWait})
 }
 
 // RunPairController joins a host's one-time pairing slot using the out-of-band code.
 func RunPairController(ctx context.Context, cfg ClientConfig, code, label string) (PairResult, error) {
-	return runPair(ctx, cfg, RoleController, RoleHost, code, label, 0, nil)
+	return Pair(ctx, cfg, PairOptions{Code: code, Label: label})
 }
 
-func runPair(ctx context.Context, cfg ClientConfig, localRole, peerRole, code, label string, ttl time.Duration, onWait func()) (PairResult, error) {
+// Pair uses a dedicated signaling connection for a single pairing attempt.
+func Pair(ctx context.Context, cfg ClientConfig, opts PairOptions) (PairResult, error) {
 	if err := cfg.defaults(); err != nil {
 		return PairResult{}, err
 	}
-	req, err := pairRequest(cfg.Identity, localRole, code, label, ttl)
+	roles, err := rolesForPair(opts.Open, opts.Role)
+	if err != nil {
+		return PairResult{}, err
+	}
+	req, err := pairRequest(cfg.Identity, roles, opts)
 	if err != nil {
 		return PairResult{}, err
 	}
@@ -754,24 +791,29 @@ func runPair(ctx context.Context, cfg ClientConfig, localRole, peerRole, code, l
 		}
 		switch reply.Type {
 		case WirePairWait:
-			if onWait != nil {
-				onWait()
-				onWait = nil
+			if opts.OnWait != nil {
+				opts.OnWait()
+				opts.OnWait = nil
 			}
 			continue
 		case WireError:
 			return PairResult{}, pairReplyError(reply.Code)
 		case WirePairPeer:
-			return verifyPairReply(cfg.Identity, localRole, peerRole, code, reply)
+			return verifyPairReply(cfg.Identity, roles, opts.Code, reply)
 		}
 	}
 }
 
-func verifyPairReply(id *Identity, localRole, peerRole, code string, reply WireMessage) (PairResult, error) {
+func verifyPairReply(id *Identity, roles pairRoles, code string, reply WireMessage) (PairResult, error) {
 	if reply.PairMsg == nil {
 		return PairResult{}, errors.New("pair: missing peer payload")
 	}
-	peerPub, err := VerifyPairMessage(code, *reply.PairMsg, peerRole, time.Now())
+	// In both mode the expected and local role are identical. Reject a
+	// reflected, otherwise valid signed message from this same device.
+	if reply.PairMsg.DeviceID == id.DeviceID {
+		return PairResult{}, errors.New("pair: cannot pair with self")
+	}
+	peerPub, err := VerifyPairMessage(code, *reply.PairMsg, roles.peer, time.Now())
 	if err != nil {
 		return PairResult{}, err
 	}
@@ -779,13 +821,13 @@ func verifyPairReply(id *Identity, localRole, peerRole, code string, reply WireM
 	rec := PeerRecord{
 		DeviceID: reply.PairMsg.DeviceID,
 		PubKey:   reply.PairMsg.PubKey,
-		Role:     peerRole,
+		Role:     roles.peer,
 		Label:    reply.PairMsg.Label,
 		PairedAt: time.Now().UTC().Unix(),
 		Revoked:  &revoked,
 	}
 	var sas string
-	if localRole == RoleHost {
+	if roles.open {
 		sas = PairSAS(id.Public, peerPub, code)
 	} else {
 		sas = PairSAS(peerPub, id.Public, code)
@@ -803,19 +845,19 @@ func pairReplyError(code string) error {
 	return fmt.Errorf("pair failed: %s", code)
 }
 
-func pairRequest(id *Identity, role, code, label string, ttl time.Duration) (WireMessage, error) {
-	slot, err := PairSlotHash(code)
+func pairRequest(id *Identity, roles pairRoles, opts PairOptions) (WireMessage, error) {
+	slot, err := PairSlotHash(opts.Code)
 	if err != nil {
 		return WireMessage{}, err
 	}
-	msg, err := SignPairMessage(code, id, role, label, time.Now())
+	msg, err := SignPairMessage(opts.Code, id, roles.local, opts.Label, time.Now())
 	if err != nil {
 		return WireMessage{}, err
 	}
 	req := WireMessage{Type: WirePairJoin, Slot: slot, PairMsg: &msg}
-	if role == RoleHost {
+	if roles.open {
 		req.Type = WirePairOpen
-		req.TTL = int((ttl + time.Second - 1) / time.Second)
+		req.TTL = int((opts.TTL + time.Second - 1) / time.Second)
 		if req.TTL <= 0 {
 			req.TTL = 120
 		}
@@ -845,22 +887,30 @@ func (c *Client) CanPair() bool {
 
 // PairHost reserves a slot on the current connection and acknowledges it via onWait.
 func (c *Client) PairHost(ctx context.Context, code, label string, ttl time.Duration, onWait func()) (PairResult, error) {
-	if ttl <= 0 || ttl > 180*time.Second {
-		ttl = 120 * time.Second
-	}
-	ctx, cancel := context.WithTimeout(ctx, ttl)
-	defer cancel()
-	return c.livePair(ctx, RoleHost, RoleController, code, label, ttl, onWait)
+	return c.Pair(ctx, PairOptions{Open: true, Code: code, Label: label, TTL: ttl, OnWait: onWait})
 }
 
 // PairController joins a slot without changing presence or reconnect ownership.
 func (c *Client) PairController(ctx context.Context, code, label string) (PairResult, error) {
-	return c.livePair(ctx, RoleController, RoleHost, code, label, 0, nil)
+	return c.Pair(ctx, PairOptions{Code: code, Label: label})
 }
 
-func (c *Client) livePair(ctx context.Context, role, peerRole, code, label string, ttl time.Duration, onWait func()) (PairResult, error) {
+// Pair uses the client's existing authenticated connection.
+func (c *Client) Pair(ctx context.Context, opts PairOptions) (PairResult, error) {
 	if err := ctx.Err(); err != nil {
 		return PairResult{}, err
+	}
+	roles, err := rolesForPair(opts.Open, opts.Role)
+	if err != nil {
+		return PairResult{}, err
+	}
+	if roles.open {
+		if opts.TTL <= 0 || opts.TTL > 180*time.Second {
+			opts.TTL = 120 * time.Second
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, opts.TTL)
+		defer cancel()
 	}
 	c.mu.Lock()
 	if !c.canPairLocked() {
@@ -869,7 +919,7 @@ func (c *Client) livePair(ctx context.Context, role, peerRole, code, label strin
 	}
 	ws := c.ws
 	c.mu.Unlock()
-	req, err := pairRequest(c.cfg.Identity, role, code, label, ttl)
+	req, err := pairRequest(c.cfg.Identity, roles, opts)
 	if err != nil {
 		return PairResult{}, err
 	}
@@ -896,7 +946,7 @@ func (c *Client) livePair(ctx context.Context, role, peerRole, code, label strin
 	if err = ws.WriteText(raw); err != nil {
 		return PairResult{}, err
 	}
-	if role == RoleHost {
+	if roles.open {
 		defer func() {
 			if ctx.Err() != nil {
 				cancel, _ := marshalWire(WireMessage{Type: WirePairCancel, Slot: req.Slot, PairID: p.id})
@@ -904,7 +954,7 @@ func (c *Client) livePair(ctx context.Context, role, peerRole, code, label strin
 			}
 		}()
 	}
-	waiting := role != RoleHost
+	waiting := !roles.open
 	for {
 		select {
 		case <-ctx.Done():
@@ -927,8 +977,8 @@ func (c *Client) livePair(ctx context.Context, role, peerRole, code, label strin
 					return PairResult{}, errWSProtocol
 				}
 				waiting = true
-				if onWait != nil {
-					onWait()
+				if opts.OnWait != nil {
+					opts.OnWait()
 				}
 			case WireError:
 				return PairResult{}, pairReplyError(reply.Code)
@@ -936,7 +986,7 @@ func (c *Client) livePair(ctx context.Context, role, peerRole, code, label strin
 				if !waiting {
 					return PairResult{}, errWSProtocol
 				}
-				return verifyPairReply(c.cfg.Identity, role, peerRole, code, reply)
+				return verifyPairReply(c.cfg.Identity, roles, opts.Code, reply)
 			}
 		}
 	}

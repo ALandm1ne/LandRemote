@@ -209,7 +209,7 @@ func registry() map[ruleKey]Rule {
 	add(Worker, ToClient, CallerWorker, allStates, ExactWorker, Report, decode[AudioSnapshot], "audio.snapshot")
 	add(Control, ToServer, CallerC0, Ready, Machine, Query, decode[Empty], "identity.public", "policy.get", "sharing.get", "state.refresh")
 	add(Control, ToServer, CallerC0, Ready|Draining, Machine, Query, decode[Page], "state.snapshot", "inbound.list")
-	add(Control, ToServer, CallerO, Ready, Machine, Query, decode[Page], "peers.list")
+	add(Control, ToServer, CallerO, Ready, Machine, Query, decode[Page], "peers.list", "controllers.list")
 	add(Control, ToServer, CallerO, Ready, Machine, Query, decode[Empty], SignalGet, SignalExport, SignalProbe)
 	add(Control, ToServer, CallerO, Ready, Machine, Intent, decode[Empty], "pair.begin", "firewall.repair")
 	add(Control, ToServer, CallerO, Ready, ExactPeer, Intent, decode[ViewerTarget], "viewer.open")
@@ -311,7 +311,7 @@ func validBody(b any) bool {
 		at, err := strconv.ParseInt(x.PairedAt, 10, 64)
 		_, pkErr := (rendezvous.PeerRecord{DeviceID: x.DeviceID, PubKey: x.PublicKey}).PublicKey()
 		return err == nil && at > 0 && strconv.FormatInt(at, 10) == x.PairedAt && pkErr == nil &&
-			(x.Role == rendezvous.RoleHost || x.Role == rendezvous.RoleController) && x.RevokedEpoch != nil
+			rendezvous.ValidPeerRole(x.Role) && x.RevokedEpoch != nil
 	case ApprovalRequest:
 		return x.Target != "" && len(x.Target) <= 256
 	case Approval:

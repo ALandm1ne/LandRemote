@@ -272,14 +272,14 @@ func (s *LANDiscoveryService) ProbeNow() {
 
 // Refresh authorization on every exchange. Cache only the expensive key
 // agreement, indexed by the hash of the pinned public key.
-func (s *LANDiscoveryService) keys(role string, cache map[string][]byte) map[string][]byte {
+func (s *LANDiscoveryService) keys(eligible func(PeerRecord) bool, cache map[string][]byte) map[string][]byte {
 	peers, err := s.Peers()
 	if err != nil {
 		return nil
 	}
 	keys := make(map[string][]byte)
 	for _, peer := range peers {
-		if peer.IsRevoked() || peer.Role != role {
+		if peer.IsRevoked() || !eligible(peer) {
 			continue
 		}
 		pub, err := peer.PublicKey()
@@ -349,14 +349,14 @@ func (s *LANDiscoveryService) Run(ctx context.Context, t LANPacketTransport) err
 		case <-s.wake:
 			timer.Reset(time.Until(lastProbe.Add(3 * time.Second)))
 		case <-tick.C:
-			for id := range s.keys(RoleHost, cache) {
+			for id := range s.keys(PeerRecord.CanControlHost, cache) {
 				if s.Online == nil || !s.Online(id) {
 					s.ProbeNow()
 					break
 				}
 			}
 		case <-timer.C:
-			if len(s.keys(RoleHost, cache)) != 0 {
+			if len(s.keys(PeerRecord.CanControlHost, cache)) != 0 {
 				lastProbe = time.Now()
 				probe = probeLAN(t, "peer-probe")
 				clear(seen)
@@ -378,7 +378,7 @@ func (s *LANDiscoveryService) Run(ctx context.Context, t LANPacketTransport) err
 				if s.Port == 0 || nextReply != nil {
 					continue
 				}
-				batch = lanReplyBatch{e.src, p.Nonce, s.keys(RoleController, cache)}
+				batch = lanReplyBatch{e.src, p.Nonce, s.keys(PeerRecord.CanBeControlledBy, cache)}
 				batch.send(t, s.Port)
 				nextReply = time.After(100 * time.Millisecond)
 			case "peer-reply":
@@ -388,7 +388,7 @@ func (s *LANDiscoveryService) Run(ctx context.Context, t LANPacketTransport) err
 				// Count packets before reading the store, but only consume a
 				// nonce after authentication. A damaged copy may arrive first.
 				replies++
-				for id, key := range s.keys(RoleHost, cache) {
+				for id, key := range s.keys(PeerRecord.CanControlHost, cache) {
 					expected := p.mac(replyDomain, key)
 					for _, tag := range p.Tags {
 						if hmac.Equal([]byte(expected), []byte(tag)) {

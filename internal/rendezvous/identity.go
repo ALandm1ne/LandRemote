@@ -22,7 +22,18 @@ const (
 	DefaultStateDir = ".local"
 	RoleHost        = "host"
 	RoleController  = "controller"
+	RoleBoth        = "both"
 )
+
+func ValidPeerRole(role string) bool {
+	return role == RoleHost || role == RoleController || role == RoleBoth
+}
+
+// CanControlHost reports whether the local device can control a peer with this role.
+func CanControlHost(role string) bool { return role == RoleHost || role == RoleBoth }
+
+// CanBeControlledBy reports whether a peer with this role can control the local device.
+func CanBeControlledBy(role string) bool { return role == RoleController || role == RoleBoth }
 
 var (
 	ErrPeerUnknown  = errors.New("paired peer unknown")
@@ -167,13 +178,18 @@ func ReplaceIdentity(stateDir string) (*Identity, error) {
 type PeerRecord struct {
 	DeviceID     string `json:"device_id"`
 	PubKey       string `json:"pubkey"` // base64 of 32-byte Ed25519 public key
-	Role         string `json:"role"`   // "host" or "controller"
+	Role         string `json:"role"`   // "host", "controller" or "both"
 	Label        string `json:"label,omitempty"`
 	PairedAt     int64  `json:"paired_at"`
 	Revoked      *bool  `json:"revoked"` // explicit boolean, fail-closed on missing
 	RevokedEpoch uint64 `json:"revoked_epoch,omitempty"`
 	LastLANIP    string `json:"last_lan_ip,omitempty"` // hint only, never trusted for auth
 }
+
+// These methods describe direction only. Authorization also requires a valid,
+// unrevoked pin.
+func (r PeerRecord) CanControlHost() bool    { return CanControlHost(r.Role) }
+func (r PeerRecord) CanBeControlledBy() bool { return CanBeControlledBy(r.Role) }
 
 func (r PeerRecord) PublicKey() (ed25519.PublicKey, error) {
 	b, err := base64.StdEncoding.DecodeString(r.PubKey)
@@ -246,7 +262,7 @@ func (f *peerStoreFile) checked(err error) (map[string]PeerRecord, error) {
 		return nil, ErrStoreCorrupt
 	}
 	for k, r := range f.Peers {
-		if k == "" || r.DeviceID != k || r.Revoked == nil || (r.Role != RoleHost && r.Role != RoleController) {
+		if k == "" || r.DeviceID != k || r.Revoked == nil || !ValidPeerRole(r.Role) {
 			return nil, ErrStoreCorrupt
 		}
 		if _, err := r.PublicKey(); err != nil {
@@ -347,7 +363,7 @@ func (s *PeerStore) CheckAllowed(deviceID string) (PeerRecord, ed25519.PublicKey
 func (s *PeerStore) Upsert(rec PeerRecord) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if rec.Role != RoleHost && rec.Role != RoleController {
+	if !ValidPeerRole(rec.Role) {
 		return errors.New("peer store: invalid role")
 	}
 	if _, err := rec.PublicKey(); err != nil {

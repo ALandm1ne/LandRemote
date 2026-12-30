@@ -35,6 +35,7 @@ type ListenPolicy interface {
 
 type DirectPairHostConfig struct {
 	Identity                *Identity
+	Role                    string // empty or RoleHost for one-way, RoleBoth for bidirectional
 	Code, Label, ListenAddr string
 	TTL                     time.Duration
 	TLSConfig               *tls.Config
@@ -45,6 +46,7 @@ type DirectPairHostConfig struct {
 
 type DirectPairControllerConfig struct {
 	Identity          *Identity
+	Role              string // empty or RoleController for one-way, RoleBoth for bidirectional
 	Code, Label, Addr string
 	TLSConfig         *tls.Config
 	DialPolicy        DialPolicy
@@ -74,6 +76,10 @@ func directPairKey(id *Identity, code, label string) ([]byte, error) {
 // RunDirectPairHost owns a single-use TCP slot. Every unsuccessful connection,
 // including a stalled or malformed handshake, consumes one attempt.
 func RunDirectPairHost(ctx context.Context, c DirectPairHostConfig) (PairResult, error) {
+	roles, err := rolesForPair(true, c.Role)
+	if err != nil {
+		return PairResult{}, err
+	}
 	if c.Code == "" {
 		code, err := GeneratePairCode()
 		if err != nil {
@@ -123,7 +129,7 @@ func RunDirectPairHost(ctx context.Context, c DirectPairHostConfig) (PairResult,
 		if c.TLSConfig != nil {
 			conn = tls.Server(conn, c.TLSConfig)
 		}
-		result, err := exchangePair(ctx, conn, c.Identity, c.Label, c.Code, key, true)
+		result, err := exchangePair(ctx, conn, c.Identity, c.Label, c.Code, key, roles)
 		if ctx.Err() != nil {
 			if errors.Is(err, ErrBadSignature) || errors.Is(err, errPairProof) {
 				return PairResult{}, err
@@ -138,6 +144,10 @@ func RunDirectPairHost(ctx context.Context, c DirectPairHostConfig) (PairResult,
 }
 
 func RunDirectPairController(ctx context.Context, c DirectPairControllerConfig) (PairResult, error) {
+	roles, err := rolesForPair(false, c.Role)
+	if err != nil {
+		return PairResult{}, err
+	}
 	key, err := directPairKey(c.Identity, c.Code, c.Label)
 	if err != nil {
 		return PairResult{}, err
@@ -153,7 +163,7 @@ func RunDirectPairController(ctx context.Context, c DirectPairControllerConfig) 
 	if err != nil {
 		return PairResult{}, err
 	}
-	res, err := exchangePair(ctx, conn, c.Identity, c.Label, c.Code, key, false)
+	res, err := exchangePair(ctx, conn, c.Identity, c.Label, c.Code, key, roles)
 	if err == nil && ctx.Err() != nil {
 		return PairResult{}, ctx.Err()
 	}
@@ -185,7 +195,7 @@ func directPairMAC(key, data []byte) []byte {
 	return mac.Sum(nil)
 }
 
-func exchangePair(ctx context.Context, c net.Conn, id *Identity, label, code string, key []byte, isHost bool) (PairResult, error) {
+func exchangePair(ctx context.Context, c net.Conn, id *Identity, label, code string, key []byte, roles pairRoles) (PairResult, error) {
 	defer c.Close()
 	stop := context.AfterFunc(ctx, func() { abortStream(c) })
 	defer stop()
@@ -196,16 +206,12 @@ func exchangePair(ctx context.Context, c net.Conn, id *Identity, label, code str
 	if err != nil {
 		return PairResult{}, err
 	}
-	role, other := RoleController, RoleHost
-	if isHost {
-		role, other = other, role
-	}
-	local := pairHello{id.DeviceID, id.Public, role, label, nonce}
+	local := pairHello{id.DeviceID, id.Public, roles.local, label, nonce}
 	var peer pairHello
 	// Controller speaks first, including proving the code before the host
 	// releases its proof. A failed proof never advances to the next flight.
 	exchange := func(out, in any) error {
-		if isHost {
+		if roles.open {
 			if err := readDirectFrame(c, directPairLimit, in); err != nil {
 				return err
 			}
@@ -220,16 +226,19 @@ func exchangePair(ctx context.Context, c net.Conn, id *Identity, label, code str
 		return PairResult{}, err
 	}
 	peerNonce, err := hex.DecodeString(peer.Nonce)
-	if peer.Role != other || err != nil || len(peerNonce) != 32 || strings.EqualFold(peer.Nonce, nonce) || !validPairLabel(peer.Label) ||
+	if peer.Role != roles.peer || err != nil || len(peerNonce) != 32 || strings.EqualFold(peer.Nonce, nonce) || !validPairLabel(peer.Label) ||
 		len(peer.Public) != ed25519.PublicKeySize || DeviceIDFromPublic(peer.Public) != peer.DeviceID || peer.DeviceID == id.DeviceID {
 		return PairResult{}, errPairProof
 	}
+	// Keep the two proof domains distinct even when both hellos declare "both".
+	signer, verifier := RoleController, RoleHost
 	host, ctrl := peer, local
-	if isHost {
+	if roles.open {
 		host, ctrl = local, peer
+		signer, verifier = RoleHost, RoleController
 	}
 	send := func() error {
-		data := pairTranscript(host, ctrl, role)
+		data := pairTranscript(host, ctrl, signer)
 		proof := pairProof{directPairMAC(key, data), ed25519.Sign(id.Private, data)}
 		return writeDirectFrame(c, directPairLimit, proof)
 	}
@@ -238,7 +247,7 @@ func exchangePair(ctx context.Context, c net.Conn, id *Identity, label, code str
 		if err := readDirectFrame(c, directPairLimit, &proof); err != nil {
 			return err
 		}
-		data := pairTranscript(host, ctrl, other)
+		data := pairTranscript(host, ctrl, verifier)
 		if !hmac.Equal(proof.MAC, directPairMAC(key, data)) {
 			return errPairProof
 		}
@@ -248,7 +257,7 @@ func exchangePair(ctx context.Context, c net.Conn, id *Identity, label, code str
 		return nil
 	}
 	first, second := send, verify
-	if isHost {
+	if roles.open {
 		first, second = verify, send
 	}
 	if err := first(); err != nil {
@@ -259,7 +268,7 @@ func exchangePair(ctx context.Context, c net.Conn, id *Identity, label, code str
 	}
 	// Require confirmation that the controller accepted the host proof.
 	ack := directPairMAC(key, pairTranscript(host, ctrl, "finish"))
-	if isHost {
+	if roles.open {
 		var got []byte
 		if err := readDirectFrame(c, directPairLimit, &got); err != nil {
 			return PairResult{}, err

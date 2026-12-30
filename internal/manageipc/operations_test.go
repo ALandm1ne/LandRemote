@@ -3,10 +3,13 @@ package manageipc
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"strings"
 	"testing"
 	"time"
+
+	"landremote/internal/rendezvous"
 )
 
 func TestOperationMatrix(t *testing.T) {
@@ -23,7 +26,7 @@ func TestOperationMatrix(t *testing.T) {
 		{Emergency, ToServer, CallerC0, "audio.stop"},
 		{Worker, ToClient, CallerWorker, "audio.snapshot"},
 		{Control, ToServer, CallerC0, "service.status state.snapshot state.refresh identity.public policy.get inbound.list sharing.get maintenance.status pair.status pair.cancel pair.reset viewer.close operation.status approval.prepare"},
-		{Control, ToServer, CallerO, "peers.list pair.begin firewall.repair viewer.open signal.get signal.export signal.probe"},
+		{Control, ToServer, CallerO, "peers.list controllers.list pair.begin firewall.repair viewer.open signal.get signal.export signal.probe"},
 		{Emergency, ToServer, CallerC0, "policy.revoke policy.login.revoke inbound.disconnect sharing.restrict"},
 		{Emergency, ToServer, CallerO, "peers.revoke peers.revoke-all"},
 		{Admin, ToServer, CallerAdmin, "approval.inspect approval.commit policy.allow policy.login.allow policy.change peers.allow peers.revoke peers.remove operators.set sharing.expand pair.confirm signal.set signal.credential.set pair.cancel operation.status"},
@@ -119,6 +122,7 @@ func testTypedRequests(t *testing.T) {
 		dir Direction
 		q   Request
 	}{
+		{Control, ToServer, Request{Operation: "controllers.list", Body: encoded(t, Page{Cursor: NewID()})}},
 		{Control, ToServer, Request{Operation: "pair.begin", OperationID: NewID()}},
 		{Control, ToServer, Request{Operation: "audio.status"}},
 		{Emergency, ToServer, Request{Operation: "audio.stop", OperationID: NewID()}},
@@ -144,6 +148,7 @@ func testTypedRequests(t *testing.T) {
 		ch Channel
 		q  Request
 	}{
+		{Control, Request{Operation: "controllers.list", Body: []byte(`{"cursor":"bad"}`)}},
 		{Control, Request{Operation: "state.refresh", Body: []byte(`{"url":"https://example.invalid"}`)}},
 		{Control, Request{Operation: "service.status", OperationID: NewID()}},
 		{Control, Request{Operation: "service.status", IfRevision: new(uint64(0))}},
@@ -165,6 +170,26 @@ func testTypedRequests(t *testing.T) {
 		if err := a.WriteRequest(&buf, ToServer, tc.q); err == nil {
 			t.Fatalf("invalid %s request accepted", tc.q.Operation)
 		}
+	}
+}
+
+func TestControllerQueryAndRevocation(t *testing.T) {
+	rule, ok := Lookup(Control, ToServer, "controllers.list")
+	if !ok || rule.States != Ready || rule.Scope != Machine || rule.Mutation != Query || rule.Caller != CallerO {
+		t.Fatal("wrong controller query rule")
+	}
+	peer, err := rendezvous.NewEphemeralIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := PeerTarget{DeviceID: peer.DeviceID, PublicKey: base64.StdEncoding.EncodeToString(peer.Public),
+		Role: rendezvous.RoleBoth, PairedAt: "1", RevokedEpoch: new(uint64(9))}
+	if !validBody(target) {
+		t.Fatal("cannot revoke a bidirectional peer")
+	}
+	target.RevokedEpoch = nil
+	if validBody(target) {
+		t.Fatal("accepted target without generation")
 	}
 }
 

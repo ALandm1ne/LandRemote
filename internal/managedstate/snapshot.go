@@ -43,7 +43,7 @@ func (s Snapshot) validate() error {
 	for k, p := range s.Peers.Peers {
 		h, ok := s.History.History[k]
 		if !ok || h.Deleted || p.DeviceID != k || p.PairedAt <= 0 || p.RevokedEpoch != h.RevokedEpoch ||
-			(p.Role != rendezvous.RoleHost && p.Role != rendezvous.RoleController) ||
+			!rendezvous.ValidPeerRole(p.Role) ||
 			(p.RevokedEpoch == math.MaxUint64 && !p.Revoked) {
 			return ErrInvalid
 		}
