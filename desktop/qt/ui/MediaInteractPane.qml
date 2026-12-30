@@ -321,6 +321,18 @@ ScrollView {
             title: qsTr("远控快捷键")
             caption: qsTr("点击组合键开始录制，按 Esc 取消。禁用后，按键将直接发送到远端。")
             ShortcutRow { action: "fullscreen"; label: qsTr("进入 / 退出全屏") }
+            Views.PlainLabel {
+                objectName: "fullscreenExitHint"
+                visible: pane.form.draftShortcuts.fullscreen === "disabled"
+                Layout.fillWidth: true; Layout.minimumWidth: 0
+                Layout.bottomMargin: Views.Theme.spaceSM
+                textRole: "caption"
+                wrapMode: Text.Wrap
+                color: pane.form.shell.trayAvailable ? Views.Theme.secondary : Views.Theme.warningText
+                text: pane.form.shell.trayAvailable
+                    ? qsTr("禁用快捷键后，可右键单击系统托盘图标，选择「退出远控全屏」。")
+                    : qsTr("系统托盘不可用。禁用快捷键后，远控窗口将无法进入全屏。")
+            }
             Rule {}
             ShortcutRow { action: "mute"; label: qsTr("切换远端静音") }
             Rule {}

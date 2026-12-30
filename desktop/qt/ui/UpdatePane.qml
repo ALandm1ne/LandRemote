@@ -70,10 +70,10 @@ ScrollView {
     readonly property bool dirty: source !== savedSource || mirror.text.trim() !== savedMirror
                                   || repo.text.trim() !== savedRepo || token.text.length > 0 || clearTokenPending
     readonly property var phases: ({
-        idle: [qsTr("待检查"), "neutral"], checking: [qsTr("检查中"), "warning"],
+        idle: [qsTr("待检查"), "neutral"], checking: [qsTr("检查中"), "neutral"],
         up_to_date: [qsTr("已是最新"), "online"], available: [qsTr("有新版本"), "brand"],
         downloading: [qsTr("下载中"), "brand"], ready: [qsTr("可安装"), "online"],
-        authorizing: [qsTr("等待授权"), "warning", qsTr("等待授权，请在 Windows 提示中允许管理员权限。")],
+        authorizing: [qsTr("等待授权"), "neutral", qsTr("等待授权，请在 Windows 提示中允许管理员权限。")],
         draining: [qsTr("正在断开会话"), "warning", qsTr("正在断开会话并恢复本机显示器…")],
         launching: [qsTr("正在重启以更新"), "brand", qsTr("正在重启以更新，更新完成后即可重新连接。")],
         applying: [qsTr("安装中"), "warning"], outcome_unknown: [qsTr("待核验"), "warning"],
@@ -279,7 +279,16 @@ ScrollView {
                     : pane.phase === "available" && pane.boundInstall && !pane.generalDirty
                         ? [pane.info.message, qsTr("下载并校验后将自动重启以更新。")].filter(Boolean).join(" · ")
                     : pane.info.message
-                color: pane.blockReason || pane.phase === "error" ? Views.Theme.danger : Views.Theme.secondary
+                color: pane.phase === "error" ? Views.Theme.danger
+                    : pane.blockReason || pane.missingIdentity ? Views.Theme.warningText : Views.Theme.secondary
+            }
+            Caption {
+                objectName: "updateUacFreeNotice"
+                Layout.fillWidth: true; Layout.minimumWidth: 0
+                wrapMode: Text.Wrap; elide: Text.ElideNone
+                // An actual authorization prompt takes precedence over an earlier eligibility snapshot.
+                visible: pane.info.uacFreeEligible === true && !pane.installing && pane.bridge.maintenancePhase !== "authorizing"
+                text: qsTr("将通过系统服务静默安装，无需管理员确认")
             }
             RowLayout {
                 Layout.fillWidth: true; spacing: 12
@@ -322,7 +331,9 @@ ScrollView {
                     clip: true
                     Views.PlainLabel {
                         id: notes; objectName: "releaseNotes"
-                        width: notesScroll.availableWidth - notesScroll.effectiveScrollBarWidth
+                        // Reserve a constant gutter. Wrapping affects whether the
+                        // scrollbar is visible, so its visibility cannot size the text.
+                        width: Math.max(0, notesScroll.availableWidth - Views.Theme.spacingMd)
                         text: pane.info.summary || pane.info.releaseNotes || qsTr("此版本未提供更新说明。")
                         font.pixelSize: Views.Theme.compact; color: Views.Theme.secondary
                         wrapMode: Text.Wrap; elide: Text.ElideNone

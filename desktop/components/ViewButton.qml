@@ -10,6 +10,7 @@ Button {
     readonly property bool dark: variant === "dark"
     readonly property bool solid: variant === "primary" || (dark && selected)
     readonly property bool danger: variant === "destructive" || variant === "danger" || variant === "quiet-danger"
+    property bool highConsequence: false
     readonly property bool quiet: variant === "quiet" || variant === "ghost" || variant === "quiet-danger"
     readonly property color foreground: {
         if (!enabled) return dark ? Theme.glassSecondary : solid ? Theme.primaryDisabledText : Theme.muted
@@ -59,7 +60,8 @@ Button {
             if (control.dark || control.quiet) return "transparent"
             if (!control.enabled) return control.solid ? Theme.primaryDisabledBorder : Theme.line
             if (control.solid) return "transparent"
-            if (control.danger) return control.down ? Theme.dangerSolid : Theme.dangerBorder
+            if (control.danger) return control.down ? Theme.dangerSolid
+                : control.highConsequence || control.hovered ? Theme.dangerBorder : Theme.lineStrong
             if (control.selected) return control.hovered ? Theme.accent : Theme.tintBorder
             return Theme.lineStrong
         }

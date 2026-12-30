@@ -23,6 +23,7 @@
 #include <QJsonDocument>
 #include <QMimeData>
 #include <QImageReader>
+#include <QLabel>
 #include <QVariantAnimation>
 #include <QQmlApplicationEngine>
 #include <QQmlComponent>
@@ -1110,15 +1111,32 @@ private slots:
         QTRY_VERIFY(exitFullscreen->isVisible() && hint->isVisible());
         QVERIFY(hint->property("text").toString().contains("系统托盘「退出远控全屏」"));
         QVERIFY(!hint->isEnabled());
+        QCOMPARE(hint->opacity(), 1.);
         QTest::keyClick(viewer, Qt::Key_Escape);
         QTest::keyClick(viewer, Qt::Key_F11, Qt::ControlModifier | Qt::ShiftModifier);
         QTRY_VERIFY(!hint->isVisible());
+        QCOMPARE(hint->opacity(), 0.);
         QCOMPARE(viewer->visibility(), QWindow::FullScreen);
         QVERIFY(exitFullscreen->isVisible() && !button->isVisible());
         exitFullscreen->trigger();
         QTRY_COMPARE(viewer->visibility(), QWindow::Windowed);
         QTRY_COMPARE(viewer->geometry(), bounds);
         QVERIFY(!exitFullscreen->isVisible());
+        // Removing the tray while its action is the only exit must restore the
+        // previous geometry. Do not accept a subsequent entry until reachable.
+        controller->toggleFullscreen();
+        QTRY_VERIFY(exitFullscreen->isVisible() && hint->isVisible());
+        shell.reachable = false;
+        emit b.changed();
+        QTRY_COMPARE(viewer->visibility(), QWindow::Windowed);
+        QTRY_COMPARE(viewer->geometry(), bounds);
+        QVERIFY(!exitFullscreen->isVisible() && !hint->isVisible());
+        QVERIFY(click(viewer, "quickSettingsButton"));
+        QTRY_VERIFY(button->isVisible() && !button->isEnabled());
+        shell.reachable = true;
+        emit b.changed();
+        QTRY_VERIFY(button->isEnabled());
+        QTest::keyClick(viewer, Qt::Key_Escape);
         viewer->close();
         QTRY_COMPARE(ended.size(),1);
         QVERIFY(workbench->isVisible());
@@ -1279,13 +1297,19 @@ private slots:
         QCOMPARE(sync["usage"].toInt(-1),0);
         chord(true,QWindow::FullScreen);
         QTRY_COMPARE(wire.count(viewer::Key),5);
+        // The passive fullscreen hint must not swallow either edge of Esc.
+        QVERIFY(installedKeyboardProc);
+        QCOMPARE(hookEdge(VK_ESCAPE, 0x01, true), 1);
+        QCOMPARE(hookEdge(VK_ESCAPE, 0x01, false), 1);
+        QTRY_COMPARE(wire.count(viewer::Key),7);
+        QCOMPARE(window->visibility(), QWindow::FullScreen);
         QList<int> edges;
         for (const auto &bytes : wire.payloads.values(viewer::Key)) {
             const auto key = QJsonDocument::fromJson(bytes).object();
             const int usage = key["usage"].toInt();
             if (usage) edges.prepend(key["down"].toBool() ? usage : -usage);
         }
-        QCOMPARE(edges,QList<int>({0xe0,0xe2,-0xe0,-0xe2})); // Ctrl and Alt only, both released.
+        QCOMPARE(edges,QList<int>({0xe0,0xe2,-0xe0,-0xe2,0x29,-0x29})); // Ctrl, Alt and Escape.
 
         const auto clears = wire.count(viewer::ClearInput);
         QWindow other;
@@ -1306,7 +1330,7 @@ private slots:
         chord(false,QWindow::FullScreen);
         client->closeSession();
         QTRY_COMPARE(wire.count(viewer::CloseSession),1);
-        QCOMPARE(wire.count(viewer::Key),5);
+        QCOMPARE(wire.count(viewer::Key),7);
     }
 
     void workspaceWindow() {
@@ -1443,6 +1467,15 @@ private slots:
         QVERIFY(heading && fullscreen);
         QCOMPARE(heading->property("text").toString(),"控制中心");
         QCOMPARE(fullscreen->property("text").toString(),"进入全屏");
+        auto *update = window->findChild<QQuickItem *>("remoteHostUpdateButton");
+        QVERIFY(update && !update->isVisible());
+        auto eligible = descriptor;
+        eligible.insert("remoteHostUpdate", QVariantMap{{"eligible", true}});
+        QVERIFY(window->setProperty("descriptor", eligible));
+        QTRY_VERIFY(update->isVisible());
+        QVERIFY(!update->isEnabled()); // Read-only viewer without an update command.
+        QVERIFY(window->setProperty("descriptor", descriptor));
+        QTRY_VERIFY(!update->isVisible());
         QVERIFY(click(window,"fullscreenButton"));
         QTRY_COMPARE(window->visibility(),QWindow::FullScreen);
         QVERIFY(!quick->isVisible() && !titleBar->isVisible());
@@ -3094,6 +3127,17 @@ private slots:
         scroll->setProperty("contentY", scroll->property("contentHeight").toReal() - scroll->height());
         QTRY_VERIFY(!b.busy());
         saveFixtureImage(w, "shortcuts.png");
+        auto *exitHint = w->findChild<QQuickItem *>("fullscreenExitHint");
+        QVERIFY(exitHint && !exitHint->isVisible());
+        QVERIFY(click(w, "enableShortcut_fullscreen"));
+        QVERIFY(exitHint->isVisible() && exitHint->property("text").toString().contains("退出远控全屏"));
+        ui.shell.reachable = false;
+        emit ui.shell.trayChanged();
+        QVERIFY(exitHint->property("text").toString().contains("无法进入全屏"));
+        ui.shell.reachable = true;
+        emit ui.shell.trayChanged();
+        QVERIFY(click(w, "enableShortcut_fullscreen"));
+        QVERIFY(!exitHint->isVisible() && !settings->property("dirty").toBool());
         QVERIFY(click(w, "recordShortcut_fullscreen"));
         QTest::keyClick(w, Qt::Key_F);
         QVERIFY(!pane->property("shortcutError").toString().isEmpty());
@@ -3248,16 +3292,24 @@ private slots:
         auto *automatic = options->findChild<QQuickItem *>("autoBitrate");
         auto *presets = options->findChild<QQuickItem *>("bitratePresets");
         auto *slider = options->findChild<QQuickItem *>("targetBitrate");
+        auto *readout = options->findChild<QQuickItem *>("customBitrate");
         auto *fps = options->findChild<QQuickItem *>("fpsPicker");
-        QVERIFY(automatic && presets && slider && fps);
+        QVERIFY(automatic && presets && slider && readout && fps);
         QCOMPARE(slider->property("from").toReal(), 1.);
         QCOMPARE(slider->property("to").toReal(), 300.);
         QVERIFY(!automatic->property("checked").toBool());
         QVERIFY(QMetaObject::invokeMethod(automatic, "click"));
         QCOMPARE(dialog->property("draft").toMap()["bitrateMbps"].toInt(), 0);
-        QVERIFY(!slider->isVisible() && !presets->isVisible());
+        QVERIFY(!slider->isVisible() && !presets->isVisible() && !readout->isVisible());
         QVERIFY(QMetaObject::invokeMethod(automatic, "click"));
-        QVERIFY(slider->isVisible() && presets->isVisible());
+        QVERIFY(slider->isVisible() && presets->isVisible() && readout->isVisible());
+        QCOMPARE(readout->property("text").toString(), prefs["bitrateMbps"].toString());
+        readout->forceActiveFocus();
+        QVERIFY(readout->setProperty("text", "123"));
+        QTest::keyClick(window, Qt::Key_Return);
+        QCOMPARE(dialog->property("draft").toMap()["bitrateMbps"].toInt(), 123);
+        QCOMPARE(slider->property("value").toInt(), 123);
+        QCOMPARE(b.devices().first().toMap()["mediaPrefs"].toMap()["bitrateMbps"], prefs["bitrateMbps"]);
         QVERIFY(buttonWithText(presets, "15 Mbps") && buttonWithText(presets, "30 Mbps"));
         auto *rate = buttonWithText(presets,"50 Mbps");
         const auto hz = shell.currentScreen()->refreshRate();
@@ -3275,6 +3327,7 @@ private slots:
             QCOMPARE(dialog->property("draft").toMap()["fpsCap"].toInt(), 30);
         }
         QVERIFY(rate && QMetaObject::invokeMethod(rate,"clicked"));
+        QCOMPARE(readout->property("text").toString(), "50");
         QVERIFY(QMetaObject::invokeMethod(dialog,"accept"));
         prefs["bitrateMbps"] = 50;
         QTRY_COMPARE(b.devices().first().toMap()["mediaPrefs"].toMap(),prefs);
@@ -3409,7 +3462,11 @@ private slots:
             } else {
                 const QString suffix = scenario == "empty" ? "empty" : scenario == "matrix-four" ? "4dev" : "1dev";
                 capture(w, "workbench-light-" + suffix);
+                QVERIFY(click(w, "startAssistance"));
+                capture(w, "assistance-light-" + suffix);
                 theme(app, true);
+                capture(w, "assistance-dark-" + suffix);
+                QVERIFY(click(w, "myDevices"));
                 capture(w, "workbench-dark-" + suffix);
             }
             if (scenario == "workbench") {
@@ -3767,9 +3824,18 @@ private slots:
         QCOMPARE(uploadProgress(), 1.0);
         QTRY_VERIFY(enabled("remoteFileManagerEntry.local.txt"));
         QCOMPARE(app.fixture.operations().count("file-manager-list-remote"), remoteLists + 1);
+        // Adding a range preserves the previous, disjoint selection.
+        QTRY_VERIFY(item("remoteFileManagerEntry.remote.txt") && item("remoteFileManagerEntry.Documents"));
+        QTRY_VERIFY(item("remoteFileManagerEntry.remote.txt")->y() > item("remoteFileManagerEntry.local.txt")->y());
+        QTest::mouseClick(window, Qt::LeftButton, {}, centerOf(item("remoteFileManagerEntry.Documents")));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::ControlModifier, centerOf(item("remoteFileManagerEntry.remote.txt")));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::ControlModifier | Qt::ShiftModifier,
+                          centerOf(item("remoteFileManagerEntry.local.txt")));
+        QVERIFY(text("remoteFileManagerHeading").contains("已选 3 项"));
         QVERIFY(choice->setProperty("currentIndex", 2));
         QCOMPARE(dialog->property("conflictPolicy").toString(), "skip");
         QVERIFY(activate("remoteFileManagerEntry.remote.txt"));
+        QVERIFY(text("remoteFileManagerHeading").contains("已选 1 项"));
         QVERIFY(activate("fileManagerDownload"));
         QTRY_COMPARE(text("fileManagerTaskState.9007199254740994"), "准备中…");
         QCOMPARE(text("fileManagerBytes.9007199254740994"), "0 B / 512.0 KB");
@@ -3798,14 +3864,19 @@ private slots:
         app.bridge.setThemeMode("dark");
         QTRY_COMPARE(app.bridge.themeMode(), "dark");
         QTRY_VERIFY(item("fileManagerLocalTab") && item("fileManagerRemoteTab"));
+        QCOMPARE(text("fileManagerLocalTab"), "主控端");
+        QCOMPARE(text("fileManagerRemoteTab"), "被控端");
         QVERIFY(activate("fileManagerLocalTab"));
         QTRY_VERIFY(item("fileManagerLocalPath") && item("fileManagerLocalPath")->width() > 300);
         QVERIFY(!item("fileManagerRemotePath"));
-        QVERIFY(text("fileManagerUploadStatus").contains("上传至远程设备"));
+        QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+        QVERIFY(text("localFileManagerHeading").contains("已选 2 项"));
+        QCOMPARE(text("fileManagerUploadStatus"), "上传至被控端 · /");
         QVERIFY(activate("fileManagerRemoteTab"));
         QTRY_VERIFY(item("fileManagerRemotePath") && item("fileManagerRemotePath")->width() > 300);
         QVERIFY(!item("fileManagerLocalPath"));
-        QVERIFY(text("fileManagerDownloadStatus").contains("C:/QA"));
+        QVERIFY(text("remoteFileManagerHeading").contains("已选 1 项"));
+        QCOMPARE(text("fileManagerDownloadStatus"), "下载至主控端 · C:/QA");
         saveFixtureImage(window, "file-manager-dark-narrow.png");
 
         // Reopening with two completed transfers must only list each pane once.
@@ -3821,20 +3892,61 @@ private slots:
         QTRY_VERIFY(enabled("fileManagerDownload"));
         QVERIFY(activate("fileManagerDownload"));
         QTRY_COMPARE(text("fileManagerTaskState.9007199254740994"), "失败");
+        const auto taskActions = app.fixture.requests("file-manager-task-action").size();
         QVERIFY(activate("fileManagerClearTasks"));
         QTRY_COMPARE(item("fileManagerQueue")->property("count").toInt(), 1);
+        QCOMPARE(app.fixture.requests("file-manager-task-action").size(), taskActions);
         QCOMPARE(text("fileManagerTaskState.9007199254740994"), "失败");
         QCOMPARE(text("fileManagerBytes.9007199254740994"), "128.0 KB / 512.0 KB");
         QVERIFY(!enabled("fileManagerClearTasks"));
         QVERIFY(enabled("fileManagerTaskToggle.9007199254740994"));
         QCOMPARE(text("fileManagerTaskCancel.9007199254740994"), "放弃传输");
         QCOMPARE(text("fileManagerTaskToggle.9007199254740994"), "继续");
+        QVERIFY(!item("fileManagerTaskError.9007199254740994"));
+        QVERIFY(activate("fileManagerTaskDetails.9007199254740994"));
         auto *error = item("fileManagerTaskError.9007199254740994");
         QVERIFY(error && error->property("selectByMouse").toBool() && error->property("readOnly").toBool());
         QVERIFY(text("fileManagerTaskError.9007199254740994").contains("连接已中断"));
+        QCOMPARE(text("fileManagerCopyError.9007199254740994"), "复制错误");
         saveFixtureImage(window, "file-manager-error.png");
+        QVERIFY(activate("fileManagerTaskDetails.9007199254740994"));
+        QVERIFY(!item("fileManagerTaskError.9007199254740994"));
+        QVERIFY(!item("fileManagerCopyError.9007199254740994"));
         QVERIFY(activate("fileManagerTaskCancel.9007199254740994"));
+        QTRY_VERIFY(app.visible("fileManagerDiscardAlert"));
+        QVERIFY(text("fileManagerDiscardWarning").contains("remote.txt"));
+        QVERIFY(text("fileManagerDiscardWarning").contains("断点续传"));
+        QTRY_VERIFY(item("fileManagerDiscardCancel") && item("fileManagerDiscardCancel")->hasActiveFocus());
+        saveFixtureImage(window, "file-manager-discard.png");
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!app.visible("fileManagerDiscardAlert"));
+        QVERIFY(app.visible("fileManagerDialog"));
+        QCOMPARE(text("fileManagerTaskState.9007199254740994"), "失败");
+        QCOMPARE(app.fixture.requests("file-manager-task-action").size(), taskActions);
+        // A new snapshot can resolve the failure while the user is deciding.
+        // An obsolete confirmation must never cancel the resumed transfer.
+        QVERIFY(activate("fileManagerTaskCancel.9007199254740994"));
+        QTRY_VERIFY(app.visible("fileManagerDiscardAlert"));
+        app.bridge.fileManagerTaskAction("synthetic-id", "9007199254740994", "resume");
+        QTRY_COMPARE(text("fileManagerTaskState.9007199254740994"), "已完成");
+        QTRY_VERIFY(!app.visible("fileManagerDiscardAlert"));
+        QVERIFY(!item("fileManagerDiscardConfirm"));
+        QTRY_VERIFY(!dialog->property("localPending").toBool());
+        QVERIFY(activate("fileManagerRemoteTab"));
+        QTRY_VERIFY(enabled("remoteFileManagerEntry.remote.txt"));
+        QVERIFY(activate("remoteFileManagerEntry.remote.txt"));
+        QTRY_VERIFY(enabled("fileManagerDownload"));
+        QVERIFY(activate("fileManagerDownload"));
+        QTRY_COMPARE(text("fileManagerTaskState.9007199254740994"), "失败");
+        QVERIFY(activate("fileManagerTaskCancel.9007199254740994"));
+        QTRY_VERIFY(enabled("fileManagerDiscardConfirm"));
+        QVERIFY(activate("fileManagerDiscardConfirm"));
         QTRY_COMPARE(text("fileManagerTaskState.9007199254740994"), "已取消");
+        const auto actions = app.fixture.requests("file-manager-task-action");
+        QCOMPARE(actions.size(), taskActions + 2);
+        QCOMPARE(actions.at(taskActions)["action"].toString(), "resume");
+        QCOMPARE(actions.last()["action"].toString(), "cancel");
+        QCOMPARE(actions.last()["transferId"].toInteger(), 9007199254740994LL);
         QVERIFY(activate("fileManagerClearTasks"));
         QTRY_VERIFY(app.bridge.fileManager()["tasks"].toList().isEmpty());
         QTRY_COMPARE(item("fileManagerQueue")->property("count").toInt(), 0);
@@ -4268,6 +4380,12 @@ private slots:
             trayMenu->setActiveAction(traySettings);
             const auto menuImage = trayMenu->grab().toImage();
             trayMenu->setActiveAction(nullptr);
+            auto *header = trayMenu->findChild<QLabel *>("traySharingHeader");
+            QVERIFY(header && header->testAttribute(Qt::WA_TransparentForMouseEvents));
+            QCOMPARE(header->focusPolicy(), Qt::NoFocus);
+            QCOMPARE(header->text(), ui.bridge.inboundStatus());
+            QCOMPARE(header->palette().color(QPalette::Disabled, QPalette::WindowText),
+                     QColor(dark ? "#9A9FA8" : "#6E6E73"));
             if (qEnvironmentVariableIntValue("LANDREMOTE_QT_TEST_IMAGES") == 1)
                 QVERIFY(menuImage.save(dark ? "tray-dark.png" : "tray-light.png"));
             const auto scale = menuImage.devicePixelRatio();
@@ -4283,6 +4401,24 @@ private slots:
         QCOMPARE(w->property("captionHeight").toReal(), 40.);
         QCOMPARE(centerOf(toggle).y(), 20);
         QVERIFY(!w->findChild<QQuickItem *>("quickSettings"));
+        const auto selected = w->property("selectedId");
+        auto *gear = w->findChild<QQuickItem *>("openSettings");
+        auto *assist = w->findChild<QQuickItem *>("startAssistance");
+        QVERIFY(gear && assist);
+        QVERIFY(centerOf(gear).y() > centerOf(assist).y());
+        QVERIFY(centerOf(gear).x() < 204 && centerOf(gear).y() > w->height() - 100);
+        QVERIFY(click(w, "startAssistance"));
+        QTRY_VERIFY(ui.visible("assistancePanel") && !ui.visible("deviceAction"));
+        QVERIFY(w->findChild<QObject *>("assistanceDescription")->property("text").toString().contains("v0.3.7"));
+        QVERIFY(click(w, "openSettings"));
+        QTRY_VERIFY(ui.visible("settingsDialog"));
+        QVERIFY(click(w, "settingsDoneButton"));
+        QTRY_VERIFY(ui.visible("assistancePanel"));
+        QVERIFY(click(w, "myDevices"));
+        QTRY_VERIFY(!ui.visible("assistancePanel") && ui.visible("deviceAction"));
+        QCOMPARE(w->property("selectedId"), selected);
+        QVERIFY(!ui.visible("lastConnectionSummary"));
+        QVERIFY(!ui.fixture.operations().contains("start"));
         saveFixtureImage(w, "workbench-light.png");
         QVERIFY(click(w, "openSettings"));
         QTRY_VERIFY(ui.visible("settingsDialog"));
@@ -4517,6 +4653,20 @@ private slots:
         QTRY_VERIFY(ui.visible("closeConfirmDialog"));
         auto *toggle = w->findChild<QQuickItem *>("closeRememberCheckbox");
         QVERIFY(toggle && toggle->isVisible() && !toggle->property("checked").toBool());
+        auto *alert = w->findChild<QObject *>("closeConfirmDialog");
+        QCOMPARE(alert->property("title").toString(), "关闭主窗口？");
+        QCOMPARE(alert->property("dialogRole").toString(), "alert");
+        QVERIFY(alert->property("width").toInt() >= 400 && alert->property("width").toInt() <= 420);
+        QCOMPARE(toggle->property("text").toString(), "记住我的选择，下次不再询问");
+        auto *exit = w->findChild<QQuickItem *>("closeExitButton");
+        auto *cancel = w->findChild<QQuickItem *>("closeCancelButton");
+        auto *hideButton = w->findChild<QQuickItem *>("closeHideButton");
+        QVERIFY(exit && cancel && hideButton);
+        QCOMPARE(exit->property("role").toString(), "secondary");
+        QCOMPARE(cancel->property("role").toString(), "secondary");
+        QCOMPARE(hideButton->property("role").toString(), "primary");
+        QTRY_COMPARE(cancel->x() - exit->x() - exit->width(), 8.);
+        QCOMPARE(hideButton->x() - cancel->x() - cancel->width(), 8.);
         if (scenario == "workbench" && hide && !remember) saveFixtureImage(w, "close-prompt.png");
         QVERIFY(click(w, "closeRememberCheckbox") && toggle->property("checked").toBool());
         QVERIFY(click(w, "closeCancelButton"));
@@ -5212,7 +5362,9 @@ private slots:
             QVERIFY(ui.visible("pairDeviceDialog"));
             auto *generated = w->findChild<QQuickItem *>("pairGeneratedCode");
             auto *endpoint = w->findChild<QQuickItem *>("pairEndpointField");
-            QVERIFY(generated && endpoint && generated->isVisible() && endpoint->isVisible());
+            QVERIFY(generated && generated->isVisible() && endpoint && !endpoint->isVisible());
+            QVERIFY(click(w, "pairAddressDisclosure"));
+            QTRY_VERIFY(endpoint->isVisible());
             QTRY_VERIFY(generated->mapToScene({}).y() < endpoint->mapToScene({}).y());
             QCOMPARE(generated->property("text").toString(), "ABCD-EFGH-JKLM-NPQR");
             QCOMPARE(endpoint->property("text").toString(), "studio.local:19443");
@@ -5320,6 +5472,10 @@ private slots:
         QTRY_VERIFY(!b.firewallBusy());
         QVERIFY(!pane->property("dirty").toBool());
         QVERIFY(edit("signalStunUrls", "invalid-address"));
+        const auto invalidName = item("signalName")->property("text").toString();
+        QVERIFY(click(w, "signalNew"));
+        QVERIFY(edit("signalUrl", "wss://example.test/ws"));
+        QVERIFY(pane->property("validationError").toString().contains(invalidName));
         QVERIFY(click(w, "signalIceToggle"));
         QVERIFY(click(w, "generalTab"));
         QTRY_VERIFY(ui.visible("signalTabError") && ui.visible("settingsValidationBanner"));
@@ -5330,6 +5486,7 @@ private slots:
         QVERIFY(choiceLabels(selector).contains("网络与信令 · 有误"));
         QVERIFY(click(w, "settingsFixButton"));
         QTRY_VERIFY(item("signalStunUrls")->hasActiveFocus() && item("signalStunUrls")->isVisible());
+        QCOMPARE(item("signalName")->property("text").toString(), invalidName);
         QCOMPARE(selector->property("currentIndex").toInt(), 3);
         QVERIFY(edit("signalStunUrls", "stun:relay.test"));
         QTRY_VERIFY(!ui.visible("settingsValidationBanner") && item("settingsSaveButton")->isEnabled());
@@ -6188,6 +6345,43 @@ private slots:
         QVERIFY(b.setUpdateAutomation({{"autoCheck", false}}).isEmpty());
         QVERIFY(b.probeUpdateSources(true).isEmpty());
         QVERIFY(!b.openUpdateRelease());
+
+        // Exercise future and legacy snapshots without requiring the optional
+        // field in the production bridge's update schema.
+        QQmlApplicationEngine engine;
+        QQmlComponent component(&engine);
+        component.setData(R"(
+            import QtQuick
+            UpdatePane {
+                id: testPane
+                required property var snapshot
+                width: 480; height: 420
+                saving: false; generalDirty: false
+                updateController: ({updateBlockReason: ""})
+                bridge: QtObject {
+                    property var update: testPane.snapshot
+                    property string appVersion: "1.2.3"
+                    property bool updateEnabled: true
+                    property bool preferencesAvailable: true
+                    property string maintenancePhase: ""
+                    function updateMirrorHost(url) { return "" }
+                    signal updateOperationReceipt(var receipt)
+                }
+            }
+        )", QUrl("qrc:/desktop/ui/UpdateFixture.qml"));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        auto snapshot = b.update();
+        snapshot["state"] = "ready";
+        QScopedPointer<QObject> pane(component.createWithInitialProperties({{"snapshot", snapshot}}));
+        QVERIFY2(pane, qPrintable(component.errorString()));
+        auto *notice = pane->findChild<QQuickItem *>("updateUacFreeNotice");
+        QVERIFY(notice && !notice->isVisible());
+        for (const auto &flag : QVariantList{false, QStringLiteral("true"), true, false}) {
+            snapshot["uacFreeEligible"] = flag;
+            QVERIFY(pane->setProperty("snapshot", snapshot));
+            QCOMPARE(notice->isVisible(), flag.metaType().id() == QMetaType::Bool && flag.toBool());
+        }
+        QCOMPARE(notice->property("text").toString(), "将通过系统服务静默安装，无需管理员确认");
     }
     void updateToolbar() {
         Workbench ui("v4-toolbar");

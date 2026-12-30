@@ -117,7 +117,7 @@ Views.KleinDialog {
             objectName: "closeExitButton"
             visible: !prompt.saveFailed
             text: qsTr("退出应用")
-            role: prompt.losesSharing ? "destructive" : "secondary"
+            role: "secondary"
             onClicked: prompt.confirm("exit")
         }
         Views.ViewButton {

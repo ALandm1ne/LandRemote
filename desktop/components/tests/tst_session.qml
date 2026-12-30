@@ -42,6 +42,7 @@ Item {
             viewer.forceActiveFocus(); harness.remoteEvents = 0; intents.clear(); files.clear()
             menu.sessionId = "viewer-a"; menu.actions = []
             menu.fileManagerAvailable = false
+            menu.remoteHostUpdate = null
             menu.open(); tryCompare(menu, "opened", true); verify(menu.blocksRemoteInput)
         }
         function cleanup() {
@@ -136,6 +137,25 @@ Item {
             compare(intents.signalArguments[0][0], "viewer-a"); compare(intents.signalArguments[0][1], "one")
             menu.actions = []; tryVerify(() => !findChild(menu.contentItem, "sessionAction.one"))
             menu.sessionId = "viewer-b"; tryCompare(menu, "visible", false)
+        }
+        function test_remoteHostUpdate() {
+            const notice = findChild(menu.contentItem, "remoteHostUpdateNotice")
+            const button = findChild(menu.contentItem, "remoteHostUpdateButton")
+            verify(!notice.visible && !button.visible)
+            for (const eligible of [false, "true", 1, undefined]) {
+                menu.remoteHostUpdate = {eligible}
+                verify(!notice.visible && !button.enabled)
+            }
+            menu.remoteHostUpdate = {eligible: true}
+            tryVerify(() => notice.visible && button.visible && button.enabled && button.width > 0)
+            compare(button.text, "远程更新宿主")
+            mouseClick(button)
+            compare(intents.count, 1)
+            compare(intents.signalArguments[0][0], "viewer-a")
+            compare(intents.signalArguments[0][1], "remoteHostUpdate")
+            menu.remoteHostUpdate = {eligible: false}
+            verify(!notice.visible && !button.enabled)
+            compare(harness.remoteEvents, 0)
         }
         function test_displayCapabilities() {
             menu.close()

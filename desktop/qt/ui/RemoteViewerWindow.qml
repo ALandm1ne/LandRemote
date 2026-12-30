@@ -8,6 +8,7 @@ Window {
     id: viewer
     required property var descriptor
     property var viewerShortcuts: ({})
+    property bool trayAvailable: false
     signal finished(bool userClose)
     signal fileManagerRequested()
     property bool fileManagerAvailable: false
@@ -23,6 +24,13 @@ Window {
     readonly property var media: controller.media
     readonly property bool popupActive: chrome.popupActive
     readonly property bool titleBarVisible: viewer.visibility !== Window.FullScreen
+    readonly property bool canEnterFullscreen: trayAvailable || controller.shortcuts.fullscreen !== "disabled"
+    // Losing Explorer or disabling the last local shortcut must never strand
+    // the user in a window with neither a caption nor an accessible exit.
+    readonly property bool missingFullscreenExit: !titleBarVisible && !canEnterFullscreen
+    onMissingFullscreenExitChanged: if (missingFullscreenExit) Qt.callLater(() => {
+        if (missingFullscreenExit) exitFullscreen()
+    })
     onTitleBarVisibleChanged: if (!titleBarVisible) chrome.closeAllMenus()
     function exitFullscreen() {
         if (!ending && visibility === Window.FullScreen) controller.toggleFullscreen()
@@ -56,7 +64,7 @@ Window {
     function start() {
         const startFullscreen = controller.open(viewer, surface, descriptor)
         showNormal()
-        if (startFullscreen) controller.toggleFullscreen()
+        if (startFullscreen && canEnterFullscreen) controller.toggleFullscreen()
         requestActivate()
         surface.forceActiveFocus()
     }

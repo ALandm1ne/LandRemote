@@ -15,6 +15,8 @@ ColumnLayout {
     required property var actions
     required property bool actionsAvailable
     property var viewerShortcuts: ({})
+    property var remoteHostUpdate: null
+    property bool canRequestHostUpdate: false
     property bool fileManagerAvailable: false
     property string fileManagerName: "sessionFileManager"
     signal actionRequested(string actionId)
@@ -85,6 +87,27 @@ ColumnLayout {
                 text: home.deviceName; visible: !!text
                 color: Theme.secondary; font.pixelSize: Theme.compact
             }
+            RowLayout {
+                objectName: "remoteHostUpdateNotice"
+                visible: home.remoteHostUpdate?.eligible === true
+                Layout.fillWidth: true
+                spacing: Theme.spaceSM
+                PlainLabel {
+                    Layout.fillWidth: true
+                    text: qsTr("宿主有可用官方更新")
+                    textRole: "caption"
+                    color: Theme.secondary
+                    wrapMode: Text.Wrap
+                }
+                ViewButton {
+                    objectName: "remoteHostUpdateButton"
+                    enabled: home.actionsAvailable && home.canRequestHostUpdate
+                    text: qsTr("远程更新宿主")
+                    role: "quiet"
+                    implicitHeight: Theme.compactControlHeight
+                    onClicked: home.actionRequested("remoteHostUpdate")
+                }
+            }
             KleinGroup {
                 visible: !!home.viewport
                 variant: "plain"
@@ -128,6 +151,7 @@ ColumnLayout {
             PlainLabel {
                 Layout.fillWidth: true; wrapMode: Text.Wrap
                 visible: !home.viewport && !home.fileManagerAvailable && !home.actions?.length
+                    && home.remoteHostUpdate?.eligible !== true
                 color: Theme.secondary
                 text: qsTr("当前会话没有提供操作。")
             }

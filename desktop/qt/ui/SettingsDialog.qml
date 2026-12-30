@@ -895,6 +895,7 @@ Views.KleinDialog {
                 objectName: "peerConfirmButton"
                 text: peerConfirmDialog.action === "reset-local-identity" ? qsTr("重置身份") : qsTr("清空配对")
                 role: "destructive"
+                highConsequence: true
                 enabled: peerConfirmDialog.action === "reset-local-identity"
                     ? settings.canResetIdentity : settings.canManagePeers
                 onClicked: {

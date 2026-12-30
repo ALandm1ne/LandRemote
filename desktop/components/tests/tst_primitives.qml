@@ -77,6 +77,10 @@ Item {
             compare(ring.border.width, 2)
             keyClick(Qt.Key_Space)
             verify(!option.checked)
+            keyClick(Qt.Key_Return)
+            verify(option.checked)
+            keyClick(Qt.Key_Enter)
+            verify(!option.checked)
             option.enabled = false
             mouseClick(option)
             verify(!option.checked && !ring.visible)
@@ -159,6 +163,9 @@ Item {
             verify(button.solid)
             button.role = "destructive"
             verify(button.danger && !button.solid)
+            compare(button.background.border.color, Views.Theme.lineStrong)
+            button.highConsequence = true
+            compare(button.background.border.color, Views.Theme.dangerBorder)
             button.variant = "quiet-danger"
             verify(button.danger && button.quiet)
             compare(status.mode, "dot")

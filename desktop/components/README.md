@@ -9,13 +9,17 @@ Views.DeviceWorkspace {
     anchors.fill: parent
     devices: host.deviceSnapshots
     selectedId: host.selectedDeviceId
+    updateAvailable: host.hasUpdate
+    onSettingsRequested: host.openSettings()
     onSelectionRequested: id => host.selectDevice(id)
     onStartRequested: id => host.requestStart(id)
     onRevealViewerRequested: id => host.raiseExistingViewer(id)
 }
 ```
 
-`host` 是壳提供的适配器，不是本目录提供的对象。`devices` 接受 JS 数组 / QVariantList 快照，每项有唯一非空字符串 `deviceId`（宿主身份键，不能用 IP）、`name` 和 `phase`；可选 `detail`（纯文本）和 `pixelWidth` / `pixelHeight`（均为正整数，视频像素，不是窗口逻辑尺寸）。缺失/非法尺寸显示「未提供」。数据变更时整体替换列表并发出属性通知，**不是**原地修改数组。从未选中或选中项被移除时不自动选择或发起连接。
+`host` 由壳提供。`devices` 接受 JS 数组或 QVariantList 快照，每项有唯一非空字符串 `deviceId`（宿主身份键，不能用 IP）、`name` 和 `phase`。可选字段包括纯文本 `detail`、视频像素尺寸 `pixelWidth` 和 `pixelHeight`。仅在宽高均为正整数时显示尺寸。数据变更时整体替换列表并发出属性通知。没有有效选中项时，组件通过 `selectionRequested` 请求选中首台设备，选中设备不会发起连接。
+
+上次连接时间 `lastConnectedAt` 接受正数 Unix 时间戳（秒或毫秒）。缺失或无效时隐藏整行。可选的 `lastRoute` 和 `lastRttMs` 分别补充线路名称和往返延迟（毫秒）。这些信息仅供参考，连接按钮始终按当前阶段和权限显示。
 
 | 宿主阶段 | 设备页动作 | 宿主处理 |
 | --- | --- | --- |
@@ -24,7 +28,7 @@ Views.DeviceWorkspace {
 | `connected` | 显示远控窗口 | `revealViewerRequested`；唤回该设备**现存**的 viewer，不存在则刷新快照，绝不退化为新建会话 |
 | 未知值 | 暂不可用，禁用 | 不推断在线状态 |
 
-宽度达到 540 个逻辑像素时，左侧栏宽 216 像素，底部通过 `sidebarFooter` 加载工具栏。右侧 `canvasFooter` 显示共享与传输状态。两处组件按可用宽度和自身的 `implicitHeight` 布局。系统服务托管时，壳传入 `managedContent` 替换设备详情与配对提示。桥接层忙时可将 `actionsEnabled` 设为 `false`，设备列表和详情暂停响应，工具栏及托管页面仍可用。
+宽度达到 720 个逻辑像素时，侧栏默认宽 204 像素，可拖动到 176–280 像素。「我的设备」下方是「远程协助」，「设置」固定在底部，可通过 `sidebarFooter` 追加工具栏。「开始协助」仅切换到 v0.3.7 占位页，保留当前设备。点击设备行或「我的设备」返回。`canvasFooter` 横跨工作台底部，显示共享与传输状态。壳传入 `managedContent` 时，托管页面优先显示，协助入口停用。桥接层忙时可将 `actionsEnabled` 设为 `false`，设备列表和详情暂停响应，工具栏及托管页面仍可用。
 
 更窄的独立视图把设备列表改为横向滚动的选择条，详情可纵向滚动。建议至少 320 × 360 个逻辑像素。名称、说明和操作标签均按纯文本绘制，不解析 HTML 或远程图片。
 
@@ -44,6 +48,8 @@ Views.SessionControlCenter {
 `center.open()` / `close()` 在本地操作。在已存在的 viewer 窗口内使用，不能当作跨原生顶层窗口的覆盖层。`actions` 也是整体替换的数组，每项 `{id, label, enabled}`；只提供与当前 `sessionId` 相符的操作。空数组没有会话操作。需要非空 ID、标签、会话键且 `enabled === true` 才可触发。点击不改变能力、不假定操作成功；宿主按会话键复核，可选择更新快照或关闭菜单。会话键变化会关掉旧菜单。
 
 可将本地查看器控制器传给 `viewport`，显示与查看器快捷菜单共用的 `ViewportControls`。控制器提供可写的 `scaleMode`（`fit`、`actual_1to1`、`fill`）和 `edgePanEnabled`，只读的 `pannable`、`manualZoom`、`effectiveScale` 以及 `resetPan()`。这些操作仅改变本地视野，只读观察时也能使用，不触发 `actionRequested`。省略 `viewport` 时隐藏缩放控件。
+
+仅当 `remoteHostUpdate.eligible === true` 时显示宿主更新提示。独立组件点击后发出 `actionRequested(sessionId, "remoteHostUpdate")`。Windows 查看器通过 `ViewerChrome` 调用控制器的 `requestRemoteHostUpdate()`，仅在已连接、有控制权限且控制器提供此方法时启用。
 
 输入契约：打开时焦点落在「返回画面」，空白处左击或 Escape **松开**关闭，关闭后焦点交还 `returnFocusTo`。覆盖层截获窗口内的指针/滚轮及未处理的按键，但 QML 不能截获宿主的原生事件过滤器、全局快捷键或另一 HWND 的输入。宿主**必须**在最早的输入转发路径检查 `center.blocksRemoteInput`，打开之前先释放已转发的按键/鼠标键，并就地消费唤出菜单的整个输入序列。被菜单消费的按下事件，其重复/松开即使发生在关闭后也不能单独发给远端。回焦不等于恢复授权。
 
