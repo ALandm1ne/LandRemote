@@ -1,6 +1,7 @@
 #include "viewer_pipe_client.h"
 #include "bridge.h"
 #include "remote_viewer_controller.h"
+#include "viewer_shortcuts.h"
 #include "media_prefs.h"
 #include <QLocalServer>
 #include <QLocalSocket>
@@ -265,6 +266,178 @@ private slots:
         QCOMPARE(hello["capabilities"].toObject(), QJsonObject({{"viewportControls",true}}));
     }
 
+    void gameFrames()
+    {
+        QJsonObject hello{{"version",2}};
+        const QJsonObject offer{{"gamingInputV1",true}};
+        offerPipeCapabilities(hello, offer);
+        QVERIFY(!hello.contains("capabilities"));
+        offerPipeCapabilities(hello, offer, true);
+        QCOMPARE(hello["capabilities"].toObject(), offer);
+        ViewerPipeClient legacy({}, {}, {});
+        const QJsonObject mode{{"type","relative_mouse_mode"},{"generation",1},{"enabled",true}};
+        QVERIFY(!legacy.send(GamingModeRequest, mode));
+        auto valid = [](Message kind, const QJsonObject &state) {
+            const auto direction = kind == GamingInputState ? Direction::FromGo : Direction::ToGo;
+            const auto payload = QJsonDocument(state).toJson(QJsonDocument::Compact);
+            const auto bytes = frame(kind,payload);
+            auto parsed = parseFrame(bytes,2,direction,false,false,true);
+            QVERIFY(parsed);
+            QCOMPARE(parsed->object,state);
+            QVERIFY(!parseFrame(bytes,2,direction,true,true));
+            QVERIFY(!parseFrame(bytes,1,direction,false,false,true));
+            QVERIFY(!parseFrame(bytes,2,direction == Direction::FromGo ? Direction::ToGo : Direction::FromGo,false,false,true));
+            const int limit = kind == GamingInputState ? 2048 : 1024;
+            QVERIFY(parseFrame(frame(kind,payload.leftJustified(limit)),2,direction,false,false,true));
+            QVERIFY(!parseFrame(frame(kind,payload.leftJustified(limit+1)),2,direction,false,false,true));
+            for (auto extra : {R"("generation":1,)",R"("extra":0,)"})
+                QVERIFY(!parseFrame(frame(kind,"{" + QByteArray(extra) + payload.mid(1)),2,direction,false,false,true));
+        };
+        auto invalid = [](Message kind, QJsonObject state, const char *field, QJsonValue value) {
+            state[field] = value;
+            auto bytes = frame(kind,QJsonDocument(state).toJson(QJsonDocument::Compact));
+            const auto direction = kind == GamingInputState ? Direction::FromGo : Direction::ToGo;
+            QVERIFY2(!parseFrame(bytes,2,direction,false,false,true),bytes.constData()+8);
+        };
+        valid(GamingModeRequest,mode);
+        invalid(GamingModeRequest,mode,"enabled",1);
+        invalid(GamingModeRequest,mode,"generation",0);
+        for (auto kind : {73,74,75})
+            QVERIFY(!parseFrame(frame(Message(kind),QJsonDocument(mode).toJson()),2,Direction::ToGo,false,false,true));
+        const QJsonObject delta{{"type","relative_mouse_delta"},{"generation",1},{"dx",-512},{"dy",37},
+                                {"buttons",31},{"wheelX",-120},{"wheelY",120}};
+        valid(GamingInputBatch,delta);
+        invalid(GamingInputBatch,delta,"buttons",32);
+        invalid(GamingInputBatch,delta,"dx",-1.25);
+        invalid(GamingInputBatch,delta,"dx",-32768);
+        invalid(GamingInputBatch,delta,"wheelX",1201);
+        invalid(GamingInputBatch,delta,"dy",QJsonValue::Undefined);
+        const QJsonObject pad{{"type","gamepad_state"},{"generation",1},{"connected",true},{"buttons",0xf3f9},
+                              {"lt",255},{"rt",0},{"lx",-32768},{"ly",32767},{"rx",1234},{"ry",-42}};
+        valid(GamingInputBatch,pad);
+        invalid(GamingInputBatch,pad,"connected",false);
+        for (int mask : {3,12,0x400,0x800,65536}) invalid(GamingInputBatch,pad,"buttons",mask);
+        invalid(GamingInputBatch,pad,"lt",256);
+        invalid(GamingInputBatch,pad,"rx",-32769);
+        invalid(GamingInputBatch,pad,"ry",32768);
+        const QJsonObject caps{{"type","game_capabilities"},{"generation",1},{"relativeMouseSupported",true},
+                               {"relativeMouseActive",false},{"gamepadAvailable",false},{"gamepadReason","vigembus_not_installed"}};
+        valid(GamingInputState,caps);
+        invalid(GamingInputState,caps,"relativeMouseActive",1);
+        invalid(GamingInputState,caps,"gamepadReason",QString(129,'x'));
+        QJsonObject rumble{{"type","gamepad_rumble"},{"generation",1},{"low",16383},{"high",0},{"durationMs",150}};
+        valid(GamingInputState,rumble);
+        invalid(GamingInputState,rumble,"durationMs",0);
+        invalid(GamingInputState,rumble,"durationMs",151);
+        invalid(GamingInputState,rumble,"high",16384);
+        invalid(GamingInputState,rumble,"low",0);
+        rumble["low"] = 0;
+        rumble["durationMs"] = 0;
+        valid(GamingInputState,rumble);
+    }
+
+    void gameReleaseQueue()
+    {
+        using Game = WriteQueue::GameInput;
+        WriteQueue queue;
+        const auto now = WriteQueue::Clock::now();
+        QVERIFY(queue.enqueue({GamingInputBatch, "first",1,false,Game::Mouse}));
+        QVERIFY(queue.enqueue({GamingInputBatch, "second",2,false,Game::Mouse}));
+        QCOMPARE(queue.take(now)->bytes, "first");
+        QCOMPARE(queue.take(now)->bytes, "second");
+        QVERIFY(queue.enqueue({GamingInputBatch, "count",3,false,Game::Mouse}));
+        QVERIFY(queue.enqueue({GamingInputBatch, "state",4,false,Game::Pad}));
+        QVERIFY(queue.enqueue({GamingModeRequest,"unlock",5,false,Game::ReleaseMouse}));
+        QCOMPARE(queue.take(now)->bytes, "state");
+        QCOMPARE(queue.take(now)->bytes, "unlock");
+        QVERIFY(queue.enqueue({GamingInputBatch, "stale",6,false,Game::Pad}));
+        QVERIFY(queue.enqueue({GamingInputBatch, "stale",7,false,Game::Mouse}));
+        QVERIFY(queue.enqueue({ClearInput,"clear",8,false}));
+        QCOMPARE(queue.take(now)->bytes, "clear");
+        QVERIFY(!queue.take(now));
+    }
+
+    void gameEscape()
+    {
+        const auto chord = Qt::ControlModifier | Qt::AltModifier;
+        QVERIFY(relativeMouseShortcut(virtualKey(Qt::Key_G),modifiers(chord)));
+        QVERIFY(emergencyReleaseShortcut(virtualKey(Qt::Key_Escape),modifiers(chord | Qt::ShiftModifier)));
+        QVERIFY(recordChord(Qt::Key_G,chord).isEmpty());
+        auto shortcuts = defaultShortcuts();
+        shortcuts["mute"] = "Ctrl+Alt+G";
+        ShortcutMap map;
+        QVERIFY(!parseShortcuts(shortcuts,map));
+        GameShortcuts keys;
+        keys.handle(VK_LCONTROL,true,0,false);
+        keys.handle(VK_LMENU,true,0,false);
+        QCOMPARE(keys.handle('G',true,LLKHF_INJECTED,true), GameAction::None);
+        QCOMPARE(keys.handle('G',true,0,false), GameAction::Toggle);
+        QCOMPARE(keys.handle('G',true,0,true), GameAction::Consume);
+        QCOMPARE(keys.handle('G',false,0,true), GameAction::Consume);
+        QCOMPARE(keys.handle('G',true,0,true), GameAction::Toggle);
+        QCOMPARE(keys.handle(VK_TAB,true,0,true), GameAction::System);
+        keys.handle(VK_RSHIFT,true,0,true);
+        QCOMPARE(keys.handle(VK_ESCAPE,true,0,true), GameAction::Release);
+        QCOMPARE(keys.handle(VK_ESCAPE,false,0,false), GameAction::Consume);
+        GameShortcuts altGr;
+        altGr.handle(VK_LCONTROL,true,0,true);
+        altGr.handle(VK_RMENU,true,0,true);
+        QCOMPARE(altGr.handle('G',true,0,true), GameAction::None);
+        QCOMPARE(altGr.handle(VK_LWIN,true,0,true), GameAction::System);
+    }
+
+    void gameRevocation()
+    {
+        RemoteViewerController c;
+        c.requestedReadOnly_ = false;
+        QJsonObject session{{"phase","connected"},{"controlAuthorized",true},{"readOnly",false}};
+        c.handle(SessionState,session);
+        QJsonObject caps{{"type","game_capabilities"},{"generation",1},{"relativeMouseSupported",true},
+                         {"relativeMouseActive",false},{"gamepadAvailable",false},{"gamepadReason","vigembus_not_installed"}};
+        c.handle(GamingInputState,caps);
+        QVERIFY(c.relativeMouseSupported() && !c.gamepadAvailable());
+        QCOMPARE(c.gamepadReason(),"vigembus_not_installed");
+        c.setGamepadEnabled(true);
+        QVERIFY(!c.gamepadEnabled());
+        caps["relativeMouseActive"] = true;
+        c.handle(GamingInputState,caps); // Host cannot initiate a lock.
+        QVERIFY(!c.relativeMouseActive());
+        c.mouseMode_ = RemoteViewerController::MouseMode::WaitingHost;
+        c.mouseTimeout_.start();
+        c.toggleRelativeMouse(); // Cancel even before acknowledgement.
+        QVERIFY(!c.mouseTimeout_.isActive());
+        c.handle(GamingInputState,caps);
+        QVERIFY(!c.relativeMouseActive());
+        c.mouseMode_ = RemoteViewerController::MouseMode::WaitingHost;
+        c.mouseRequestedAt_ = 500;
+        c.mouseTimeout_.start();
+        c.handle(GamingInputState,caps,499);
+        QVERIFY(c.mouseTimeout_.isActive() && !c.relativeMouseActive());
+        caps["relativeMouseActive"] = false;
+        c.handle(GamingInputState,caps,510); // Denied by the current host.
+        QVERIFY(!c.mouseTimeout_.isActive() && !c.relativeMouseActive());
+        c.mouseMode_ = RemoteViewerController::MouseMode::Locked;
+        c.gamepadEnabled_ = true;
+        c.padPoll_.start(4);
+        c.localGamepadCount_ = 1;
+        session["readOnly"] = true;
+        c.handle(SessionState,session);
+        QVERIFY(!c.relativeMouseSupported() && !c.relativeMouseActive());
+        QVERIFY(!c.gamepadEnabled() && !c.padPoll_.isActive() && !c.localGamepadCount());
+        c.handle(GamingInputState,caps);
+        QVERIFY(!c.relativeMouseSupported());
+        c.handle(SessionState,{{"phase","reconnecting"}});
+        session["readOnly"] = false;
+        c.handle(SessionState,session);
+        c.handle(GamingInputState,caps);
+        QVERIFY(!c.relativeMouseSupported()); // Stale generation.
+        caps["generation"] = 2;
+        c.handle(GamingInputState,caps);
+        QVERIFY(c.relativeMouseSupported() && !c.relativeMouseActive());
+        c.closeSession();
+        QVERIFY(!c.relativeMouseSupported() && !c.gamepadEnabled());
+    }
+
     void untrustedServerGetsNoHello()
     {
         QLocalServer server;
@@ -476,13 +649,13 @@ int fixtureServer()
     if (legacy.size() != 3 || legacy["scaleMode"] != "fill" || legacy["edgePanEnabled"] != false ||
         legacy["savedWindowRect"].toObject()["x"] != -1600) return 10;
     QLocalServer server;
-    if (!server.listen("landremote-qt-viewer-" + QUuid::createUuid().toString(QUuid::WithoutBraces))) return 11;
+    if (!server.listen("landremote-qt-viewer-g1-" + QUuid::createUuid().toString(QUuid::WithoutBraces))) return 11;
     std::string line;
     if (!std::getline(std::cin, line)) return 12;
     auto state = viewportExample("viewportState");
     const QJsonObject session{{"sessionId","fixture-session"},{"deviceId","fixture-device"},
         {"pipeName",server.fullServerName()},{"token",QString(64,'a')},{"pipeVersions",QJsonArray{2}},
-        {"serverPid",QCoreApplication::applicationPid()},{"viewportState",state},
+        {"serverPid",QCoreApplication::applicationPid()},{"viewportState",state},{"readOnly",false},
         {"capabilities",QJsonObject{{"viewportControls",true},{"frameGeometryV1",true},
                                      {"renderResizeV1",true},{"mappedFileDropV1",true}}}};
     const QJsonObject row{{"deviceId","fixture-device"},{"name","Fixture"},{"phase","connected"}};
@@ -506,15 +679,29 @@ int fixtureServer()
         if (!wait(8)) return {};
         const auto header = peer->read(8);
         const auto n = qFromLittleEndian<quint32>(header.constData());
-        if (qFromLittleEndian<quint16>(header.constData()+4) != type ||
-            !viewerPipeSizeOK(type, true, n) || !wait(n)) return {};
+        if (qFromLittleEndian<quint16>(header.constData()+4) != type) return {};
+        if (type == GamingModeRequest || type == GamingInputBatch) {
+            if (n > 1024 || !wait(n)) return {};
+            const auto parsed = parseFrame(header + peer->read(n),2,Direction::ToGo,false,false,true);
+            return parsed ? parsed->object : QJsonObject{};
+        }
+        if (!viewerPipeSizeOK(type, true, n) || !wait(n)) return {};
         return QJsonDocument::fromJson(peer->read(n)).object();
     };
     const auto hello = read(Hello);
     if (hello["token"] != QString(64,'a') ||
-        hello["capabilities"].toObject() != QJsonObject{{"viewportControls",true}}) return 14;
-    const auto ack = frame(SessionState, R"({"phase":"connected","readOnly":true,"controlAuthorized":false,"audioAvailable":false,"audioMuted":false,"peerId":"","peerName":"","reason":"","hostWidth":0,"hostHeight":0})");
-    peer->write(ack + frame(ViewportState, QJsonDocument(state).toJson(QJsonDocument::Compact)));
+        hello["capabilities"].toObject() != QJsonObject{{"viewportControls",true},{"gamingInputV1",true}}) return 14;
+    const auto ack = frame(SessionState, R"({"phase":"connected","readOnly":false,"controlAuthorized":true,"audioAvailable":false,"audioMuted":false,"peerId":"","peerName":"","reason":"","hostWidth":0,"hostHeight":0})");
+    peer->write(ack + frame(GamingInputState, R"({"type":"game_capabilities","generation":1,"relativeMouseSupported":true,"relativeMouseActive":false,"gamepadAvailable":true,"gamepadReason":""})"));
+    peer->flush();
+    if (read(GamingModeRequest)["enabled"] != true) return 19;
+    peer->write(frame(GamingInputState, R"({"type":"game_capabilities","generation":1,"relativeMouseSupported":true,"relativeMouseActive":true,"gamepadAvailable":true,"gamepadReason":""})"));
+    peer->flush();
+    if (read(GamingInputBatch)["dx"] != -10 || read(GamingInputBatch)["connected"] != true) return 20;
+    peer->write(frame(GamingInputState, R"({"type":"gamepad_rumble","generation":1,"low":100,"high":200,"durationMs":80})"));
+    peer->flush();
+    if (read(GamingInputBatch)["connected"] != false || read(GamingModeRequest)["enabled"] != false) return 26;
+    peer->write(frame(ViewportState, QJsonDocument(state).toJson(QJsonDocument::Compact)));
     peer->flush();
     if (read(SetViewportPrefs) != viewportExample("setViewportPrefs")) return 15;
     state["result"] = "conflict";
@@ -541,6 +728,21 @@ int fixtureClient()
     Bridge bridge;
     QEventLoop loop;
     ViewerPipeClient client([](auto){}, [&](Message kind, const QJsonObject &state) {
+        if (kind == GamingInputState) {
+            QJsonObject pad{{"type","gamepad_state"},{"generation",1},{"connected",true},{"buttons",0},
+                            {"lt",0},{"rt",0},{"lx",0},{"ly",0},{"rx",0},{"ry",0}};
+            if (state["type"] == "game_capabilities" && state["relativeMouseActive"] == true) {
+                client.send(GamingInputBatch, {{"type","relative_mouse_delta"},{"generation",1},{"dx",-10},{"dy",15},{"buttons",0}});
+                client.send(GamingInputBatch,pad);
+            } else if (state["type"] == "game_capabilities" && state["relativeMouseSupported"] == true) {
+                client.send(GamingModeRequest, {{"type","relative_mouse_mode"},{"generation",1},{"enabled",true}});
+            } else if (state["type"] == "gamepad_rumble" && state["high"] == 200) {
+                pad["connected"] = false;
+                client.send(GamingInputBatch,pad);
+                client.send(GamingModeRequest, {{"type","relative_mouse_mode"},{"generation",1},{"enabled",false}});
+            }
+            return;
+        }
         if (kind != ViewportState) return;
         QMetaObject::invokeMethod(&bridge, [&,state] {
             if (state["result"] == "ok") {

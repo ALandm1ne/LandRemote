@@ -44,6 +44,12 @@ class RemoteViewerController : public QObject {
     Q_PROPERTY(bool localUiActive READ localUiActive WRITE setLocalUiActive NOTIFY localUiChanged)
     Q_PROPERTY(bool localCursorOverlay READ localCursorOverlay WRITE setLocalCursorOverlay NOTIFY changed)
     Q_PROPERTY(bool cursorInVideo READ cursorInVideo NOTIFY changed)
+    Q_PROPERTY(bool relativeMouseSupported READ relativeMouseSupported NOTIFY changed)
+    Q_PROPERTY(bool relativeMouseActive READ relativeMouseActive NOTIFY changed)
+    Q_PROPERTY(bool gamepadAvailable READ gamepadAvailable NOTIFY changed)
+    Q_PROPERTY(QString gamepadReason READ gamepadReason NOTIFY changed)
+    Q_PROPERTY(bool gamepadEnabled READ gamepadEnabled WRITE setGamepadEnabled NOTIFY changed)
+    Q_PROPERTY(int localGamepadCount READ localGamepadCount NOTIFY changed)
     Q_PROPERTY(QString scaleMode READ scaleMode WRITE setScaleMode NOTIFY viewportChanged)
     Q_PROPERTY(bool edgePanEnabled READ edgePanEnabled WRITE setEdgePanEnabled NOTIFY viewportChanged)
     Q_PROPERTY(bool pannable READ pannable NOTIFY viewportChanged)
@@ -140,6 +146,14 @@ public:
     bool localCursorOverlay() const { return localCursorOverlay_; }
     void setLocalCursorOverlay(bool enabled);
     bool cursorInVideo() const { return cursorInVideo_; }
+    bool relativeMouseSupported() const { return relativeMouseSupported_; }
+    bool relativeMouseActive() const { return mouseMode_ == MouseMode::Locked; }
+    bool gamepadAvailable() const { return gamepadAvailable_; }
+    QString gamepadReason() const { return gamepadReason_; }
+    bool gamepadEnabled() const { return gamepadEnabled_; }
+    int localGamepadCount() const { return localGamepadCount_; }
+    Q_INVOKABLE void toggleRelativeMouse();
+    Q_INVOKABLE void setGamepadEnabled(bool enabled);
     static QJsonObject displayPayload(QJsonObject preference, QJsonObject change, QJsonObject monitor);
     std::optional<QPointF> normalized(QPointF point) const;
 signals:
@@ -173,12 +187,28 @@ private:
     void watchScreen(QScreen *screen);
     int decoderFrameRate() const;
     void updateDecoderFrameRate();
-    void handle(viewer::Message type, QJsonObject object);
+    void handle(viewer::Message type, QJsonObject object, qint64 receivedMs = 0);
     void presented(landremote::render::FrameMeta meta);
     void clearLiveStats();
     void resetDisplay();
     void updateInput();
     void clearInput();
+    void updateGameInput();
+    void releaseRelativeMouse();
+    void pauseGamepad();
+    void pollGamepad();
+    void receiveGameState(const QJsonObject &state, qint64 receivedMs);
+    void resetGameCapabilities();
+    enum class MouseMode { Off, WaitingFrame, WaitingHost, Locked };
+    MouseMode mouseMode_ = MouseMode::Off;
+    qint64 mouseRequestedAt_ = 0;
+    bool relativeMouseSupported_ = false;
+    bool gamepadAvailable_ = false, gamepadEnabled_ = false;
+    QString gamepadReason_;
+    int localGamepadCount_ = 0;
+    QTimer mouseTimeout_, padPoll_;
+    struct LocalGamepad;
+    std::unique_ptr<LocalGamepad> pad_;
     void hidden();
     void displayChanging();
     void panKey(Shortcut cmd, bool down);

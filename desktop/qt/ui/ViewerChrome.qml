@@ -14,7 +14,7 @@ Item {
     readonly property var menus: [quickSettingsMenu, viewportMenu, hudMenu, menu, qualityMenu, audioMenu, clipboardMenu]
     readonly property bool popupActive: menus.some(popup => popup.visible) || viewerOutput.popupOpen
         || displayControls.popupOpen
-    readonly property bool localUiActive: popupActive || (root.titleBarVisible
+    readonly property bool localUiActive: popupActive || (!client.relativeMouseActive && root.titleBarVisible
             && (titleBarHover.hovered || root.captionHovered || root.maximizeHovered))
         || (hScroll.visible && (hScroll.hovered || hScroll.pressed))
         || (vScroll.visible && (vScroll.hovered || vScroll.pressed))
@@ -83,15 +83,10 @@ Item {
             else exitHintAnimation.stop()
         }
     }
-    Views.PlainLabel {
-        id: exitHint
-        objectName: "fullscreenExitHint"
-        visible: exitHintAnimation.running
-        onTextChanged: if (chrome.root.visibility === Window.FullScreen) exitHintAnimation.restart()
+    component ExitHint: Views.PlainLabel {
         enabled: false
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.bottom: parent.bottom
-        anchors.bottomMargin: Views.Theme.spaceXXL
         width: Math.min(implicitWidth, parent.width - 2 * Views.Theme.spaceLG)
         padding: Views.Theme.spaceSM
         leftPadding: Views.Theme.spaceMD
@@ -100,14 +95,27 @@ Item {
         wrapMode: Text.Wrap
         font.pixelSize: Views.Theme.compact
         color: Views.Theme.glassText
-        text: client.shortcuts.fullscreen === "disabled"
-            ? qsTr("全屏快捷键已关闭，可通过系统托盘「退出远控全屏」返回窗口模式")
-            : qsTr("按 %1 退出全屏").arg(client.shortcuts.fullscreen)
         background: Rectangle {
             radius: Views.Theme.radius
             color: Views.Theme.glass
             border.color: Views.Theme.glassBorder
         }
+    }
+    ExitHint {
+        id: exitHint
+        objectName: "fullscreenExitHint"
+        visible: exitHintAnimation.running && !client.relativeMouseActive
+        anchors.bottomMargin: Views.Theme.spaceXXL
+        onTextChanged: if (chrome.root.visibility === Window.FullScreen) exitHintAnimation.restart()
+        text: client.shortcuts.fullscreen === "disabled"
+            ? qsTr("全屏快捷键已关闭，可通过系统托盘「退出远控全屏」返回窗口模式")
+            : qsTr("按 %1 退出全屏").arg(client.shortcuts.fullscreen)
+    }
+    ExitHint {
+        objectName: "relativeMouseExitHint"
+        visible: client.relativeMouseActive
+        anchors.bottomMargin: Views.Theme.spaceSM
+        text: qsTr("已锁定相对鼠标 · 按 Ctrl+Alt+G 释放")
     }
 
     component ViewportScrollBar: ScrollBar {
@@ -125,7 +133,7 @@ Item {
         anchors.rightMargin: vScroll.visible ? vScroll.width : 0
         anchors.bottom: veil.bottom
         orientation: Qt.Horizontal
-        visible: !veil.visible && client.scrollSize.x < 1
+        visible: !veil.visible && !client.relativeMouseActive && client.scrollSize.x < 1
         size: client.scrollSize.x
         position: client.scrollPosition.x
         onPositionChanged: if (pressed) client.setScrollPosition(position, client.scrollPosition.y)
@@ -138,7 +146,7 @@ Item {
         anchors.bottomMargin: hScroll.visible ? hScroll.height : 0
         anchors.right: veil.right
         orientation: Qt.Vertical
-        visible: !veil.visible && client.scrollSize.y < 1
+        visible: !veil.visible && !client.relativeMouseActive && client.scrollSize.y < 1
         size: client.scrollSize.y
         position: client.scrollPosition.y
         onPositionChanged: if (pressed) client.setScrollPosition(client.scrollPosition.x, position)
@@ -464,6 +472,77 @@ Item {
                     objectName: "hudButton"; glyph: "activity"; text: qsTr("状态浮窗")
                     summary: client.hudVisible ? qsTr("已开启") : qsTr("已关闭")
                     onClicked: chrome.openMenu(hudMenu)
+                }
+                ColumnLayout {
+                    visible: root.canControl && (client.relativeMouseSupported
+                        || client.gamepadAvailable || !!client.gamepadReason)
+                    Layout.fillWidth: true
+                    Layout.leftMargin: Views.Theme.spaceXS
+                    Layout.rightMargin: Views.Theme.spaceXS
+                    spacing: 0
+                    enabled: client.session.phase === "connected" && !client.safetyVeil && !root.ending
+                    Divider {}
+                    Views.KleinSwitch {
+                        id: mouseLock
+                        objectName: "relativeMouseSwitch"
+                        Layout.fillWidth: true; Layout.preferredHeight: Views.Theme.rowHeight
+                        trailingIndicator: true
+                        text: qsTr("游戏锁鼠")
+                        Accessible.description: lockShortcut.text
+                        enabled: client.relativeMouseSupported
+                        checked: quickSettingsMenu.visible && client.relativeMouseActive
+                        onToggled: {
+                            quickSettingsMenu.close()
+                            client.toggleRelativeMouse()
+                        }
+                        Views.PlainLabel {
+                            id: lockShortcut
+                            anchors.right: mouseLock.indicator.left
+                            anchors.rightMargin: Views.Theme.spaceMD
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: "Ctrl+Alt+G"
+                            textRole: "mono"; font.pixelSize: Views.Theme.caption
+                            color: Views.Theme.secondary
+                            padding: 2
+                            leftPadding: Views.Theme.spaceSM; rightPadding: Views.Theme.spaceSM
+                            background: Rectangle {
+                                radius: Views.Theme.smallRadius
+                                color: Views.Theme.controlSurface; border.color: Views.Theme.lineStrong
+                            }
+                        }
+                    }
+                    Views.KleinSwitch {
+                        objectName: "gamepadSwitch"
+                        Layout.fillWidth: true; Layout.preferredHeight: Views.Theme.rowHeight
+                        trailingIndicator: true
+                        text: qsTr("手柄透传")
+                        Accessible.description: padStatus.text
+                        enabled: client.gamepadAvailable && client.gamepadReason !== "xinput_unavailable"
+                        checked: quickSettingsMenu.visible && client.gamepadEnabled
+                        onToggled: {
+                            const activate = checked
+                            quickSettingsMenu.close()
+                            client.setGamepadEnabled(activate)
+                        }
+                    }
+                    MenuCaption {
+                        id: padStatus
+                        objectName: "gamepadStatus"
+                        visible: text.length > 0
+                        Layout.bottomMargin: Views.Theme.spaceXS
+                        textRole: "numeric"
+                        text: {
+                            if (client.gamepadReason === "xinput_unavailable")
+                                return qsTr("本机无法加载 XInput，手柄透传不可用")
+                            if (!client.gamepadAvailable)
+                                return client.gamepadReason === "vigembus_not_installed"
+                                    ? qsTr("被控端未安装 ViGEmBus 驱动，手柄透传不可用")
+                                    : qsTr("被控端暂时无法使用手柄透传")
+                            if (!client.gamepadEnabled) return ""
+                            if (!client.localGamepadCount) return qsTr("正在等待本机连接手柄")
+                            return qsTr("本机已连接 %1 个手柄，仅透传第一个").arg(client.localGamepadCount)
+                        }
+                    }
                 }
             }
         }

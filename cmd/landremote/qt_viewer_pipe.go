@@ -47,6 +47,9 @@ package main
 //       Sending this frame also opts into applied-media telemetry.
 //  25 SetClipboardSync {enabled:bool} with mutually negotiated clipboardControls.
 //  40 HostUpdateCommand (qtHostUpdateIntent) with mutual hostUpdateControls.
+//  70 relative_mouse_mode {type,generation,enabled}
+//  71 relative_mouse_delta {type,generation,dx,dy,buttons,wheelX?,wheelY?}
+//     or gamepad_state {type,generation,connected,buttons,lt,rt,lx,ly,rx,ry}
 //
 // Go -> Qt:
 //  16 VideoAU: 32-byte prefix followed by 1..4,194,304 H.264 Annex B bytes.
@@ -74,6 +77,8 @@ package main
 //     v2 adds videoCodec, chroma444, activeCodec, activeChroma, experimentalFeatures.
 //  26 ClipboardState {enabled:bool, effective:bool, available:bool, reason:string}
 //  41 HostUpdateState with mutual hostUpdateControls.
+//  72 game_capabilities or gamepad_rumble. 70-72 require gamingInputV1,
+//     a pinned v2 pipe and the current connection generation.
 //
 // Preference = {resolutionMode:"keep"|"follow_controller"|"custom",
 //   customWidth?:u32, customHeight?:u32, refreshHz?:u32,
@@ -173,6 +178,25 @@ import (
 
 type qtFrameType uint16
 
+// The shared registry covers 1..63. Keep the game extension separate so
+// unassigned IDs, including the gap above 63, retain their existing behavior.
+const (
+	qtGamingModeRequest qtFrameType = 70
+	qtGamingInputBatch  qtFrameType = 71
+	qtGamingInputState  qtFrameType = 72
+	qtGamePipePrefix                = "\\\\.\\pipe\\landremote-qt-viewer-g1-"
+)
+
+func (k qtFrameType) validSize(n uint32) bool {
+	switch k {
+	case qtGamingModeRequest, qtGamingInputBatch:
+		return n > 2 && n <= 1024
+	case qtGamingInputState:
+		return n > 2 && n <= 2048
+	}
+	return k.sizeOK(n)
+}
+
 const (
 	qtHello qtFrameType = iota + 1
 	qtPresent
@@ -249,9 +273,10 @@ type qtTarget struct {
 }
 
 type qtFrame struct {
-	kind   qtFrameType
-	data   []byte
-	target *qtTarget
+	kind        qtFrameType
+	data        []byte
+	target      *qtTarget
+	rumbleUntil time.Time
 }
 
 func readQtFrame(r io.Reader, allowed func(qtFrameType) bool) (qtFrame, error) {
@@ -261,7 +286,7 @@ func readQtFrame(r io.Reader, allowed func(qtFrameType) bool) (qtFrame, error) {
 	}
 	n := binary.LittleEndian.Uint32(header[:4])
 	kind := qtFrameType(binary.LittleEndian.Uint16(header[4:6]))
-	if header[6] != 0 || header[7] != 0 || !kind.sizeOK(n) || !allowed(kind) {
+	if header[6] != 0 || header[7] != 0 || !kind.validSize(n) || !allowed(kind) {
 		return qtFrame{}, errors.New("invalid Qt viewer frame header")
 	}
 	f := qtFrame{kind: kind, data: make([]byte, n)}
@@ -270,7 +295,7 @@ func readQtFrame(r io.Reader, allowed func(qtFrameType) bool) (qtFrame, error) {
 }
 
 func writeQtFrame(w io.Writer, f qtFrame) error {
-	if uint64(len(f.data)) > math.MaxUint32 || !f.kind.sizeOK(uint32(len(f.data))) {
+	if uint64(len(f.data)) > math.MaxUint32 || !f.kind.validSize(uint32(len(f.data))) {
 		return errors.New("invalid Qt viewer frame size")
 	}
 	var header [8]byte
@@ -303,7 +328,7 @@ func decodeQtJSON(data []byte, value any) error {
 
 func qtJSON(kind qtFrameType, value any) qtFrame {
 	data, err := json.Marshal(value)
-	if err != nil || !kind.sizeOK(uint32(len(data))) {
+	if err != nil || !kind.validSize(uint32(len(data))) {
 		return qtFrame{}
 	}
 	return qtFrame{kind: kind, data: data}
@@ -346,10 +371,11 @@ func (m *qtDecodeCapsMsg) endpoint() (rendezvous.VideoEndpointCaps, error) {
 	return caps, nil
 }
 
-// Only viewportControls is implemented here. Decoder format support is
+// Decoder format support is
 // independent of trusted source geometry and cannot grant strict 1:1.
 type qtWireCapabilities struct {
 	viewerPipeCapabilities
+	GamingInputV1    bool `json:"gamingInputV1,omitempty"`
 	ViewportControls bool `json:"viewportControls"`
 	FrameGeometryV1  bool `json:"frameGeometryV1"`
 	RenderResizeV1   bool `json:"renderResizeV1"`
@@ -698,6 +724,8 @@ type qtVideoFrame struct {
 }
 
 type qtViewerPipe struct {
+	gamingInput      bool
+	gameRouter       *pairedViewerInput
 	hostUpdate       qtHostUpdate
 	parent           *qtViewerIdentity
 	viewerCtx        context.Context
@@ -792,7 +820,10 @@ func openQtViewerPipe(peer, name string, readOnly bool) (*qtViewerPipe, error) {
 	if err != nil {
 		return nil, err
 	}
-	path := `\\.\pipe\landremote-qt-viewer-` + id
+	// The frozen descriptor has no game field. A distinct endpoint prefix
+	// lets a new Qt client opt in without sending unknown Hello keys to an
+	// older server. The prefix never substitutes for either identity check.
+	path := qtGamePipePrefix + id
 	ln, err := listenViewer(path, sid)
 	if err != nil {
 		return nil, err
@@ -996,7 +1027,7 @@ func validateQtHello(data []byte, h qtHelloMsg) bool {
 		return false
 	}
 	if raw := fields["capabilities"]; raw != nil {
-		if _, err := qtFields(raw, "present3", "viewportControls", "frameGeometryV1", "renderResizeV1", "mappedFileDropV1"); err != nil || h.Version != 2 {
+		if _, err := qtFields(raw, "present3", "viewportControls", "frameGeometryV1", "renderResizeV1", "mappedFileDropV1", "gamingInputV1"); err != nil || h.Version != 2 {
 			return false
 		}
 	}
@@ -1074,6 +1105,9 @@ func decodeQtPresent3(data []byte) (qtPresent3Msg, error) {
 // The common registry already owns the direction and size of 50/51. Only
 // the authenticated viewport intersection can enable these two entries.
 func (p *qtViewerPipe) permitsFrame(kind qtFrameType, fromQt bool) bool {
+	if kind >= qtGamingModeRequest && kind <= qtGamingInputState {
+		return p.version == 2 && p.gamingInput && fromQt == (kind != qtGamingInputState)
+	}
 	if kind == qtHostUpdateCommand || kind == qtHostUpdateState {
 		_, ok := viewerPipeLimit(byte(kind), fromQt)
 		return ok && p.version == 2 && p.hostUpdate.negotiated
@@ -1258,6 +1292,9 @@ func (p *qtViewerPipe) serve(cancel context.CancelFunc) {
 		p.version = h.Version
 		p.hostUpdate.negotiated = h.Version == 2 && h.HostUpdateControls && p.advertised && p.parent != nil && p.session.ServerPID != 0
 		if h.Capabilities != nil {
+			p.gamingInput = h.Version == 2 && h.Capabilities.GamingInputV1 && p.advertised &&
+				p.parent != nil && p.session.ServerPID != 0 && !p.session.Ephemeral && !p.session.ReadOnly &&
+				strings.HasPrefix(p.session.PipeName, qtGamePipePrefix)
 			p.capabilities = p.session.Capabilities.intersect(h.Version, &h.Capabilities.viewerPipeCapabilities)
 			p.viewportControls = h.Version == 2 && h.Capabilities.ViewportControls && p.parent != nil &&
 				p.viewport != nil && p.session.ServerPID != 0 && p.session.ViewportState != nil
@@ -1404,7 +1441,7 @@ func (p *qtViewerPipe) read(c net.Conn, cancel context.CancelFunc, writerDone <-
 			continue
 		}
 		switch f.kind {
-		case qtSuperScreenSet, qtDisplayApply, qtDisplayRestore, qtFileDrop:
+		case qtSuperScreenSet, qtDisplayApply, qtDisplayRestore, qtFileDrop, qtGamingModeRequest, qtGamingInputBatch:
 			var tag struct{ Generation uint64 }
 			if json.Unmarshal(f.data, &tag) != nil {
 				return
@@ -1519,8 +1556,17 @@ func (p *qtViewerPipe) write(c net.Conn) {
 			<-p.wake
 			continue
 		}
+		deadline := time.Now().Add(qtWriteLimit)
+		if !f.rumbleUntil.IsZero() {
+			// Pipe backpressure consumes the motor's lifetime. A stale
+			// nonzero report must never restart vibration at the endpoint.
+			if !f.ageRumble(time.Now()) {
+				continue
+			}
+			deadline = f.rumbleUntil
+		}
 		if !p.permitsFrame(f.kind, false) || p.parent != nil && !p.parent.live() ||
-			c.SetWriteDeadline(time.Now().Add(qtWriteLimit)) != nil || writeQtFrame(c, f) != nil {
+			c.SetWriteDeadline(deadline) != nil || writeQtFrame(c, f) != nil {
 			return
 		}
 		if f.kind == qtVideoConfig {
@@ -1554,7 +1600,7 @@ func (p *qtViewerPipe) clearConfigLocked() {
 	p.ackDeadline = time.Time{}
 	p.format = rendezvous.VideoFormat{}
 	p.pathStats, p.telemetry = qtFrame{}, qtFrame{}
-	p.controls = slices.DeleteFunc(p.controls, func(f qtFrame) bool { return f.kind == qtVideoConfig })
+	p.controls = slices.DeleteFunc(p.controls, func(f qtFrame) bool { return f.kind == qtVideoConfig || f.kind == qtGamingInputState })
 }
 
 // Only the sink consumes commands and samples. Flush samples already waiting
@@ -1657,6 +1703,17 @@ func (p *qtViewerPipe) queueStampedAU(au []byte, received int64, proof winmedia.
 
 func (p *qtViewerPipe) configure(cfg *PairedVideoControllerConfig, dir string) {
 	p.bindHostUpdate(cfg)
+	if p.gamingInput {
+		onInput := cfg.OnViewerInput
+		cfg.OnViewerInput = func(router *pairedViewerInput) {
+			p.mu.Lock()
+			p.gameRouter = router
+			p.mu.Unlock()
+			if onInput != nil {
+				onInput(router)
+			}
+		}
+	}
 	prefs := preferencesFor(dir, p.session.DeviceID)
 	onSharing := cfg.OnSharing
 	cfg.OnSharing = func(s *sharingEpoch) {
@@ -2064,13 +2121,27 @@ func (p *qtViewerPipe) presentation(q *qtPresentation, msg qtPresentMsg, ctl win
 	if p.onPresented != nil {
 		p.onPresented(epoch)
 	}
+	firstActive := msg.Active && !q.active
 	q.active = msg.Active
 	if q.active && ctl.Event != nil {
 		if err := ctl.Event(winmedia.ViewerEvent{Focused: true}); err != nil {
 			return err
 		}
 	}
-	return ctl.Frame(nil, true, meta.proof, meta.tagged && msg.Active)
+	if p.gamingInput && firstActive {
+		// Install the receiver before the first receipt goes on the wire.
+		// A local peer can advertise its capabilities immediately.
+		_ = p.withGame(q.epoch, 0, nil)
+	}
+	if err := ctl.Frame(nil, true, meta.proof, meta.tagged && msg.Active); err != nil {
+		return err
+	}
+	if p.gamingInput && msg.Active && meta.tagged {
+		return p.withGame(q.epoch, 0, func(v *viewerInput) error {
+			return v.gamePresented(msg, meta.proof)
+		})
+	}
+	return nil
 }
 
 func (q *qtPresentation) clear(ctl winmedia.SinkControl) error {
@@ -2097,6 +2168,158 @@ func (p *qtViewerPipe) link(q *qtPresentation, ctl winmedia.SinkControl) (uint64
 
 func qtPoint(x, y *float64) bool {
 	return x != nil && y != nil && *x >= 0 && *x <= 1 && *y >= 0 && *y <= 1
+}
+
+type qtGameCapabilities struct {
+	Type                   string `json:"type"`
+	Generation             uint64 `json:"generation"`
+	RelativeMouseSupported bool   `json:"relativeMouseSupported"`
+	GamepadAvailable       bool   `json:"gamepadAvailable"`
+	GamepadReason          string `json:"gamepadReason"`
+	RelativeMouseActive    bool   `json:"relativeMouseActive"`
+}
+
+type qtGameRumble struct {
+	Type       string `json:"type"`
+	Generation uint64 `json:"generation"`
+	Low        uint16 `json:"low"`
+	High       uint16 `json:"high"`
+	DurationMS uint16 `json:"durationMs"`
+}
+
+func (f *qtFrame) ageRumble(now time.Time) bool {
+	left := f.rumbleUntil.Sub(now) / time.Millisecond
+	var m qtGameRumble
+	if left <= 0 || decodeQtJSON(f.data, &m) != nil {
+		return false
+	}
+	m.DurationMS = min(m.DurationMS, uint16(left))
+	f.data = qtJSON(qtGamingInputState, m).data
+	return true
+}
+
+// Pin both the Qt generation and the verified transport. In particular a
+// queued sample from the old pipe epoch cannot find a new controller.
+func (p *qtViewerPipe) withGame(epoch, generation uint64, use func(*viewerInput) error) error {
+	p.mu.Lock()
+	router := p.gameRouter
+	allowed := p.gamingInput && router != nil && epoch != 0 && epoch == p.epoch && p.acked &&
+		!p.closing && !p.detached && p.state.Phase == "connected" && !p.state.ReadOnly &&
+		p.state.ControlAuthorized && (generation == 0 || generation == p.generation)
+	gen := p.generation
+	p.mu.Unlock()
+	if !allowed {
+		return nil
+	}
+	router.mu.Lock()
+	v := router.active
+	router.mu.Unlock()
+	if v == nil {
+		return nil
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if !v.gameChannel || v.transportEpoch != epoch || !v.connected() {
+		return nil
+	}
+	if v.game == nil {
+		v.game = newViewerGame(epoch, v.send, func(c qtGameCapabilities, motor *input.GamepadMotor) {
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			if p.epoch != epoch || p.generation != gen || p.detached || p.closing ||
+				p.state.Phase != "connected" || !p.state.ControlAuthorized || p.state.ReadOnly {
+				return
+			}
+			if motor != nil {
+				// Replace pending motor updates, retaining reliable zeroes.
+				p.controls = slices.DeleteFunc(p.controls, func(f qtFrame) bool { return !f.rumbleUntil.IsZero() })
+				frame := qtJSON(qtGamingInputState, qtGameRumble{"gamepad_rumble", gen, motor.Low, motor.High, motor.DurationMS})
+				if motor.DurationMS != 0 {
+					frame.rumbleUntil = time.Now().Add(time.Duration(motor.DurationMS) * time.Millisecond)
+				}
+				p.enqueueControl(frame)
+				return
+			}
+			c.Type, c.Generation = "game_capabilities", gen
+			p.enqueueControl(qtJSON(qtGamingInputState, c))
+		})
+	}
+	if use == nil {
+		return nil
+	}
+	return use(v)
+}
+
+func (p *qtViewerPipe) handleGame(f qtFrame, q *qtPresentation, connected bool) error {
+	bad := errors.New("invalid Qt game input")
+	if !p.permitsFrame(f.kind, true) || !f.kind.validSize(uint32(len(f.data))) {
+		return bad
+	}
+	var m struct {
+		Type                   string
+		Generation             uint64
+		Enabled, Connected     bool
+		DX, DY, WheelX, WheelY int32
+		Buttons                uint16
+		LT, RT                 uint8
+		LX, LY, RX, RY         int16
+	}
+	if decodeQtJSON(f.data, &m) != nil || m.Generation == 0 {
+		return bad
+	}
+	required := []string{"type", "generation"}
+	var optional []string
+	pad := input.GamepadState{Buttons: m.Buttons, LT: m.LT, RT: m.RT, LX: m.LX, LY: m.LY, RX: m.RX, RY: m.RY}
+	switch {
+	case f.kind == qtGamingModeRequest && m.Type == "relative_mouse_mode":
+		required = append(required, "enabled")
+	case f.kind == qtGamingInputBatch && m.Type == "relative_mouse_delta":
+		required = append(required, "dx", "dy", "buttons")
+		optional = []string{"wheelX", "wheelY"}
+		if m.Buttons > 31 || m.DX < -32767 || m.DX > 32767 || m.DY < -32767 || m.DY > 32767 ||
+			m.WheelX < -1200 || m.WheelX > 1200 || m.WheelY < -1200 || m.WheelY > 1200 {
+			return bad
+		}
+	case f.kind == qtGamingInputBatch && m.Type == "gamepad_state":
+		required = append(required, "connected", "buttons", "lt", "rt", "lx", "ly", "rx", "ry")
+		if !pad.Valid() || !m.Connected && pad != (input.GamepadState{}) {
+			return bad
+		}
+	default:
+		return bad
+	}
+	fields, err := qtFields(f.data, append(required, optional...)...)
+	if err != nil {
+		return bad
+	}
+	for _, name := range required {
+		if fields[name] == nil {
+			return bad
+		}
+	}
+	if !connected {
+		return nil
+	}
+	return p.withGame(q.epoch, m.Generation, func(v *viewerInput) error {
+		active := q.active && v.focused && v.epoch != 0
+		switch m.Type {
+		case "relative_mouse_mode":
+			if m.Enabled && !active {
+				v.game.publish()
+				return nil
+			}
+			return v.game.mode(m.Enabled)
+		case "relative_mouse_delta":
+			if active {
+				return v.game.delta(m.DX, m.DY, uint8(m.Buttons), m.WheelX, m.WheelY)
+			}
+		case "gamepad_state":
+			if active || !m.Connected {
+				return v.game.padState(m.Connected, pad)
+			}
+		}
+		return nil
+	})
 }
 
 func (q *qtPresentation) pixel(x, y float64) (int32, int32) {
@@ -2366,6 +2589,8 @@ func (p *qtViewerPipe) sendDisplayCommand(f qtFrame, msg any, connected bool) {
 func (p *qtViewerPipe) handle(f qtFrame, q *qtPresentation, ctl winmedia.SinkControl, connected bool) error {
 	var msg any
 	switch f.kind {
+	case qtGamingModeRequest, qtGamingInputBatch:
+		return p.handleGame(f, q, connected)
 	case qtSetClipboardSync:
 		return p.handleClipboardSync(f.data)
 	case qtPresent2, qtPresent3:
@@ -2616,6 +2841,13 @@ func (p *qtViewerPipe) runSink(ctx context.Context, _ bool, samples <-chan winme
 			if connected && q.active {
 				if err := p.guardPresentation(&q, ctl, time.Now()); err != nil {
 					return err
+				}
+				if p.gamingInput && q.active {
+					if err := p.withGame(q.epoch, 0, func(v *viewerInput) error {
+						return v.game.tick(time.Now())
+					}); err != nil {
+						return err
+					}
 				}
 			}
 			if !connected || ctl.Cursor == nil {

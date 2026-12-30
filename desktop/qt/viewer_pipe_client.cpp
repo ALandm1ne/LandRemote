@@ -7,6 +7,7 @@
 #include <QJsonArray>
 #include <QSet>
 #include <QtEndian>
+#include <algorithm>
 #include <chrono>
 #include <limits>
 #include <cstring>
@@ -102,8 +103,16 @@ bool transfer(HANDLE pipe, HANDLE stop, HANDLE event, char *data, DWORD size, bo
     return size == 0 && (!server || WaitForSingleObject(server, 0) == WAIT_TIMEOUT);
 }
 
-bool validHeader(Message type, quint32 size, int version, Direction direction, bool present3, bool viewportControls)
+bool validHeader(Message type, quint32 size, int version, Direction direction, bool present3,
+                 bool viewportControls, bool gamingInput)
 {
+    // The base registry ends at 63. Only the authenticated v2 extension can
+    // use the three Topic 22 IDs, never the adjacent reserved IDs.
+    if (type >= GamingModeRequest && type <= GamingInputState) {
+        const bool inbound = type == GamingInputState;
+        return gamingInput && version == 2 && inbound == (direction == Direction::FromGo)
+            && size > 2 && size <= (inbound ? 2048u : 1024u);
+    }
     if ((version != 1 && version != 2) || !viewerPipeSizeOK(type, direction == Direction::ToGo, size))
         return false;
     if (type == Video || type == PresentReceipt) return version == 1;
@@ -195,7 +204,45 @@ bool viewportFields(const QJsonObject &o, bool partial, bool peer)
 
 bool validMessage(Message type, const QJsonObject &o, int version)
 {
+    if (type >= GamingModeRequest && type <= GamingInputState && o["generation"].toInteger(-1) <= 0) return false;
     switch (type) {
+    case GamingModeRequest:
+        return o.size() == 3 && o["type"] == "relative_mouse_mode" && o["enabled"].isBool();
+    case GamingInputBatch: {
+        const auto inRange = [&](const char *key, int low, int high) {
+            const auto n = o[key].toInteger(std::numeric_limits<qint64>::min());
+            return n >= low && n <= high;
+        };
+        if (o["type"] == "relative_mouse_delta") {
+            if (o.size() != 5 + o.contains("wheelX") + o.contains("wheelY") ||
+                !inRange("buttons", 0, 31) || !inRange("dx", -32767, 32767) || !inRange("dy", -32767, 32767))
+                return false;
+            for (const auto key : {"wheelX", "wheelY"})
+                if (o.contains(key) && !inRange(key, -1200, 1200)) return false;
+            return true;
+        }
+        if (o["type"] != "gamepad_state" || o.size() != 10 || !o["connected"].isBool() ||
+            !inRange("buttons", 0, 65535) || !inRange("lt", 0, 255) || !inRange("rt", 0, 255)) return false;
+        const auto buttons = o["buttons"].toInt();
+        if ((buttons & 0x0c00) || (buttons & 3) == 3 || (buttons & 12) == 12) return false;
+        for (const auto key : {"lx","ly","rx","ry"})
+            if (!inRange(key, -32768, 32767)) return false;
+        if (!o["connected"].toBool())
+            for (const auto key : {"buttons","lt","rt","lx","ly","rx","ry"})
+                if (o[key] != 0) return false;
+        return true;
+    }
+    case GamingInputState: {
+        if (o["type"] == "game_capabilities")
+            return o.size() == 6 && o["relativeMouseSupported"].isBool() && o["relativeMouseActive"].isBool()
+                && (!o["relativeMouseActive"].toBool() || o["relativeMouseSupported"].toBool())
+                && o["gamepadAvailable"].isBool() && o["gamepadReason"].isString()
+                && o["gamepadReason"].toString().toUtf8().size() <= 128;
+        if (o["type"] != "gamepad_rumble" || o.size() != 5) return false;
+        const int low = o["low"].toInt(-1), high = o["high"].toInt(-1), ms = o["durationMs"].toInt(-1);
+        return low >= 0 && low <= 16383 && high >= 0 && high <= 16383 &&
+               ((low || high) ? ms >= 1 && ms <= 150 : ms == 0);
+    }
     case ViewportState:
         return validViewportState(o);
     case SetViewportPrefs:
@@ -348,13 +395,14 @@ std::optional<landremote::decoder::VideoStreamConfig> parseVideoConfig(const QJs
     return cfg;
 }
 
-std::optional<ParsedFrame> parseFrame(QByteArray wire, int version, Direction direction, bool present3, bool viewportControls)
+std::optional<ParsedFrame> parseFrame(QByteArray wire, int version, Direction direction, bool present3,
+                                      bool viewportControls, bool gamingInput)
 {
     if (wire.size() < 8 || wire[6] || wire[7]) return {};
     const auto *header = wire.constData();
     const auto type = Message(qFromLittleEndian<quint16>(header + 4));
     const auto size = qFromLittleEndian<quint32>(header);
-    if (wire.size()-8 != size || !validHeader(type, size, version, direction, present3, viewportControls)) return {};
+    if (wire.size()-8 != size || !validHeader(type, size, version, direction, present3, viewportControls, gamingInput)) return {};
     ParsedFrame result{type};
     const char *p = header + 8;
     if (type != Video && type != VideoAU2) {
@@ -362,7 +410,8 @@ std::optional<ParsedFrame> parseFrame(QByteArray wire, int version, Direction di
         // Present3 is a flat object of booleans, integers and canonical
         // decimal strings. Reject duplicates before QJsonObject merges them.
         if (type == Present3 && (payload.count(':') != 18 || payload.contains('\\'))) return {};
-        if ((type == ViewportState || type == SetViewportPrefs) && !uniqueJsonKeys(payload, true)) return {};
+        if ((type == ViewportState || type == SetViewportPrefs || type >= GamingModeRequest)
+            && !uniqueJsonKeys(payload, true)) return {};
         const auto doc = QJsonDocument::fromJson(payload);
         if (!doc.isObject() || !validMessage(type, doc.object(), version)) return {};
         result.object = doc.object();
@@ -455,7 +504,7 @@ void offerPipeCapabilities(QJsonObject &hello, const QJsonValue &descriptorCapab
     QJsonObject intersection;
     const auto offered = descriptorCapabilities.toObject();
     // Legacy decoder nv12 support proves neither source geometry nor native sampling.
-    for (const auto name : {"present3", "viewportControls"})
+    for (const auto name : {"present3", "viewportControls", "gamingInputV1"})
         if (offered[name].toBool()) intersection[name] = true;
     if (!intersection.isEmpty()) hello["capabilities"] = intersection;
 }
@@ -474,6 +523,14 @@ void ViewerPipeClient::bindDescriptor(const QVariantMap &descriptor)
         !validViewportState(QJsonValue::fromVariant(descriptor.value("viewportState")).toObject())) return;
     const auto bridge = qobject_cast<Bridge *>(descriptor.value("_viewerBridge").value<QObject *>());
     if (bridge) server_ = bridge->viewerServer(descriptor);
+    // Older descriptors have a frozen capability list. Only the pinned
+    // bridge may advertise g1 via its pipe name. run() still verifies the
+    // connected server PID before including the opt-in in Hello.
+    if (!server_ || descriptor.value("ephemeral").toBool() || descriptor.value("readOnly").toBool()) {
+        capabilities_.remove("gamingInputV1");
+    } else if (descriptor.value("pipeName").toString().startsWith(QStringLiteral("\\\\.\\pipe\\landremote-qt-viewer-g1-"))) {
+        capabilities_["gamingInputV1"] = true;
+    }
 }
 
 void ViewerPipeClient::start(QString path, QJsonObject hello, Microsoft::WRL::ComPtr<ID3D11Device> device)
@@ -482,6 +539,7 @@ void ViewerPipeClient::start(QString path, QJsonObject hello, Microsoft::WRL::Co
     enhanced_ = enhanced_ || hello.contains("capabilities");
     present3_ = version_ == 2 && server_ && capabilities_.value("present3").toBool();
     viewportControls_ = version_ == 2 && server_ && capabilities_.value("viewportControls").toBool();
+    gamingInput_ = version_ == 2 && server_ && capabilities_.value("gamingInputV1").toBool();
     audioOutputControls_ = hello.value("audioOutputControls").toBool();
     clipboardControls_ = hello.value("clipboardControls").toBool();
     reader_ = std::thread([this, path, hello, device]() mutable {
@@ -493,6 +551,14 @@ void ViewerPipeClient::start(QString path, QJsonObject hello, Microsoft::WRL::Co
 
 bool ViewerPipeClient::send(Message type, const QJsonObject &object)
 {
+    if (type == GamingModeRequest || type == GamingInputBatch) {
+        if (!gamingInput_ || !validMessage(type, object, version_)) return false;
+        using Game = WriteQueue::GameInput;
+        auto input = Game::Mouse;
+        if (type == GamingModeRequest && !object["enabled"].toBool()) input = Game::ReleaseMouse;
+        if (object["type"] == "gamepad_state") input = object["connected"].toBool() ? Game::Pad : Game::ReleasePad;
+        return enqueue(type, frame(type, QJsonDocument(object).toJson(QJsonDocument::Compact)), false, input);
+    }
     if (type == SetViewportPrefs) {
         if (!viewportControls_ || !validMessage(type, object, version_)) return false;
         const auto data = QJsonDocument(object).toJson(QJsonDocument::Compact);
@@ -548,6 +614,14 @@ void ViewerPipeClient::sendReceipt(const landremote::render::FrameMeta &meta, bo
 
 bool WriteQueue::enqueue(Write write)
 {
+    // Relative counts are additive, never replace them like absolute moves.
+    // On release, discard unsent samples before they can recreate held state.
+    if (write.type == ClearInput || write.game == GameInput::ReleaseMouse || write.game == GameInput::ReleasePad) {
+        ready_.erase(std::remove_if(ready_.begin(), ready_.end(), [&](const Write &pending) {
+            return (pending.game == GameInput::Mouse && write.game != GameInput::ReleasePad)
+                || (pending.game == GameInput::Pad && write.game != GameInput::ReleaseMouse);
+        }), ready_.end());
+    }
     if (write.pointerMove) {
         move_ = std::move(write);
         return true;
@@ -583,16 +657,16 @@ std::optional<WriteQueue::Write> WriteQueue::take(Clock::time_point now)
     return result;
 }
 
-quint64 ViewerPipeClient::enqueue(Message type, QByteArray bytes, bool pointerMove)
+quint64 ViewerPipeClient::enqueue(Message type, QByteArray bytes, bool pointerMove, WriteQueue::GameInput game)
 {
     std::lock_guard lock(mutex_);
     if (closed_ || closing_ || WaitForSingleObject(stop_, 0) != WAIT_TIMEOUT) return 0;
-    if (bytes.size() < 8 || bytes.size()-8 > viewerPipeLimit(type, true)
-        || !validHeader(type, quint32(bytes.size()-8), version_, Direction::ToGo, present3_, viewportControls_)
+    if (bytes.size() < 8 || !validHeader(type, quint32(bytes.size()-8), version_, Direction::ToGo,
+                                         present3_, viewportControls_, gamingInput_)
         || (type > PathStats && !authenticated_)) return 0;
     if (type == SetViewportPrefs && (viewportPending_ || viewportState_.isEmpty())) return 0;
     const bool replacingMove = pointerMove && outbound_.deadline().has_value();
-    if (!outbound_.enqueue({type, std::move(bytes), ++queued_, pointerMove})) {
+    if (!outbound_.enqueue({type, std::move(bytes), ++queued_, pointerMove, game})) {
         if (type == SetClipboardSync || type == SetAudioOutput || type == ListAudioOutputs || type == SetViewportPrefs) return 0;
         // A stalled peer cannot safely retain the current pressed-key state.
         SetEvent(stop_);
@@ -695,14 +769,14 @@ void ViewerPipeClient::run(const QString &path, QJsonObject hello)
         while (transfer(pipe, stop_, event, header, sizeof(header), false, server_.get())) {
             auto type = Message(qFromLittleEndian<quint16>(header+4));
             quint32 size = qFromLittleEndian<quint32>(header);
-            if (header[6] || header[7] || !validHeader(type,size,version_,Direction::FromGo,present3_,viewportControls_)
+            if (header[6] || header[7] || !validHeader(type,size,version_,Direction::FromGo,present3_,viewportControls_,gamingInput_)
                 || (!authenticated && type != SessionState)) break;
             QByteArray wire(size+8, Qt::Uninitialized);
             std::memcpy(wire.data(), header, 8);
             if (!transfer(pipe, stop_, event, wire.data()+8, size, false, server_.get())) break;
             if (type == AudioOutputState && !audioOutputControls_) continue;
             if (type == ClipboardState && !clipboardControls_) continue;
-            auto parsed = parseFrame(std::move(wire), version_, Direction::FromGo, present3_, viewportControls_);
+            auto parsed = parseFrame(std::move(wire), version_, Direction::FromGo, present3_, viewportControls_, gamingInput_);
             if (parsed && (type == Video || type == VideoAU2)) {
                 video_(std::move(parsed->video));
             } else {

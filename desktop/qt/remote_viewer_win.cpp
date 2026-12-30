@@ -7,13 +7,38 @@
 #include <QQuickItem>
 #include <QScreen>
 #include <QTimer>
+#include <QtMath>
 #include <shellscalingapi.h>
 #include <algorithm>
+#include <atomic>
 #include <limits>
 #include <utility>
 
 namespace {
 constexpr auto windowBoundsKey = "viewer/windowBoundsPx";
+
+RECT virtualDesktop()
+{
+    const int x = GetSystemMetrics(SM_XVIRTUALSCREEN), y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    return {x, y, x + GetSystemMetrics(SM_CXVIRTUALSCREEN), y + GetSystemMetrics(SM_CYVIRTUALSCREEN)};
+}
+
+// Raw Input has one registration per process and usage. Do not replace
+// another consumer or remove one that took over after us.
+constexpr DWORD mouseFlags = RIDEV_INPUTSINK | RIDEV_DEVNOTIFY;
+bool mouseRegistrationMatches(HWND hwnd)
+{
+    RAWINPUTDEVICE devices[64]{};
+    UINT size = UINT(std::size(devices));
+    const auto count = GetRegisteredRawInputDevices(devices, &size, sizeof(RAWINPUTDEVICE));
+    if (count > std::size(devices)) return false;
+    for (UINT i = 0; i < count; ++i) {
+        const auto &d = devices[i];
+        if (d.usUsagePage == 1 && (d.usUsage == 2 || d.usUsage == 0))
+            return hwnd && d.usUsage == 2 && d.hwndTarget == hwnd && d.dwFlags == mouseFlags;
+    }
+    return !hwnd;
+}
 
 QRect physicalWindowBounds(HWND hwnd)
 {
@@ -109,6 +134,98 @@ thread_local RemoteViewerWin *RemoteViewerWin::owner = nullptr;
 thread_local HHOOK RemoteViewerWin::hook_ = nullptr;
 thread_local unsigned RemoteViewerWin::viewers_ = 0;
 
+// Only this worker writes the desktop clip. A blocked GUI, stalled pipe
+// or lost foreground must never leave the user confined to the viewer.
+struct RemoteViewerWin::MouseLock {
+    HWND hwnd{};
+    RECT rect{};
+    HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE worker{};
+    std::atomic<ULONGLONG> pulse{};
+    std::atomic<bool> active{false};
+    inline static std::atomic<bool> clipFault{false};
+    bool registered = false;
+
+    bool start(HWND target, RECT bounds)
+    {
+        if (!stop || !ready || clipFault || !mouseRegistrationMatches(nullptr)) return false;
+        hwnd = target;
+        rect = bounds;
+        RAWINPUTDEVICE mouse{1, 2, mouseFlags, hwnd};
+        registered = RegisterRawInputDevices(&mouse, 1, sizeof(mouse));
+        if (!registered) return false;
+        pulse = GetTickCount64();
+        worker = CreateThread(nullptr, 0, watch, this, 0, nullptr);
+        return worker && WaitForSingleObject(ready, 250) == WAIT_OBJECT_0 && active;
+    }
+
+    ~MouseLock()
+    {
+        if (worker) {
+            SetEvent(stop);
+            WaitForSingleObject(worker, INFINITE);
+            CloseHandle(worker);
+        }
+        if (registered && mouseRegistrationMatches(hwnd)) {
+            RAWINPUTDEVICE remove{1, 2, RIDEV_REMOVE, nullptr};
+            RegisterRawInputDevices(&remove, 1, sizeof(remove));
+        }
+        if (ready) CloseHandle(ready);
+        if (stop) CloseHandle(stop);
+    }
+
+    bool current() const
+    {
+        const auto last = pulse.load();
+        return GetTickCount64() - last < 75 && GetForegroundWindow() == hwnd
+            && IsWindowVisible(hwnd) && !IsIconic(hwnd);
+    }
+
+    static DWORD WINAPI watch(void *context)
+    {
+        auto &self = *static_cast<MouseLock *>(context);
+        // Both exits still work if Windows drops the low-level hook.
+        constexpr UINT mods = MOD_NOREPEAT | MOD_CONTROL | MOD_ALT;
+        const bool toggle = RegisterHotKey(nullptr, 1, mods, 'G');
+        const bool emergency = RegisterHotKey(nullptr, 2, mods | MOD_SHIFT, VK_ESCAPE);
+        if (toggle && emergency) {
+            const auto desktop = virtualDesktop();
+            RECT actual{};
+            if (self.current() && GetClipCursor(&actual) && EqualRect(&actual, &desktop)
+                && ClipCursor(&self.rect)) {
+                self.active = GetClipCursor(&actual) && EqualRect(&actual, &self.rect);
+                SetEvent(self.ready);
+                while (self.active && self.current() && GetClipCursor(&actual) && EqualRect(&actual, &self.rect)) {
+                    if (MsgWaitForMultipleObjects(1, &self.stop, FALSE, 10, QS_HOTKEY) != WAIT_TIMEOUT)
+                        break;
+                }
+                self.active = false;
+                self.unclip();
+            }
+        }
+        if (toggle) UnregisterHotKey(nullptr, 1);
+        if (emergency) UnregisterHotKey(nullptr, 2);
+        SetEvent(self.ready);
+        return 0;
+    }
+
+    void unclip() const
+    {
+        RECT actual{};
+        const auto desktop = virtualDesktop();
+        for (int i = 0; i < 3; ++i) {
+            if (i) Sleep(10);
+            if (!GetClipCursor(&actual)) continue;
+            if (!EqualRect(&actual, &rect)) return; // somebody else changed it
+            if (ClipCursor(nullptr) && GetClipCursor(&actual)
+                && (!EqualRect(&actual, &rect) || EqualRect(&actual, &desktop))) return;
+        }
+        clipFault = true;
+        qCritical("Unable to verify viewer cursor release. Further clipping disabled.");
+    }
+};
+
 RemoteViewerWin::RemoteViewerWin(QQuickWindow *w, QQuickItem *canvas)
     : hwnd_(QGuiApplication::platformName() == "windows" ? reinterpret_cast<HWND>(w->winId()) : nullptr),
       window_(w), canvas_(canvas)
@@ -122,6 +239,17 @@ RemoteViewerWin::RemoteViewerWin(QQuickWindow *w, QQuickItem *canvas)
     saveBounds_.setTimerType(Qt::PreciseTimer);
     saveBounds_.setInterval(500);
     QObject::connect(&saveBounds_, &QTimer::timeout, &saveBounds_, [this] { saveWindowBounds(); });
+    mouseHeartbeat_.setTimerType(Qt::PreciseTimer);
+    mouseHeartbeat_.setInterval(25);
+    QObject::connect(&mouseHeartbeat_, &QTimer::timeout, &mouseHeartbeat_, [this] {
+        if (!mouseLock_) return;
+        if (!mouseLock_->active || !mouseLock_->current() || GetFocus() != hwnd_) loseCapture();
+        else mouseLock_->pulse = GetTickCount64();
+    });
+    motionTimer_.setTimerType(Qt::PreciseTimer);
+    motionTimer_.setInterval(1);
+    motionTimer_.setSingleShot(true);
+    QObject::connect(&motionTimer_, &QTimer::timeout, &motionTimer_, [this] { flushMotion(); });
     QObject::connect(&lockSync_, &QTimer::timeout, &lockSync_, [this] {
         // USER may not have dequeued the key message on the first GUI turn.
         if (lockSync_.interval() == 0) lockSync_.start(16);
@@ -324,8 +452,138 @@ void RemoteViewerWin::uninstallHook()
 
 void RemoteViewerWin::rescanKeys()
 {
-    route_.rescan([](UINT vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; },
+    route_.rescan([this](UINT vk) {
+                      const bool down = (GetAsyncKeyState(vk) & 0x8000) != 0;
+                      gameShortcuts_.rescan(vk, down);
+                      return down;
+                  },
                   [this](PhysicalKey k) { key(usage(k),false,locks_); });
+}
+
+void RemoteViewerWin::releasePressedKeys()
+{
+    route_.releaseAndReset([this](PhysicalKey k) { key(usage(k),false,locks_); });
+    // Ignore repeats and ups for the previous mode's still-held keys.
+    route_.rescan([this](UINT vk) { return gameShortcuts_.held(vk); }, [](PhysicalKey){});
+}
+
+void RemoteViewerWin::loseCapture()
+{
+    if (!captureActive_) return;
+    setCapture(false);
+    if (captureLost) captureLost();
+}
+
+bool RemoteViewerWin::clientClip(RECT &rect) const
+{
+    RECT client{};
+    POINT origin{};
+    if (!GetClientRect(hwnd_, &client) || !ClientToScreen(hwnd_, &origin)) return false;
+    QRect bounds(0, 0, client.right, client.bottom);
+    if (window_->visibility() == QWindow::Windowed) {
+        const QSize border = Frameless::resizeBorder(GetDpiForWindow(hwnd_));
+        bounds.adjust(border.width(), border.height(), -border.width(), -border.height());
+    }
+    if (canvas_) {
+        const auto scene = canvas_->mapRectToScene(canvas_->boundingRect());
+        const auto dpr = window_->devicePixelRatio();
+        const int x = qCeil(scene.left() * dpr), y = qCeil(scene.top() * dpr);
+        bounds &= QRect(x, y, qFloor(scene.right() * dpr) - x, qFloor(scene.bottom() * dpr) - y);
+    }
+    if (bounds.isEmpty()) return false;
+    bounds.translate(origin.x, origin.y);
+    const RECT visible{bounds.left(), bounds.top(), bounds.right() + 1, bounds.bottom() + 1};
+    const auto desktop = virtualDesktop();
+    return IntersectRect(&rect, &desktop, &visible);
+}
+
+bool RemoteViewerWin::setRelativeMouse(bool enable)
+{
+    if (enable == relativeMouseActive()) return true;
+    if (!enable) {
+        mouseHeartbeat_.stop();
+        motionTimer_.stop();
+        lastMotion_.invalidate();
+        pendingDx_ = pendingDy_ = 0;
+        mouseLock_.reset();
+        mouseDevice_ = nullptr;
+        mouseButtons_ = 0;
+        if (!refreshCanvasCursor() && !GetCursor()) SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+        releasePressedKeys();
+        return true;
+    }
+    RECT bounds{};
+    if (!captureActive_ || owner != this || !foreground() || GetFocus() != hwnd_
+        || !relativeDelta || !clientClip(bounds)) return false;
+    releasePressedKeys();
+    auto lock = std::make_unique<MouseLock>();
+    if (!lock->start(hwnd_, bounds) || !foreground() || GetFocus() != hwnd_) return false;
+    mouseLock_ = std::move(lock);
+    SetCursor(nullptr);
+    mouseHeartbeat_.start();
+    return true;
+}
+
+void RemoteViewerWin::flushMotion()
+{
+    motionTimer_.stop();
+    const int dx = std::exchange(pendingDx_, 0), dy = std::exchange(pendingDy_, 0);
+    if (!dx && !dy) return;
+    if (!mouseLock_ || !mouseLock_->active || !mouseLock_->current() || GetFocus() != hwnd_) {
+        loseCapture();
+        return;
+    }
+    lastMotion_.start();
+    relativeDelta(dx, dy, mouseButtons_, 0, 0);
+}
+
+void RemoteViewerWin::readRawMouse(const MSG &msg)
+{
+    // Read exactly this sample, never ahead of queued keyboard edges.
+    RAWINPUT data{};
+    UINT size = sizeof(data);
+    const UINT n = GetRawInputData(reinterpret_cast<HRAWINPUT>(msg.lParam), RID_INPUT,
+                                   &data, &size, sizeof(RAWINPUTHEADER));
+    const auto &h = data.header;
+    const auto &m = data.data.mouse;
+    const auto flags = m.usButtonFlags;
+    const int wheel = static_cast<SHORT>(m.usButtonData);
+    // MOUSE_MOVE_RELATIVE is zero. Reject absolute, virtual desktop and
+    // changed attributes instead of interpreting screen positions as counts.
+    if (n != sizeof(RAWINPUTHEADER) + sizeof(RAWMOUSE) || h.dwSize != n || h.dwType != RIM_TYPEMOUSE
+        || h.wParam != RIM_INPUT || !h.hDevice || (mouseDevice_ && mouseDevice_ != h.hDevice)
+        || (m.usFlags & ~MOUSE_MOVE_NOCOALESCE) != MOUSE_MOVE_RELATIVE || (flags & ~0xfff)
+        || m.lLastX < -32767 || m.lLastX > 32767 || m.lLastY < -32767 || m.lLastY > 32767
+        || ((flags & (RI_MOUSE_WHEEL | RI_MOUSE_HWHEEL)) && (!wheel || wheel < -1200 || wheel > 1200))) {
+        loseCapture();
+        return;
+    }
+    mouseDevice_ = h.hDevice;
+    // Add counts in a single bounded slot, capped at 1 kHz between
+    // discrete edges. Never replace relative movement with the last sample.
+    pendingDx_ += m.lLastX;
+    pendingDy_ += m.lLastY;
+    if (qAbs(pendingDx_) > 32767 || qAbs(pendingDy_) > 32767) {
+        loseCapture();
+        return;
+    }
+    if (flags || !lastMotion_.isValid() || lastMotion_.nsecsElapsed() >= 1000000) {
+        flushMotion();
+        if (!mouseLock_) return;
+    } else if ((pendingDx_ || pendingDy_) && !motionTimer_.isActive()) {
+        motionTimer_.start();
+    }
+    // Preserve down and up in the same report, even for a stationary mouse.
+    for (int i = 0; i < 10; ++i) {
+        if (!(flags & (1 << i))) continue;
+        const int bit = 1 << (i / 2);
+        mouseButtons_ = (i % 2) ? mouseButtons_ & ~bit : mouseButtons_ | bit;
+        relativeDelta(0, 0, mouseButtons_, 0, 0);
+        if (!mouseLock_) return;
+    }
+    const int wx = (flags & RI_MOUSE_HWHEEL) ? wheel : 0;
+    const int wy = (flags & RI_MOUSE_WHEEL) ? wheel : 0;
+    if (wx || wy) relativeDelta(0, 0, mouseButtons_, wx, wy);
 }
 
 void RemoteViewerWin::refreshHook()
@@ -335,7 +593,7 @@ void RemoteViewerWin::refreshHook()
     installHook();
     if (!owner) return;
     if (hook_) owner->rescanKeys();
-    else owner->setCapture(false);
+    else owner->loseCapture();
 }
 
 void RemoteViewerWin::setCapture(bool enable)
@@ -345,6 +603,7 @@ void RemoteViewerWin::setCapture(bool enable)
     if (!enable) {
         captureActive_ = false;
         owner = nullptr;
+        setRelativeMouse(false);
         lockSync_.stop();
         ImmAssociateContext(hwnd_,ime_);
         route_.releaseAndReset([this](PhysicalKey k) { key(usage(k),false,locks_); });
@@ -352,7 +611,7 @@ void RemoteViewerWin::setCapture(bool enable)
     }
     installHook();
     if (!hook_) return;
-    if (owner) owner->setCapture(false);
+    if (owner) owner->loseCapture();
     captureActive_ = true;
     owner = this;
     route_.reset();
@@ -366,12 +625,19 @@ void RemoteViewerWin::syncLocks()
 {
     if (!captureActive_ || !foreground()) return;
     int mask = (GetKeyState(VK_CAPITAL)&1) | ((GetKeyState(VK_NUMLOCK)&1)<<1) | ((GetKeyState(VK_SCROLL)&1)<<2);
-    if (mask != locks_) { locks_ = mask; key(0,false,mask); }
+    if (mask != locks_) {
+        flushMotion();
+        if (captureActive_) { locks_ = mask; key(0,false,mask); }
+    }
 }
 
 LRESULT CALLBACK RemoteViewerWin::keyboardProc(int code, WPARAM msg, LPARAM data)
 {
     auto *w = owner;
+    if (code == HC_ACTION && w && w->mouseLock_ && (!w->mouseLock_->active || !w->mouseLock_->current())) {
+        w->loseCapture();
+        return CallNextHookEx(nullptr,code,msg,data);
+    }
     if (code == HC_ACTION && w && w->captureActive_ && w->foreground()) {
         auto &e = *reinterpret_cast<KBDLLHOOKSTRUCT *>(data);
         PhysicalKey k{UINT(e.vkCode),UINT(e.scanCode),bool(e.flags & LLKHF_EXTENDED)};
@@ -383,20 +649,44 @@ LRESULT CALLBACK RemoteViewerWin::keyboardProc(int code, WPARAM msg, LPARAM data
             k.scan = scan & 255;
             k.ext |= (scan >> 8) == 0xe0;
         }
-        w->syncLocks();
         const bool down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+        const bool locked = w->relativeMouseActive();
+        switch (w->gameShortcuts_.handle(k.vk, down, e.flags, locked)) {
+        case viewer::GameAction::Toggle:
+            if (!locked) w->releasePressedKeys();
+            if (w->toggleRelative) w->toggleRelative();
+            if (locked && w->relativeMouseActive()) w->loseCapture();
+            return 1;
+        case viewer::GameAction::Release:
+            w->loseCapture();
+            return 1;
+        case viewer::GameAction::System:
+            w->loseCapture();
+            return CallNextHookEx(nullptr,code,msg,data);
+        case viewer::GameAction::Consume: return 1;
+        case viewer::GameAction::None: break;
+        }
+        if (locked) {
+            w->flushMotion();
+            if (!w->captureActive_) return CallNextHookEx(nullptr,code,msg,data);
+        }
+        w->syncLocks();
         if (!down && w->panAction && !(e.flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED))) {
             const auto pan = panShortcut(k.vk);
             if (pan != Shortcut::none) w->panAction(pan, false);
             if (k.vk == VK_LCONTROL || k.vk == VK_RCONTROL || k.vk == VK_LMENU || k.vk == VK_RMENU)
                 w->panAction(Shortcut::none, false);
         }
-        if (w->route_.route(true,e.flags,k,down,
+        const bool consumed = w->route_.route(true,e.flags,k,down,
             [w](PhysicalKey p,bool down){ w->key(usage(p),down,w->locks_); },
             [w](Shortcut cmd) {
+                if (cmd == Shortcut::sas && w->relativeMouseActive()) w->loseCapture();
                 if (cmd >= Shortcut::panLeft) w->panAction(cmd, true);
                 else w->shortcutAction(cmd);
-            }, usage(k) != 0, w->audioAvailable, /*bitrateHotkeys=*/false, bool(w->panAction))) return 1;
+            }, usage(k) != 0, w->audioAvailable, /*bitrateHotkeys=*/false, bool(w->panAction));
+        // USER must see Alt for local task switching. The viewer filters
+        // the resulting menu activation while capture is active.
+        if (consumed && !(locked && (k.vk == VK_LMENU || k.vk == VK_RMENU))) return 1;
         if (lockKey(k.vk) && (!w->lockSync_.isActive() || w->lockSync_.interval() != 0))
             w->lockSync_.start(0);
     }
@@ -431,6 +721,11 @@ void RemoteViewerWin::setCanvasCursor(bool enable)
 
 bool RemoteViewerWin::refreshCanvasCursor()
 {
+    if (mouseLock_) {
+        SetCursor(nullptr);
+        reapRetiredCursors();
+        return true;
+    }
     POINT p{};
     if (!hwnd_ || !GetCursorPos(&p) || !Frameless::allowsClientCursor(hwnd_, p))
         return false;
@@ -459,6 +754,32 @@ bool RemoteViewerWin::nativeEventFilter(const QByteArray &, void *message, qintp
 {
     const auto *msg = static_cast<MSG *>(message);
     if (!hwnd_ || msg->hwnd != hwnd_) return false;
+    if (msg->message == WM_KILLFOCUS || msg->message == WM_CLOSE || msg->message == WM_DESTROY
+        || (msg->message == WM_ACTIVATE && LOWORD(msg->wParam) == WA_INACTIVE)
+        || (msg->message == WM_SIZE && msg->wParam == SIZE_MINIMIZED)
+        || (msg->message == WM_SHOWWINDOW && !msg->wParam)) loseCapture();
+    if (mouseLock_) {
+        if (!mouseLock_->active || !mouseLock_->current() || GetFocus() != hwnd_
+            || msg->message == WM_ENTERSIZEMOVE || msg->message == WM_DPICHANGED
+            || msg->message == WM_DISPLAYCHANGE || msg->message == WM_CANCELMODE
+            || msg->message == WM_INPUT_DEVICE_CHANGE || msg->message == WM_MOVE || msg->message == WM_SIZE) {
+            loseCapture();
+        } else if (msg->message == WM_INPUT) {
+            // RIDEV_INPUTSINK notifications never grant background input.
+            if (GET_RAWINPUT_CODE_WPARAM(msg->wParam) == RIM_INPUT) readRawMouse(*msg);
+            else loseCapture();
+            *result = DefWindowProcW(hwnd_, msg->message, msg->wParam, msg->lParam);
+            return true;
+        } else if (msg->message == WM_SETCURSOR) {
+            SetCursor(nullptr);
+            *result = TRUE;
+            return true;
+        } else if (msg->message >= WM_MOUSEFIRST && msg->message <= WM_MOUSELAST) {
+            // Suppress duplicate Qt pointer events just for this viewer.
+            *result = 0;
+            return true;
+        }
+    }
     if (msg->message == WM_ENTERSIZEMOVE) {
         cancelTightening();
         dragStartPx_ = physicalWindowBounds(hwnd_);
@@ -473,10 +794,7 @@ bool RemoteViewerWin::nativeEventFilter(const QByteArray &, void *message, qintp
             }
         }
     }
-    if (msg->message == WM_ACTIVATE) {
-        if (LOWORD(msg->wParam) == WA_INACTIVE) setCapture(false);
-        else refreshHook();
-    }
+    if (msg->message == WM_ACTIVATE && LOWORD(msg->wParam) != WA_INACTIVE) refreshHook();
     if (msg->message == WM_SYSCOMMAND && (msg->wParam & 0xfff0) == SC_KEYMENU && captureActive_ && foreground()) {
         *result = 0;
         return true;

@@ -1,12 +1,7 @@
 #pragma once
-#pragma push_macro("emit")
-#pragma push_macro("slots")
-#undef emit
-#undef slots
-#include "viewer_keyboard.hpp"
-#pragma pop_macro("slots")
-#pragma pop_macro("emit")
+#include "viewer_shortcuts.h"
 #include <QAbstractNativeEventFilter>
+#include <QElapsedTimer>
 #include <QJsonObject>
 #include <QPointer>
 #include <QQuickWindow>
@@ -14,6 +9,7 @@
 #include <QSettings>
 #include <QTimer>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <imm.h>
 
@@ -23,6 +19,9 @@ public:
     ~RemoteViewerWin();
     void setShortcuts(const ShortcutMap &map) { route_.bindings = map; }
     void setCapture(bool enable);
+    void releasePressedKeys();
+    bool setRelativeMouse(bool enable);
+    bool relativeMouseActive() const { return mouseLock_ != nullptr; }
     void refreshHook();
     void setCanvasCursor(bool enable);
     void setLocalCursorOverlay(bool enabled);
@@ -43,6 +42,9 @@ public:
     QJsonObject monitor() const;
     bool foreground() const;
     std::function<void(unsigned,bool,int)> key;
+    std::function<void(int dx, int dy, int buttons, int wheelX, int wheelY)> relativeDelta;
+    std::function<void()> toggleRelative;
+    std::function<void()> captureLost;
     std::function<void(Shortcut)> shortcutAction;
     std::function<void(Shortcut,bool)> panAction;
     std::function<bool(QPointF)> hitClientPixel;
@@ -61,6 +63,10 @@ private:
     static void installHook();
     static void uninstallHook();
     void rescanKeys();
+    void loseCapture();
+    void readRawMouse(const MSG &msg);
+    void flushMotion();
+    bool clientClip(RECT &rect) const;
     // A low-level callback receives no hook identifier. Share one hook per
     // GUI thread and dispatch only to the viewer with an active capture lease.
     static thread_local HHOOK hook_;
@@ -75,6 +81,14 @@ private:
     bool captureActive_ = false;
     HIMC ime_{};
     KeyboardRoute route_;
+    viewer::GameShortcuts gameShortcuts_;
+    struct MouseLock;
+    std::unique_ptr<MouseLock> mouseLock_;
+    QTimer mouseHeartbeat_, motionTimer_;
+    QElapsedTimer lastMotion_;
+    int pendingDx_ = 0, pendingDy_ = 0;
+    HANDLE mouseDevice_{};
+    int mouseButtons_ = 0;
     HCURSOR cursor_{}, owned_{};
     QVector<HCURSOR> retiredCursors_;
     bool canvasCursor_ = false;

@@ -37,7 +37,7 @@ Window {
     }
     readonly property bool darkChrome: Views.Theme.darkMode
     onDarkChromeChanged: controller.syncTheme()
-    readonly property real captionHeight: popupActive ? 0 : chrome.titleHeight
+    readonly property real captionHeight: popupActive || controller.relativeMouseActive ? 0 : chrome.titleHeight
     readonly property real captionEnd: captionHeight ? chrome.captionEnd : 0
     readonly property rect maximizeButtonRect: captionHeight
         ? chrome.maximizeButtonRect : Qt.rect(0, 0, 0, 0)
@@ -103,6 +103,8 @@ Window {
         id: mouse
         objectName: "canvasMouse"
         anchors.fill: surface
+        // Raw Input owns motion and button edges for the entire lock.
+        enabled: !controller.relativeMouseActive
         hoverEnabled: true
         acceptedButtons: Qt.AllButtons
         function buttonIndex(b) {
@@ -116,7 +118,7 @@ Window {
             target: viewer
             function onCanControlChanged() { mouse.panCandidate = mouse.panning = false }
         }
-        readonly property bool allowPan: viewer.active && viewer.visible && viewer.visibility !== Window.Minimized
+        readonly property bool allowPan: enabled && viewer.active && viewer.visible && viewer.visibility !== Window.Minimized
             && !controller.localUiActive && !controller.safetyVeil && !dropZone.containsDrag
         onAllowPanChanged: if (!allowPan) panCandidate = panning = false
         // Integration and stationary-pointer replay belong to the controller.
@@ -170,7 +172,7 @@ Window {
         id: dropZone
         objectName: "canvasDropArea"
         anchors.fill: surface
-        enabled: viewer.canControl && !controller.safetyVeil && !viewer.popupActive
+        enabled: viewer.canControl && !controller.safetyVeil && !viewer.popupActive && !controller.relativeMouseActive
         // Diagnostic only. Identity and hit-testing stay in C++ for the entire drag.
         property string dragRevision: ""
         function cancel() {

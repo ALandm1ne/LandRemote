@@ -15,7 +15,9 @@
 #include <QScopedValueRollback>
 #include <QSettings>
 #include <d3d10.h>
+#include <xinput.h>
 #include <algorithm>
+#include <chrono>
 #include <limits>
 #include <utility>
 
@@ -30,6 +32,19 @@ constexpr auto hudOpacityKey = "viewer/hudOpacity";
 constexpr auto scaleModeKey = "viewer/scaleMode";
 constexpr auto edgePanKey = "viewer/edgePanEnabled";
 constexpr int sceneReplacementMs = 2000;
+
+qint64 gameClockMs()
+{
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+QJsonObject padReport(qint64 generation, bool connected, const XINPUT_GAMEPAD &pad = {})
+{
+    return {{"type","gamepad_state"}, {"generation",generation}, {"connected",connected},
+            {"buttons",pad.wButtons}, {"lt",pad.bLeftTrigger}, {"rt",pad.bRightTrigger},
+            {"lx",pad.sThumbLX}, {"ly",pad.sThumbLY}, {"rx",pad.sThumbRX}, {"ry",pad.sThumbRY}};
+}
 
 std::optional<ScaleMode> parseMode(const QString &mode)
 {
@@ -62,6 +77,94 @@ Shortcut qtPanKey(int key)
     }
 }
 }
+
+struct RemoteViewerController::LocalGamepad {
+    HMODULE module = nullptr;
+    decltype(&XInputGetState) read = nullptr;
+    decltype(&XInputSetState) write = nullptr;
+    DWORD index = XUSER_MAX_COUNT;
+    DWORD packet = 0;
+    qint64 lastScan = 0, lastReport = 0, attachedAt = 0;
+    bool attached = false;
+
+    LocalGamepad()
+    {
+        for (auto dll : {L"xinput1_4.dll", L"xinput9_1_0.dll"}) {
+            module = LoadLibraryExW(dll, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if (!module) continue;
+            read = reinterpret_cast<decltype(read)>(GetProcAddress(module, "XInputGetState"));
+            write = reinterpret_cast<decltype(write)>(GetProcAddress(module, "XInputSetState"));
+            if (read) break;
+            FreeLibrary(module);
+            module = nullptr;
+            write = nullptr;
+        }
+        if (write) timer = CreateThreadpoolTimer(expired, this, nullptr);
+    }
+    ~LocalGamepad()
+    {
+        stopRumble();
+        if (timer) CloseThreadpoolTimer(timer);
+        if (module) FreeLibrary(module);
+    }
+
+    // The stop deadline must survive a blocked GUI. Disarm and join the
+    // callback before changing the selected XInput slot or motor history.
+    PTP_TIMER timer = nullptr;
+    qint64 started = 0, cooldown = 0;
+    std::deque<std::pair<qint64,qint64>> runs;
+    static void CALLBACK expired(PTP_CALLBACK_INSTANCE, void *context, PTP_TIMER)
+    {
+        static_cast<LocalGamepad *>(context)->zeroMotors();
+    }
+    void zeroMotors()
+    {
+        if (!started) return;
+        XINPUT_VIBRATION zero{};
+        write(index, &zero);
+        const auto now = gameClockMs();
+        runs.emplace_back(started, now);
+        if (now - started >= 2000) cooldown = now + 5000;
+        started = 0;
+    }
+    void cancelTimer()
+    {
+        SetThreadpoolTimer(timer, nullptr, 0, 0);
+        WaitForThreadpoolTimerCallbacks(timer, TRUE);
+    }
+    void stopRumble()
+    {
+        if (!timer) return;
+        cancelTimer();
+        zeroMotors();
+    }
+    void rumble(WORD low, WORD high, qint64 until)
+    {
+        if (!attached || !timer) return;
+        cancelTimer();
+        const auto now = gameClockMs();
+        while (!runs.empty() && runs.front().second <= now - 30000) runs.pop_front();
+        qint64 budget = 5000;
+        for (auto [start, end] : runs) budget -= end - std::max(start, now - 30000);
+        const auto elapsed = started ? now - started : 0;
+        const auto ms = std::min({until - now, 2000 - elapsed, budget - elapsed});
+        if (ms <= 0 || now < cooldown || (!low && !high)) {
+            if (elapsed >= budget) cooldown = now + 5000;
+            zeroMotors();
+            return;
+        }
+        XINPUT_VIBRATION speed{low,high};
+        if (write(index, &speed) != ERROR_SUCCESS) {
+            zeroMotors();
+            return;
+        }
+        if (!started) started = now;
+        LARGE_INTEGER due{};
+        due.QuadPart = -ms * 10000;
+        FILETIME timeout{due.LowPart, DWORD(due.HighPart)};
+        SetThreadpoolTimer(timer, &timeout, 0, 0);
+    }
+};
 
 void RemoteViewerController::registerTypes()
 {
@@ -103,6 +206,11 @@ RemoteViewerController::RemoteViewerController(QObject *parent) : QObject(parent
     resizeTimer_.setSingleShot(true);
     resizeTimer_.setInterval(16);
     connect(&resizeTimer_, &QTimer::timeout, this, &RemoteViewerController::publishViewport);
+    mouseTimeout_.setSingleShot(true);
+    mouseTimeout_.setInterval(2000);
+    connect(&mouseTimeout_, &QTimer::timeout, this, &RemoteViewerController::releaseRelativeMouse);
+    padPoll_.setTimerType(Qt::PreciseTimer);
+    connect(&padPoll_, &QTimer::timeout, this, &RemoteViewerController::pollGamepad);
     heartbeat_.setInterval(190);
     heartbeat_.setTimerType(Qt::PreciseTimer);
     connect(&heartbeat_, &QTimer::timeout, this, [this] {
@@ -153,6 +261,14 @@ bool RemoteViewerController::eventFilter(QObject *watched, QEvent *event)
         if (down && !altGr && win_) {
             const auto key = virtualKey(e->key());
             const auto mods = modifiers(mask);
+            if (emergencyReleaseShortcut(key, mods)) {
+                if (!e->isAutoRepeat()) clearInput();
+                return true;
+            }
+            if (!localUi_ && relativeMouseShortcut(key, mods)) {
+                if (!e->isAutoRepeat()) toggleRelativeMouse();
+                return true;
+            }
             const auto action = shortcut(key, mods, win_->audioAvailable, false, bindings_);
             // Returning to windowed mode can put the pointer over the
             // title bar. Fullscreen remains a window command in that case.
@@ -194,6 +310,7 @@ void RemoteViewerController::workspaceChanged(bool pending)
     if (closing_ || !window_) return;
     workspacePending_ = pending;
     if (pending) {
+        if (mouseMode_ != MouseMode::Off || gamepadEnabled_) clearInput();
         cancelDrop();
         stopPan();
     } else {
@@ -300,7 +417,17 @@ bool RemoteViewerController::open(QQuickWindow *w, render::D3D11SurfaceItem *sur
     surface_->setActualSize(mode_ == ScaleMode::Actual1To1);
     refreshViewport();
     win_->key = [this](unsigned usage,bool down,int locks) {
-        if (pipe_ && canCapture_) pipe_->send(Key,{{"usage",int(usage)},{"down",down},{"lockMask",locks},{"hasLockMask",true}});
+        if (pipe_ && canCapture_ && mouseMode_ != MouseMode::WaitingHost)
+            pipe_->send(Key,{{"usage",int(usage)},{"down",down},{"lockMask",locks},{"hasLockMask",true}});
+    };
+    win_->captureLost = [this] { clearInput(); };
+    win_->toggleRelative = [this] { toggleRelativeMouse(); };
+    win_->relativeDelta = [this](int dx, int dy, int buttons, int wheelX, int wheelY) {
+        if (!relativeMouseActive()) return;
+        if (!pipe_ || !canCapture_ || !control() || !active() || safetyVeil() ||
+            !pipe_->send(GamingInputBatch, {{"type","relative_mouse_delta"}, {"generation",generation_},
+                {"dx",dx}, {"dy",dy}, {"buttons",buttons}, {"wheelX",wheelX}, {"wheelY",wheelY}}))
+            clearInput();
     };
     win_->hitClientPixel = [this](QPointF p) {
         if (localUi_) return false;
@@ -347,17 +474,21 @@ bool RemoteViewerController::open(QQuickWindow *w, render::D3D11SurfaceItem *sur
             if (decoder_) decoder_->submit(std::move(au));
         },
         [this](Message type,QJsonObject object) {
+            const auto received = type == GamingInputState ? gameClockMs() : 0;
             if (type == SessionState && object["phase"] == "reconnecting") {
                 std::lock_guard lock(decoderMutex_);
                 if (decoder_) decoder_->reset();
             }
-            QMetaObject::invokeMethod(this,[this,type,object] { if (!closing_) handle(type,object); },Qt::QueuedConnection);
+            QMetaObject::invokeMethod(this,[this,type,object,received] {
+                if (!closing_) handle(type,object,received);
+            },Qt::QueuedConnection);
         }, [this] {
             QMetaObject::invokeMethod(this,[this] {
                 if (closing_) return;
                 hidden();
                 session_["controlAuthorized"] = false;
                 session_["phase"] = "closed";
+                resetGameCapabilities();
                 clipboardSave_.stop();
                 clipboardState_ = {};
                 session_["audioAvailable"] = false;
@@ -981,6 +1112,192 @@ bool RemoteViewerController::control() const
     return session_["phase"] == "connected" && session_["controlAuthorized"].toBool() && !session_["readOnly"].toBool();
 }
 
+void RemoteViewerController::toggleRelativeMouse()
+{
+    if (mouseMode_ != MouseMode::Off) {
+        releaseRelativeMouse();
+        return;
+    }
+    if (!pipe_ || !control() || !relativeMouseSupported_ || !active() || safetyVeil()) return;
+    stopPan();
+    cancelDrop();
+    stationaryPointer_.reset();
+    mouseMode_ = MouseMode::WaitingFrame;
+    mouseTimeout_.start();
+    if (!canCapture_) pipe_->send(KeyframeRequest);
+    updateGameInput();
+}
+
+void RemoteViewerController::releaseRelativeMouse()
+{
+    const auto old = std::exchange(mouseMode_, MouseMode::Off);
+    if (old == MouseMode::Off) return;
+    mouseTimeout_.stop();
+    // Escape is local and unconditional, even when the pipe stops draining.
+    if (win_) {
+        win_->setRelativeMouse(false);
+        if (old == MouseMode::WaitingHost && win_->capturing()) win_->releasePressedKeys();
+    }
+    if (pipe_ && old != MouseMode::WaitingFrame)
+        pipe_->send(GamingModeRequest, {{"type","relative_mouse_mode"},{"generation",generation_},{"enabled",false}});
+    if (old == MouseMode::Locked) emit changed();
+}
+
+void RemoteViewerController::setGamepadEnabled(bool enabled)
+{
+    if (enabled == gamepadEnabled_) return;
+    if (enabled) {
+        if (!pipe_ || !control() || !gamepadAvailable_ || !active() || safetyVeil()) return;
+        if (!pad_) pad_ = std::make_unique<LocalGamepad>();
+        if (!pad_->read) {
+            gamepadReason_ = QStringLiteral("xinput_unavailable");
+            emit changed();
+            return;
+        }
+        gamepadEnabled_ = true;
+        if (!canCapture_) pipe_->send(KeyframeRequest);
+        updateGameInput();
+    } else {
+        gamepadEnabled_ = false;
+        pauseGamepad();
+        localGamepadCount_ = 0;
+    }
+    emit changed();
+}
+
+void RemoteViewerController::pauseGamepad()
+{
+    padPoll_.stop();
+    if (!pad_) return;
+    pad_->stopRumble();
+    if (pad_->attached && pipe_) pipe_->send(GamingInputBatch, padReport(generation_,false));
+    pad_->attached = false;
+    pad_->index = XUSER_MAX_COUNT;
+    pad_->lastScan = 0;
+}
+
+void RemoteViewerController::pollGamepad()
+{
+    if (!gamepadEnabled_ || !gamepadAvailable_ || !pad_ || !pipe_ || !canCapture_ ||
+        !control() || !active() || safetyVeil()) {
+        pauseGamepad();
+        return;
+    }
+    auto &p = *pad_;
+    const auto now = gameClockMs();
+    XINPUT_STATE sample{};
+    if (!p.lastScan || now - p.lastScan >= 500) {
+        p.lastScan = now;
+        int count = 0;
+        bool found = false;
+        for (DWORD i = 0; i < XUSER_MAX_COUNT; ++i) {
+            XINPUT_STATE state{};
+            if (p.read(i, &state) != ERROR_SUCCESS) continue;
+            ++count;
+            // The host exposes one logical X360 slot. Never reroute its
+            // feedback to a different local device when a pad unplugs.
+            if (p.index == XUSER_MAX_COUNT) p.index = i;
+            if (i == p.index) {
+                found = true;
+                sample = state;
+            }
+        }
+        if (localGamepadCount_ != count) {
+            localGamepadCount_ = count;
+            emit changed();
+        }
+        if (p.index == XUSER_MAX_COUNT) return;
+        if (!found) {
+            setGamepadEnabled(false);
+            return;
+        }
+        padPoll_.setInterval(4);
+    } else if (p.index == XUSER_MAX_COUNT) {
+        return;
+    } else if (p.read(p.index, &sample) != ERROR_SUCCESS) {
+        setGamepadEnabled(false);
+        return;
+    }
+
+    auto &s = sample.Gamepad;
+    s.wButtons &= ~0x0c00; // XInput reserves Guide and the adjacent bit.
+    if (!p.attached) {
+        // Require actual release before the first neutral report. Use the
+        // XInput resting tolerances only here, preserving later raw axes.
+        if (s.wButtons || s.bLeftTrigger > XINPUT_GAMEPAD_TRIGGER_THRESHOLD ||
+            s.bRightTrigger > XINPUT_GAMEPAD_TRIGGER_THRESHOLD ||
+            qAbs(int(s.sThumbLX)) > XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE ||
+            qAbs(int(s.sThumbLY)) > XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE ||
+            qAbs(int(s.sThumbRX)) > XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE ||
+            qAbs(int(s.sThumbRY)) > XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE) return;
+        s = {};
+    } else if (p.packet == sample.dwPacketNumber && now - p.lastReport < 36) return;
+    if (!pipe_->send(GamingInputBatch, padReport(generation_,true,s))) {
+        setGamepadEnabled(false);
+        return;
+    }
+    if (!p.attached) p.attachedAt = now;
+    p.packet = sample.dwPacketNumber;
+    p.attached = true;
+    p.lastReport = now;
+}
+
+void RemoteViewerController::updateGameInput()
+{
+    if (!pipe_ || !canCapture_ || !control() || !active() || safetyVeil()) return;
+    // Closing the local control center invalidates the older presentation.
+    // Wait for a fresh active receipt before making either request.
+    if (mouseMode_ == MouseMode::WaitingFrame) {
+        mouseRequestedAt_ = gameClockMs();
+        if (pipe_->send(GamingModeRequest, {{"type","relative_mouse_mode"},{"generation",generation_},{"enabled",true}}))
+            mouseMode_ = MouseMode::WaitingHost;
+        else releaseRelativeMouse();
+    }
+    if (gamepadEnabled_ && gamepadAvailable_ && !padPoll_.isActive()) {
+        padPoll_.start(500);
+        pollGamepad();
+    }
+}
+
+void RemoteViewerController::receiveGameState(const QJsonObject &state, qint64 receivedMs)
+{
+    if (!control() || generation_ <= 0 || state["generation"].toInteger() != generation_) return;
+    if (state["type"] == "gamepad_rumble") {
+        if (gamepadEnabled_ && gamepadAvailable_ && pad_ && canCapture_ && active() && !safetyVeil()
+            && receivedMs >= pad_->attachedAt)
+            pad_->rumble(WORD(state["low"].toInt()), WORD(state["high"].toInt()),
+                         std::min(receivedMs + state["durationMs"].toInt(), pad_->lastReport + 150));
+        return;
+    }
+    relativeMouseSupported_ = state["relativeMouseSupported"].toBool();
+    gamepadAvailable_ = state["gamepadAvailable"].toBool();
+    gamepadReason_ = state["gamepadReason"].toString();
+    if (!gamepadAvailable_) setGamepadEnabled(false);
+    if (mouseMode_ == MouseMode::WaitingHost && relativeMouseSupported_ && receivedMs < mouseRequestedAt_) {
+        // This capability snapshot was queued before the latest user action.
+        emit changed();
+        return;
+    }
+    if (mouseMode_ == MouseMode::WaitingHost && state["relativeMouseActive"].toBool()) {
+        if (relativeMouseSupported_ && canCapture_ && active() && !safetyVeil() && win_->setRelativeMouse(true)) {
+            mouseTimeout_.stop();
+            mouseMode_ = MouseMode::Locked;
+        } else releaseRelativeMouse();
+    } else if (!relativeMouseSupported_ || (!state["relativeMouseActive"].toBool() &&
+               (mouseMode_ == MouseMode::WaitingHost || mouseMode_ == MouseMode::Locked))) {
+        releaseRelativeMouse();
+    }
+    emit changed();
+}
+
+void RemoteViewerController::resetGameCapabilities()
+{
+    releaseRelativeMouse();
+    setGamepadEnabled(false);
+    gamepadAvailable_ = relativeMouseSupported_ = false;
+    gamepadReason_.clear();
+}
+
 void RemoteViewerController::clearInput()
 {
     stopPan();
@@ -988,6 +1305,11 @@ void RemoteViewerController::clearInput()
     leaseActive_ = false;
     canCapture_ = false;
     if (win_) win_->setCapture(false);
+    releaseRelativeMouse();
+    if (localUi_ && control() && !closing_ && window_ && window_->isActive() && window_->isExposed())
+        pauseGamepad();
+    else
+        setGamepadEnabled(false);
     if (pipe_) pipe_->sendClearInput();
 }
 void RemoteViewerController::hidden()
@@ -1024,6 +1346,7 @@ void RemoteViewerController::updateInput()
         win_->setCapture(enable);
         win_->setCanvasCursor(activeControl && !safetyVeil());
     }
+    if (mouseMode_ != MouseMode::Off || gamepadEnabled_) updateGameInput();
 }
 
 void RemoteViewerController::setLocalUiActive(bool value)
@@ -1176,9 +1499,12 @@ void RemoteViewerController::displayTimedOut()
     emit changed();
 }
 
-void RemoteViewerController::handle(Message type,QJsonObject o)
+void RemoteViewerController::handle(Message type,QJsonObject o, qint64 receivedMs)
 {
     switch (type) {
+    case GamingInputState:
+        receiveGameState(o, receivedMs);
+        return;
     case ViewportState:
         receiveViewportState(o);
         return;
@@ -1207,6 +1533,7 @@ void RemoteViewerController::handle(Message type,QJsonObject o)
         }
         updateInput();
         if (!control()) {
+            resetGameCapabilities();
             clipboardSave_.stop();
             clipboardState_ = {};
             clipboardError_.clear();
@@ -1348,6 +1675,7 @@ void RemoteViewerController::handle(Message type,QJsonObject o)
 void RemoteViewerController::closeSession(bool forUpdate)
 {
     if (closing_) return;
+    resetGameCapabilities(); // Release before waiting on viewport saves or decoder shutdown.
     if (window_ && win_) win_->saveWindowBounds();
     // Merge a final normal-rect edit with any changes made during an earlier
     // save, using its acknowledged revision. Never retry a conflicting edit.
@@ -1492,7 +1820,7 @@ std::optional<QPointF> RemoteViewerController::mapPoint(const render::ViewportLa
 
 void RemoteViewerController::pointer(QString kind,QPointF point,int button,bool down,int wheelX,int wheelY)
 {
-    if (!pipe_ || !active() || !canCapture_) return;
+    if (!pipe_ || !active() || !canCapture_ || mouseMode_ != MouseMode::Off) return;
     if (kind == "move" && qIsFinite(point.x()) && qIsFinite(point.y())) stationaryPointer_ = point;
     auto p = normalized(point);
     if (!p) {
@@ -1507,6 +1835,7 @@ void RemoteViewerController::pointer(QString kind,QPointF point,int button,bool 
 
 std::optional<DropSnapshot> RemoteViewerController::currentDrop() const
 {
+    if (mouseMode_ != MouseMode::Off) return {};
     const auto v = inputViewport();
     if (!v || !control()) return {};
     return DropSnapshot{*v, quint64(generation_), focusGeneration_};
@@ -1550,6 +1879,7 @@ bool RemoteViewerController::sendDrop(const QList<QUrl> &urls, QPointF point, co
 void RemoteViewerController::sas()
 {
     if (!pipe_ || !control()) return;
+    if (mouseMode_ != MouseMode::Off || gamepadEnabled_) clearInput();
     if (canCapture_ && active()) pipe_->send(SendSAS);
     else {
         pendingSas_ = true;
