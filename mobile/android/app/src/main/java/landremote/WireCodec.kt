@@ -269,7 +269,7 @@ data class ControllerResponse(
     val directory: PeerDirectory? = null, val pairing: Pairing? = null, val signal: SignalSummary? = null,
     val stats: SessionNetworkStats? = null, val mediaPrefs: MediaPrefs? = null,
     val audio: AudioPrefs? = null, val display: DisplayStateSnapshot? = null,
-    val statuses: List<PeerStatus>? = null,
+    val statuses: List<PeerStatus>? = null, val retryable: Boolean = false,
 )
 
 object WireCodec {
@@ -776,11 +776,11 @@ object WireCodec {
                 ControllerResponse(true, directory = PeerDirectory(text("device_id"), records("peers").map { it.peer() }, pending))
             }
             has("statuses") -> {
-                size(2)
+                size(3)
                 val statuses = records("statuses").map { it.peerStatus() }
                 val ids = mutableSetOf<String>()
                 require(statuses.all { ids.add(it.peerId) })
-                ControllerResponse(true, statuses = statuses)
+                ControllerResponse(true, statuses = statuses, retryable = bool("retryable"))
             }
             has("signal") -> {
                 size(2)

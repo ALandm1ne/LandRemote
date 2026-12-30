@@ -33,14 +33,15 @@ type peerStatusCache struct {
 	expires  time.Time
 }
 
-func peerStatusesJSON(statuses []peerStatus) string {
+func peerStatusesJSON(statuses []peerStatus, retryable bool) string {
 	if statuses == nil {
 		statuses = []peerStatus{}
 	}
 	data, _ := json.Marshal(struct {
-		OK       bool         `json:"ok"`
-		Statuses []peerStatus `json:"statuses"`
-	}{true, statuses})
+		OK        bool         `json:"ok"`
+		Statuses  []peerStatus `json:"statuses"`
+		Retryable bool         `json:"retryable"`
+	}{true, statuses, retryable})
 	return string(data)
 }
 
@@ -58,7 +59,7 @@ func (c *Client) probePeerStatuses() string {
 			cache.rows = nil
 		}
 		c.mu.Unlock()
-		return peerStatusesJSON(cache.rows)
+		return peerStatusesJSON(cache.rows, false)
 	}
 	if c.store == nil {
 		c.mu.Unlock()
@@ -105,9 +106,10 @@ func (c *Client) probePeerStatuses() string {
 			watches[id] = &statusWatch{pub: pub, row: &rows[len(rows)-1]}
 		}
 	}
-	if len(watches) != 0 && probe.ctx.Err() == nil {
+	retryable := false
+	if len(watches) != 0 && network.ctx.Err() == nil {
 		if route, err := store.route(profile, ""); err == nil && route.server.URL != "" {
-			watchStatuses(&probe, route, watches, c.statusGuard)
+			retryable = watchStatuses(&probe, route, watches, c.statusGuard)
 		}
 	}
 
@@ -117,17 +119,24 @@ func (c *Client) probePeerStatuses() string {
 		return closed
 	}
 	now, lease := time.Now(), statusLease
+	withdrawn := network.ctx.Err() != nil
 	for i, row := range rows {
 		age := now.Sub(time.Unix(row.UpdatedAt, 0))
-		if network.ctx.Err() != nil || row.UpdatedAt != 0 && age >= statusLease {
+		if withdrawn || row.UpdatedAt != 0 && age >= statusLease {
 			rows[i] = peerStatus{PeerID: row.PeerID, State: "unknown"}
 		} else if row.UpdatedAt != 0 {
 			lease = min(lease, statusLease-age)
 		}
 	}
-	c.statusCache = peerStatusCache{rows, c.networkRevision, now.Add(lease)}
+	// A withdrawn path cannot populate its successor's cache. Likewise, a
+	// partial probe must not turn into a successful cached observation.
+	if withdrawn || retryable {
+		c.statusCache = peerStatusCache{}
+	} else {
+		c.statusCache = peerStatusCache{rows, c.networkRevision, now.Add(lease)}
+	}
 	c.mu.Unlock()
-	return peerStatusesJSON(rows)
+	return peerStatusesJSON(rows, retryable && !withdrawn)
 }
 
 type statusWatch struct {
@@ -136,96 +145,115 @@ type statusWatch struct {
 	presence rendezvous.PeerPresence
 }
 
-func watchStatuses(a *networkAuthority, route signalRoute, watches map[string]*statusWatch, guard *rendezvous.ReplayGuard) {
+// watchStatuses reports whether a transient signaling failure needs a retry.
+func watchStatuses(a *networkAuthority, route signalRoute, watches map[string]*statusWatch, guard *rendezvous.ReplayGuard) bool {
 	// Automatic refresh may not fall back to OS discovery without a native
 	// approval. The existing literal loopback profile is for local tests.
 	policy := networkPolicy{route.profile, a}
 	if a.native == nil && !(testing.Testing() && policy.loopback()) {
-		return
+		return false
 	}
 	for id := range watches {
 		if !route.allowsPeer(id) {
 			delete(watches, id)
 		}
 	}
-	if len(watches) == 0 || a.ctx.Err() != nil {
-		return
+	if len(watches) == 0 {
+		return false
 	}
 	// Match desktop connection preflight before WSS can perform even a DNS
 	// lookup. The dial policy still checks each resolved endpoint and socket.
 	if _, err := policy.Resolve(a.ctx, route.profile.ID); err != nil {
-		return
+		return a.ctx.Err() == context.DeadlineExceeded
 	}
 	cfg := route.wssConfig(a)
 	cfg.PolicyGen = a.generation
 	signal, err := rendezvous.StartClient(a.ctx, cfg)
 	if err != nil {
-		return
+		return false // StartClient validates local configuration before dialing.
 	}
 	defer signal.Close()
 	for id := range watches {
 		if a.ctx.Err() != nil {
-			return
+			return a.ctx.Err() == context.DeadlineExceeded
 		}
 		signal.Watch(id)
 	}
+	degraded := false
+watching:
 	for a.ctx.Err() == nil {
 		var message rendezvous.RelayMessage
 		select {
 		case <-a.ctx.Done():
-			return
+			break watching
 		case <-signal.PresenceChanged():
 		case message = <-signal.Incoming():
 		case event := <-signal.Events():
 			if event.Type != rendezvous.EventSignalDown || a.ctx.Err() != nil {
 				continue
 			}
-			for id, watch := range watches {
-				*watch.row = peerStatus{PeerID: id, State: "unknown"}
-			}
-			return
+			// Disconnect clears every presence before emitting SignalDown.
+			// Refresh from that snapshot (or a newer connection if the event
+			// was queued) and let the client re-subscribe existing watches.
+			degraded = true
 		}
 		// PresenceChanged coalesces transitions. A replacement invalidates
 		// both the observed status and any queued reply for the old socket.
 		complete := true
 		for id, watch := range watches {
 			if a.ctx.Err() != nil {
-				return
+				break watching
 			}
-			watch.observe(cfg.Identity, signal)
+			if err := watch.observe(cfg.Identity, signal); err != nil {
+				degraded = true
+			}
 			if id == message.From && signal.CurrentRelay(message) {
 				watch.accept(cfg.Identity, guard, message, time.Now())
 			}
 			complete = complete && watch.presence.Known && (!watch.presence.Online || watch.row.UpdatedAt != 0)
 		}
-		if complete {
-			return
+		// Auth, certificate, authorization and configuration failures put
+		// the client in quarantine until an explicit user action.
+		if complete || signal.AuthQuarantined() {
+			return false
 		}
 	}
+	if a.ctx.Err() != context.DeadlineExceeded || signal.AuthQuarantined() {
+		return false
+	}
+	// A host with known online presence may simply omit its signed reply.
+	// Missing presence or an interrupted observation calls for backoff.
+	for _, watch := range watches {
+		if !watch.presence.Known {
+			return true
+		}
+	}
+	return degraded
 }
 
-func (w *statusWatch) observe(identity *rendezvous.Identity, signal *rendezvous.Client) {
+func (w *statusWatch) observe(identity *rendezvous.Identity, signal *rendezvous.Client) error {
 	id := w.row.PeerID
 	p := signal.PeerPresence(id)
 	if p == w.presence {
-		return
+		return nil
 	}
 	w.presence = p
 	*w.row = peerStatus{PeerID: id, State: "unknown"}
 	if !p.Known {
-		return
+		return nil
 	}
 	if !p.Online {
 		w.row.State = "offline"
-		return
+		return nil
 	}
 	w.row.State = "online"
 	now := time.Now()
 	req, err := rendezvous.SignEnvelope(identity, id, rendezvous.KindStatusReq, statusSession,
 		uint64(now.UnixNano()), 0, rendezvous.StatusReqPayload{}, now)
-	if err == nil {
-		_ = signal.SendRelay(id, req)
+	if err != nil {
+		return nil // A local signing error cannot be fixed by transport retries.
 	}
+	return signal.SendRelay(id, req)
 }
 
 func (w *statusWatch) accept(identity *rendezvous.Identity, guard *rendezvous.ReplayGuard, m rendezvous.RelayMessage, now time.Time) {

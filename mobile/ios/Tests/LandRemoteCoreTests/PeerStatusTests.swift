@@ -14,8 +14,8 @@ final class PeerStatusTests: XCTestCase {
     }
 
     private func statuses(_ rows: String) throws -> [PeerStatusSnapshot] {
-        let response = #"{"ok":true,"statuses":[\#(rows)]}"#
-        guard case .statuses(let snapshots) = try probe.decodeResponse(response) else {
+        let response = #"{"ok":true,"statuses":[\#(rows)],"retryable":false}"#
+        guard case .statuses(let snapshots, false) = try probe.decodeResponse(response) else {
             throw WireError.invalidRecord
         }
         return snapshots
@@ -25,6 +25,8 @@ final class PeerStatusTests: XCTestCase {
         XCTAssertEqual(try probe.json(), #"{"command":"probe_peer_statuses"}"#)
         XCTAssertEqual(try statuses(""), [])
         let row = try XCTUnwrap(statuses(ready).first)
+        XCTAssertEqual(try probe.decodeResponse(#"{"ok":true,"statuses":[\#(ready)],"retryable":true}"#),
+                       .statuses([row], retryable: true))
         XCTAssertEqual(row.peerID, host)
         XCTAssertEqual(row.state, .ready)
         XCTAssertEqual(row.desktopState, "ordinary-desktop")
@@ -50,12 +52,18 @@ final class PeerStatusTests: XCTestCase {
     }
 
     func testClosedSchemaAndUnambiguousHostIDs() {
-        for envelope in [#"{"ok":true}"#, #"{"ok":true,"statuses":{}}"#,
-                         #"{"ok":true,"statuses":[],"other":false}"#,
-                         #"{"ok":true,"statuses":[],"statuses":[]}"#] {
+        for envelope in [#"{"ok":true}"#, #"{"ok":true,"statuses":[]}"#,
+                         #"{"ok":true,"retryable":false}"#,
+                         #"{"ok":true,"statuses":{},"retryable":false}"#,
+                         #"{"ok":true,"statuses":[],"retryable":false,"other":false}"#,
+                         #"{"ok":true,"statuses":[],"statuses":[],"retryable":false}"#,
+                         #"{"ok":true,"statuses":[],"retryable":true,"retryable":false}"#,
+                         #"{"ok":true,"statuses":[],"retryable":"false"}"#,
+                         #"{"ok":true,"statuses":[],"retryable":1}"#,
+                         #"{"ok":true,"statuses":[],"retryable":null}"#] {
             XCTAssertThrowsError(try probe.decodeResponse(envelope))
         }
-        XCTAssertThrowsError(try ControllerCommand.listPeers.decodeResponse(#"{"ok":true,"statuses":[]}"#))
+        XCTAssertThrowsError(try ControllerCommand.listPeers.decodeResponse(#"{"ok":true,"statuses":[],"retryable":false}"#))
         XCTAssertThrowsError(try statuses(ready + "," + ready))
         let changes = [
             (host, host.uppercased()), ("ready", "disabled"), ("ordinary-desktop", "other"),

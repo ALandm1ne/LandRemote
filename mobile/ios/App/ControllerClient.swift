@@ -163,7 +163,7 @@ final class ManagementRequest {
                            completion: @escaping @MainActor (Result<[String: PeerStatusSnapshot], SessionFailure>) -> Void) {
         start(.probePeerStatuses, network: network) { result in
             completion(result.flatMap { reply in
-                guard case .statuses(let rows) = reply else { return .failure(.rejected) }
+                guard case .statuses(let rows, _) = reply else { return .failure(.rejected) }
                 return .success(Dictionary(uniqueKeysWithValues: rows.map { ($0.peerID, $0) }))
             })
         }

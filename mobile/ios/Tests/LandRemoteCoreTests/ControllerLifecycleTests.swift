@@ -22,7 +22,7 @@ private final class FakeHandle: ControllerPort {
         }
         switch command {
         case "probe_peer_statuses":
-            return #"{"ok":true,"statuses":[]}"#
+            return #"{"ok":true,"statuses":[],"retryable":false}"#
         case "set_media_prefs":
             return #"{"ok":true,"target_bitrate_mbps":0,"requested_fps_cap":0}"#
         case "set_audio":
@@ -76,7 +76,7 @@ final class ControllerLifecycleTests: XCTestCase {
             XCTAssertEqual($0 as? ControllerFailure, .networkUnavailable)
         }
         XCTAssertTrue(client.commands.isEmpty)
-        XCTAssertEqual(try op.manage(.probePeerStatuses, on: client, network: network), .statuses([]))
+        XCTAssertEqual(try op.manage(.probePeerStatuses, on: client, network: network), .statuses([], retryable: false))
         XCTAssertEqual(client.commands, ["set_network", "set_profile", "probe_peer_statuses"])
         op.fence(revokeNetwork: true)
         XCTAssertThrowsError(try op.manage(.probePeerStatuses, on: client, network: network)) {

@@ -287,9 +287,10 @@ for (const [type, key] of statusTypes) {
 }
 const statusReply = part(response, 'has("statuses") -> {', '\n            }')
 const statusEnvelope = part(read(statusSource), 'func peerStatusesJSON(', '\n}')
-assert.deepEqual(tags(statusEnvelope), ['ok', 'statuses'])
-assert.match(statusEnvelope, /OK\s+bool\s+\x60json:"ok"\x60\s+Statuses\s+\[\]peerStatus\s+\x60json:"statuses"\x60/)
-assert(statusReply.includes('size(2)') && statusReply.includes('records("statuses").map { it.peerStatus() }'))
+assert.deepEqual(tags(statusEnvelope), ['ok', 'statuses', 'retryable'])
+assert.match(statusEnvelope, /OK\s+bool\s+\x60json:"ok"\x60\s+Statuses\s+\[\]peerStatus\s+\x60json:"statuses"\x60\s+Retryable\s+bool\s+\x60json:"retryable"\x60/)
+assert(statusReply.includes('size(3)') && statusReply.includes('records("statuses").map { it.peerStatus() }'))
+assert(statusReply.includes('retryable = bool("retryable")'))
 assert(callbacks.includes('(command === Management.ProbePeerStatuses) != (result.statuses != null)'))
 assert(dispatch.get('"stats"').includes('return c.sessionStats()'))
 const statsKeys = tags(goStruct('mobile/controller/media_control.go', 'sessionStatsResponse'))
@@ -376,6 +377,7 @@ assert.deepEqual(decodeKeys(part(wire, 'fun Fields.peer(', 'fun encodePeer(')), 
 assert.deepEqual(encodeKeys(part(wire, 'fun encodePeer(', '\n    }')), peerKeys, 'PeerRecord encoder')
 const screen = files.get(file('MainActivity'))
 const managementTests = files.get(file('ControllerClientTest', 'test'))
+assert(screen.includes('if (response.retryable) retryProbe()') && managementTests.includes('assertTrue(response.retryable)'))
 assert(screen.includes('path?.generation != updated?.generation') && screen.includes('updated.vpnBypassed'))
 for (const code of ['pair_auth_failed', 'pair_tls_failed', 'pair_timeout', 'pair_code_invalid', 'pair_network_denied']) {
     assert(client.includes('"error":"' + code + '"') && screen.includes('"' + code + '" ->') &&

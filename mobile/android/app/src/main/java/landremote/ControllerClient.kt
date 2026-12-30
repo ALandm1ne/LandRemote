@@ -184,7 +184,12 @@ class ControllerClient(
             bridge = client
             val usesSignaling = command is Management.Pair || command === Management.ProbePeerStatuses
             schedule(if (usesSignaling) signaling else owner) {
-                val result = WireCodec.decodeResponse(client.request(request))
+                val raw = client.request(request)
+                val result = try {
+                    WireCodec.decodeResponse(raw)
+                } catch (_: IllegalArgumentException) {
+                    return@schedule failure("invalid_response")
+                }
                 when {
                     !result.ok -> failure(result.error ?: "controller_error")
                     result.budget != null || result.stats != null || result.mediaPrefs != null ||

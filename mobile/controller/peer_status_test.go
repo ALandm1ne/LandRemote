@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,7 +15,14 @@ import (
 	"landremote/internal/rendezvous"
 )
 
-const probeRequest = `{"command":"probe_peer_statuses"}`
+const (
+	probeRequest  = `{"command":"probe_peer_statuses"}`
+	emptyStatuses = `{"ok":true,"statuses":[],"retryable":false}`
+)
+
+func unknownStatusJSON(id string, retryable bool) string {
+	return fmt.Sprintf(`{"ok":true,"statuses":[{"peer_id":%q,"state":"unknown","desktop_state":"","control_mode":"","app_version":"","updated_at":0}],"retryable":%t}`, id, retryable)
+}
 
 func addStatusHost(t *testing.T, c *Client) *rendezvous.Identity {
 	t.Helper()
@@ -40,7 +48,7 @@ func TestProbePeerStatusesRequest(t *testing.T) {
 			t.Fatalf("accepted %s: %s", bad, got)
 		}
 	}
-	if got := c.Request(probeRequest); got != `{"ok":true,"statuses":[]}` {
+	if got := c.Request(probeRequest); got != emptyStatuses {
 		t.Fatal(got)
 	}
 	host := addStatusHost(t, c)
@@ -57,7 +65,7 @@ func TestProbePeerStatusesRequest(t *testing.T) {
 	if c.Request(nativeNetwork) != success {
 		t.Fatal("network approval")
 	}
-	want := fmt.Sprintf(`{"ok":true,"statuses":[{"peer_id":%q,"state":"unknown","desktop_state":"","control_mode":"","app_version":"","updated_at":0}]}`, host.DeviceID)
+	want := unknownStatusJSON(host.DeviceID, false)
 	if got := c.Request(probeRequest); got != want {
 		t.Fatal(got)
 	}
@@ -135,7 +143,11 @@ func TestPeerStatusVerification(t *testing.T) {
 
 func statusLoopback(t *testing.T, c *Client, handler http.Handler) rendezvous.ClientConfig {
 	t.Helper()
-	server := httptest.NewTLSServer(handler)
+	return configureStatusServer(t, c, httptest.NewTLSServer(handler))
+}
+
+func configureStatusServer(t *testing.T, c *Client, server *httptest.Server) rendezvous.ClientConfig {
+	t.Helper()
 	t.Cleanup(server.Close)
 	cfg := rendezvous.ClientConfig{URL: "wss://" + server.Listener.Addr().String() + "/v1/ws", CertPin: rendezvous.CertFingerprint(server.Certificate()), Token: "secret-test-token"}
 	saveLoopbackProfile(t, c.store.stateDir, rendezvous.SignalProfile{Mode: rendezvous.ModeSignalServer, URL: cfg.URL, TLSPolicy: rendezvous.TLSPinnedCert, CertPinSHA256: cfg.CertPin, TokenRequired: true})
@@ -189,7 +201,7 @@ func TestProbePeerStatusesWSS(t *testing.T) {
 			t.Fatal("missing status request")
 		}
 	}
-	if got := c.Request(probeRequest); got != `{"ok":true,"statuses":[]}` {
+	if got := c.Request(probeRequest); got != emptyStatuses {
 		t.Fatal("second probe did not use empty cache", got)
 	}
 	now := time.Now()
@@ -213,7 +225,7 @@ func TestProbePeerStatusesWSS(t *testing.T) {
 		Statuses []peerStatus `json:"statuses"`
 	}
 	loopbackCheck(t, json.Unmarshal([]byte(raw), &result))
-	if !result.OK || len(result.Statuses) != 4 || raw != peerStatusesJSON(result.Statuses) || strings.Contains(raw, "sensitive") || strings.Contains(raw, "192.168.1.2") {
+	if !result.OK || len(result.Statuses) != 4 || raw != peerStatusesJSON(result.Statuses, false) || strings.Contains(raw, "sensitive") || strings.Contains(raw, "192.168.1.2") {
 		t.Fatal("unexpected or unredacted reply", raw)
 	}
 	want := map[string]string{active.DeviceID: "ready", silent.DeviceID: "online", offline.DeviceID: "offline", direct.DeviceID: "unknown"}
@@ -236,29 +248,170 @@ func TestProbePeerStatusesWSS(t *testing.T) {
 	}
 	fresh := c.statusCache
 	c.statusCache.expires = time.Now().Add(-time.Second)
-	if got := c.Request(probeRequest); got != `{"ok":true,"statuses":[]}` {
+	if got := c.Request(probeRequest); got != emptyStatuses {
 		t.Fatal("returned an expired snapshot", got)
 	}
 	c.statusCache = fresh
-	if c.Request(revokeNetwork) != success || c.Request(probeRequest) != `{"ok":true,"statuses":[]}` {
+	if c.Request(revokeNetwork) != success || c.Request(probeRequest) != emptyStatuses {
 		t.Fatal("status survived network change")
 	}
 	c.managing = false
 }
 
+func TestProbePeerStatusesSignalDown(t *testing.T) {
+	t.Parallel()
+	for _, action := range []string{"recover", "presence_only", "unreachable"} {
+		t.Run(action, func(t *testing.T) {
+			t.Parallel()
+			c := openStoredClient(t, t.TempDir(), newMemorySecrets())
+			peer := addStatusHost(t, c)
+			srv := rendezvous.NewServer(rendezvous.ServerConfig{EnrollmentToken: "secret-test-token"})
+			server := httptest.NewUnstartedServer(srv.Handler())
+			sockets := make(chan net.Conn, 3)
+			server.Config.ConnState = func(conn net.Conn, state http.ConnState) {
+				if state == http.StateHijacked {
+					sockets <- conn
+				}
+			}
+			server.StartTLS()
+			cfg := configureStatusServer(t, c, server)
+			t.Cleanup(srv.CloseAll)
+			ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+			defer cancel()
+			cfg.Identity = peer
+			host, err := rendezvous.StartClient(ctx, cfg)
+			loopbackCheck(t, err)
+			defer host.Close()
+			loopbackCheck(t, host.WaitConnected(ctx))
+			<-sockets // The host remains online throughout.
+
+			done := make(chan string, 1)
+			go func() { done <- c.Request(probeRequest) }()
+			awaitRequest := func() {
+				t.Helper()
+				select {
+				case msg := <-host.Incoming():
+					if msg.Envelope.Kind != rendezvous.KindStatusReq || msg.From != c.store.identity.DeviceID {
+						t.Fatal("expected a signed status request")
+					}
+				case result := <-done:
+					t.Fatal("probe returned before observing the host", result)
+				case <-ctx.Done():
+					t.Fatal("missing status request")
+				}
+			}
+			// Drop just the viewer socket after the online presence has
+			// been observed, before the signed status can be delivered.
+			awaitRequest()
+			if action == "unreachable" {
+				server.Close()
+			}
+			loopbackCheck(t, (<-sockets).Close())
+			want := unknownStatusJSON(peer.DeviceID, true)
+			if action != "unreachable" {
+				awaitRequest() // Reconnect must renew both the watch and request.
+				want = peerStatusesJSON([]peerStatus{{PeerID: peer.DeviceID, State: "online"}}, true)
+			}
+			if action == "recover" {
+				now := time.Now()
+				status := rendezvous.HostStatusPayload{SessionState: "ordinary-desktop", Ready: true, UpdatedAt: now.Unix()}
+				viewer := c.store.identity
+				env, err := rendezvous.SignHostStatus(peer, viewer.Public, statusSession, 1, status, now)
+				loopbackCheck(t, err)
+				loopbackCheck(t, host.SendRelay(viewer.DeviceID, env))
+				want = peerStatusesJSON([]peerStatus{signedPeerStatus(peer.DeviceID, status)}, false)
+			}
+			select {
+			case got := <-done:
+				if got != want {
+					t.Fatal("unexpected probe after disconnect", got)
+				}
+			case <-ctx.Done():
+				t.Fatal("probe exceeded its deadline")
+			}
+			if action != "recover" {
+				c.activePeer = peer.DeviceID
+				if got := c.Request(probeRequest); got != emptyStatuses {
+					t.Fatal("degraded observation survived in cache", got)
+				}
+			}
+		})
+	}
+}
+
+func TestProbePeerStatusesMissingPresence(t *testing.T) {
+	t.Parallel()
+	c := openStoredClient(t, t.TempDir(), newMemorySecrets())
+	host := addStatusHost(t, c)
+	statusLoopback(t, c, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	want := unknownStatusJSON(host.DeviceID, true)
+	if got := c.Request(probeRequest); got != want {
+		t.Fatal("timed out probe must request backoff", got)
+	}
+}
+
+func TestProbePeerStatusesDirectPolicy(t *testing.T) {
+	c := openStoredClient(t, t.TempDir(), newMemorySecrets())
+	host := addStatusHost(t, c)
+	statusLoopback(t, c, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("direct-only peer opened a signaling socket")
+	}))
+	profiles := rendezvous.NewProfileStore(c.store.stateDir)
+	profile, err := profiles.Load()
+	loopbackCheck(t, err)
+	profile.PeerPolicies = map[string]rendezvous.PeerConnectPolicy{
+		host.DeviceID: {Paths: []rendezvous.PathPriority{rendezvous.PathDirectLAN}},
+	}
+	loopbackCheck(t, profiles.Save(profile))
+	want := unknownStatusJSON(host.DeviceID, false)
+	if got := c.Request(probeRequest); got != want {
+		t.Fatal("direct-only peers must not trigger backoff", got)
+	}
+}
+
+func TestProbePeerStatusesPermanentRejection(t *testing.T) {
+	c := openStoredClient(t, t.TempDir(), newMemorySecrets())
+	host := addStatusHost(t, c)
+	srv := rendezvous.NewServer(rendezvous.ServerConfig{EnrollmentToken: "different-token"})
+	cfg := statusLoopback(t, c, srv.Handler())
+	t.Cleanup(srv.CloseAll)
+	want := unknownStatusJSON(host.DeviceID, false)
+	if got := c.Request(probeRequest); got != want {
+		t.Fatal("rejected credential must not trigger backoff", got)
+	}
+	pin := strings.Repeat("a", 64)
+	saveLoopbackProfile(t, c.store.stateDir, rendezvous.SignalProfile{
+		Mode: rendezvous.ModeSignalServer, URL: cfg.URL, TLSPolicy: rendezvous.TLSPinnedCert, CertPinSHA256: pin,
+	})
+	if c.Request(fmt.Sprintf(`{"command":"configure_signal","url":%q,"cert_pin":%q}`, cfg.URL, pin)) != success {
+		t.Fatal("configure TLS pin")
+	}
+	if got := c.Request(probeRequest); got != want {
+		t.Fatal("rejected certificate must not trigger backoff", got)
+	}
+}
+
 func TestProbePeerStatusesCancellation(t *testing.T) {
-	for _, action := range []string{"reject", "revoke", "close"} {
+	for _, action := range []string{"unauthorized", "forbidden", "revoke", "close"} {
 		t.Run(action, func(t *testing.T) {
 			c := openStoredClient(t, t.TempDir(), newMemorySecrets())
 			host := addStatusHost(t, c)
 			entered := make(chan struct{}, 1)
 			statusLoopback(t, c, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				entered <- struct{}{}
-				if action == "reject" {
-					http.Error(w, "secret diagnostic 192.168.1.2", http.StatusUnauthorized)
-					return
+				select {
+				case entered <- struct{}{}:
+				default:
 				}
-				<-r.Context().Done()
+				switch action {
+				case "unauthorized":
+					http.Error(w, "secret diagnostic 192.168.1.2", http.StatusUnauthorized)
+				case "forbidden":
+					http.Error(w, "secret diagnostic 192.168.1.2", http.StatusForbidden)
+				default:
+					<-r.Context().Done()
+				}
 			}))
 			done := make(chan string, 1)
 			go func() { done <- c.Request(probeRequest) }()
@@ -267,7 +420,7 @@ func TestProbePeerStatusesCancellation(t *testing.T) {
 			case <-time.After(3 * time.Second):
 				t.Fatal("upgrade did not start")
 			}
-			want := peerStatusesJSON([]peerStatus{{PeerID: host.DeviceID, State: "unknown"}})
+			want := unknownStatusJSON(host.DeviceID, false)
 			switch action {
 			case "revoke":
 				if c.Request(revokeNetwork) != success {
@@ -296,7 +449,7 @@ func TestProbePeerStatusesHonorsNetwork(t *testing.T) {
 		t.Error("unapproved WSS traffic")
 		http.Error(w, "denied", http.StatusForbidden)
 	}))
-	want := peerStatusesJSON([]peerStatus{{PeerID: host.DeviceID, State: "unknown"}})
+	want := unknownStatusJSON(host.DeviceID, false)
 	// The approved physical interface does not authorize the loopback route.
 	// Revoking it must not let the same request fall back to OS discovery.
 	for _, request := range []string{nativeNetwork, revokeNetwork} {

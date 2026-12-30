@@ -227,16 +227,21 @@ class ControllerClientTest : ControllerClient.Listener {
         val host = "b".repeat(64)
         val statuses = NativeFactory { _, _ -> Bridge {
             """{"ok":true,"statuses":[{"peer_id":"$host","state":"online","desktop_state":"",
-                "control_mode":"","app_version":"","updated_at":0}]}"""
+                "control_mode":"","app_version":"","updated_at":0}],"retryable":true}"""
         } }
         val response = runCommand(Management.ProbePeerStatuses, statuses)
         assertEquals(listOf(PeerStatus(host, "online")), response.statuses)
+        assertTrue(response.retryable)
         assertTrue(closed.await(3, TimeUnit.SECONDS))
         assertEquals(listOf("probe_peer_statuses", "foreground-false", "disconnect", "close"), calls.toList())
         assertEquals("invalid_response", runCommand(Management.ListPeers, statuses).error)
         assertEquals("invalid_response", runCommand(Management.RevokePeer(host), statuses).error)
         val empty = NativeFactory { _, _ -> Bridge { """{"ok":true}""" } }
         assertEquals("invalid_response", runCommand(Management.ProbePeerStatuses, empty).error)
+        val legacy = NativeFactory { _, _ -> Bridge { """{"ok":true,"statuses":[]}""" } }
+        assertEquals("invalid_response", runCommand(Management.ProbePeerStatuses, legacy).error)
+        val complete = NativeFactory { _, _ -> Bridge { """{"ok":true,"statuses":[],"retryable":false}""" } }
+        assertEquals(ControllerResponse(true, statuses = emptyList()), runCommand(Management.ProbePeerStatuses, complete))
     }
 
     @Test fun clearDisplayMemoryIsPeerScopedAndNeverStartsVideo() {
@@ -334,7 +339,7 @@ class ControllerClientTest : ControllerClient.Listener {
     }
 
     @Test fun closingCancelsBlockedProbeAndDropsItsLateResult() {
-        assertCloseCancels(Management.ProbePeerStatuses, """{"ok":true,"statuses":[]}""")
+        assertCloseCancels(Management.ProbePeerStatuses, """{"ok":true,"statuses":[],"retryable":false}""")
     }
 
     private fun assertCloseCancels(command: Management, lateReply: String) {

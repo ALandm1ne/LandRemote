@@ -26,6 +26,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -88,25 +89,29 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
     private var onlineExpanded by mutableStateOf(true)
     private var offlineExpanded by mutableStateOf(true)
     private var probe by mutableStateOf<ControllerClient?>(null)
-    private var observedStatuses = emptyMap<String, ObservedPeerStatus>()
-    private var statuses by mutableStateOf(emptyMap<String, PeerStatus>())
+    private var observedStatuses by mutableStateOf(emptyMap<String, ObservedPeerStatus>())
+    private val statuses by derivedStateOf { observedStatuses.mapValues { it.value.status } }
     private var directoryRevision by mutableStateOf(0L)
     private var probeRetry by mutableStateOf(0L)
     private var probeFailures = 0
 
     private fun clearStatuses() {
         observedStatuses = emptyMap()
-        statuses = emptyMap()
     }
 
     private fun applyStatuses(incoming: List<PeerStatus>) {
-        observedStatuses = mergePeerStatuses(observedStatuses, incoming, SystemClock.elapsedRealtime())
-        statuses = observedStatuses.mapValues { it.value.status }
+        val nowMs = SystemClock.elapsedRealtime()
+        val wallMs = System.currentTimeMillis()
+        observedStatuses = mergePeerStatuses(observedStatuses, incoming, nowMs, wallMs / 1_000L, wallMs % 1_000L)
     }
 
     private fun pruneStatuses() {
         observedStatuses = prunePeerStatuses(observedStatuses, SystemClock.elapsedRealtime())
-        statuses = observedStatuses.mapValues { it.value.status }
+    }
+
+    private fun retryProbe() {
+        probeFailures = (probeFailures + 1).coerceAtMost(3)
+        probeRetry++
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -159,7 +164,12 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
             if (path?.generation != updated?.generation) {
                 val sameWifi = path?.allowed == true && updated?.allowed == true && path?.network == updated.network
                 stopProbe()
-                if (sameWifi) pruneStatuses() else clearStatuses()
+                if (sameWifi) {
+                    pruneStatuses()
+                } else {
+                    probeFailures = 0
+                    clearStatuses()
+                }
                 if (session != null) disconnect("网络已切换，请连接 Wi-Fi 后重试。")
                 if (currentCommand is Management.Pair) {
                     retireManagement()
@@ -204,6 +214,7 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
     }
 
     private fun refreshDirectory() {
+        probeFailures = 0
         manage(Management.ListPeers)
         manage(Management.GetSignalConfig)
     }
@@ -270,9 +281,9 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
     override fun managed(source: ControllerClient, response: ControllerResponse) {
         if (source === probe) {
             if (foreground.refresh()) {
-                probeFailures = 0
                 applyStatuses(checkNotNull(response.statuses))
                 stopProbe()
+                if (response.retryable) retryProbe() else probeFailures = 0
             }
             return
         }
@@ -331,9 +342,9 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
         if (management != null || session != null || verification?.peerId == peer ||
             directory?.pendingSas?.containsKey(peer) != false ||
             directory?.peers?.any { it.deviceId == peer && !it.revoked } != true) return
+        pruneStatuses()
         if (!statuses[peer].allows(mode)) return
         stopProbe()
-        pruneStatuses()
         val client = client(network.pinned(networks, factory), mode)
         viewer.mask()
         session = client
@@ -489,8 +500,7 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
             stopProbe()
             if (code != "store_locked" && code != "secret_store_unavailable" && code != "retirement_failed") {
                 pruneStatuses()
-                probeFailures = (probeFailures + 1).coerceAtMost(3)
-                probeRetry++
+                retryProbe()
                 return
             }
             probeFailures = 0
@@ -598,18 +608,19 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
                 else -> homeId = null
             }
         }
+        // A signed restriction can expire before the next poll. Re-enable
+        // the card even when the button itself is unavailable for a tap.
+        LaunchedEffect(observedStatuses) {
+            val expiry = observedStatuses.values.minOfOrNull { it.expiresAtMs } ?: return@LaunchedEffect
+            delay(expiry - SystemClock.elapsedRealtime())
+            pruneStatuses()
+        }
         // Renew within the host's 30 s status lease, only on a visible
         // directory or device page. Refresh even when ListPeers is unchanged.
         if (active == null && editor == null && management == null && model.foreground &&
             model.wifi && paired.isNotEmpty()) {
             LaunchedEffect(path?.generation, directoryRevision, probeRetry) {
-                val backoff = when (probeFailures) {
-                    0 -> 0L
-                    1 -> 1_500L
-                    2 -> 5_000L
-                    else -> 15_000L
-                }
-                if (backoff > 0L) delay(backoff)
+                delay(probeBackoffMs(probeFailures))
                 while (true) {
                     probeStatuses()
                     delay(15_000)
@@ -638,7 +649,11 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
                                             peer = home, status = statuses[home.deviceId],
                                             prefs = remember(home.deviceId) { preferences(home.deviceId) },
                                             model = model, available = management == null && model.foreground,
-                                            refreshing = probe != null, refresh = ::probeStatuses,
+                                            refreshing = probe != null,
+                                            refresh = {
+                                                probeFailures = 0
+                                                probeRetry++
+                                            },
                                             back = { homeId = null }, rename = { form = Form.Rename(home) },
                                             revoke = { manage(Management.RevokePeer(home.deviceId)) },
                                             forget = { manage(Management.ClearDisplayMemory(home.deviceId)) },

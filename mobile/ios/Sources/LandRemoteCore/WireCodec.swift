@@ -765,7 +765,7 @@ public enum ControllerReply: Equatable, Sendable {
     case audio(enabled: Bool, muted: Bool)
     case displayState(DisplayStateSnapshot)
     case peers(PeerList)
-    case statuses([PeerStatusSnapshot])
+    case statuses([PeerStatusSnapshot], retryable: Bool)
     case paired(PairResult)
     case signal(SignalSummary)
     case budget(DecodeBudget)
@@ -1013,7 +1013,10 @@ public enum ControllerCommand: Encodable, Sendable {
     }
 
     private struct ResultHeader: Decodable { let ok: Bool; let error: String? }
-    private struct StatusesReply: Decodable { let statuses: [PeerStatusSnapshot] }
+    private struct StatusesReply: Decodable {
+        let statuses: [PeerStatusSnapshot]
+        let retryable: Bool
+    }
     private struct SignalReply: Decodable { let signal: SignalSummary }
     private struct BudgetReply: Decodable { let budget: DecodeBudget }
     private struct MediaReply: Decodable {
@@ -1069,14 +1072,14 @@ public enum ControllerCommand: Encodable, Sendable {
             guard active.isSuperset(of: list.pendingSAS.keys) else { throw WireError.invalidRecord }
             return .peers(list)
         case .probePeerStatuses:
-            try scanner.check(keys: ["ok", "statuses"])
-            let rows = try decoder.decode(StatusesReply.self, from: data).statuses
+            try scanner.check(keys: ["ok", "statuses", "retryable"])
+            let reply = try decoder.decode(StatusesReply.self, from: data)
             var ids = Set<String>()
-            for row in rows {
+            for row in reply.statuses {
                 try row.validate()
                 guard ids.insert(row.peerID).inserted else { throw WireError.invalidRecord }
             }
-            return .statuses(rows)
+            return .statuses(reply.statuses, retryable: reply.retryable)
         case .getSignalConfig:
             try scanner.check(keys: ["ok", "signal"])
             let signal = try decoder.decode(SignalReply.self, from: data).signal

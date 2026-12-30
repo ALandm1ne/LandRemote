@@ -234,9 +234,11 @@ class WireCodecTest {
         val host = "b".repeat(64)
         val row = """{"peer_id":"$host","state":"ready","desktop_state":"ordinary-desktop",
             "control_mode":"desktop","app_version":"0.3.6","updated_at":1798570000}"""
-        fun parse(rows: String) = WireCodec.decodeResponse("""{"ok":true,"statuses":[$rows]}""")
+        fun parse(rows: String, retryable: Boolean = false) =
+            WireCodec.decodeResponse("""{"ok":true,"statuses":[$rows],"retryable":$retryable}""")
         assertEquals("""{"command":"probe_peer_statuses"}""", WireCodec.probePeerStatuses())
-        assertEquals(emptyList<PeerStatus>(), parse("").statuses)
+        assertEquals(ControllerResponse(true, statuses = emptyList()), parse(""))
+        assertTrue(parse(row, retryable = true).retryable)
         assertEquals(ControllerResponse(true, statuses = listOf(
             PeerStatus(host, "ready", "ordinary-desktop", "desktop", "0.3.6", 1798570000L)
         )), parse(row))
@@ -255,8 +257,17 @@ class WireCodecTest {
             row.replace("updated_at", "updatedAt"), row.replace("\"app_version\":\"0.3.6\",", ""),
             row.replace("}", ""","lan_ip":"10.0.0.1"}"""), row.replace("}", ""","state":"online"}"""),
         )) rejects { parse(bad) }
-        rejects { WireCodec.decodeResponse("""{"ok":true,"statuses":{} }""") }
-        rejects { WireCodec.decodeResponse("""{"ok":true,"statuses":[],"other":true}""") }
+        for (bad in listOf(
+            """{"ok":true,"statuses":[]}""",
+            """{"ok":true,"retryable":true}""",
+            """{"ok":true,"statuses":{},"retryable":false}""",
+            """{"ok":true,"statuses":[],"other":true}""",
+            """{"ok":true,"statuses":[],"retryable":false,"other":true}""",
+            """{"ok":true,"statuses":[],"retryable":true,"retryable":false}""",
+            """{"ok":true,"statuses":[],"retryable":"false"}""",
+            """{"ok":true,"statuses":[],"retryable":1}""",
+            """{"ok":true,"statuses":[],"retryable":null}""",
+        )) rejects { WireCodec.decodeResponse(bad) }
         val manyHosts = (1..400).joinToString(",") { row.replace(host, it.toString(16).padStart(64, '0')) }
         assertTrue(manyHosts.length > WireCodec.MAX_JSON)
         assertEquals(400, parse(manyHosts).statuses?.size)

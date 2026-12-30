@@ -239,12 +239,16 @@ $commands = [ordered]@{
 $goOnly = 'set_transfer_enabled','transfer_list_dir','transfer_upload','transfer_download','transfer_cancel','transfer_status'
 Require-Condition ($client.Contains('fields["command"]') -and $dispatch.Count -eq (29 + $goOnly.Count)) 'Request dispatch'
 Compare-Names (@($commands.Keys) + $goOnly) @($dispatch.Keys) 'Go dispatch'
-$statusReply = Require-Match $peerGo '(?s)func peerStatusesJSON\(statuses \[\]peerStatus\).*?json.Marshal\(struct \{(.*?)\}'
-Compare-Names @('ok','statuses') @([regex]::Matches($statusReply, 'json:"(\w+)"') | ForEach-Object { $_.Groups[1].Value }) 'Peer status reply'
+$statusReply = Require-Match $peerGo '(?s)func peerStatusesJSON\(statuses \[\]peerStatus, retryable bool\).*?json.Marshal\(struct \{(.*?)\}'
+Compare-Names @('ok','statuses','retryable') @([regex]::Matches($statusReply, 'json:"(\w+)"') | ForEach-Object { $_.Groups[1].Value }) 'Peer status reply'
 Require-Condition ($dispatch['probe_peer_statuses'].Contains('return c.probePeerStatuses()') -and
+    $statusReply -cmatch 'OK\s+bool\s+\x60json:"ok"' -and
     $statusReply -cmatch 'Statuses\s+\[\]peerStatus\s+\x60json:"statuses"' -and
-    $wire.Contains('scanner.check(keys: ["ok", "statuses"])') -and
-    $wire.Contains('decoder.decode(StatusesReply.self, from: data).statuses') -and
+    $statusReply -cmatch 'Retryable\s+bool\s+\x60json:"retryable"' -and
+    $wire.Contains('scanner.check(keys: ["ok", "statuses", "retryable"])') -and
+    $wire -cmatch 'struct StatusesReply: Decodable \{\s+let statuses: \[PeerStatusSnapshot\]\s+let retryable: Bool\s+\}' -and
+    $wire.Contains('decoder.decode(StatusesReply.self, from: data)') -and
+    $wire.Contains('return .statuses(reply.statuses, retryable: reply.retryable)') -and
     $native.Contains('start(.probePeerStatuses, network: network)')) 'Peer status probe and reply'
 Compare-Names @('set_display_enabled','get_display_state','set_super_screen','restore_display') @($displayHandlers.Keys) 'Display commands'
 foreach ($name in $displayHandlers.Keys) {

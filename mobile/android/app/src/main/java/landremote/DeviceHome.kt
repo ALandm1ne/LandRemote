@@ -35,31 +35,55 @@ internal data class DeviceGroup(val online: Boolean, val peers: List<PeerRecord>
 
 internal const val PEER_STATUS_LEASE_MS = 30_000L
 
-internal data class ObservedPeerStatus(val status: PeerStatus, val observedAtMs: Long)
+internal data class ObservedPeerStatus(val status: PeerStatus, val observedAtMs: Long, val expiresAtMs: Long)
 
 internal fun prunePeerStatuses(
-    previous: Map<String, ObservedPeerStatus>, nowMs: Long, leaseMs: Long = PEER_STATUS_LEASE_MS,
+    previous: Map<String, ObservedPeerStatus>, nowMs: Long,
 ): Map<String, ObservedPeerStatus> = previous.filterValues { entry ->
-    nowMs - entry.observedAtMs in 0L until leaseMs
+    nowMs in entry.observedAtMs until entry.expiresAtMs
 }
 
-// Transient "unknown" timeouts must not flap a still-fresh observation into
-// offline/unknown. Explicit states (including "offline") apply immediately.
+private val signedStates = setOf("ready", "busy", "restricted")
+
+private fun PeerStatus.keepPrevious(previous: PeerStatus): Boolean = updatedAt == 0L && when (state) {
+    "unknown" -> previous.state != "unknown"
+    "online" -> previous.updatedAt > 0L && previous.state in signedStates
+    else -> false
+}
+
+// Convert signed wall time once. Future timestamps get at most one local
+// lease, and later wall-clock changes cannot move the monotonic deadline.
+private fun PeerStatus.remainingLeaseMs(nowEpochSec: Long, millisOfSecond: Long): Long {
+    if (updatedAt == 0L || nowEpochSec < updatedAt) return PEER_STATUS_LEASE_MS
+    val ageSec = nowEpochSec - updatedAt
+    if (ageSec >= PEER_STATUS_LEASE_MS / 1_000L) return 0L
+    return (PEER_STATUS_LEASE_MS - ageSec * 1_000L - millisOfSecond).coerceIn(0L, PEER_STATUS_LEASE_MS)
+}
+
 internal fun mergePeerStatuses(
     previous: Map<String, ObservedPeerStatus>, incoming: List<PeerStatus>, nowMs: Long,
-    leaseMs: Long = PEER_STATUS_LEASE_MS,
+    nowEpochSec: Long, millisOfSecond: Long = 0L,
 ): Map<String, ObservedPeerStatus> {
-    val fresh = prunePeerStatuses(previous, nowMs, leaseMs)
+    val fresh = prunePeerStatuses(previous, nowMs)
     val merged = linkedMapOf<String, ObservedPeerStatus>()
     for (item in incoming) {
         val existing = fresh[item.peerId]
-        merged[item.peerId] = if (item.state == "unknown" && existing != null && existing.status.state != "unknown") {
-            existing
-        } else {
-            ObservedPeerStatus(item, nowMs)
+        // Missing observations never renew the original lease.
+        if (existing != null && item.keepPrevious(existing.status)) {
+            merged[item.peerId] = existing
+            continue
         }
+        val remaining = item.remainingLeaseMs(nowEpochSec, millisOfSecond)
+        if (remaining > 0L) merged[item.peerId] = ObservedPeerStatus(item, nowMs, nowMs + remaining)
     }
     return merged
+}
+
+internal fun probeBackoffMs(failures: Int): Long = when (failures) {
+    0 -> 0L
+    1 -> 1_500L
+    2 -> 5_000L
+    else -> 15_000L
 }
 
 internal fun PeerDirectory.confirmedHosts() = peers.filter { !it.revoked && it.deviceId !in pendingSas }
