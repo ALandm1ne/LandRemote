@@ -12,10 +12,12 @@ import (
 	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
 	"github.com/pion/rtp/codecs"
+	"github.com/pion/sdp/v3"
 	"github.com/pion/webrtc/v4"
 	"github.com/pion/webrtc/v4/pkg/media"
 	"landremote/internal/audio"
 	"landremote/internal/input"
+	"landremote/internal/netadapt"
 	"landremote/internal/rendezvous"
 	"landremote/internal/wininput"
 	"landremote/internal/winmedia"
@@ -187,8 +189,71 @@ func newVideoAPIOptionsForCodec(codec string) ([]func(*webrtc.API), error) {
 	if err != nil {
 		return nil, err
 	}
+	// Pion wraps the writer in registration order. Stamp before observing
+	// and caching so same-SSRC NACK repairs replay the original SRTP packet.
+	ir.Add(twccSendObserverFactory{})
+	if err := webrtc.ConfigureTWCCHeaderExtensionSender(m, ir); err != nil {
+		return nil, err
+	}
 	ir.Add(videoRecoveryFactory{})
 	return []func(*webrtc.API){webrtc.WithMediaEngine(m), webrtc.WithInterceptorRegistry(ir)}, nil
+}
+
+type twccSendObserverFactory struct{}
+
+type twccSendObserver struct {
+	interceptor.NoOp
+	peerID string
+	onSent atomic.Pointer[func(uint16, int, time.Time)]
+}
+
+var twccSendObservers sync.Map // peer connection ID -> *twccSendObserver
+
+func (twccSendObserverFactory) NewInterceptor(id string) (interceptor.Interceptor, error) {
+	o := &twccSendObserver{peerID: id}
+	twccSendObservers.Store(id, o)
+	return o, nil
+}
+
+// Attach before or after negotiation. The callback runs on the RTP writer
+// and must not block. Pass nil to detach before retiring the epoch.
+func setTWCCSendObserver(peerID string, callback func(uint16, int, time.Time)) bool {
+	value, ok := twccSendObservers.Load(peerID)
+	if !ok {
+		return false
+	}
+	o := value.(*twccSendObserver)
+	if callback == nil {
+		o.onSent.Store(nil)
+	} else {
+		o.onSent.Store(&callback)
+	}
+	return true
+}
+
+func (o *twccSendObserver) BindLocalStream(info *interceptor.StreamInfo, writer interceptor.RTPWriter) interceptor.RTPWriter {
+	for _, ext := range info.RTPHeaderExtensions {
+		if ext.URI != sdp.TransportCCURI || ext.ID < 1 || ext.ID > 255 {
+			continue
+		}
+		id := uint8(ext.ID)
+		return interceptor.RTPWriterFunc(func(h *rtp.Header, payload []byte, attrs interceptor.Attributes) (int, error) {
+			n, err := writer.Write(h, payload, attrs)
+			if callback := o.onSent.Load(); callback != nil && err == nil && n > 0 {
+				if seq := h.GetExtension(id); len(seq) == 2 {
+					(*callback)(binary.BigEndian.Uint16(seq), h.MarshalSize()+len(payload)+int(h.PaddingSize), time.Now())
+				}
+			}
+			return n, err
+		})
+	}
+	return writer // no negotiated TWCC extension
+}
+
+func (o *twccSendObserver) Close() error {
+	twccSendObservers.CompareAndDelete(o.peerID, o)
+	o.onSent.Store(nil)
+	return nil
 }
 
 // The paired reader refreshes its RTP watchdog on every ReadRTP, even while
@@ -215,7 +280,9 @@ func (videoRecoveryFactory) NewInterceptor(id string) (interceptor.Interceptor, 
 }
 
 func (v *videoRecoveryStream) BindRemoteStream(info *interceptor.StreamInfo, reader interceptor.RTPReader) interceptor.RTPReader {
-	if !strings.EqualFold(info.MimeType, webrtc.MimeTypeH264) && !strings.EqualFold(info.MimeType, webrtc.MimeTypeH265) {
+	if !strings.EqualFold(info.MimeType, webrtc.MimeTypeH264) &&
+		!strings.EqualFold(info.MimeType, webrtc.MimeTypeH265) &&
+		!strings.EqualFold(info.MimeType, webrtc.MimeTypeAV1) {
 		return reader
 	}
 	videoRecoveryStreams.Store(v.peerID, v)
@@ -307,8 +374,9 @@ func (v *videoRecoveryStream) finishIDR(expectedRequests uint64) {
 // One packetizer (including its random clock origin and sequence) per sending epoch.
 // WriteRTP substitutes the SSRC and payload type negotiated by each binding.
 type videoTrack struct {
-	codec string
-	fps   atomic.Int32
+	codec     string
+	fps       atomic.Int32
+	targetBps atomic.Uint32
 	*webrtc.TrackLocalStaticRTP
 	packets rtp.Packetizer
 	now     func() time.Time
@@ -329,6 +397,7 @@ type asyncVideoSender struct {
 	track                   *videoTrack
 	waitIDR                 bool // a gap after the last queued sample
 	queue                   []queuedVideo
+	queuedBytes             int
 	wake                    chan struct{}
 	queueDrops, writeErrors atomic.Uint64
 }
@@ -336,6 +405,14 @@ type asyncVideoSender struct {
 func usableKeyFrame(codec string, data []byte) bool {
 	_, usable := winmedia.InspectKeyFrame(codec, data)
 	return usable
+}
+
+// Caller holds mu. A write in progress has left the queue.
+func (s *asyncVideoSender) deleteQueued(start, end int) {
+	for _, item := range s.queue[start:end] {
+		s.queuedBytes -= len(item.sample.Data)
+	}
+	s.queue = slices.Delete(s.queue, start, end)
 }
 
 // A dropped reference invalidates everything up to the next independent
@@ -351,7 +428,7 @@ func (s *asyncVideoSender) breakChain(start int) {
 		s.waitIDR = true
 	}
 	s.queueDrops.Add(uint64(end - start))
-	s.queue = slices.Delete(s.queue, start, end)
+	s.deleteQueued(start, end)
 }
 
 func (s *asyncVideoSender) enqueue(sample winmedia.Sample) error {
@@ -367,7 +444,19 @@ func (s *asyncVideoSender) enqueue(sample winmedia.Sample) error {
 	if s.track != track {
 		clear(s.queue)
 		s.queue = s.queue[:0]
+		s.queuedBytes = 0
 		s.track, s.waitIDR = track, false
+	}
+	// Check the delta budget first to avoid parsing every AU on the capture
+	// thread. An independent restart is allowed to exceed the byte budget.
+	if bps := track.targetBps.Load(); bps != 0 && !netadapt.AdmitAU(len(sample.Data), false, s.queuedBytes, bps, int(track.fps.Load())) {
+		if len(sample.Data) > winmedia.MaxAU || !usableKeyFrame(track.codec, sample.Data) {
+			if !s.waitIDR {
+				s.breakChain(len(s.queue)) // only the incoming reference was lost
+			}
+			s.queueDrops.Add(1)
+			return nil
+		}
 	}
 	if len(s.queue) == sendQueueDepth {
 		index := 0
@@ -385,11 +474,12 @@ func (s *asyncVideoSender) enqueue(sample winmedia.Sample) error {
 		if len(s.queue) == sendQueueDepth {
 			// Every queued picture is independent. Prefer the newest IDR.
 			s.queueDrops.Add(1)
-			s.queue = slices.Delete(s.queue, 0, 1)
+			s.deleteQueued(0, 1)
 		}
 	}
 	sample.Data = bytes.Clone(sample.Data)
 	s.queue = append(s.queue, queuedVideo{track, sample})
+	s.queuedBytes += len(sample.Data)
 	select {
 	case s.wake <- struct{}{}:
 	default:
@@ -428,7 +518,7 @@ func (s *asyncVideoSender) run(ctx context.Context, write func(*videoTrack, winm
 				continue
 			}
 			item := s.queue[0]
-			s.queue = slices.Delete(s.queue, 0, 1)
+			s.deleteQueued(0, 1)
 			if len(s.queue) > 0 {
 				select {
 				case s.wake <- struct{}{}:
@@ -480,23 +570,12 @@ func newVideoTrackForCodec(codec string) (*videoTrack, error) {
 	}
 	return &videoTrack{codec: codec, TrackLocalStaticRTP: track, now: time.Now, pace: time.Sleep, packets: rtp.NewPacketizer(videoMTU, 0, 0, payloader, rtp.NewRandomSequencer(), params.ClockRate)}, nil
 }
-func (t *videoTrack) setFPS(fps int) { t.fps.Store(int32(fps)) }
-func pacingWindow(gaps, fps int) time.Duration {
-	// More than 24 packets: let large AUs span a capture interval instead
-	// of compressing every IDR into one third of a high-FPS frame.
-	if gaps >= 3 {
-		return min(12*time.Millisecond, time.Duration(gaps)*800*time.Microsecond)
-	}
-	if fps <= 0 {
-		fps = winmedia.FPS
-	}
-	return min(6*time.Millisecond, max(time.Millisecond, time.Second/time.Duration(fps)/3), time.Duration(gaps)*500*time.Microsecond)
-}
+func (t *videoTrack) setFPS(fps int)              { t.fps.Store(int32(fps)) }
+func (t *videoTrack) setTargetBitrate(bps uint32) { t.targetBps.Store(bps) }
 func (t *videoTrack) write(s winmedia.Sample) error {
 	return t.writePackets(s, t.WriteRTP)
 }
 func (t *videoTrack) writePackets(s winmedia.Sample, write func(*rtp.Packet) error) error {
-	const burst = 8
 	if len(s.Data) > winmedia.MaxAU {
 		return errors.New("video: access unit too large")
 	}
@@ -504,12 +583,15 @@ func (t *videoTrack) writePackets(s winmedia.Sample, write func(*rtp.Packet) err
 	if len(pkts) == 0 || len(pkts) > maxSamplePackets {
 		return errors.New("video: invalid access unit packet count")
 	}
+	window := netadapt.PacingWindow(len(pkts), len(s.Data), int(t.fps.Load()), t.targetBps.Load())
+	burst := 8
+	if window > 12*time.Millisecond {
+		burst = 4
+	}
 	gaps := (len(pkts) - 1) / burst
 	var start time.Time
-	var window time.Duration
 	if gaps > 0 {
 		start = t.now()
-		window = pacingWindow(gaps, int(t.fps.Load()))
 	}
 	for i, p := range pkts {
 		if i > 0 && i%burst == 0 {

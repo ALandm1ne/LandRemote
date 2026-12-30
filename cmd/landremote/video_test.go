@@ -12,7 +12,9 @@ import (
 	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
 	"github.com/pion/rtp/codecs"
+	"github.com/pion/sdp/v3"
 	"github.com/pion/webrtc/v4"
+	"landremote/internal/netadapt"
 	"landremote/internal/winmedia"
 	"net"
 	"os"
@@ -34,6 +36,11 @@ func connectTestVideo(t *testing.T, ctx context.Context, senderFactory videoPeer
 
 func connectTestVideoForCodec(t *testing.T, ctx context.Context, senderFactory videoPeerFactory, codec string) (*videoTrack, *webrtc.RTPSender, *webrtc.PeerConnection, <-chan *webrtc.TrackRemote) {
 	t.Helper()
+	return connectTestVideoPeers(t, ctx, senderFactory, loopbackVideoPeerFactory(), codec)
+}
+
+func connectTestVideoPeers(t *testing.T, ctx context.Context, senderFactory, receiverFactory videoPeerFactory, codec string) (*videoTrack, *webrtc.RTPSender, *webrtc.PeerConnection, <-chan *webrtc.TrackRemote) {
+	t.Helper()
 	ep := loopEndpoint(t)
 	newPeer := func(factory videoPeerFactory) *webrtc.PeerConnection {
 		t.Helper()
@@ -44,7 +51,7 @@ func connectTestVideoForCodec(t *testing.T, ctx context.Context, senderFactory v
 		t.Cleanup(close)
 		return pc
 	}
-	tx, rx := newPeer(senderFactory), newPeer(loopbackVideoPeerFactory())
+	tx, rx := newPeer(senderFactory), newPeer(receiverFactory)
 	track, err := newVideoTrackForCodec(codec)
 	if err != nil {
 		t.Fatal(err)
@@ -85,6 +92,143 @@ func connectTestVideoForCodec(t *testing.T, ctx context.Context, senderFactory v
 		t.Fatal(ctx.Err())
 	}
 	return track, sender, rx, incoming
+}
+
+func TestTWCCSendObserverOnWire(t *testing.T) {
+	for _, mode := range []string{"negotiated", "legacy"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			type sentPacket struct {
+				seq  uint16
+				size int
+				at   time.Time
+			}
+			sent := make(chan sentPacket, 2)
+			sender := func(ep endpoint, opts ...func(*webrtc.API)) (*webrtc.PeerConnection, func(), error) {
+				pc, closePeer, err := loopbackVideoPeerFactory()(ep, opts...)
+				if err == nil && !setTWCCSendObserver(pc.ID(), func(seq uint16, size int, at time.Time) {
+					select {
+					case sent <- sentPacket{seq, size, at}:
+					default:
+					}
+				}) {
+					t.Error("missing per-peer send observer before negotiation")
+				}
+				return pc, closePeer, err
+			}
+			receiver := loopbackVideoPeerFactory()
+			if mode == "legacy" {
+				receiver = func(ep endpoint, _ ...func(*webrtc.API)) (*webrtc.PeerConnection, func(), error) {
+					m := new(webrtc.MediaEngine)
+					if err := m.RegisterCodec(webrtc.RTPCodecParameters{RTPCodecCapability: h264, PayloadType: 96}, webrtc.RTPCodecTypeVideo); err != nil {
+						return nil, nil, err
+					}
+					return loopbackVideoPeerFactory()(ep, webrtc.WithMediaEngine(m), webrtc.WithInterceptorRegistry(new(interceptor.Registry)))
+				}
+			}
+			track, tx, _, incoming := connectTestVideoPeers(t, ctx, sender, receiver, "h264")
+			var id uint8
+			for _, ext := range tx.GetParameters().HeaderExtensions {
+				if ext.URI == sdp.TransportCCURI {
+					id = uint8(ext.ID)
+				}
+			}
+			for i := range 2 {
+				if err := track.write(winmedia.Sample{Data: []byte{0, 0, 1, 0x65, 0x55}, Stamp: 1500 * uint32(i)}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tr := simAwait(t, ctx, incoming)
+			deadline, _ := ctx.Deadline()
+			tr.SetReadDeadline(deadline)
+			var prev uint16
+			for i := range 2 {
+				p, _, err := tr.ReadRTP()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if mode == "legacy" {
+					if id != 0 || p.Extension || len(sent) != 0 {
+						t.Fatal("TWCC enabled without negotiation")
+					}
+					continue
+				}
+				got := simAwait(t, ctx, sent)
+				ext := p.GetExtension(id)
+				if id == 0 || len(ext) != 2 || binary.BigEndian.Uint16(ext) != got.seq || got.size != p.MarshalSize() || got.at.IsZero() || i > 0 && got.seq != prev+1 {
+					t.Fatalf("TWCC id=%d ext=%x observed=%+v packet size=%d", id, ext, got, p.MarshalSize())
+				}
+				prev = got.seq
+			}
+			if mode == "legacy" {
+				return
+			}
+			// Check that Pion returns the observed sequence through the
+			// validated host feedback path, including its wire padding.
+			d := rtcpDemux{ssrc: uint32(tr.SSRC()), direction: rtcpToHost, epoch: 1, feedback: make(chan rtcp.Packet, 4)}
+			if err := tx.SetReadDeadline(deadline); err != nil {
+				t.Fatal(err)
+			}
+			buf := make([]byte, maxRTCPBytes)
+			for {
+				n, _, err := tx.Read(buf)
+				if err != nil {
+					t.Fatal("waiting for TWCC feedback", err)
+				}
+				if err := d.Dispatch(buf[:n], d.epoch); err != nil {
+					t.Fatal(err)
+				}
+				for len(d.feedback) > 0 {
+					if p, ok := (<-d.feedback).(*rtcp.TransportLayerCC); ok && prev-p.BaseSequenceNumber < p.PacketStatusCount {
+						return
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestTWCCSendObserverLifecycle(t *testing.T) {
+	o, err := (twccSendObserverFactory{}).NewInterceptor(t.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer o.Close()
+	var calls int
+	setTWCCSendObserver(t.Name(), func(uint16, int, time.Time) { calls++ })
+	info := &interceptor.StreamInfo{RTPHeaderExtensions: []interceptor.RTPHeaderExtension{{ID: 7, URI: sdp.TransportCCURI}}}
+	var writeErr error
+	writer := o.BindLocalStream(info, interceptor.RTPWriterFunc(func(*rtp.Header, []byte, interceptor.Attributes) (int, error) {
+		return 22, writeErr
+	}))
+	header := &rtp.Header{}
+	if err := header.SetExtension(7, []byte{0xff, 0xff}); err != nil {
+		t.Fatal(err)
+	}
+	write := func() { _, _ = writer.Write(header, nil, nil) }
+	if allocs := testing.AllocsPerRun(100, write); allocs != 0 || calls == 0 {
+		t.Fatalf("allocs=%v callbacks=%d", allocs, calls)
+	}
+	before := calls
+	writeErr = errors.New("dropped")
+	write()
+	writeErr = nil
+	setTWCCSendObserver(t.Name(), nil)
+	write()
+	o.Close()
+	if before != calls || setTWCCSendObserver(t.Name(), nil) {
+		t.Fatal("failed write, detached callback, or retired peer reported a send")
+	}
+}
+
+func TestVideoRecoveryAV1(t *testing.T) {
+	v := &videoRecoveryStream{peerID: t.Name()}
+	defer v.Close()
+	v.BindRemoteStream(&interceptor.StreamInfo{MimeType: webrtc.MimeTypeAV1}, nil)
+	if recoveryForPeer(t.Name()) != v {
+		t.Fatal("AV1 receiver has no recovery stream")
+	}
 }
 
 func TestRTPCaptureTimestampsOnWire(t *testing.T) {
@@ -197,11 +341,44 @@ func TestVideoSenderReferenceChain(t *testing.T) {
 					put(7, false)
 					synctest.Wait()
 				}
-				if !reflect.DeepEqual(written, tc.want) {
-					t.Fatalf("sent %v, want %v", written, tc.want)
+				if !reflect.DeepEqual(written, tc.want) || s.queuedBytes != 0 {
+					t.Fatalf("sent %v, want %v, remaining queue bytes=%d", written, tc.want, s.queuedBytes)
 				}
 			})
 		})
+	}
+}
+
+func TestAsyncVideoSenderDebt(t *testing.T) {
+	var active atomic.Pointer[videoTrack]
+	var force atomic.Bool
+	track := &videoTrack{codec: "h264"}
+	track.setTargetBitrate(1_000_000)
+	active.Store(track)
+	s := asyncVideoSender{active: &active, forceKey: &force, wake: make(chan struct{}, 1)}
+	put := func(data []byte) {
+		t.Helper()
+		if err := s.enqueue(winmedia.Sample{Data: data}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	delta := append([]byte{0, 0, 1, 0x41}, bytes.Repeat([]byte{0x55}, 70<<10)...)
+	put(delta)
+	put(delta)
+	if !force.Swap(false) || !s.waitIDR || len(s.queue) != 1 || s.queuedBytes != len(delta) || s.queueDrops.Load() != 1 {
+		t.Fatalf("did not preserve intact prefix and request IDR, bytes=%d drops=%d", s.queuedBytes, s.queueDrops.Load())
+	}
+	put(delta[:5]) // fits, but depends on the rejected picture
+	key := videoTestIDR(160 << 10)
+	put(key)
+	if force.Load() || s.waitIDR || len(s.queue) != 2 || s.queuedBytes != len(delta)+len(key) || s.queueDrops.Load() != 2 {
+		t.Fatalf("bad restart, bytes=%d drops=%d", s.queuedBytes, s.queueDrops.Load())
+	}
+	active.Store(new(videoTrack)) // fresh uncapped epoch
+	put(delta)
+	put(delta)
+	if s.queuedBytes != 2*len(delta) || len(s.queue) != 2 || force.Load() {
+		t.Fatal("stale queue debt or unexpected admission limit in new epoch")
 	}
 }
 
@@ -883,6 +1060,8 @@ type dropVideoPacket struct {
 	mu            sync.Mutex
 	sent, retries int
 	seq           uint16
+	dropped       []byte
+	changed       bool
 }
 
 func (c *dropVideoPacket) WriteTo(p []byte, addr net.Addr) (int, error) {
@@ -892,11 +1071,13 @@ func (c *dropVideoPacket) WriteTo(p []byte, addr net.Addr) (int, error) {
 		seq := binary.BigEndian.Uint16(p[2:4])
 		if c.sent == 2 {
 			c.seq = seq
+			c.dropped = bytes.Clone(p)
 			c.mu.Unlock()
 			return len(p), nil
 		}
 		if c.sent > 2 && seq == c.seq {
 			c.retries++
+			c.changed = c.changed || !bytes.Equal(c.dropped, p)
 		}
 		c.mu.Unlock()
 	}
@@ -1112,8 +1293,11 @@ func TestVideoNACKRepairsWireLoss(t *testing.T) {
 		t.Fatal("no repaired AU:", ctx.Err())
 	}
 	wire.mu.Lock()
-	retries := wire.retries
+	retries, changed := wire.retries, wire.changed
 	wire.mu.Unlock()
+	if changed {
+		t.Fatal("NACK repair changed an authenticated packet at the same RTP sequence")
+	}
 	if retries == 0 || stats.discardedRTPPackets.Load() != 0 || stats.skippedAUs.Load() != 0 {
 		t.Fatalf("retransmissions=%d discarded=%d skipped=%d", retries, stats.discardedRTPPackets.Load(), stats.skippedAUs.Load())
 	}
@@ -1183,7 +1367,7 @@ func TestLevelAndPacing(t *testing.T) {
 	}
 	for _, fps := range []int{0, 60, 120, 240} {
 		for gaps, want := range map[int]time.Duration{0: 0, 1: 500 * time.Microsecond, 2: time.Millisecond, 3: 2400 * time.Microsecond, 13: 10400 * time.Microsecond, 32: 12 * time.Millisecond} {
-			if got := pacingWindow(gaps, fps); got != want {
+			if got := netadapt.PacingWindow(8*gaps+1, 0, fps, 0); got != want {
 				t.Fatalf("%d gaps at %d fps paced over %s, want %s", gaps, fps, got, want)
 			}
 		}
@@ -1205,7 +1389,7 @@ func TestVideoBurstPacing(t *testing.T) {
 			start := now
 			writes, pauses := 0, 0
 			gaps := (count - 1) / 8
-			budget := pacingWindow(gaps, fps)
+			budget := netadapt.PacingWindow(count, len(data), fps, 0)
 			track.now = func() time.Time { return now }
 			track.pace = func(d time.Duration) {
 				pauses++
@@ -1228,6 +1412,36 @@ func TestVideoBurstPacing(t *testing.T) {
 				t.Fatalf("writes=%d pauses=%d elapsed=%s err=%v", writes, pauses, now.Sub(start), err)
 			}
 		})
+	}
+}
+
+func TestVideoWeakNetworkPacing(t *testing.T) {
+	for _, count := range []int{6, 27} {
+		track, err := newVideoTrack()
+		if err != nil {
+			t.Fatal(err)
+		}
+		track.setFPS(60)
+		track.setTargetBitrate(2_000_000)
+		data := bytes.Repeat([]byte{0x55}, 1+count*(videoMTU-14))
+		data[0] = 0x65
+		start := time.Unix(1, 0)
+		now := start
+		track.now = func() time.Time { return now }
+		track.pace = func(d time.Duration) { now = now.Add(d) }
+		window := min(60*time.Millisecond, time.Duration(len(data))*8*time.Second/3_000_000)
+		writes := 0
+		err = track.writePackets(winmedia.Sample{Data: data}, func(*rtp.Packet) error {
+			want := window * time.Duration(writes/4) / time.Duration((count-1)/4)
+			if elapsed := now.Sub(start); elapsed != want {
+				t.Fatalf("packet %d of %d at %v, want %v", writes, count, elapsed, want)
+			}
+			writes++
+			return nil
+		})
+		if err != nil || writes != count || now.Sub(start) != window {
+			t.Fatalf("writes=%d elapsed=%v want %v err=%v", writes, now.Sub(start), window, err)
+		}
 	}
 }
 

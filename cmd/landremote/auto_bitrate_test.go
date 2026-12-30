@@ -5,8 +5,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pion/interceptor/pkg/twcc"
 	"github.com/pion/rtcp"
 
+	"landremote/internal/netadapt"
 	"landremote/internal/winmedia"
 )
 
@@ -459,4 +461,113 @@ func TestAutoBitrateConcurrentFeedback(t *testing.T) {
 	}
 	workers.Wait()
 	checkAutoCap(t, c, 12) // a single decrease across simultaneous signals
+}
+
+func TestAutoBitrateWeakNetworkLadder(t *testing.T) {
+	now := time.Unix(100, 0)
+	c := &autoBitrateController{now: func() time.Time { return now }}
+	c.ResetEpoch(now, testVideoSSRC)
+	mode := winmedia.ActiveMediaStatus{Width: 1920, Height: 1080, EffectiveFPS: 60}
+	c.OnMediaStatus(mode)
+	if c.Cap() != 0 || c.TargetBitrateBps() != 15_000_000 || c.AdaptiveFPSCap() != 0 {
+		t.Fatalf("healthy 1080p60: %+v", c.Telemetry())
+	}
+	// Without TWCC, confirm the old Auto floor is insufficient before
+	// crossing it. Each subsequent threshold has its own two-second hold.
+	for i, want := range []struct{ bps, fps uint32 }{
+		{10_000_000, 0}, {6_000_000, 0}, {4_000_000, 0}, {4_000_000, 0},
+		{2_000_000, 0}, {1_300_000, 30}, {800_000, 20}, {500_000, 15},
+		{300_000, 15}, {300_000, 15},
+	} {
+		now = now.Add(2 * time.Second)
+		c.OnRTCP(now, autoRR(testVideoSSRC, 32, uint32(i*10)))
+		if c.Cap() != want.bps || c.EncoderCap() != want.bps || c.TargetBitrateBps() != want.bps || c.AdaptiveFPSCap() != want.fps {
+			t.Fatalf("loss report %d: %+v, want %+v", i, c.Telemetry(), want)
+		}
+	}
+	if s := c.Telemetry(); s.State != netadapt.StateAdaptiveSend || s.LossMilli != 125 || s.TWCCActive || !s.Congested {
+		t.Fatalf("unexpected RR fallback: %+v", s)
+	}
+
+	// Mirror capture acknowledging an adaptive FPS change. A mode
+	// change must not reinstate the old ceiling or cancel the FPS cap.
+	mode.EffectiveFPS = 15
+	c.OnMediaStatus(mode)
+	if c.Cap() != 300_000 || c.AdaptiveFPSCap() != 15 {
+		t.Fatalf("lost learned limit after downshift: %+v", c.Telemetry())
+	}
+	mode.EffectiveFPS = 60
+	c.OnMediaStatus(mode)
+	for second := 1; second <= 30; second++ {
+		now = now.Add(time.Second)
+		c.OnRTCP(now, cleanVideoRR(uint32(second*100)))
+		if second < 6 && c.Cap() != 300_000 {
+			t.Fatalf("early bitrate recovery after %ds: %+v", second, c.Telemetry())
+		}
+		// The bitrate first exceeds 800k at 11s, 1.5M at 18s and 3M at 24s.
+		var want uint32
+		switch {
+		case second < 17:
+			want = 15
+		case second < 24:
+			want = 20
+		case second < 30:
+			want = 30
+		}
+		if c.AdaptiveFPSCap() != want {
+			t.Fatalf("recovery at %ds: %+v, want FPS cap %d", second, c.Telemetry(), want)
+		}
+	}
+}
+
+func TestAutoBitrateTWCCWithoutLoss(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		size, intervalUS int
+		want             uint32
+	}{
+		{"queue growth", 1200, 1500, 5_000_000}, // 0.85 * 6.4 Mbps, quantized
+		{"healthy", 1200, 1000, 15_000_000},
+		{"static desktop", 25, 1500, 15_000_000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Unix(100, 0)
+			c := &autoBitrateController{now: func() time.Time { return now }}
+			c.ResetEpoch(now, testVideoSSRC)
+			c.OnMediaStatus(winmedia.ActiveMediaStatus{Width: 1920, Height: 1080, EffectiveFPS: 60})
+			now = now.Add(time.Second)
+			// Use real Pion feedback, including vector padding and the
+			// per-report 64ms reference time. No RR or NACK is involved.
+			rec := twcc.NewRecorder(7)
+			for batch := range 2 {
+				for i := range 100 {
+					index := batch*100 + i
+					seq := uint16(65500 + index)
+					c.OnPacketSent(seq, tc.size, now.Add(time.Duration(index)*time.Millisecond))
+					rec.Record(testVideoSSRC, seq, int64(64_000+index*tc.intervalUS))
+				}
+				raw, err := rtcp.Marshal(rec.BuildFeedbackPacket())
+				if err != nil {
+					t.Fatal(err)
+				}
+				d := rtcpDemux{ssrc: testVideoSSRC, direction: rtcpToHost, epoch: 1, feedback: make(chan rtcp.Packet, 4)}
+				if err := d.Dispatch(raw, 1); err != nil || len(d.feedback) == 0 {
+					t.Fatalf("feedback missing: %v", err)
+				}
+				for len(d.feedback) > 0 {
+					c.OnRTCP(now.Add(time.Duration(batch+1)*150*time.Millisecond), <-d.feedback)
+				}
+			}
+			s := c.Telemetry()
+			if !s.TWCCActive || s.State != netadapt.StateAdaptiveSend || s.TargetVideoBps != tc.want || s.LossMilli != 0 {
+				t.Fatalf("unexpected TWCC estimate: %+v", s)
+			}
+			if tc.intervalUS > 1000 && (s.DelayState != netadapt.DelayOveruse || s.TrendMsPerSec <= 0) {
+				t.Fatalf("missed delay-only overuse: %+v", s)
+			}
+			if tc.intervalUS == 1000 && (s.Congested || s.DelayState != netadapt.DelayNormal) {
+				t.Fatalf("false congestion: %+v", s)
+			}
+		})
+	}
 }
