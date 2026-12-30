@@ -5,9 +5,9 @@
 namespace landremote::decoder {
 
 enum class DecodePath : uint8_t {
-    Unsupported, HardwareVP, SoftwareScalarVP, SoftwareAvx2VP, SoftwarePackedPS
+    Unsupported, HardwareVP, SoftwareScalarVP, SoftwareAvx2VP, SoftwarePackedPS, HardwareP010
 };
-enum class SurfaceEncoding : uint8_t { Nv12, DxvaAyuv, Rgba8, PackedVuya8 };
+enum class SurfaceEncoding : uint8_t { Nv12, DxvaAyuv, Rgba8, PackedVuya8, P010 };
 
 struct DecodeCapabilities {
     bool h264Nv12 = false, hevcNv12 = false, av1Nv12 = false;

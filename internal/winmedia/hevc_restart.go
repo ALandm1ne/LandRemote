@@ -6,7 +6,7 @@ import (
 	"math/bits"
 )
 
-// HEVCStreamLimits must be supplied from the negotiated 8-bit format.
+// HEVCStreamLimits must be supplied from the negotiated format.
 // ChromaFormatIDC is 3 for 4:4:4 and 1 for 4:2:0.
 type HEVCStreamLimits struct {
 	MaxWidth, MaxHeight, MaxAU uint32
@@ -112,24 +112,32 @@ func (r *hevcBits) ue(limit uint32) uint32 {
 
 // Only the sender's single temporal layer is supported. In this subset
 // profile_tier_level(1, 0) occupies exactly 96 bits.
-func (r *hevcBits) profileTierLevel() {
+func (r *hevcBits) profileTierLevel(hdr bool) {
+	profile := r.read(8)
+	r.read(32) // compatibility flags
+	source := r.read(2)
 	r.read(32)
-	r.read(32)
-	r.read(32)
+	r.read(14)
+	level := r.read(8)
+	if hdr && (profile != 2 || source != 2 || level != 153) {
+		r.bad = true // Progressive Main 10, Main Tier, level 5.1
+	}
 }
 
-func (r *hevcBits) ordering() {
-	r.read(1)       // *_sub_layer_ordering_info_present_flag
-	r.ue(15)        // *_max_dec_pic_buffering_minus1
+func (r *hevcBits) ordering(hdr bool) {
+	r.read(1) // *_sub_layer_ordering_info_present_flag
+	if n := r.ue(15); hdr && n > 5 {
+		r.bad = true
+	} // max_dec_pic_buffering_minus1
 	r.ue(0)         // *_max_num_reorder_pics
 	r.ue(1<<32 - 2) // *_max_latency_increase_plus1
 }
 
-func (r *hevcBits) sps(vps uint32, limits HEVCStreamLimits) (HEVCStreamInfo, uint32, bool) {
+func (r *hevcBits) sps(vps uint32, limits HEVCStreamLimits, hdr bool) (HEVCStreamInfo, uint32, bool) {
 	if r.read(4) != vps || r.read(4) != 1 { // zero sublayers_minus1, temporal nesting
 		return HEVCStreamInfo{}, 0, false
 	}
-	r.profileTierLevel()
+	r.profileTierLevel(hdr)
 	id := r.ue(15)
 	chroma := r.ue(3)
 	if chroma != uint32(limits.ChromaFormatIDC) || (chroma != 1 && chroma != 3) ||
@@ -148,20 +156,28 @@ func (r *hevcBits) sps(vps uint32, limits HEVCStreamLimits) (HEVCStreamInfo, uin
 		cropW = unit * (r.ue(width) + r.ue(width))
 		cropH = unit * (r.ue(height) + r.ue(height))
 	}
-	r.ue(0)  // bit_depth_luma_minus8
-	r.ue(0)  // bit_depth_chroma_minus8
-	r.ue(12) // log2_max_pic_order_cnt_lsb_minus4
-	r.ordering()
+	depth := uint32(0)
+	if hdr {
+		depth = 2
+	}
+	if r.ue(depth) != depth || r.ue(depth) != depth {
+		return HEVCStreamInfo{}, 0, false
+	}
+	pocBits := r.ue(12) + 4
+	r.ordering(hdr)
 	// At least six block/transform values, one short-term RPS count
 	// and nine mandatory presence/enable flags remain in the SPS.
 	if r.bad || r.end-r.pos < 16 || width%unit != 0 || height%unit != 0 || cropW >= width || cropH >= height ||
 		width-cropW > maxW || height-cropH > maxH {
 		return HEVCStreamInfo{}, 0, false
 	}
+	if hdr && (chroma != 1 || width*height > 8912896 || !r.hdrVUI(pocBits)) {
+		return HEVCStreamInfo{}, 0, false
+	}
 	return HEVCStreamInfo{
 		CodedWidth: width, CodedHeight: height,
 		VisibleWidth: width - cropW, VisibleHeight: height - cropH,
-		ChromaFormatIDC: uint8(chroma), BitDepthLuma: 8, BitDepthChroma: 8,
+		ChromaFormatIDC: uint8(chroma), BitDepthLuma: uint8(8 + depth), BitDepthChroma: uint8(8 + depth),
 	}, id, true
 }
 
@@ -170,6 +186,16 @@ func (r *hevcBits) sps(vps uint32, limits HEVCStreamLimits) (HEVCStreamInfo, uin
 // a preflight for the fields used by the guard, not a complete HEVC decoder.
 // Any error breaks the chain, requiring a fresh in-band restart.
 func (i *HEVCRestartInspector) Inspect(au []byte, limits HEVCStreamLimits) (HEVCStreamInfo, error) {
+	return i.inspect(au, limits, false)
+}
+
+// InspectHDR10 enforces the negotiated single-layer, limited-range PQ
+// Main 10 subset. Inspect retains its original 8-bit contract.
+func (i *HEVCRestartInspector) InspectHDR10(au []byte, limits HEVCStreamLimits) (HEVCStreamInfo, error) {
+	return i.inspect(au, limits, true)
+}
+
+func (i *HEVCRestartInspector) inspect(au []byte, limits HEVCStreamLimits, hdr bool) (HEVCStreamInfo, error) {
 	next := *i
 	i.Reset()
 	if uint64(len(au)) > uint64(min(MaxAU, limits.MaxAU)) {
@@ -210,8 +236,8 @@ func (i *HEVCRestartInspector) Inspect(au []byte, limits HEVCStreamLimits) (HEVC
 			if r.read(6) != 0 || r.read(4) != 1 || r.read(16) != 0xffff {
 				return HEVCStreamInfo{}, errHEVCSets
 			}
-			r.profileTierLevel()
-			r.ordering()
+			r.profileTierLevel(hdr)
+			r.ordering(hdr)
 			maxLayer := r.read(6)
 			r.ue(0)                               // vps_num_layer_sets_minus1
 			if maxLayer != 0 || r.end-r.pos < 2 { // timing/extension flags
@@ -220,7 +246,7 @@ func (i *HEVCRestartInspector) Inspect(au []byte, limits HEVCStreamLimits) (HEVC
 			sets++
 		case 33:
 			var ok bool
-			next.info, sps, ok = r.sps(vps, limits)
+			next.info, sps, ok = r.sps(vps, limits, hdr)
 			if !ok {
 				return HEVCStreamInfo{}, errHEVCSets
 			}
@@ -249,7 +275,7 @@ func (i *HEVCRestartInspector) Inspect(au []byte, limits HEVCStreamLimits) (HEVC
 					return HEVCStreamInfo{}, errHEVCSets
 				}
 				r.read(1) // no_output_of_prior_pics_flag
-			} else if sets != 0 || next.info.CodedWidth == 0 || next.limits != limits {
+			} else if sets != 0 || next.info.CodedWidth == 0 || next.limits != limits || (next.info.BitDepthLuma == 10) != hdr {
 				return HEVCStreamInfo{}, errHEVCSets
 			}
 			if r.ue(63) != next.pps {

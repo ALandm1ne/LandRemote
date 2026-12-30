@@ -4,6 +4,8 @@ package winmedia
 
 /*
 #cgo CXXFLAGS: -DLANDREMOTE_OWN_WINDOW_TEST
+#define LANDREMOTE_OWN_WINDOW_TEST
+#include "color_pipeline.h"
 #include "media.h"
 int lr_test_padded_nv12(void);
 int lr_test_keyboard_route(void);
@@ -32,6 +34,26 @@ void lr_test_close_own_window(LRWindow*);
 import "C"
 import "syscall"
 import "runtime/cgo"
+import "unsafe"
+
+func testHDRConversion() uint32  { return uint32(C.lr_test_hdr_conversion()) }
+func testHDRTransitions() uint32 { return uint32(C.lr_test_hdr_transitions()) }
+func testP010Texture() (device, texture unsafe.Pointer, hr uint32) {
+	hr = uint32(C.lr_test_p010_create(Width, Height, &device, &texture))
+	return
+}
+func testP010Free(device, tex unsafe.Pointer) { C.lr_test_p010_free(device, tex) }
+func testOpenMF10(device unsafe.Pointer, codec string) (*transform, uint32) {
+	spec := nativeHDRSpec(codec, Width, Height, FPS)
+	rate := nativeHDRRate(FPS, 8*Mbps)
+	var p *C.LRGPUEncoder
+	hr := C.lr_mf_open_gpu_encoder_v1(device, &spec, &rate, &p)
+	if hr != 0 {
+		return nil, uint32(hr)
+	}
+	return &transform{gpu: p, device: device, frame: C.LRGPUFrameV1{size: C.sizeof_LRGPUFrameV1, version: 1,
+		pixel_format: C.LR_PIX_P010, encoding: C.LR_ENCODING_PQ2020, width: Width, height: Height, generation: 1}}, 0
+}
 
 const missingCaptureService = syscall.Errno(1060) // ERROR_SERVICE_DOES_NOT_EXIST
 

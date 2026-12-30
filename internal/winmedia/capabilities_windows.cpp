@@ -8,7 +8,7 @@
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mftransform.h>
-#include <cmath>
+#include "output_color.hpp"
 #include <cstdio>
 // MinGW's UUID library omits some newer DXVA profiles.
 #include <initguid.h>
@@ -186,57 +186,7 @@ HRESULT probeVideo(IDXGIAdapter1 *adapter, LRAdapterCaps &caps) {
     return S_OK;
 }
 
-const char *colorName(DXGI_COLOR_SPACE_TYPE space) {
-    switch (space) {
-    case DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709:
-    case DXGI_COLOR_SPACE_RGB_STUDIO_G22_NONE_P709:
-    case DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709:
-    case DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709: return "SDR_BT709";
-    case DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709: return "scRGB_LINEAR_BT709";
-    case DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020:
-    case DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020:
-    case DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020:
-    case DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_TOPLEFT_P2020: return "HDR10_PQ_BT2020";
-    case DXGI_COLOR_SPACE_YCBCR_FULL_GHLG_TOPLEFT_P2020:
-    case DXGI_COLOR_SPACE_YCBCR_STUDIO_GHLG_TOPLEFT_P2020: return "HLG_BT2020";
-    case DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P2020:
-    case DXGI_COLOR_SPACE_RGB_STUDIO_G22_NONE_P2020: return "SDR_BT2020";
-    default: return "UNKNOWN";
-    }
-}
-
-// Windows 11 can report HDR support even while the output is set to SDR.
-// Older advanced-color flags also cover wide-gamut SDR, so don't infer HDR
-// from them or from BitsPerColor. A topology race simply loses this hint.
-struct ActivePaths {
-    DISPLAYCONFIG_PATH_INFO paths[LR_MAX_OUTPUTS]{};
-    UINT32 count = LR_MAX_OUTPUTS;
-    ActivePaths() {
-        DISPLAYCONFIG_MODE_INFO modes[LR_MAX_OUTPUTS * 2]{};
-        UINT32 n = ARRAYSIZE(modes);
-        if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &count, paths, &n, modes, nullptr) != ERROR_SUCCESS)
-            count = 0;
-    }
-    void queryHDR(const WCHAR *name, LROutputCaps &out) const {
-#if defined(NTDDI_WIN11_GA) && NTDDI_VERSION >= NTDDI_WIN11_GA
-        for (UINT32 i = 0; i < count; i++) {
-            const auto &src = paths[i].sourceInfo;
-            DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
-            source.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof(source), src.adapterId, src.id};
-            if (DisplayConfigGetDeviceInfo(&source.header) || _wcsicmp(name, source.viewGdiDeviceName)) continue;
-            const auto &dst = paths[i].targetInfo;
-            DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2 info{};
-            info.header = {DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2, sizeof(info), dst.adapterId, dst.id};
-            if (!DisplayConfigGetDeviceInfo(&info.header)) {
-                out.hdrCapabilityKnown = 1;
-                if (info.highDynamicRangeSupported) out.hdrCapable = 1;
-            }
-        }
-#endif
-    }
-};
-
-HRESULT probeOutputs(IDXGIAdapter1 *adapter, const ActivePaths &paths, LRHardwareCaps &caps) {
+HRESULT probeOutputs(IDXGIAdapter1 *adapter, LRHardwareCaps &caps) {
     for (UINT j = 0;; ++j) {
         Ptr<IDXGIOutput> output;
         HRESULT hr = adapter->EnumOutputs(j, output.put());
@@ -256,17 +206,25 @@ HRESULT probeOutputs(IDXGIAdapter1 *adapter, const ActivePaths &paths, LRHardwar
             out.width = mode.dmPelsWidth;
             out.height = mode.dmPelsHeight;
         }
-        paths.queryHDR(desc.DeviceName, out);
+
         Ptr<IDXGIOutput6> detailed;
         DXGI_OUTPUT_DESC1 color{};
         const char *space = "UNKNOWN";
         if (SUCCEEDED(output->QueryInterface(IID_PPV_ARGS(detailed.put()))) && SUCCEEDED(detailed->GetDesc1(&color))) {
-            space = colorName(color.ColorSpace);
+            LROutputColor snapshot{};
+            lrDescribeOutput(color, caps.adapters[out.adapterIndex].luid, snapshot);
+            space = lr_output_space_name(color.ColorSpace);
             out.bitsPerColor = color.BitsPerColor;
-            if (!strcmp(space, "HDR10_PQ_BT2020") || !strcmp(space, "HLG_BT2020"))
-                out.hdrCapable = out.hdrCapabilityKnown = 1;
-            if (std::isfinite(color.MaxLuminance) && color.MaxLuminance >= 0) out.maxLuminance = color.MaxLuminance;
-            if (std::isfinite(color.MinLuminance) && color.MinLuminance >= 0) out.minLuminance = color.MinLuminance;
+            out.hdrCapable = !!(snapshot.info.flags & LR_COLOR_HDR_CAPABLE);
+            out.hdrCapabilityKnown = snapshot.hdrCapabilityKnown;
+            out.hdrActive = !!(snapshot.info.flags & LR_COLOR_HDR_ACTIVE);
+            out.maxLuminance = snapshot.info.max_nits;
+            out.minLuminance = snapshot.info.min_nits;
+            out.maxFullFrameLuminance = snapshot.info.max_full_frame_nits;
+            out.sdrWhiteNits = snapshot.info.sdr_white_nits;
+            out.whiteKnown = !!(snapshot.info.flags & LR_COLOR_WHITE_KNOWN);
+            out.targetUnambiguous = !!(snapshot.info.flags & LR_COLOR_TARGET_UNAMBIGUOUS);
+            out.wideColor = snapshot.wideColor;
         }
         snprintf(out.colorSpace, sizeof out.colorSpace, "%s", space);
     }
@@ -275,7 +233,7 @@ HRESULT probeOutputs(IDXGIAdapter1 *adapter, const ActivePaths &paths, LRHardwar
 HRESULT probeAdapters(LRHardwareCaps &caps) {
     Ptr<IDXGIFactory1> factory;
     CHECK(CreateDXGIFactory1(IID_PPV_ARGS(factory.put())));
-    ActivePaths paths;
+
     HRESULT result = S_OK;
     for (UINT i = 0;; ++i) {
         Ptr<IDXGIAdapter1> adapter;
@@ -290,7 +248,7 @@ HRESULT probeAdapters(LRHardwareCaps &caps) {
         gpu.vendorID = desc.VendorId;
         gpu.luid = (uint64_t(uint32_t(desc.AdapterLuid.HighPart)) << 32) | desc.AdapterLuid.LowPart;
         WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, gpu.description, sizeof gpu.description, nullptr, nullptr);
-        hr = probeOutputs(adapter.p, paths, caps);
+        hr = probeOutputs(adapter.p, caps);
         if (FAILED(hr)) result = hr;
         gpu.videoStatus = probeVideo(adapter.p, gpu);
     }
@@ -309,7 +267,7 @@ extern "C" int32_t lr_probe_hardware(LRHardwareCaps *out) {
 
 extern "C" int32_t lr_probe_decoder_caps(ID3D11Device *device, LRDecoderCaps *out) {
     if (!out) return E_POINTER;
-    *out = {E_FAIL, E_FAIL};
+    *out = {E_FAIL, E_FAIL, E_FAIL};
     Apartment apartment;
     if (apartment.hr != RPC_E_CHANGED_MODE) CHECK(apartment.hr);
     // Balance only this probe's startup reference, after all decoder and
@@ -331,5 +289,11 @@ extern "C" int32_t lr_probe_decoder_caps(ID3D11Device *device, LRDecoderCaps *ou
     };
     out->nv12 = probe(LR_CHROMA_420);
     out->ayuv = probe(LR_CHROMA_444);
+    LRVideoSpecV1 spec{sizeof(LRVideoSpecV1), 1, LR_VIDEO_CODEC_HEVC, LR_CHROMA_420, 10,
+                       LR_PIX_P010, LR_ENCODING_PQ2020, LR_FRAME_WIDTH, LR_FRAME_HEIGHT, LR_FPS, 51, 0};
+    LRCodec *decoder = nullptr;
+    char name[640]{};
+    out->p010 = lr_open_surface_decoder_v2(device, &spec, &decoder, name, sizeof name);
+    lr_free_codec(decoder);
     return S_OK;
 }

@@ -138,6 +138,8 @@ func (d *desktopSource) eligibleDesktop() (hostaccess.Desktop, string) {
 	case hostaccess.UserDesktop:
 	case hostaccess.LoginScreen:
 		switch {
+		case d.ctl.hdr10():
+			return hostaccess.Unknown, "login desktop ineligible for HDR capture"
 		case d.fixedSelection:
 			return hostaccess.Unknown, "login desktop ineligible: fixed-selection"
 		case d.revoked:
@@ -330,8 +332,8 @@ func (d *desktopSource) prepare(now time.Time) error {
 		if !d.verifyDesktop(now) {
 			return nil
 		}
-		d.owner, err = c.beginCapture(d.ctl.Mode != ViewerReadOnly && !d.revoked)
-		if err != nil {
+		exclude := d.ctl.Mode != ViewerReadOnly && !d.revoked
+		if err = d.beginCapture(c, exclude); err != nil {
 			return d.captureError(now, err)
 		}
 		w, h := c.frameSize()
@@ -358,6 +360,23 @@ func (d *desktopSource) prepare(now time.Time) error {
 		return d.checkPrimary(now)
 	}
 	return nil
+}
+
+func (d *desktopSource) startCapture(c desktopCapture, exclude bool, generation uint64) (input.CursorOwner, error) {
+	if native, ok := c.(interface {
+		beginCaptureForFormat(bool, SourceControl, uint64) (input.CursorOwner, error)
+	}); ok {
+		return native.beginCaptureForFormat(exclude, d.ctl, generation)
+	}
+	if d.ctl.hdr10() {
+		return 0, errors.New("capture backend has no P010 support")
+	}
+	return c.beginCapture(exclude)
+}
+
+func (d *desktopSource) beginCapture(c desktopCapture, exclude bool) (err error) {
+	d.owner, err = d.startCapture(c, exclude, d.generation)
+	return err
 }
 
 func (d *desktopSource) checkPrimary(now time.Time) error {
@@ -452,7 +471,7 @@ func (d *desktopSource) clearFreshWait() {
 func (d *desktopSource) tryUpgradeCursorToWGC(now time.Time) bool {
 	wgcCap, err := d.openWGC(d.window == nil)
 	if err == nil {
-		owner, startErr := wgcCap.beginCapture(true)
+		owner, startErr := d.startCapture(wgcCap, true, d.generation+1)
 		switch {
 		case startErr != nil:
 			err = startErr
@@ -506,6 +525,11 @@ func (d *desktopSource) failWGCProbe(now time.Time, reason string) {
 func (d *desktopSource) placeholder(now time.Time, raw []byte, key bool) bool {
 	d.lastGPUTex = nil
 	d.pause()
+	// There is no CPU or login-desktop fallback for a PQ stream. During
+	// reacquisition, withhold output until a fresh P010 surface is ready.
+	if d.ctl.hdr10() {
+		return false
+	}
 	if !key && !d.lastPlaceholder.IsZero() && now.Sub(d.lastPlaceholder) < time.Second {
 		return false
 	}
@@ -536,7 +560,15 @@ func (d *desktopSource) nextFrame(now time.Time, timeout int, raw []byte, key, w
 	var fresh bool
 	var tex unsafe.Pointer
 	var err error
-	if c, ok := d.cap.(surfaceCapture); ok {
+	if d.ctl.hdr10() {
+		c, ok := d.cap.(interface {
+			grabColorSurface(int, uint64) (bool, unsafe.Pointer, error)
+		})
+		if !ok || !wantGPU {
+			return false, errors.New("HDR10 requires a same-device GPU encoder")
+		}
+		fresh, tex, err = c.grabColorSurface(timeout, d.generation)
+	} else if c, ok := d.cap.(surfaceCapture); ok {
 		pixels := raw
 		if d.verifySelection != nil {
 			// The nonce verifier consumes only NV12. These pixels are never encoded.
@@ -634,7 +666,7 @@ func (d *desktopSource) nextFrame(now time.Time, timeout int, raw []byte, key, w
 			return d.placeholder(now, raw, key), nil
 		}
 		if ownerChanged {
-			if !d.fixedSelection && d.capturedDesktop == hostaccess.UserDesktop &&
+			if !d.ctl.hdr10() && !d.fixedSelection && d.capturedDesktop == hostaccess.UserDesktop &&
 				d.ctl.Mode != ViewerReadOnly && d.openWGC != nil && !d.wgcCursorFailed &&
 				!d.wgcProbeActive && d.tryUpgradeCursorToWGC(now) {
 				return false, nil
@@ -820,6 +852,10 @@ func (d *desktopSource) accepted(now time.Time, ts int64, raw []byte) {
 }
 
 func (d *desktopSource) output(ts int64, au []byte) (FrameTag, bool) {
+	return d.outputPicture(ts, !d.waitIDR || sourceKeyFrame(d.ctl.VideoCodec, au))
+}
+
+func (d *desktopSource) outputPicture(ts int64, key bool) (FrameTag, bool) {
 	tag, ok := d.tags.take(ts)
 	if !ok {
 		return FrameTag{}, false
@@ -830,7 +866,7 @@ func (d *desktopSource) output(ts int64, au []byte) (FrameTag, bool) {
 		return FrameTag{}, false
 	}
 	if d.waitIDR {
-		if !sourceKeyFrame(d.ctl.VideoCodec, au) {
+		if !key {
 			return FrameTag{}, false
 		}
 		d.waitIDR = false

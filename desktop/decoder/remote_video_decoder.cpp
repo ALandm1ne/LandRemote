@@ -1,5 +1,6 @@
 #include "remote_video_decoder.h"
 #include "decode_backpressure.h"
+#include "hevc_hdr_restart.hpp"
 #include "ayuv_avx2.h"
 #include <QDebug>
 #include <algorithm>
@@ -34,8 +35,11 @@ static bool isDeviceLostError(HRESULT hr)
 
 struct SourceIdentity {
     quint64 sourceRevision = 0, displayRevision = 0;
+    quint64 windowGeneration = 0, visibilityEpoch = 0;
+    bool native = false;
     bool matches(const ViewportRequest &request) const {
-        return sourceRevision == request.sourceRevision && displayRevision == request.displayRevision;
+        return sourceRevision == request.sourceRevision && displayRevision == request.displayRevision &&
+               (!native || (windowGeneration == request.windowGeneration && visibilityEpoch == request.visibilityEpoch));
     }
 };
 
@@ -50,6 +54,7 @@ struct Picture {
     uint64_t decoderGeneration;
     uint32_t recoveryId;
     Time accepted;
+    render::HdrTicket hdrTicket;
 };
 } // namespace
 
@@ -69,6 +74,7 @@ struct RemoteVideoDecoder::State {
     int frameRate_ = LR_FPS;
     std::deque<QueuedAU> queue_;
     std::optional<VideoStreamConfig> requested_, active_;
+    P010Presenter::Frame hdrFrame_;
     ConfigureTicket ticket_;
     std::optional<std::promise<ConfigureResult>> response_;
     QString decoderMode_;
@@ -78,13 +84,18 @@ struct RemoteVideoDecoder::State {
 
     void run();
     void cancelLocked() {
+        // Replacing the entire worker on the same device must not resurrect
+        // an old native presentation ticket with the same config and epoch.
+        static std::atomic<uint64_t> nextGeneration{0};
+        if (active_ && active_->bitDepth == 10) (void)feed_->clear();
         if (response_) response_->set_value({ticket_});
         response_.reset();
         requested_.reset();
         active_.reset();
+        hdrFrame_.reset();
         decoderMode_.clear();
         dropQueueLocked();
-        ++generation_;
+        generation_ = ++nextGeneration;
     }
     void dropQueueLocked() {
         queue_.clear();
@@ -179,6 +190,11 @@ void RemoteVideoDecoder::setViewport(ViewportRequest request)
     auto &s = *state_;
     {
         std::lock_guard lock(s.mutex_);
+        if (s.viewport_.sourceRevision != request.sourceRevision ||
+            s.viewport_.displayRevision != request.displayRevision ||
+            s.viewport_.visibilityEpoch != request.visibilityEpoch ||
+            s.viewport_.windowGeneration != request.windowGeneration)
+            s.hdrFrame_.reset();
         s.viewport_ = std::move(request);
         s.viewportDirty_ = true;
     }
@@ -187,15 +203,28 @@ void RemoteVideoDecoder::setViewport(ViewportRequest request)
 
 bool VideoStreamConfig::supported() const
 {
-    if (!configId || !epoch || !maxAU || maxAU > 4194304 || bitDepth != 8) return false;
+    if (!configId || !epoch || !maxAU || maxAU > 4194304) return false;
     if (guard) {
         const auto &limits = guard->limits;
         if (!LANDREMOTE_ENABLE_DECODE_GUARD || !guard->connectionGeneration || !guard->recoveryId ||
-            !limits.maxWidth || !limits.maxHeight || !limits.maxAU || limits.maxAU > maxAU ||
+            !limits.maxWidth || !limits.maxHeight || !limits.maxAU || limits.maxAU > maxAU || limits.hdr ||
             visibleW > limits.maxWidth || visibleH > limits.maxHeight ||
             codedW > std::min(3840u, limits.maxWidth) + 256 ||
             codedH > std::min(2160u, limits.maxHeight) + 256) return false;
     }
+    if (bitDepth == 10) {
+        if (chroma != "4:2:0" || primaries != "bt2020" || transfer != "pq" ||
+            matrix != "bt2020nc" || range != "limited" || tier != "main" || level != 51 ||
+            !(sdrWhiteNits >= 40 && sdrWhiteNits <= 1000)) return false;
+        // Config can precede the first SPS. Never use a ceiling as geometry.
+        const auto geometry = codedW | codedH | visibleW | visibleH | visibleX | visibleY;
+        if (geometry && ((geometry & 1) || !visibleW || !visibleH || visibleW > 3840 || visibleH > 2160 ||
+            codedW > 4096 || codedH > 2304 || visibleX > codedW || visibleW > codedW - visibleX ||
+            visibleY > codedH || visibleH > codedH - visibleY)) return false;
+        return (codec == "hevc" && framing == "annexb" && profile == "main10") ||
+               (codec == "av1" && framing == "obu-size" && profile == "main");
+    }
+    if (bitDepth != 8 || hdrOutput || transfer == "pq") return false;
     if (chroma == "4:4:4" && (visibleW > 3840 || visibleH > 2160 || codedW > 4096 || codedH > 2304 ||
         visibleX > codedW || visibleW > codedW - visibleX || visibleY > codedH || visibleH > codedH - visibleY))
         return false;
@@ -211,6 +240,12 @@ QString RemoteVideoDecoder::activeDecoderMode() const
 {
     std::lock_guard lock(state_->mutex_);
     return state_->decoderMode_;
+}
+
+P010Presenter::Frame RemoteVideoDecoder::takeHdrFrame()
+{
+    std::lock_guard lock(state_->mutex_);
+    return std::move(state_->hdrFrame_);
 }
 
 std::future<ConfigureResult> RemoteVideoDecoder::configureAsync(const VideoStreamConfig &cfg, ConfigureTicket *ticket)
@@ -277,6 +312,16 @@ bool RemoteVideoDecoder::submit(VideoAU au)
         if (s.version2_) {
             if (!s.active_ || !s.active_->matches(au.configId, au.epoch) || au.codec != s.active_->codecId()
                 || au.bytes.size() > s.active_->maxAU) return false;
+            if (s.active_->bitDepth == 10) {
+                if (!au.meta.seq || au.meta.captureNs || au.meta.receivedNs <= 0) return false;
+                if (au.codec == LR_VIDEO_CODEC_HEVC && au.idr && !au.strictRestart &&
+                    (s.active_->hdrOutput || s.active_->guard || !hevc::hdrRestart(au.bytes, *s.active_)))
+                    return false;
+                const auto &t = au.hdrTicket;
+                if (s.active_->hdrOutput && (t.configId != au.configId || t.epoch != au.epoch ||
+                    t.decoderGeneration != s.generation_ || !t.outputGeneration ||
+                    !t.visibilityGeneration || !t.layoutRevision)) return false;
+            }
         } else if (au.configId || au.epoch || au.codec != LR_VIDEO_CODEC_H264) return false;
         const auto *guard = s.active_ && s.active_->guard ? &*s.active_->guard : nullptr;
         if (guard && (au.recoveryId != guard->recoveryId || au.bytes.size() > guard->limits.maxAU ||
@@ -289,12 +334,16 @@ bool RemoteVideoDecoder::submit(VideoAU au)
             s.dropQueueLocked();
             ++s.overflowEpoch_;
             // Only a new guard/barrier can reauthorize a broken chain.
-            request = guard || !au.idr;
-            if (guard) s.cancelLocked();
+            const bool barrier = guard || (s.active_ && s.active_->bitDepth == 10);
+            request = barrier || !au.idr;
+            if (barrier) s.cancelLocked();
         }
         if (!request) {
             s.needIdr_ = false;
-            s.queue_.push_back({std::move(au), {s.viewport_.sourceRevision, s.viewport_.displayRevision}, s.clock_->now()});
+            const auto &v = s.viewport_;
+            const SourceIdentity source{v.sourceRevision, v.displayRevision, v.windowGeneration, v.visibilityEpoch,
+                                        s.active_ && s.active_->hdrOutput};
+            s.queue_.push_back({std::move(au), source, s.clock_->now()});
         }
     }
     s.wake_.notify_one();
@@ -321,6 +370,7 @@ void RemoteVideoDecoder::State::run()
     std::unique_ptr<Nv12Presenter> presenter;
     QuickOutput output;
     DecodeLimits limits;
+    std::optional<VideoStreamConfig> hdr;
     int codecId = LR_VIDEO_CODEC_H264, chromaId = LR_CHROMA_420;
     QString openedMode;
     // An initially provisional DXVA type can fail once the SPS is known.
@@ -390,11 +440,17 @@ void RemoteVideoDecoder::State::run()
         codec.reset(raw);
         if (FAILED(hr) || !codec) return FAILED(hr) ? hr : E_UNEXPECTED;
         ++instance;
-        const bool hardware = output.path == DecodePath::HardwareVP;
+        const bool tenBit = output.path == DecodePath::HardwareP010;
+        if (tenBit != bool(hdr) || tenBit != bool(output.popP010) || (tenBit && output.pop)) return E_UNEXPECTED;
+        const bool hardware = output.path == DecodePath::HardwareVP || tenBit;
         if (output.path == DecodePath::Unsupported || (!hardware && (!output.pop || !output.materialize)))
             return E_UNEXPECTED;
         openedMode = hardware ? QStringLiteral("hardware") : QStringLiteral("software");
         presenter = std::make_unique<Nv12Presenter>(device_.Get(), budget);
+        if (tenBit) {
+            openedMode.clear(); // the MFT's provisional type proves no actual DXVA output
+            return presenter->p010().probe(!hdr->hdrOutput);
+        }
         if (output.path == DecodePath::SoftwarePackedPS) {
             hr = presenter->checkConversion(DXGI_FORMAT_R8G8B8A8_UINT);
             if (hr != S_OK && !fallbackToCpu()) return FAILED(hr) ? hr : DXGI_ERROR_UNSUPPORTED;
@@ -405,6 +461,7 @@ void RemoteVideoDecoder::State::run()
         const HRESULT deviceHr = deviceStatus();
         const bool lost = FAILED(deviceHr) || isDeviceLostError(hr);
         if (FAILED(deviceHr)) hr = deviceHr;
+        const bool requireConfig = recoveryId || hdr.has_value();
         bool terminal;
         {
             std::lock_guard lock(mutex_);
@@ -412,12 +469,14 @@ void RemoteVideoDecoder::State::run()
             if (!lost && generation != generation_) return true;
             terminal = lost || resourceFailure || ++failures >= maxFailures;
             stopping_ = terminal;
-            decoderMode_.clear();
-            dropQueueLocked();
-            if (terminal || recoveryId) cancelLocked();
+            if (terminal || requireConfig) cancelLocked();
+            else {
+                decoderMode_.clear();
+                dropQueueLocked();
+            }
         }
         qWarning("qt-decoder: hr=0x%08lx pending=%zu deviceLost=%d terminal=%d", hr, pending.size(), lost, terminal);
-        if (terminal || recoveryId) (void)feed_->clear();
+        if (!hdr && (terminal || recoveryId)) (void)feed_->clear();
         {
             std::lock_guard lock(callbacks_);
             if (error_) error_(hr, terminal ? DecoderFailure::Terminal : DecoderFailure::Recovering);
@@ -425,7 +484,7 @@ void RemoteVideoDecoder::State::run()
         }
         if (terminal) return false;
         discardCodec(FrameOutcome::DroppedForReferenceRecovery);
-        reopen = !recoveryId;
+        reopen = !requireConfig;
         return true;
     };
 
@@ -451,9 +510,22 @@ void RemoteVideoDecoder::State::run()
                     return MF_E_INVALIDMEDIATYPE;
                 timestamp = picture.pts100ns;
             } else {
-                surface.encoding = chromaId == LR_CHROMA_444 ? SurfaceEncoding::DxvaAyuv : SurfaceEncoding::Nv12;
+                surface.encoding = output.popP010 ? SurfaceEncoding::P010 :
+                    chromaId == LR_CHROMA_444 ? SurfaceEncoding::DxvaAyuv : SurfaceEncoding::Nv12;
                 surface.surface = std::make_shared<SurfaceLease>();
-                hr = lr_pop_surface(codec.get(), &surface.surface->frame);
+                if (output.popP010) {
+                    LRDecodedColorV1 color{sizeof(color), 1};
+                    auto &f = surface.surface->frame;
+                    hr = output.popP010(codec.get(), &f, &color);
+                    if (hr == S_OK && (color.pixel_format != LR_PIX_P010 || color.bit_depth != 10 ||
+                        color.primaries != 9 || color.transfer != 16 || color.matrix != 9 || color.range != 1 ||
+                        !color.generation || !f.sample || !f.texture || f.upload)) return LR_E_COLOR_INVALID;
+                    if (hr == S_OK && hdr->visibleW && (UINT(f.width) != hdr->visibleW ||
+                        UINT(f.height) != hdr->visibleH || UINT(f.x) != hdr->visibleX ||
+                        UINT(f.y) != hdr->visibleY)) return MF_E_INVALIDMEDIATYPE;
+                } else {
+                    hr = lr_pop_surface(codec.get(), &surface.surface->frame);
+                }
                 metrics_.sample(DecodeTiming::OutputCall, elapsedUs(start, clock_->now()));
                 if (chromaId == LR_CHROMA_444 && (hr == MF_E_INVALIDMEDIATYPE || hr == MF_E_NO_MORE_TYPES ||
                     hr == DXGI_ERROR_UNSUPPORTED)) softwareRequired = current;
@@ -554,7 +626,29 @@ void RemoteVideoDecoder::State::run()
                 return S_OK;
             }
             presenter->setViewport(view);
-            hr = presenter->prepareQuick(latest, latestMeta.meta, frame);
+            if (hdr) {
+                if (!latest.p010) {
+                    auto ticket = latestMeta.hdrTicket;
+                    if (!hdr->hdrOutput) ticket = {current.epoch, generation, 0, 0, 0, current.configId};
+                    hr = presenter->p010().copy(latest.surface, latestMeta.meta, ticket, latest.p010);
+                    if (hr == S_OK) latest.surface.reset(); // copy query now pins the decoder sample
+                }
+                if (hr == S_OK && hdr->hdrOutput) {
+                    std::lock_guard lock(mutex_);
+                    if (generation != generation_ || stopping_ || !latestMeta.source.matches(viewport_))
+                        return S_FALSE;
+                    hdrFrame_ = std::move(latest.p010);
+                    decoderMode_ = QStringLiteral("hardware");
+                    metrics_.finish(FrameOutcome::HandedToFeed, clock_->now());
+                    fresh = repaint = false;
+                    pressure.observe(PresentOutcome::Queued, clock_->now());
+                    failures = 0;
+                    return S_OK;
+                }
+                if (hr == S_OK) hr = presenter->prepareSDR(latest.p010, hdr->sdrWhiteNits, frame);
+            } else {
+                hr = presenter->prepareQuick(latest, latestMeta.meta, frame);
+            }
             if (hr == DXGI_ERROR_WAS_STILL_DRAWING) {
                 pressure.observe(PresentOutcome::OutputBusy, clock_->now());
                 return S_FALSE;
@@ -599,6 +693,7 @@ void RemoteVideoDecoder::State::run()
             // reference to the last lease until after leaving this lock.
             if (feed_->submit(std::move(frame)) != render::SubmitResult::Queued)
                 return HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED);
+            if (hdr) decoderMode_ = QStringLiteral("hardware");
         }
         previousLease = pendingLease;
         uploaded.reset();
@@ -658,6 +753,14 @@ void RemoteVideoDecoder::State::run()
                         recoveryId = cfg->guard ? cfg->guard->recoveryId : 0;
                         limits = cfg->guard ? cfg->guard->limits : DecodeLimits{};
                         limits.maxAU = std::min(limits.maxAU, cfg->maxAU);
+                        hdr = cfg->bitDepth == 10 ? cfg : std::nullopt;
+                        if (hdr) {
+                            // Initial media-type hints only. The MFT reports
+                            // actual allocation and aperture after the SPS.
+                            limits.hdr = LRVideoSpecV1{sizeof(LRVideoSpecV1), 1, UINT(codecId), UINT(chromaId),
+                                10, LR_PIX_P010, LR_ENCODING_PQ2020, cfg->visibleW ? cfg->visibleW : 1280u,
+                                cfg->visibleH ? cfg->visibleH : 720u, LR_FPS, UINT(cfg->level), 0};
+                        }
                         hr = runtime.started ? S_OK : lr_start();
                         runtime.started = SUCCEEDED(hr);
                         if (runtime.started) hr = openDecoder();
@@ -760,7 +863,7 @@ void RemoteVideoDecoder::State::run()
                 accepted = true;
                 const auto now = clock_->now();
                 metrics_.accept(now, severe);
-                pending.emplace(pts, Picture{au.meta, input->source, instance, recoveryId, now});
+                pending.emplace(pts, Picture{au.meta, input->source, instance, recoveryId, now, au.hdrTicket});
                 lastReceived = au.meta.receivedNs;
                 lastPts = pts;
                 nextPts = pts + 10000000 / fps;

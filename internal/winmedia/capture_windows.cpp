@@ -3,6 +3,8 @@
 #include "common.hpp"
 #include "video_processor.hpp"
 #include "desktop_capture.hpp"
+#include "color_converter.hpp"
+#include "output_color.hpp"
 #include "wgc_abi.hpp"
 #include <algorithm>
 #include <cstdio>
@@ -78,6 +80,75 @@ static HRESULT findMonitorAdapter(HMONITOR monitor, Ptr<IDXGIAdapter1> &out) {
     }
 }
 
+// One immutable format per direct capture. A topology/encoding change requires
+// a new capture. Only a white-level change may reuse the committed raw image.
+struct CaptureColor {
+    LROutputColor target{};
+    LROutputWatcher watcher;
+    uint64_t generation = 0;
+    ULONGLONG checkedAt = 0;
+    uint32_t width = 0, height = 0;
+    bool hdr = false, rawValid = false, whiteChanged = false, targetChanged = false;
+    lrcolor::Converter converter;
+
+    bool precise() const { return (target.info.flags & LR_COLOR_HDR_ACTIVE) != 0; }
+    bool allowPQ() const { return precise() && target.colorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020; }
+    bool verifiedHDR() const {
+        constexpr UINT required = LR_COLOR_ENCODING_VERIFIED | LR_COLOR_TARGET_UNAMBIGUOUS;
+        return precise() && target.adapterLuid && (target.info.flags & required) == required &&
+               target.info.encoding == LR_ENCODING_PQ2020 &&
+               (target.rotation == DXGI_MODE_ROTATION_IDENTITY || target.rotation == DXGI_MODE_ROTATION_UNSPECIFIED);
+    }
+
+    HRESULT observe(HMONITOR monitor) {
+        checkedAt = GetTickCount64();
+        HRESULT hr = lrQueryOutputColor(monitor, target, &watcher);
+        if (hr == LR_E_TARGET_CHANGED) return hr;
+        if (hr != S_OK) {
+            target = {}; // Downlevel systems can still use the original SDR path.
+            return S_OK;
+        }
+        if (precise() && !verifiedHDR()) return LR_E_COLOR_INVALID;
+        return S_OK;
+    }
+    HRESULT refresh(HMONITOR monitor, bool force = false) {
+        if (targetChanged) return LR_E_TARGET_CHANGED;
+        if (!target.info.version) return S_OK;
+        if (!force && !watcher.stale() && GetTickCount64() - checkedAt < 250) return S_OK;
+        LROutputColor next{};
+        checkedAt = GetTickCount64();
+        if (!force && !precise() && watcher.unchanged(monitor, target)) return S_OK;
+        HRESULT hr = lrQueryOutputColor(monitor, next, &watcher);
+        return update(hr, next);
+    }
+    HRESULT update(HRESULT hr, const LROutputColor &next) {
+        if (targetChanged) return LR_E_TARGET_CHANGED;
+        constexpr UINT identity = LR_COLOR_ENCODING_VERIFIED | LR_COLOR_TARGET_UNAMBIGUOUS | LR_COLOR_HDR_ACTIVE;
+        if (hr != S_OK || next.adapterLuid != target.adapterLuid || next.targetId != target.targetId ||
+            next.sourceId != target.sourceId || next.rotation != target.rotation ||
+            next.colorSpace != target.colorSpace || ((next.info.flags ^ target.info.flags) & identity)) {
+            rawValid = false;
+            targetChanged = true;
+            return LR_E_TARGET_CHANGED;
+        }
+        if (!hdr && precise() && next.info.sdr_white_nits != target.info.sdr_white_nits)
+            whiteChanged = true;
+        target = next;
+        return S_OK;
+    }
+    HRESULT initialize(ID3D11Device *device, bool pqInput, Size source, int w, int h, RECT dest) {
+        Ptr<IDXGIDevice> dx;
+        Ptr<IDXGIAdapter> adapter;
+        DXGI_ADAPTER_DESC desc{};
+        CHECK(device->QueryInterface(__uuidof(IDXGIDevice), dx.out()));
+        CHECK(dx->GetAdapter(adapter.put()));
+        CHECK(adapter->GetDesc(&desc));
+        const uint64_t luid = (uint64_t(uint32_t(desc.AdapterLuid.HighPart)) << 32) | desc.AdapterLuid.LowPart;
+        if (luid != target.adapterLuid || (pqInput && !allowPQ())) return LR_E_TARGET_CHANGED;
+        return converter.open(device, source.w, source.h, w, h, dest, pqInput, hdr);
+    }
+};
+
 // Wire values used by winmedia.CapturePath and LRMS.
 enum CapturePath : uint8_t { DxgiVP = 1, DxgiCPU, GdiDIB, WgcVP, WgcCPU };
 struct LRCapture {
@@ -90,6 +161,7 @@ struct LRCapture {
         ++stats.frames[path];
     }
     DesktopDuplication duplication;
+    CaptureColor color;
     DesktopDIB dib;
     int backend = LR_CAPTURE_WGC;
     bool refreshCursor = false;
@@ -115,6 +187,7 @@ struct LRCapture {
     int64_t token = 0;
     bool subscribed = false;
     bool directPrimary = false;
+    bool autoPrecision = false;
     HMONITOR monitor = nullptr;
     DEVMODEW openedMode{};
     Ptr<ID3D11Device> dev;
@@ -219,11 +292,11 @@ struct LRCapture {
         size = current;
         return S_OK;
     }
-    void suspendSelected() {
+    HRESULT suspendSelected() {
         nv12BaselineValid = false;
-        wgc::close(session.p);
+        HRESULT sessionStatus = wgc::close(session.p);
         session.reset();
-        wgc::close(pool.p);
+        HRESULT poolStatus = wgc::close(pool.p);
         pool.reset();
         output.reset();
         stage.reset();
@@ -238,9 +311,12 @@ struct LRCapture {
         ctx.reset();
         dev.reset();
         cursorExcluded = false;
+        return FAILED(sessionStatus) ? sessionStatus : poolStatus;
     }
     HRESULT enableCursor() {
         if (!cursorExcluded) return S_OK;
+        color.rawValid = false;
+        if (color.precise() && backend == LR_CAPTURE_DXGI) return LR_E_FORMAT_LOST;
         nv12BaselineValid = false;
         if (backend != LR_CAPTURE_WGC) {
             cursorExcluded = false;
@@ -262,7 +338,7 @@ struct LRCapture {
         nv12BaselineValid = false;
         width = w; height = h;
         const auto fit = fitCapture(size.w, size.h, w, h);
-        source = {fit.sourceW, fit.sourceH};
+        source = color.precise() ? size : Size{fit.sourceW, fit.sourceH};
         dest = fit.dest;
         return S_OK;
     }
@@ -282,9 +358,14 @@ struct LRCapture {
         CHECK(observeClosure());
         if (itemClosed()) return selectedItemClosed;
         Ptr<IDXGIAdapter1> adapter;
-        if (directPrimary && monitor) findMonitorAdapter(monitor, adapter);
+        if (directPrimary && monitor) {
+            HRESULT hr = findMonitorAdapter(monitor, adapter);
+            if (color.precise()) CHECK(hr);
+        }
         CHECK(captureDevice(adapter.p, dev, ctx));
-        CHECK(initVideo());
+        // Defer high-precision conversion until WGC has accepted FP16.
+        // AUTO can still try duplication on this same validated monitor.
+        if (!color.precise()) CHECK(initVideo());
         Ptr<IDXGIDevice> dx;
         CHECK(dev->QueryInterface(__uuidof(IDXGIDevice), dx.out()));
         CHECK(CreateDirect3D11DeviceFromDXGIDevice(dx.p, rtdev.put()));
@@ -292,7 +373,8 @@ struct LRCapture {
         CHECK(name.set(L"Windows.Graphics.Capture.Direct3D11CaptureFramePool"));
         Ptr<PoolFactory> f;
         CHECK(RoGetActivationFactory(name.s, poolFactory, f.out()));
-        CHECK(f->FreeThreaded(rtdev.p, DXGI_FORMAT_B8G8R8A8_UNORM, 2, size, pool.put()));
+        const auto format = color.precise() ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
+        CHECK(f->FreeThreaded(rtdev.p, format, 2, size, pool.put()));
         CHECK(pool->CreateSession(item.p, session.put()));
         wgc::disableBorder(session.p);
         if (exclude) {
@@ -312,6 +394,9 @@ struct LRCapture {
     HRESULT initVideo() {
         nv12BaselineValid = false;
         partialVPDisabled = false;
+        if (color.precise())
+            return color.initialize(dev.p, duplication.acquiredFormat == DXGI_FORMAT_R10G10B10A2_UNORM,
+                                    size, width, height, dest);
         HRESULT hr = video.open(dev.p, ctx.p, size.w, size.h, width, height, true);
         if (hr != S_OK)
             return hr;
@@ -440,24 +525,35 @@ static HRESULT openDirectPrimaryOnCurrentThread(LRCapture *c, int backend, bool 
     c->directPrimary = true;
     c->loginDesktop = allowLogin;
     c->size = {int(dm.dmPelsWidth), int(dm.dmPelsHeight)};
-    if (backend == LR_CAPTURE_WGC) {
+    if (!allowLogin && backend != LR_CAPTURE_GDI)
+        CHECK(c->color.observe(c->monitor));
+    c->autoPrecision = backend == LR_CAPTURE_AUTO && c->color.precise();
+    if (backend == LR_CAPTURE_WGC || c->autoPrecision) {
         c->backend = LR_CAPTURE_WGC;
         HRESULT hr = lr_capture_supported();
-        if (FAILED(hr)) return c->failWithLoss("wgc-support", hr, hr);
         Ptr<ItemInterop> factory;
-        hr = itemFactory(factory);
-        if (FAILED(hr)) return c->failWithLoss("wgc-factory", hr, hr);
-        hr = factory->CreateForMonitor(c->monitor, itemIID, c->item.out());
-        if (FAILED(hr)) return c->failWithLoss("wgc-open", hr, directResult(hr));
-        return S_OK;
+        const char *stage = "wgc-support";
+        if (hr == S_OK) {
+            stage = "wgc-factory";
+            hr = itemFactory(factory);
+        }
+        if (hr == S_OK) {
+            stage = "wgc-open";
+            hr = factory->CreateForMonitor(c->monitor, itemIID, c->item.out());
+        }
+        if (hr == S_OK) return S_OK;
+        if (backend == LR_CAPTURE_WGC || hr == E_OUTOFMEMORY || hr == E_ACCESSDENIED)
+            return c->failWithLoss(stage, hr, directResult(hr));
+        c->item.reset();
     }
     c->backend = LR_CAPTURE_GDI;
     if (backend != LR_CAPTURE_GDI) {
-        HRESULT hr = c->duplication.open(c->monitor, c->size.w, c->size.h, c->dev, c->ctx);
+        HRESULT hr = c->duplication.open(c->monitor, c->size.w, c->size.h, c->dev, c->ctx,
+                                         c->color.precise(), c->color.allowPQ());
         if (SUCCEEDED(hr)) {
             c->backend = LR_CAPTURE_DXGI;
         } else {
-            if (backend == LR_CAPTURE_DXGI || preferDXGI || hr == E_OUTOFMEMORY) {
+            if (c->color.precise() || backend == LR_CAPTURE_DXGI || preferDXGI || hr == E_OUTOFMEMORY) {
                 HRESULT result = preferDXGI && hr != E_OUTOFMEMORY ? LR_CAPTURE_PREFERRED_DXGI_FAILED : directResult(hr);
                 return c->failWithLoss("dxgi-open", hr, result);
             }
@@ -482,14 +578,41 @@ static HRESULT beginCaptureOnCurrentThread(LRCapture *c, int width, int height, 
     *excluded = 0;
     if (c->loginDesktop && !winlogonInputDesktopActive())
         return c->failWithLoss("winlogon-not-active", HRESULT_FROM_WIN32(ERROR_INVALID_STATE), LR_CAPTURE_LOST);
+    if (c->color.generation && (c->color.width != UINT(width) || c->color.height != UINT(height)))
+        return E_INVALIDARG;
+    if (c->color.precise()) {
+        CHECK(c->color.refresh(c->monitor, true));
+        if (c->backend == LR_CAPTURE_DXGI && !exclude) return DXGI_ERROR_UNSUPPORTED;
+    }
     if (c->backend == LR_CAPTURE_WGC) {
         HRESULT hr = c->startSelectedItem(width, height, exclude != 0);
-        CHECK(wgcResult(c, hr));
-    } else {
+        if (c->autoPrecision && exclude && !c->itemClosed() &&
+            (videoProcessingUnsupported(hr) || hr == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED))) {
+            // No picker target ever enters this branch. Do not retry a closed
+            // item, an authorization failure, or a failed shader conversion.
+            if (!unchangedPrimary(*c) || !defaultInputDesktopActive()) return LR_CAPTURE_LOST;
+            if (c->subscribed) {
+                CHECK(c->item->RemoveClosed(c->token));
+                c->subscribed = false;
+            }
+            CHECK(c->suspendSelected());
+            c->item.reset();
+            c->notify.reset();
+            CHECK(c->color.refresh(c->monitor, true));
+            CHECK(c->duplication.open(c->monitor, c->size.w, c->size.h, c->dev, c->ctx,
+                                      true, c->color.allowPQ()));
+            c->backend = LR_CAPTURE_DXGI;
+        } else {
+            CHECK(wgcResult(c, hr));
+            if (c->color.precise()) CHECK(c->initVideo());
+        }
+    }
+    if (c->backend != LR_CAPTURE_WGC) {
         CHECK(c->setGeometry(width, height));
         if (c->backend == LR_CAPTURE_DXGI) {
             HRESULT hr = c->initVideo();
-            if (FAILED(hr)) CHECK(directResult(c->processorFailure(hr)));
+            if (c->color.precise()) CHECK(hr);
+            else if (FAILED(hr)) CHECK(directResult(c->processorFailure(hr)));
         }
         c->cursorExcluded = directCursorExclusion(c->backend, c->loginDesktop, exclude != 0);
     }
@@ -706,6 +829,55 @@ extern "C" int32_t lr_capture_last_open_loss(char *buf, int capacity) {
 }
 extern "C" int lr_capture_backend(LRCapture *c) { return c->backend; }
 extern "C" int32_t lr_capture_dxgi_fallback(LRCapture *c) { return c->dxgiFallbackHR; }
+
+extern "C" int32_t lr_capture_color_info(LRCapture *c, LRColorInfoV1 *out) {
+    if (!out) return E_POINTER;
+    if (out->size < sizeof(*out) || out->version != 1) return E_INVALIDARG;
+    *out = {};
+    out->size = sizeof(*out);
+    out->version = 1;
+    if (!c) return E_POINTER;
+    if (!c->color.target.info.version) return DXGI_ERROR_UNSUPPORTED;
+    CHECK(c->color.refresh(c->monitor, true));
+    *out = c->color.target.info;
+    out->generation = c->color.generation;
+    if (c->color.precise()) {
+        bool pq = c->duplication.acquiredFormat == DXGI_FORMAT_R10G10B10A2_UNORM;
+        out->pixel_format = pq ? LR_PIX_RGB10A2 : LR_PIX_RGBA16F;
+        out->encoding = pq ? LR_ENCODING_PQ2020 : LR_ENCODING_SCRGB709;
+    } else {
+        out->pixel_format = LR_PIX_BGRA8;
+    }
+    return S_OK;
+}
+
+extern "C" int32_t lr_capture_configure_color(LRCapture *c, const LRVideoSpecV1 *s,
+                                               uint32_t mode, uint64_t generation) {
+    if (!c || !s) return E_POINTER;
+    if (s->size < sizeof(*s) || s->version != 1 || s->flags || !generation ||
+        s->codec < LR_VIDEO_CODEC_H264 || s->codec > LR_VIDEO_CODEC_AV1 || s->chroma != LR_CHROMA_420 ||
+        s->width > 3840 || s->height > 2160 || !frameBytes(int(s->width), int(s->height)) ||
+        s->fps < 15 || s->fps > 60 || mode < LR_CONVERT_SDR || mode > LR_CONVERT_HDR10)
+        return E_INVALIDARG;
+    if (mode == LR_CONVERT_HDR10) {
+        if (s->codec == LR_VIDEO_CODEC_H264 || s->level != 51 || s->bit_depth != 10 ||
+            s->pixel_format != LR_PIX_P010 || s->color_encoding != LR_ENCODING_PQ2020)
+            return E_INVALIDARG;
+    } else if (s->bit_depth != 8 || s->pixel_format != LR_PIX_NV12 ||
+               s->color_encoding != LR_ENCODING_SDR709) {
+        return E_INVALIDARG;
+    }
+    if (!c->directPrimary || c->loginDesktop || c->backend == LR_CAPTURE_GDI) return DXGI_ERROR_UNSUPPORTED;
+    if (c->width || c->session.p || c->color.generation) return E_UNEXPECTED;
+    if (c->color.targetChanged) return LR_E_TARGET_CHANGED;
+    if (mode == LR_CONVERT_SDR ? c->color.precise() : !c->color.verifiedHDR()) return LR_E_COLOR_INVALID;
+    c->color.hdr = mode == LR_CONVERT_HDR10;
+    c->color.generation = generation;
+    c->color.width = s->width;
+    c->color.height = s->height;
+    return S_OK;
+}
+
 extern "C" int32_t lr_pick(LRWindow *parent, LRCapture **out) {
     CHECK(lr_capture_supported());
     auto c = new (std::nothrow) LRCapture;
@@ -888,9 +1060,15 @@ static HRESULT grabWGC(LRCapture *c, uint8_t *nv, void **surface) {
     CHECK(a->Interface(__uuidof(ID3D11Texture2D), tex.out()));
     D3D11_TEXTURE2D_DESC desc{};
     tex->GetDesc(&desc);
-    if (sz.w <= 0 || sz.h <= 0 || (unsigned)sz.w > desc.Width || (unsigned)sz.h > desc.Height ||
-        desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM)
+    if (sz.w <= 0 || sz.h <= 0 || (unsigned)sz.w > desc.Width || (unsigned)sz.h > desc.Height)
         return E_INVALIDARG;
+    if (c->color.precise()) {
+        CHECK(c->color.converter.snapshot(tex.p));
+        release.f = nullptr;
+        CHECK(wgc::close(frame.p));
+        return c->itemClosed() ? selectedItemClosed : S_OK;
+    }
+    if (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM) return E_INVALIDARG;
     return convertTexture(c, tex.p, nv, surface);
 }
 static HRESULT convertTexture(LRCapture *c, ID3D11Texture2D *texture, uint8_t *nv, void **surface) {
@@ -1156,14 +1334,79 @@ static HRESULT grabDuplication(LRCapture *c, uint8_t *nv, int timeout, void **su
         if (!wait.retryAfterSkip) return S_FALSE;
     }
 }
+// Keep the BGRA cursor patch, initial DIB and same-duplication recovery out of
+// the high-precision path. Loss retires this capture and its snapshot together.
+static HRESULT grabPrecisionDXGI(LRCapture *c, int timeout) {
+    auto &dup = c->duplication;
+    if (!c->cursorExcluded || !dup.output.p) return LR_E_FORMAT_LOST;
+    DXGI_OUTDUPL_FRAME_INFO info{};
+    Ptr<IDXGIResource> resource;
+    HRESULT hr = dup.output->AcquireNextFrame(UINT(timeout), &info, resource.put());
+    if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+        ++c->stats.dxgiTimeout;
+        return S_FALSE;
+    }
+    if (hr != S_OK) return hr;
+    c->stats.dxgiAccum += info.AccumulatedFrames;
+    hr = dup.updatePointer(info, false);
+    if (hr == S_OK && !info.LastPresentTime.QuadPart) {
+        ++c->stats.pointerSkip;
+        hr = S_FALSE;
+    }
+    if (hr == S_OK && !dup.pointerVisible) {
+        DesktopCursorObservation cursor;
+        cursor.read();
+        if (!cursor.hidden()) hr = LR_E_FORMAT_LOST;
+    }
+    if (hr == S_OK) {
+        Ptr<ID3D11Texture2D> texture;
+        hr = resource->QueryInterface(__uuidof(ID3D11Texture2D), texture.out());
+        if (hr == S_OK) hr = c->color.converter.snapshot(texture.p);
+    }
+    resource.reset();
+    HRESULT released = dup.output->ReleaseFrame();
+    return FAILED(released) ? released : hr;
+}
+
+static HRESULT grabPrecision(LRCapture *c, uint8_t *nv, int timeout, void **surface) {
+    auto &color = c->color;
+    if (!defaultInputDesktopActive()) return LR_CAPTURE_LOST;
+    HRESULT hr = c->backend == LR_CAPTURE_WGC ? grabWGC(c, nullptr, nullptr) : grabPrecisionDXGI(c, timeout);
+    // A white revision may re-render the last authorized raw snapshot, never
+    // the previous converted NV12. Do not reuse a failed candidate.
+    if (hr != S_OK && !(hr == S_FALSE && color.rawValid && color.whiteChanged)) return hr;
+    color.rawValid = false;
+    if (!defaultInputDesktopActive() || c->itemClosed()) return LR_CAPTURE_LOST;
+    if (!unchangedPrimary(*c)) return LR_E_TARGET_CHANGED;
+    CHECK(color.refresh(c->monitor));
+    CHECK(color.converter.dispatch(color.target.info.sdr_white_nits));
+    if (surface) *surface = color.converter.texture();
+    else CHECK(color.converter.readback(nv, frameBytes(c->width, c->height)));
+    if (!defaultInputDesktopActive() || c->itemClosed()) return LR_CAPTURE_LOST;
+    color.rawValid = true;
+    color.whiteChanged = false;
+    c->delivered(c->backend == LR_CAPTURE_DXGI ? DxgiVP : WgcVP);
+    return S_OK;
+}
+
 static HRESULT grabDirectOnCurrentThread(LRCapture *c, uint8_t *nv, int timeout, void **surface) {
     if (c->loginDesktop && !winlogonInputDesktopActive()) {
         c->recordLoss("winlogon-before", LR_CAPTURE_LOST);
         return LR_CAPTURE_LOST;
     }
     if (!unchangedPrimary(*c)) {
+        c->color.rawValid = false;
         c->recordLoss("primary-changed-before", LR_CAPTURE_LOST);
-        return LR_CAPTURE_LOST;
+        return c->color.precise() ? LR_E_TARGET_CHANGED : LR_CAPTURE_LOST;
+    }
+    CHECK(c->color.refresh(c->monitor));
+    if (c->color.precise()) {
+        HRESULT result = grabPrecision(c, nv, timeout, surface);
+        if (FAILED(result)) {
+            c->color.rawValid = false;
+            c->recordLoss("color-grab", result);
+        }
+        return directResult(result);
     }
     HRESULT hr;
     switch (c->backend) {
@@ -1194,6 +1437,17 @@ extern "C" int32_t lr_grab_surface(LRCapture *c, int timeout, void **out, uint8_
                                    int width, int height, int *used_gpu) {
     return lr_grab_surface_ex(c, LR_CHROMA_420, timeout, out, nv, length, width, height, used_gpu);
 }
+static HRESULT grabSurface(LRCapture *c, int timeout, void **out, uint8_t *nv, int *used_gpu);
+
+extern "C" int32_t lr_grab_color_surface(LRCapture *c, int timeout, void **out, uint64_t generation) {
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (!c) return E_POINTER;
+    if (!generation || generation != c->color.generation) return LR_E_GENERATION_STALE;
+    if (!c->color.hdr || !c->color.precise() || !c->color.converter.texture()) return LR_E_COLOR_INVALID;
+    return grabSurface(c, timeout, out, nullptr, nullptr);
+}
+
 extern "C" int32_t lr_grab_surface_ex(LRCapture *c, int chroma, int timeout, void **out, uint8_t *nv,
                                       size_t length, int width, int height, int *used_gpu) {
     if (out) *out = nullptr;
@@ -1204,8 +1458,13 @@ extern "C" int32_t lr_grab_surface_ex(LRCapture *c, int chroma, int timeout, voi
     if (!nv || !nvBytes || length != (bgra ? size_t(width) * height * 4 : nvBytes)) return E_INVALIDARG;
     if (!c) return E_POINTER;
     if (width != c->width || height != c->height) return E_INVALIDARG;
+    if (c->color.hdr || (c->color.precise() && bgra)) return LR_E_COLOR_INVALID;
     if (bgra) c->nv12BaselineValid = false;
     c->bgra = bgra;
+    return grabSurface(c, timeout, out, nv, used_gpu);
+}
+
+static HRESULT grabSurface(LRCapture *c, int timeout, void **out, uint8_t *nv, int *used_gpu) {
     struct GrabTimer {
         LRCaptureStats &stats;
         std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
@@ -1264,6 +1523,80 @@ extern "C" void lr_free_capture(LRCapture *c) { delete c; }
 extern "C" void lr_retry_desktop_restore(void) { CaptureThreadDesktop::retry(); }
 
 #ifdef LANDREMOTE_OWN_WINDOW_TEST
+#include "hdr_test_pattern.hpp"
+
+// Exercise the production configuration and output transition rules without
+// opening a monitor, a capture session, or a GPU device.
+extern "C" int32_t lr_test_hdr_transitions() {
+    LRCapture capture;
+    auto &color = capture.color;
+    LROutputColor active{};
+    active.info.size = sizeof(active.info);
+    active.info.version = 1;
+    active.info.flags = LR_COLOR_ENCODING_VERIFIED | LR_COLOR_HDR_ACTIVE | LR_COLOR_TARGET_UNAMBIGUOUS;
+    active.info.encoding = LR_ENCODING_PQ2020;
+    active.info.sdr_white_nits = 80;
+    active.adapterLuid = 7;
+    active.colorSpace = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+    color.target = active;
+    LRVideoSpecV1 spec{sizeof(spec), 1, LR_VIDEO_CODEC_HEVC, LR_CHROMA_420, 10, LR_PIX_P010,
+                       LR_ENCODING_PQ2020, 1920, 1080, 60, 51, 0};
+    auto configure = [&]() { return lr_capture_configure_color(&capture, &spec, LR_CONVERT_HDR10, 17); };
+    if (configure() != DXGI_ERROR_UNSUPPORTED) return E_FAIL; // picker
+    capture.directPrimary = true;
+    capture.loginDesktop = true;
+    if (configure() != DXGI_ERROR_UNSUPPORTED) return E_FAIL;
+    capture.loginDesktop = false;
+    color.target.info.flags &= ~LR_COLOR_TARGET_UNAMBIGUOUS;
+    if (configure() != LR_E_COLOR_INVALID) return E_FAIL;
+    color.target = active;
+    spec.chroma = LR_CHROMA_444;
+    if (configure() != E_INVALIDARG) return E_FAIL;
+    spec.chroma = LR_CHROMA_420;
+    spec.codec = LR_VIDEO_CODEC_H264;
+    if (configure() != E_INVALIDARG) return E_FAIL;
+    spec.codec = LR_VIDEO_CODEC_HEVC;
+    if (configure() != S_OK || !color.hdr || color.generation != 17 || configure() != E_UNEXPECTED)
+        return E_FAIL;
+    void *out = &capture;
+    if (lr_grab_color_surface(&capture, 0, &out, 16) != LR_E_GENERATION_STALE || out) return E_FAIL;
+    color.rawValid = true;
+    auto changed = active;
+    changed.info.sdr_white_nits = 203;
+    if (color.update(S_OK, changed) != S_OK || color.whiteChanged) return E_FAIL;
+    changed.info.flags &= ~LR_COLOR_HDR_ACTIVE;
+    if (color.update(S_OK, changed) != LR_E_TARGET_CHANGED || color.rawValid ||
+        color.update(S_OK, active) != LR_E_TARGET_CHANGED) return E_FAIL;
+
+    LRCapture mapped;
+    mapped.directPrimary = true;
+    mapped.color.target = active;
+    spec.bit_depth = 8;
+    spec.pixel_format = LR_PIX_NV12;
+    spec.color_encoding = LR_ENCODING_SDR709;
+    if (lr_capture_configure_color(&mapped, &spec, LR_CONVERT_TONEMAP, 18) != S_OK ||
+        mapped.color.hdr || !mapped.color.precise()) return E_FAIL;
+    mapped.color.rawValid = true;
+    changed = active;
+    changed.info.sdr_white_nits = 160;
+    if (mapped.color.update(S_OK, changed) != S_OK || !mapped.color.whiteChanged || !mapped.color.rawValid)
+        return E_FAIL;
+    changed.targetId++;
+    if (mapped.color.update(S_OK, changed) != LR_E_TARGET_CHANGED || mapped.color.rawValid) return E_FAIL;
+    return S_OK;
+}
+
+extern "C" int32_t lr_test_hdr_conversion() {
+    Ptr<ID3D11Device> device;
+    Ptr<ID3D11DeviceContext> context;
+    if (FAILED(captureDevice(nullptr, device, context))) return DXGI_ERROR_UNSUPPORTED;
+    for (bool pq : {false, true})
+        for (bool hdr : {false, true})
+            CHECK(lrcolor::test::checkPlanes(device.p, pq, hdr));
+    CHECK(lrcolor::test::checkFit(device.p));
+    return lrcolor::test::checkPQScale(device.p);
+}
+
 // A synthetic Item lets the selected-target lifetime tests run even on hosts
 // without a WGC service. No monitor, HWND, frame pool or picker is opened.
 struct SyntheticItem final : Item {

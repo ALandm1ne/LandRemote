@@ -99,12 +99,13 @@ constexpr GUID access = {0xa9b3d012, 0x3df2, 0x4ee3, {0xb8, 0xd1, 0x86, 0x95, 0x
 constexpr GUID closable = {0x30d5a829, 0x7fa4, 0x4026, {0x83, 0xbb, 0xd7, 0x5b, 0xae, 0x4e, 0xa9, 0x9e}};
 constexpr GUID closedHandler = {
     0xe9c610c0, 0xa68c, 0x5bd9, {0x80, 0x21, 0x85, 0x89, 0x34, 0x6e, 0xee, 0xe2}};
-inline void close(IUnknown *p) {
+inline HRESULT close(IUnknown *p) {
     if (p) {
         Ptr<Closable> c;
-        if (SUCCEEDED(p->QueryInterface(closable, c.out())))
-            c->Close();
+        HRESULT hr = p->QueryInterface(closable, c.out());
+        return FAILED(hr) ? hr : c->Close();
     }
+    return S_OK;
 }
 inline HRESULT drainFrames(Pool *pool, Ptr<Frame> &latest) {
     for (int i = 0; i < 4; ++i) {
@@ -116,7 +117,12 @@ inline HRESULT drainFrames(Pool *pool, Ptr<Frame> &latest) {
             return hr;
         }
         if (!next.p) break;
-        close(latest.p);
+        hr = close(latest.p);
+        if (FAILED(hr)) {
+            close(next.p);
+            latest.reset();
+            return hr;
+        }
         std::swap(latest.p, next.p);
     }
     return latest.p ? S_OK : S_FALSE;

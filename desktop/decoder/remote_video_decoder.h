@@ -32,6 +32,10 @@ struct VideoStreamConfig {
     QString primaries, transfer, matrix, range;
     quint32 maxAU = 0;
     std::optional<DecodeGuard> guard;
+    // Local output policy. True requires an active native PQ presenter and
+    // a ticket frozen on each AU. False selects the GPU SDR fallback.
+    bool hdrOutput = false;
+    float sdrWhiteNits = 80;
 
     int codecId() const {
         if (codec == "av1") return LR_VIDEO_CODEC_AV1;
@@ -53,6 +57,7 @@ struct VideoAU {
     uint32_t rtpTimestamp90k = 0;
     uint32_t recoveryId = 0;
     bool strictRestart = false; // set only by the verified HEVC inspector path
+    render::HdrTicket hdrTicket{};
 };
 
 enum class DecoderFailure { Recovering, Terminal };
@@ -104,6 +109,9 @@ public:
     std::future<ConfigureResult> configureAsync(const VideoStreamConfig &, ConfigureTicket *ticket = nullptr);
     bool configure(const VideoStreamConfig &cfg, QString *reasonOut);
     bool submit(VideoAU au);
+    // GUI thread. Pass *frame to HdrPresenter::present and retain the
+    // shared handle until SamplingDone, also on a failed Present.
+    P010Presenter::Frame takeHdrFrame();
     void reset();
     void requestStop();
     void setTargetSize(QSize size);

@@ -37,6 +37,20 @@ HRESULT openSelected(ID3D11Device *device, int codec, int chroma, const DecodeLi
     if (!out || *out || !name || capacity < 1 ||
         (softwareOnly && (codec != LR_VIDEO_CODEC_HEVC || chroma != LR_CHROMA_444))) return E_INVALIDARG;
     CHECK(checkDevice(device));
+    if (limits.hdr) {
+        const auto &spec = *limits.hdr;
+        if (softwareOnly || spec.codec != UINT(codec) || spec.chroma != UINT(chroma)) return E_INVALIDARG;
+        LRCodec *raw = nullptr;
+        CHECK(lr_open_surface_decoder_v2(device, &spec, &raw, name, capacity));
+        std::unique_ptr<LRCodec, decltype(&lr_free_codec)> owner(raw, lr_free_codec);
+        if (!owner || !lr_codec_is_hardware(raw)) return DXGI_ERROR_UNSUPPORTED;
+        CHECK(setDecodeLimits(raw, limits.maxWidth, limits.maxHeight, limits.maxAU, budget));
+        output = {};
+        output.path = DecodePath::HardwareP010;
+        output.popP010 = lr_pop_surface_v2;
+        *out = owner.release();
+        return S_OK;
+    }
     DecodeCapabilities caps;
     caps.deviceGeneration = quickDeviceGeneration(device);
     if (!caps.deviceGeneration) return E_FAIL;

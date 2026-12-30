@@ -24,7 +24,10 @@ import (
 	"unsafe"
 )
 
-const Available = true
+const (
+	Available     = true
+	targetChanged = C.LR_E_TARGET_CHANGED
+)
 
 // Array types must be identical at compile time; no storage or runtime check.
 var (
@@ -34,9 +37,13 @@ var (
 	_ *[rawSize]byte = (*[C.LR_FRAME_BYTES]byte)(nil)
 )
 
+type mediaStatus uint32
+
+func (hr mediaStatus) Error() string { return fmt.Sprintf("HRESULT 0x%08x", uint32(hr)) }
+
 func status(op string, hr C.int32_t) error {
 	if hr < 0 {
-		return fmt.Errorf("%s (HRESULT 0x%08x)", op, uint32(hr))
+		return fmt.Errorf("%s (%w)", op, mediaStatus(hr))
 	}
 	return nil
 }
@@ -91,6 +98,8 @@ func (f streamFormat) inputBytes(w, h int) int {
 }
 
 type transform struct {
+	gpu           *C.LRGPUEncoder
+	frame         C.LRGPUFrameV1 // dimensions and generation only, no retained texture
 	bgra          bool
 	Level, FPS    int
 	targetBitrate uint32
@@ -229,9 +238,18 @@ func (f streamFormat) openMFT(w, h, fps int, bitrate uint32, allowHW bool, level
 	return f.openTransform(1, w, h, fps, target, allowHW, 0)
 }
 func (e *transform) supportsZeroCopy(device unsafe.Pointer) bool {
-	return e.nv != nil && device != nil && device == e.device
+	return (e.nv != nil || e.gpu != nil) && device != nil && device == e.device
 }
 func (e *transform) reconfigure(fps int, bitrate uint32) (bool, error) {
+	if e.gpu != nil {
+		rate := nativeHDRRate(fps, bitrate)
+		hr := C.lr_gpu_encoder_reconfigure(e.gpu, &rate)
+		if hr != 0 {
+			return false, status("reconfigure P010 encoder", hr)
+		}
+		e.FPS, e.targetBitrate = fps, uint32(rate.target_bps)
+		return true, nil
+	}
 	if e.nv == nil {
 		return false, nil
 	}
@@ -283,6 +301,10 @@ func (f streamFormat) openTransform(mode, w, h, fps int, bitrate uint32, allowHW
 	return &transform{p: p, Name: nameInfo, Level: level, FPS: fps, targetBitrate: bitrate, hwFallback: uint32(hwFallback), bitrateLimit: uint32(bitrateLimit)}, nil
 }
 func (e *transform) close() {
+	if e.gpu != nil {
+		C.lr_gpu_encoder_free(e.gpu)
+		e.gpu = nil
+	}
 	C.lr_nvenc_close(e.nv)
 	C.lr_free_codec(e.p)
 	e.nv, e.device, e.p = nil, nil, nil
@@ -291,8 +313,16 @@ func bytesPtr(b []byte) *C.uint8_t { return (*C.uint8_t)(unsafe.Pointer(unsafe.S
 func (e *transform) push(b []byte, ts int64, key bool) (bool, error) {
 	return e.pushCounted(b, ts, key, nil)
 }
-func (e *transform) hasInputCredit() bool { return e.nv != nil || C.lr_has_input_credit(e.p) != 0 }
+func (e *transform) hasInputCredit() bool {
+	if e.gpu != nil {
+		return C.lr_gpu_encoder_has_credit(e.gpu) != 0
+	}
+	return e.nv != nil || C.lr_has_input_credit(e.p) != 0
+}
 func (e *transform) pushCounted(b []byte, ts int64, key bool, stats *captureStats) (bool, error) {
+	if e.gpu != nil {
+		return false, errors.New("P010 input requires a GPU surface")
+	}
 	if len(b) == 0 {
 		return false, fmt.Errorf("empty sample")
 	}
@@ -326,13 +356,32 @@ func (e *transform) pushSurface(tex unsafe.Pointer, ts int64, key bool, stats *c
 	if key {
 		k = 1
 	}
-	hr := C.lr_nvenc_push_surface(e.nv, tex, C.int64_t(ts), k)
+	var hr C.int32_t
+	if e.gpu != nil {
+		frame := e.frame
+		frame.texture = tex
+		hr = C.lr_gpu_encoder_push(e.gpu, &frame, C.int64_t(ts), C.uint32_t(k))
+	} else {
+		hr = C.lr_nvenc_push_surface(e.nv, tex, C.int64_t(ts), k)
+	}
 	if hr == 0 && stats != nil {
 		stats.zeroCopy++
 	}
 	return hr == 0, status("encode D3D11 surface", hr)
 }
 func (e *transform) pop(b []byte) (int, int64, error) {
+	if e.gpu != nil {
+		var ts C.int64_t
+		var n C.uint32_t
+		hr := C.lr_gpu_encoder_pop(e.gpu, bytesPtr(b), C.uint32_t(len(b)), &n, &ts)
+		if hr != 0 {
+			return 0, 0, status("read P010 bitstream", hr)
+		}
+		if n == 0 || uint64(n) > uint64(len(b)) {
+			return 0, 0, errors.New("invalid GPU bitstream length")
+		}
+		return int(n), int64(ts), nil
+	}
 	if e.nv != nil {
 		var ts C.int64_t
 		var n C.int
@@ -363,6 +412,14 @@ func (e *transform) popFrame(b []byte) (decodedFrame, error) {
 }
 func (e *transform) header() ([]byte, error) {
 	b := make([]byte, 4096)
+	if e.gpu != nil {
+		var n C.uint32_t
+		hr := C.lr_gpu_encoder_header(e.gpu, bytesPtr(b), C.uint32_t(len(b)), &n)
+		if hr != 0 {
+			return nil, status("P010 parameter sets", hr)
+		}
+		return b[:n], nil
+	}
 	var n C.int
 	var h C.int32_t
 	if e.nv != nil {
@@ -738,6 +795,9 @@ func (c *capture) geometry() (input.Rect, bool) {
 	return input.Rect{X: int32(x), Y: int32(y), Width: int32(w), Height: int32(h)}, verified == 1
 }
 func (c *capture) beginCapture(exclude bool) (input.CursorOwner, error) {
+	return c.beginCaptureForFormat(exclude, SourceControl{}, 0)
+}
+func (c *capture) beginCaptureForFormat(exclude bool, ctl SourceControl, generation uint64) (input.CursorOwner, error) {
 	var request, excluded C.int
 	if exclude {
 		request = 1
@@ -746,7 +806,13 @@ func (c *capture) beginCapture(exclude bool) (input.CursorOwner, error) {
 	if err := captureStatus("query selected target", C.lr_capture_item_size(c.p, &w, &h)); err != nil {
 		return 0, err
 	}
-	width, height := FitCaptureSize(int(w), int(h), 3840, 2160)
+	width, height := ctl.captureSize(int(w), int(h))
+	if ctl.hdr10() {
+		spec := nativeHDRSpec(ctl.VideoCodec, width, height, int(ctl.VideoFormat.MaxFPS))
+		if err := captureStatus("configure HDR10 capture", C.lr_capture_configure_color(c.p, &spec, C.LR_CONVERT_HDR10, C.uint64_t(generation))); err != nil {
+			return 0, err
+		}
+	}
 	hr := C.lr_begin_capture(c.p, C.int(width), C.int(height), request, &excluded)
 	err := c.captureError("start capture of the selected target", hr)
 	if excluded != 0 {
@@ -779,6 +845,17 @@ func (c *capture) takeRecoveries() int {
 	return int(C.lr_capture_take_recoveries(c.p))
 }
 func (c *capture) d3dDevice() unsafe.Pointer { return C.lr_capture_d3d_device(c.p) }
+func (c *capture) grabColorSurface(timeout int, generation uint64) (bool, unsafe.Pointer, error) {
+	var tex unsafe.Pointer
+	hr := C.lr_grab_color_surface(c.p, C.int(timeout), &tex, C.uint64_t(generation))
+	if hr != 0 {
+		return false, nil, c.captureError("capture P010 surface", hr)
+	}
+	if tex == nil {
+		return false, nil, errors.New("missing P010 capture surface")
+	}
+	return true, tex, nil
+}
 func (c *capture) grabSurface(b []byte, w, h, timeout int, wantGPU bool) (bool, unsafe.Pointer, error) {
 	var tex unsafe.Pointer
 	var out *unsafe.Pointer
@@ -809,7 +886,7 @@ func (c *capture) captureError(action string, hr C.int32_t) error {
 	return captureStatus(action, hr)
 }
 func captureStatus(op string, hr C.int32_t) error {
-	if hr == C.LR_CAPTURE_LOST {
+	if hr == C.LR_CAPTURE_LOST || hr == targetChanged {
 		return fmt.Errorf("%s: %w", op, ErrCaptureLost)
 	}
 	switch uint32(hr) {

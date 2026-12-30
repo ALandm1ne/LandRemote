@@ -36,6 +36,9 @@ func runSourceWithBackend(ctx context.Context, mode string, force *atomic.Bool, 
 	if mode != "desktop" && mode != "picker" && mode != "pattern" {
 		return fmt.Errorf("unknown source %q", mode)
 	}
+	if err := ctl.resolveVideoFormat(mode); err != nil {
+		return err
+	}
 	format := streamFormat{codec: ctl.VideoCodec, bgra: ctl.Chroma444}
 	if format.codec == "" {
 		format.codec = "h264"
@@ -126,7 +129,13 @@ func runSourceWithBackend(ctx context.Context, mode string, force *atomic.Bool, 
 		}
 		encW, encH = desktop.width, desktop.height
 	}
-	raw := make([]byte, format.inputBytes(encW, encH))
+	inputBuffer := func(w, h int) []byte {
+		if ctl.hdr10() {
+			return nil
+		}
+		return make([]byte, format.inputBytes(w, h))
+	}
+	raw := inputBuffer(encW, encH)
 	type settings struct {
 		uncappedAuto bool
 		fps          int
@@ -142,8 +151,11 @@ func runSourceWithBackend(ctx context.Context, mode string, force *atomic.Bool, 
 		if ctl.EncoderMode != nil {
 			mode = ctl.EncoderMode.Load()
 		}
-		fps := ctl.requestedFPS(format.maxFPS(w, h, level))
+		fps := ctl.requestedFPS(ctl.maxSourceFPS(format.maxFPS(w, h, level)))
 		rate, uncappedAuto := ctl.requestedBitrate(TargetBitrate(w, h, fps))
+		if ctl.hdr10() {
+			rate = min(rate, hdrMaxTarget)
+		}
 		return settings{fps: fps, bitrate: rate, allowHW: mode != EncoderModeSoftware, uncappedAuto: uncappedAuto}
 	}
 	if format.maxFPS(encW, encH, level) == 0 {
@@ -156,6 +168,12 @@ func runSourceWithBackend(ctx context.Context, mode string, force *atomic.Bool, 
 		generation = desktop.generation
 	}
 	open := func(w, h int, s *settings) (*transform, error) {
+		if ctl.hdr10() {
+			if !s.allowHW {
+				return nil, errors.New("HDR10 requires a hardware encoder")
+			}
+			return openHDREncoder(ctl, w, h, s.fps, s.bitrate, desktop.d3dDevice(), desktop.generation)
+		}
 		rate := s.bitrate
 		if s.uncappedAuto {
 			// Only uncapped Auto can let the MFT fallback recompute at a lower FPS.
@@ -191,7 +209,7 @@ func runSourceWithBackend(ctx context.Context, mode string, force *atomic.Bool, 
 		}
 		s := ActiveMediaStatus{
 			Width: encW, Height: encH, EffectiveFPS: active.fps,
-			MaxFPSForRes: format.maxFPS(encW, encH, enc.Level),
+			MaxFPSForRes: ctl.maxSourceFPS(format.maxFPS(encW, encH, enc.Level)),
 			BitrateBps:   min(active.bitrate, enc.bitrateLimit), H264Level: enc.Level,
 			CapturePath: path, EncoderName: enc.Name, Codec: format.codec, Chroma: chroma,
 		}
@@ -221,6 +239,7 @@ func runSourceWithBackend(ctx context.Context, mode string, force *atomic.Bool, 
 	}
 	out := make([]byte, MaxAU)
 	norm := normalizer{codec: format.codec, maxLevel: enc.Level}
+	var hdr hdrStream
 	var headerRead bool
 	ticker := time.NewTicker(time.Second / time.Duration(active.fps))
 	defer ticker.Stop()
@@ -256,6 +275,7 @@ func runSourceWithBackend(ctx context.Context, mode string, force *atomic.Bool, 
 		boundDevice = desktop.d3dDevice()
 		enc = next
 		norm = normalizer{codec: format.codec, maxLevel: next.Level}
+		hdr = hdrStream{}
 		headerRead = false
 		keys = keyRecovery{}
 		stalled = time.Time{}
@@ -263,7 +283,7 @@ func runSourceWithBackend(ctx context.Context, mode string, force *atomic.Bool, 
 	}
 	fallback := func(cause error) error {
 		// Only the session layer can negotiate a different codec or chroma.
-		if format.bgra || format.codec == "av1" {
+		if ctl.hdr10() || format.bgra || format.codec == "av1" {
 			return cause
 		}
 		retrySoftware := errors.Is(cause, errIDRTimeout) && !restarted
@@ -302,7 +322,7 @@ func runSourceWithBackend(ctx context.Context, mode string, force *atomic.Bool, 
 				return nil
 			}
 			stalled = time.Time{}
-			if !headerRead {
+			if !ctl.hdr10() && !headerRead {
 				h, e := enc.header()
 				if e != nil {
 					return encoderFailure{e}
@@ -312,7 +332,16 @@ func runSourceWithBackend(ctx context.Context, mode string, force *atomic.Bool, 
 				}
 				headerRead = true
 			}
-			b, e := norm.sample(out[:n])
+			var b []byte
+			var e error
+			var key bool
+			if ctl.hdr10() {
+				b, e = hdr.sample(format.codec, out[:n], encW, encH, ctl.VideoFormat.MaxAU)
+				key = hdr.key
+			} else {
+				b, e = norm.sample(out[:n])
+				key = sourceKeyFrame(format.codec, b)
+			}
 			if e != nil {
 				return encoderFailure{e}
 			}
@@ -321,13 +350,13 @@ func runSourceWithBackend(ctx context.Context, mode string, force *atomic.Bool, 
 				var tagged bool
 				if desktop != nil {
 					var current bool
-					tag, current = desktop.output(ts, b)
+					tag, current = desktop.outputPicture(ts, key)
 					if !current {
 						continue
 					}
 					tagged = tag.Epoch != 0
 				}
-				if keys.emittedForCodec(time.Now(), format.codec, b) {
+				if keys.emittedPicture(time.Now(), key) {
 					if desktop != nil {
 						desktop.pacer.trailing = 2
 					}
@@ -351,6 +380,17 @@ func runSourceWithBackend(ctx context.Context, mode string, force *atomic.Bool, 
 					if e != nil {
 						return e
 					}
+					if ctl.hdr10() {
+						// The inserted receipt and optional geometry count against
+						// the same AU and unit limits as the original picture.
+						final := hdr
+						if err := final.inspect(format.codec, b, encW, encH, ctl.VideoFormat.MaxAU); err != nil || final.key != key {
+							return encoderFailure{errHDRStream}
+						}
+					}
+				}
+				if limit := ctl.VideoFormat.MaxAU; limit != 0 && len(b) > int(limit) {
+					return errors.New("encoded sample exceeds negotiated AU limit")
 				}
 				// The MFT returns the monotonic capture timestamp of this AU, in 100 ns units.
 				sendStart := time.Now()
@@ -422,7 +462,7 @@ func runSourceWithBackend(ctx context.Context, mode string, force *atomic.Bool, 
 		if desktop != nil {
 			desktop.accepted(time.Now(), ts, pixels)
 		}
-		if enc.nv != nil {
+		if enc.nv != nil || enc.gpu != nil {
 			return drainEncoder()
 		}
 		return nil
@@ -466,8 +506,8 @@ func runSourceWithBackend(ctx context.Context, mode string, force *atomic.Bool, 
 				enc.close()
 				next, err := open(w, h, &desired)
 				if err != nil {
-					if format.codec == "av1" {
-						return fmt.Errorf("reopen AV1 encoder: %w", err)
+					if ctl.hdr10() || format.codec == "av1" {
+						return fmt.Errorf("reopen %s encoder: %w", format.codec, err)
 					}
 					log("encoder rejected requested settings; restoring previous settings: " + err.Error())
 					desired = active
@@ -480,7 +520,7 @@ func runSourceWithBackend(ctx context.Context, mode string, force *atomic.Bool, 
 				}
 				if resized {
 					encW, encH = w, h
-					raw = make([]byte, format.inputBytes(w, h))
+					raw = inputBuffer(w, h)
 				}
 				install(next)
 				resetTickers(desired.fps)

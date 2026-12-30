@@ -1,6 +1,7 @@
 //go:build windows && cgo
 
 #include "nvenc_av1_abi.hpp"
+#include "nvenc_hdr_abi.hpp"
 #include <algorithm>
 #include <cstdlib>
 
@@ -187,3 +188,21 @@ HRESULT Encoder::reconfigure(U fps, U rate, U peak) {
     return S_OK;
 }
 } // namespace nv12av1
+
+// SDK 13 uses explicit depths. The older adapter above retains its own
+// bitfield layout, auto-level selection and SDR colorimetry.
+void nv13::configureAV1(Config &config) {
+    config.profile = nvprobe::av1Main;
+    auto &c = config.codec.av1;
+    c.level = 13; // AV1 seq_level_idx 5.1
+    c.tier = 0;
+    c.flags = nv12av1::repeatSeqHdr | nv12av1::chroma420;
+    c.idrPeriod = config.gop;
+    c.inputBitDepth = c.outputBitDepth = bitDepth10;
+    c.maxTemporalLayersMinus1 = 0;
+    c.temporalLayers = 1;
+    c.primaries = c.matrix = 9;
+    c.transfer = 16;
+    c.colorRange = 0;
+    c.chromaPosition = 1; // CSP_VERTICAL
+}
