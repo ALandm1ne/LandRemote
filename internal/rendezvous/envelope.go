@@ -32,6 +32,11 @@ const (
 	KindReady      = "ready"
 	KindVideoPath  = "video-path"
 	KindInputPath  = "input-path"
+	KindGroupSync  = "group_sync"
+
+	GroupSyncState   = "state"
+	GroupSyncAck     = "ack"
+	GroupSyncRequest = "request"
 
 	ByeLocalClose       = "local_close"
 	ByeReconnectTimeout = "reconnect_timeout"
@@ -123,6 +128,18 @@ type PathPayload struct {
 // StalePayload informs an authenticated peer of the current epoch.
 type StalePayload struct {
 	CurrentEpoch uint64 `json:"current_epoch"`
+}
+
+// GroupSyncPayload travels in a signed KindGroupSync envelope over WireRelay.
+// StateJSON is the signed public group state. A receipt refers to its canonical
+// digest. The recipient must independently check the group signatures and revisions.
+type GroupSyncPayload struct {
+	GroupID       string          `json:"group_id"`
+	Revision      uint64          `json:"revision"`
+	AdminRevision uint64          `json:"admin_revision"`
+	Kind          string          `json:"kind"` // state, ack or request
+	StateJSON     json.RawMessage `json:"state_json,omitempty"`
+	Digest        string          `json:"digest,omitempty"`
 }
 
 // ByePayload always terminates this session ID. A planned update is only
@@ -468,6 +485,13 @@ func canonicalPairBytes(m PairMessage) []byte {
 }
 
 func SignPairMessage(code string, id *Identity, role, label string, now time.Time) (PairMessage, error) {
+	if !ValidPeerRole(role) {
+		return PairMessage{}, errors.New("pair: invalid local role")
+	}
+	if id == nil || len(id.Private) != ed25519.PrivateKeySize || !id.Private.Public().(ed25519.PublicKey).Equal(id.Public) ||
+		DeviceIDFromPublic(id.Public) != id.DeviceID {
+		return PairMessage{}, errors.New("pair: invalid identity")
+	}
 	norm, err := NormalizePairCode(code)
 	if err != nil {
 		return PairMessage{}, err
@@ -500,7 +524,7 @@ func VerifyPairMessage(code string, msg PairMessage, expectedRole string, now ti
 	if err != nil {
 		return nil, err
 	}
-	if msg.Role != expectedRole {
+	if !ValidPeerRole(expectedRole) || msg.Role != expectedRole {
 		return nil, errors.New("pair: unexpected peer role")
 	}
 	if now.IsZero() {

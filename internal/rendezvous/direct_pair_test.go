@@ -29,11 +29,16 @@ type slotOutcome struct {
 
 func testPairSlot(t *testing.T, ctx context.Context, id *Identity, ttl time.Duration) (DirectPairControllerConfig, <-chan slotOutcome) {
 	t.Helper()
+	return testPairSlotWithRole(t, ctx, id, ttl, "")
+}
+
+func testPairSlotWithRole(t *testing.T, ctx context.Context, id *Identity, ttl time.Duration, role string) (DirectPairControllerConfig, <-chan slotOutcome) {
+	t.Helper()
 	ready := make(chan DirectPairControllerConfig, 1)
 	done := make(chan slotOutcome, 1)
 	ctrl := pairTestID(t)
 	go func() {
-		res, err := RunDirectPairHost(ctx, DirectPairHostConfig{Identity: id, Label: "Host", ListenAddr: "localhost:0", TTL: ttl, OnListening: func(addr net.Addr, code string) {
+		res, err := RunDirectPairHost(ctx, DirectPairHostConfig{Identity: id, Role: role, Label: "Host", ListenAddr: "localhost:0", TTL: ttl, OnListening: func(addr net.Addr, code string) {
 			ready <- DirectPairControllerConfig{Identity: ctrl, Addr: addr.String(), Code: code, Label: "Controller"}
 		}})
 		done <- slotOutcome{res, err}
@@ -47,6 +52,36 @@ func testPairSlot(t *testing.T, ctx context.Context, id *Identity, ttl time.Dura
 		t.Fatal("no listener")
 	}
 	return DirectPairControllerConfig{}, nil
+}
+
+func TestDirectPairRequiresMutualBoth(t *testing.T) {
+	host := pairTestID(t)
+	cfg, done := testPairSlotWithRole(t, t.Context(), host, 0, RoleBoth)
+	if result, err := RunDirectPairController(t.Context(), cfg); err == nil || result.Peer.DeviceID != "" {
+		t.Fatal("legacy controller paired with a bidirectional host")
+	}
+	cfg.Role = RoleBoth
+	ctrl, err := RunDirectPairController(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := awaitSlot(t, done)
+	if got.err != nil || got.result.Peer.Role != RoleBoth || ctrl.Peer.Role != RoleBoth ||
+		got.result.SAS != ctrl.SAS || ctrl.SAS != PairSAS(host.Public, cfg.Identity.Public, cfg.Code) {
+		t.Fatal("bidirectional pair mismatch", got.err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cfg, done = testPairSlot(t, ctx, host, 0)
+	cfg.Role = RoleBoth
+	if result, err := RunDirectPairController(ctx, cfg); err == nil || result.Peer.DeviceID != "" {
+		t.Fatal("bidirectional controller paired with a legacy host")
+	}
+	cancel()
+	if got := awaitSlot(t, done); got.err == nil || got.result.Peer.DeviceID != "" {
+		t.Fatal("host accepted mismatched controller")
+	}
 }
 
 func awaitSlot(t *testing.T, done <-chan slotOutcome) slotOutcome {
@@ -184,7 +219,8 @@ func TestDirectPairTamperedSignature(t *testing.T) {
 	defer b.Close()
 	done := make(chan slotOutcome, 1)
 	go func() {
-		res, err := exchangePair(t.Context(), a, host, "", code, key, true)
+		roles, _ := rolesForPair(true, RoleHost)
+		res, err := exchangePair(t.Context(), a, host, "", code, key, roles)
 		done <- slotOutcome{res, err}
 	}()
 	nonce, _ := RandomHex(32)

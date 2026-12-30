@@ -199,6 +199,39 @@ func TestMigrationPreservesRevocationFloor(t *testing.T) {
 	}
 }
 
+func TestBidirectionalMigrationFloor(t *testing.T) {
+	src := testSource(t, "v021")
+	original, err := ImportLegacy(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := src.Files[pairedPeers]
+	f.Data = bytes.Replace(f.Data, []byte(`"controller"`), []byte(`"both"`), 1)
+	src.Files[pairedPeers] = f
+	merged, err := ImportLegacy(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, p := range original.Peers.Peers {
+		if p.Role != rendezvous.RoleController {
+			t.Fatal("legacy pin was upgraded")
+		}
+		p.Role = rendezvous.RoleBoth
+		if merged.Peers.Peers[id] != p || merged.History.History[id] != original.History.History[id] ||
+			merged.History.DenyRevision != original.History.DenyRevision {
+			t.Fatal("bidirectional import changed peer history")
+		}
+	}
+	if !errors.Is(merged.CheckFloor(original), ErrFloor) {
+		t.Fatal("rollback candidate expanded an existing pin")
+	}
+	f.Data = bytes.Replace(f.Data, []byte(`"both"`), []byte(`"other"`), 1)
+	src.Files[pairedPeers] = f
+	if _, err := ImportLegacy(src); err == nil {
+		t.Fatal("accepted unknown role")
+	}
+}
+
 func TestMigrationLimitsAndPinnedAssets(t *testing.T) {
 	for name, limit := range map[string]int{
 		deviceKey: 65536, pairedPeers: 16 << 20, pairingPolicy: 262144, "sas-policy-journal.json": 16384,
