@@ -165,7 +165,8 @@ type
   end;
 
 var
-  UpgradeModePage: TInputOptionWizardPage;
+  UpgradeModePage: TWizardPage;
+  CleanReinstallRadio: TNewRadioButton;
   CleanPrepared: Boolean;
   DesktopTaskResetOnUpgrade: Boolean;
   ServiceWasInstalledBeforeUpgrade, RestoreOnAbort: Boolean;
@@ -280,21 +281,67 @@ begin
   Result := IsUpgrade and not WizardSilent and not IsSupervisedUpdate;
 end;
 
+function CreateUpgradeRadio(const Title: String): TNewRadioButton;
+begin
+  Result := TNewRadioButton.Create(UpgradeModePage);
+  Result.Parent := UpgradeModePage.Surface;
+  Result.Width := UpgradeModePage.SurfaceWidth;
+  Result.Height := ScaleY(22);
+  Result.Font.Style := [fsBold];
+  Result.Caption := Title;
+end;
+
+procedure UpgradeNoteClick(Sender: TObject);
+var
+  Radio: TNewRadioButton;
+begin
+  Radio := TNewRadioButton(TNewStaticText(Sender).FocusControl);
+  Radio.Checked := True;
+  WizardForm.ActiveControl := Radio;
+end;
+
+function CreateUpgradeText(const Text: String; Radio: TNewRadioButton): TNewStaticText;
+begin
+  Result := TNewStaticText.Create(UpgradeModePage);
+  Result.Parent := UpgradeModePage.Surface;
+  Result.WordWrap := True;
+  Result.AutoSize := True;
+  if Radio <> nil then begin
+    Result.Left := ScaleX(22);
+    Result.Top := Radio.Top + Radio.Height + ScaleY(4);
+    Result.FocusControl := Radio;
+    Result.OnClick := @UpgradeNoteClick;
+  end;
+  { Set the wrap width before the caption so AutoSize measures the final height. }
+  Result.Width := UpgradeModePage.SurfaceWidth - Result.Left;
+  Result.Caption := Text;
+end;
+
 procedure InitializeWizard;
+var
+  Prompt, UpgradeInPlaceNote: TNewStaticText;
+  UpgradeInPlaceRadio: TNewRadioButton;
 begin
   if not InteractiveUpgrade then exit;
-  UpgradeModePage := CreateInputOptionPage(wpWelcome, CustomMessage('UpgradeModeTitle'),
-    CustomMessage('UpgradeModeDescription'), CustomMessage('UpgradeModePrompt'), True, False);
-  UpgradeModePage.Add(CustomMessage('UpgradeInPlace') + #13#10 + CustomMessage('UpgradeInPlaceNote'));
-  UpgradeModePage.Add(CustomMessage('CleanReinstall') + #13#10 + CustomMessage('CleanReinstallNote'));
-  UpgradeModePage.SelectedValueIndex := 0;
+  UpgradeModePage := CreateCustomPage(wpWelcome, CustomMessage('UpgradeModeTitle'),
+    CustomMessage('UpgradeModeDescription'));
+  Prompt := CreateUpgradeText(CustomMessage('UpgradeModePrompt'), nil);
+
+  UpgradeInPlaceRadio := CreateUpgradeRadio(CustomMessage('UpgradeInPlace'));
+  UpgradeInPlaceRadio.Top := Prompt.Top + Prompt.Height + ScaleY(16);
+  UpgradeInPlaceNote := CreateUpgradeText(CustomMessage('UpgradeInPlaceNote'), UpgradeInPlaceRadio);
+
+  CleanReinstallRadio := CreateUpgradeRadio(CustomMessage('CleanReinstall'));
+  CleanReinstallRadio.Top := UpgradeInPlaceNote.Top + UpgradeInPlaceNote.Height + ScaleY(20);
+  CreateUpgradeText(CustomMessage('CleanReinstallNote'), CleanReinstallRadio);
+  UpgradeInPlaceRadio.Checked := True;
 end;
 
 function CleanRequested: Boolean;
 begin
   Result := False;
   if WizardSilent or IsSupervisedUpdate or (UpgradeModePage = nil) then exit;
-  Result := UpgradeModePage.SelectedValueIndex = 1;
+  Result := CleanReinstallRadio.Checked;
 end;
 
 function ShouldCreateDesktopIcon: Boolean;
