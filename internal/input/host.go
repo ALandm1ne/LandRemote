@@ -51,6 +51,10 @@ type control struct {
 
 type Host struct {
 	mobile                 *MobileExecution
+	game                   *GameSession
+	gameBusy               bool // device reserved until an in-flight batch is reconciled
+	gameIDs                map[uint64]struct{}
+	motionBudget           tokenBucket
 	seen                   Observation // local diagnostics only; never consulted by a gate
 	mu                     sync.Mutex
 	device                 Device
@@ -82,6 +86,9 @@ func NewHostAt(device Device, clock Clock, base uint64) *Host {
 
 // barrier invalidates outstanding receipts and queued input before resuming.
 func (h *Host) barrier() {
+	if h.game != nil {
+		h.stopGame()
+	}
 	if h.mobile != nil && h.last.Serial != 0 {
 		h.mobile.Close()
 	}
@@ -159,6 +166,9 @@ func (h *Host) SetView(v ViewState) error {
 	if !v.Focused {
 		v.Mode = Desktop
 	}
+	if h.game != nil && v.Focused {
+		return ErrPaused // only a local transition may change an active v1 lease
+	}
 	if v.Focused {
 		h.seen.FocusSeen = true
 	}
@@ -169,7 +179,7 @@ func (h *Host) SetView(v ViewState) error {
 	return nil
 }
 func (h *Host) eligible() bool {
-	return (h.mobile == nil || !h.mobile.Closed()) && h.granted && !h.closed && h.view.Focused && h.picture.valid() && h.device != nil
+	return (!h.gameBusy || h.game != nil) && (h.mobile == nil || !h.mobile.Closed()) && h.granted && !h.closed && h.view.Focused && h.picture.valid() && h.device != nil
 }
 
 // ActivePresentation checks the current presentation without extending its lifetime.
@@ -258,13 +268,20 @@ func (h *Host) NotPresented(epoch uint64) error {
 	if epoch != h.last.Epoch {
 		return ErrFrame
 	}
-	if h.ready {
+	if h.ready || h.game != nil {
 		h.barrier()
 	}
 	return nil
 }
 
 func (h *Host) gate(epoch uint64) error {
+	if h.game != nil || h.gameBusy {
+		return ErrPaused
+	}
+	return h.presentationGate(epoch)
+}
+
+func (h *Host) presentationGate(epoch uint64) error {
 	h.expire()
 	if !h.ready {
 		return ErrPaused
@@ -277,7 +294,7 @@ func (h *Host) gate(epoch uint64) error {
 func (h *Host) Heartbeat(epoch uint64) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if err := h.gate(epoch); err != nil {
+	if err := h.presentationGate(epoch); err != nil {
 		return err
 	}
 	h.deadline = h.clock.Now().Add(InputTimeout)
