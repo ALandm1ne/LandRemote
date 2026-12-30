@@ -536,6 +536,14 @@ func validHEVCNAL(u []byte) bool {
 	return len(u) >= 3 && u[0]&0x81 == 0 && u[1]>>3 == 0 && u[1]&7 != 0
 }
 
+// InspectStrictHEVCRestart checks a self-contained IDR at a recovery boundary.
+// The legacy InspectKeyFrame keeps its broader IRAP semantics.
+func InspectStrictHEVCRestart(au []byte, limits HEVCStreamLimits) (HEVCStreamInfo, bool) {
+	var inspector HEVCRestartInspector
+	info, err := inspector.Inspect(au, limits)
+	return info, err == nil && info.StrictIDR
+}
+
 // InspectKeyFrame requires in-band configuration before the first picture.
 func InspectKeyFrame(codec string, au []byte) (isKey, usable bool) {
 	if codec == "av1" {

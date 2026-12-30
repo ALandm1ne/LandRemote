@@ -1,4 +1,5 @@
 #include "remote_video_decoder.h"
+#include "quick_soft_output.h"
 #include <QtTest>
 #include <appmodel.h>
 #include <array>
@@ -19,12 +20,17 @@ public:
     static auto closedFeed() {
         return std::shared_ptr<D3D11SurfaceFeed>(new D3D11SurfaceFeed(nullptr));
     }
+    static auto openFeed(QQuickItem &receiver) {
+        return std::shared_ptr<D3D11SurfaceFeed>(new D3D11SurfaceFeed(&receiver));
+    }
+    static auto take(D3D11SurfaceFeed &feed) { return feed.take(); }
 };
 }
 
 namespace {
 // Feed repeated random-access units to accommodate decoder buffering.
-HRESULT decodeFirstSurface(LRCodec *codec, const QByteArray &unit, SurfaceLease &lease)
+template<class Pop>
+HRESULT decodeFirst(LRCodec *codec, const QByteArray &unit, Pop pop)
 {
     QElapsedTimer timer;
     timer.start();
@@ -37,11 +43,16 @@ HRESULT decodeFirstSurface(LRCodec *codec, const QByteArray &unit, SurfaceLease 
             if (hr == S_OK) ++sent;
             else if (hr != LR_NO_CREDIT && hr != LR_NOT_ACCEPTING) return hr;
         }
-        const auto hr = lr_pop_surface(codec, &lease.frame);
+        const auto hr = pop();
         if (hr != S_FALSE) return hr;
         QTest::qSleep(1);
     }
     return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+}
+
+HRESULT decodeFirstSurface(LRCodec *codec, const QByteArray &unit, SurfaceLease &lease)
+{
+    return decodeFirst(codec, unit, [&] { return lr_pop_surface(codec, &lease.frame); });
 }
 
 // 64x64 yuv444p, Y=126, alternating columns U=80/176, V=176/80.
@@ -216,7 +227,10 @@ private slots:
         const auto nv12 = planNv12Blit(request, {640, 480}, DXGI_FORMAT_NV12);
         const auto ayuv = planNv12Blit(request, {640, 480}, DXGI_FORMAT_AYUV);
         const auto rgba = planNv12Blit(request, {640, 480}, DXGI_FORMAT_R8G8B8A8_UNORM);
-        QVERIFY(nv12 && ayuv && rgba);
+        const auto packed = planSurfaceBlit(request, {641, 481}, DXGI_FORMAT_R8G8B8A8_UINT);
+        QVERIFY(nv12 && ayuv && rgba && packed);
+        QCOMPARE(packed->sourceRectPx.x, 3);
+        QCOMPARE(packed->sourceRectPx.y, 5);
         QCOMPARE(nv12->sourceRectPx.x % 2, 0);
         QCOMPARE(nv12->sourceRectPx.y % 2, 0);
         QCOMPARE(ayuv->sourceRectPx.x, 3);
@@ -233,6 +247,41 @@ private slots:
         QCOMPARE(rgbOdd->output, QSize(641,481));
         QCOMPARE(resolveSourceColorSpace(LR_COLOR_MATRIX_RGB, LR_COLOR_RANGE_FULL),
                  DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+    }
+
+    void oversizedFit()
+    {
+        ViewportRequest request;
+        request.canvas = {7680, 4320};
+        const auto plan = planSurfaceBlit(request, {1920, 1080}, DXGI_FORMAT_R8G8B8A8_UINT);
+        QVERIFY(plan && plan->budgetLimited);
+        QCOMPARE(plan->output, QSize(1920, 1080));
+        QCOMPARE(plan->viewport.layout.destRectPx.width, 7680.);
+        QVERIFY(!plan->viewport.nearest);
+    }
+
+    void independentBackendSelection()
+    {
+        DecodeOptions options;
+        options.avx2 = options.packedPS = true;
+        DecodeCapabilities caps;
+        auto select = [&](bool hardware = false) {
+            return selectQuickDecodePath(caps, LR_VIDEO_CODEC_HEVC, LR_CHROMA_444, 8, hardware, options);
+        };
+        caps.hevc444Software = true;
+        caps.packedPS = true;
+        QCOMPARE(select(), DecodePath::SoftwarePackedPS); // no VP
+        QCOMPARE(select(true), DecodePath::Unsupported);
+        caps.ayuvVP = caps.hevc444Dxva = true;
+        QCOMPARE(select(true), DecodePath::HardwareVP);
+        caps.rgbaVP = caps.avx2 = true;
+        QCOMPARE(select(), DecodePath::SoftwarePackedPS);
+        options.packedPS = false;
+        QCOMPARE(select(), DecodePath::SoftwareAvx2VP);
+        options.avx2 = false;
+        QCOMPARE(select(), DecodePath::SoftwareScalarVP);
+        caps.rgbaVP = false;
+        QCOMPARE(select(), DecodePath::Unsupported);
     }
 
     void apertureAndFallback()
@@ -582,8 +631,127 @@ private slots:
         verifyStripes(device.Get(), frame.texture);
     }
 
+    void privateSoftwareOutput_data()
+    {
+        QTest::addColumn<int>("pathId");
+        QTest::newRow("scalar") << int(DecodePath::SoftwareScalarVP);
+        QTest::newRow("simd") << int(DecodePath::SoftwareAvx2VP);
+        QTest::newRow("packed") << int(DecodePath::SoftwarePackedPS);
+    }
+
+    void privateSoftwareOutput()
+    {
+        QFETCH(int, pathId);
+        const auto path = DecodePath(pathId);
+        const bool packed = path == DecodePath::SoftwarePackedPS;
+        QCOMPARE(lr_start(), S_OK);
+        const auto stop = qScopeGuard([] { lr_stop(); });
+        ComPtr<ID3D11Device> device;
+        if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
+                                    D3D11_SDK_VERSION, &device, nullptr, nullptr)))
+            QSKIP("D3D11 hardware unavailable");
+        LRCodec *raw = nullptr;
+        char name[600]{};
+        const HRESULT open = lr_open_software_hevc444_decoder(device.Get(), &raw, name, sizeof(name));
+        std::unique_ptr<LRCodec, decltype(&lr_free_codec)> codec(raw, lr_free_codec);
+        if (open == MF_E_TOPO_CODEC_NOT_FOUND) QSKIP("Software HEVC MFT unavailable");
+        QCOMPARE(open, S_OK);
+        QCOMPARE(setDecodeLimits(raw, 64, 64, 4u << 20), S_OK);
+        Nv12Presenter presenter(device.Get(), pixelBudget(raw));
+        if (packed && FAILED(presenter.checkConversion(DXGI_FORMAT_R8G8B8A8_UINT)))
+            QSKIP("Packed UINT shader unavailable");
+        QuickSoftPicture picture;
+        QCOMPARE(decodeFirst(raw, stripes, [&] { return popQuickSoftwarePicture(raw, picture).hr; }), S_OK);
+        QVERIFY(picture.buffer && picture.storage != SoftOutputStorage::None);
+        QCOMPARE(picture.layout.width, 64);
+        QCOMPARE(picture.layout.height, 64);
+        QCOMPARE(picture.pts100ns, 0);
+        SurfaceLease forbidden;
+        QCOMPARE(lr_pop_surface(raw, &forbidden.frame), MF_E_INVALIDREQUEST);
+        LRDecodeTransfers transfers{};
+        lr_decode_transfers(raw, &transfers);
+        QCOMPARE(transfers.uploaded_frames, 0u);
+        QuickSurface input;
+        QCOMPARE(materializeQuickPicture(raw, picture, path, presenter, input), S_OK);
+        picture = {};
+        lr_decode_transfers(raw, &transfers);
+        QCOMPARE(transfers.uploaded_frames, packed ? 0u : 1u);
+        if (!packed) {
+            QVERIFY(input.surface && !input.packed);
+            verifyStripes(device.Get(), input.surface->frame.texture);
+            return;
+        }
+        QVERIFY(input.packed && !input.surface);
+        landremote::render::SurfaceFrame frame;
+        QCOMPARE(presenter.prepareQuick(input, {}, frame), S_FALSE);
+        QVERIFY(!frame.texture && !frame.lease);
+        HRESULT hr;
+        while ((hr = presenter.pollProof(frame)) == S_FALSE) QTest::qSleep(1);
+        QCOMPARE(hr, S_OK);
+        verifyStripes(device.Get(), frame.texture.Get());
+    }
+
+    void softwareWorker()
+    {
+        using namespace landremote::render;
+        ComPtr<ID3D11Device> device;
+        if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
+                                    D3D11_SDK_VERSION, &device, nullptr, nullptr)))
+            QSKIP("D3D11 hardware unavailable");
+        // Exercise real software decoding even if this GPU can decode HEVC 444.
+        auto open = [](ID3D11Device *gpu, int codec, int chroma, const DecodeLimits &limits,
+                       const std::shared_ptr<PixelBudget> &budget, bool, LRCodec **out, QuickOutput &output) {
+            return openQuickDecoder(gpu, codec, chroma, limits, budget, true, out, output);
+        };
+        QQuickItem receiver;
+        const auto feed = SurfaceFeedTestAccess::openFeed(receiver);
+        std::atomic<HRESULT> failure{S_OK};
+        RemoteVideoDecoder worker(device.Get(), feed, [] {}, [&](HRESULT hr, DecoderFailure) { failure = hr; },
+                                  std::make_shared<DecoderClock>(), open);
+        VideoStreamConfig cfg;
+        cfg.configId = 9; cfg.epoch = 11; cfg.maxAU = 4 << 20;
+        cfg.codec = "hevc"; cfg.profile = "main_444"; cfg.chroma = "4:4:4";
+        cfg.bitDepth = 8; cfg.framing = "annexb";
+        ConfigureTicket ticket;
+        auto future = worker.configureAsync(cfg, &ticket);
+        QVERIFY(future.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+        const auto result = future.get();
+        if (result.hr == MF_E_TOPO_CODEC_NOT_FOUND) QSKIP("Software HEVC MFT unavailable");
+        QCOMPARE(result.hr, S_OK);
+        QVERIFY(result.ok);
+        QCOMPARE(result.ticket.decoderGeneration, ticket.decoderGeneration);
+        QCOMPARE(worker.activeDecoderMode(), QStringLiteral("software"));
+        const bool packed = result.path == DecodePath::SoftwarePackedPS;
+        if (decodeOptions().packedPS && Nv12Presenter(device.Get()).checkConversion(DXGI_FORMAT_R8G8B8A8_UINT) == S_OK)
+            QVERIFY(packed);
+        else
+            QVERIFY(result.path == DecodePath::SoftwareAvx2VP || result.path == DecodePath::SoftwareScalarVP);
+        for (int i = 1; i <= 8; ++i) {
+            VideoAU au{stripes, {}, true, cfg.configId, cfg.epoch, LR_VIDEO_CODEC_HEVC};
+            au.meta.seq = i;
+            au.meta.receivedNs = 1000000000LL + i * 16666667LL;
+            QVERIFY(worker.submit(std::move(au)));
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(feed->stats().submitted > 0 || FAILED(failure.load()), 5000);
+        QCOMPARE(failure.load(), S_OK);
+        auto frame = SurfaceFeedTestAccess::take(*feed);
+        QVERIFY(frame && frame->texture && frame->lease && frame->viewport);
+        QCOMPARE(frame->meta.configId, cfg.configId);
+        QCOMPARE(frame->meta.epoch, cfg.epoch);
+        QVERIFY(frame->meta.seq >= 1 && frame->meta.seq <= 8);
+        QCOMPARE(frame->meta.receivedNs, qint64(1000000000LL + frame->meta.seq * 16666667LL));
+        verifyStripes(device.Get(), frame->texture.Get());
+        QTRY_VERIFY_WITH_TIMEOUT(worker.metrics().outcomes[size_t(FrameOutcome::HandedToFeed)] > 0, 2000);
+        const auto stats = worker.metrics();
+        QVERIFY(stats.accepted && stats.decoded && stats.conserved());
+        QVERIFY(stats.logicalUploadBytes >= 64u * 64 * 4);
+        QCOMPARE(stats.cpuConvertBytes, packed ? 0ull : stats.logicalUploadBytes);
+    }
+
     void localProbeMetadata()
     {
+        // No Quick device means a legacy, control-only Hello.
+        QCOMPARE(probeQuickDecodeCaps(nullptr).value("h264").toObject(), QJsonObject({{"nv12", true}}));
         ComPtr<ID3D11Device> device;
         if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
                                     D3D11_SDK_VERSION, &device, nullptr, nullptr)))
@@ -596,7 +764,9 @@ private slots:
         QVERIFY(hevc.value("nv12").isBool());
         const auto av1Nv12 = caps.value("av1").toObject().value("nv12");
         QVERIFY(av1Nv12.isBool());
-        const QJsonObject expected{{"h264", QJsonObject{{"nv12", true}}},
+        const auto h264Nv12 = caps.value("h264").toObject().value("nv12");
+        QVERIFY(h264Nv12.isBool());
+        const QJsonObject expected{{"h264", QJsonObject{{"nv12", h264Nv12}}},
                                    {"hevc", QJsonObject{{"nv12", hevc.value("nv12")}, {"yuv444", mode != "unsupported"}}},
                                    {"av1", QJsonObject{{"nv12", av1Nv12}}}};
         QCOMPARE(caps, expected);
@@ -616,6 +786,10 @@ private slots:
         cfg.codec = "av1"; cfg.framing = "obu-size";
         QCOMPARE(worker.configure(cfg, nullptr), av1Nv12.toBool());
         QCOMPARE(worker.activeDecoderMode(), av1Nv12.toBool() ? QStringLiteral("hardware") : QString{});
+        ++cfg.configId;
+        cfg.codec = "h264"; cfg.framing = "annexb"; cfg.profile = "high";
+        QCOMPARE(worker.configure(cfg, nullptr), h264Nv12.toBool());
+        QCOMPARE(worker.activeDecoderMode(), h264Nv12.toBool() ? QStringLiteral("hardware") : QString{});
         worker.reset();
         QVERIFY(worker.activeDecoderMode().isEmpty());
         QCOMPARE(lr_start(), S_OK);
@@ -626,6 +800,9 @@ private slots:
             const auto open = openQuickSurfaceDecoderEx(device.Get(), id, LR_CHROMA_420, &raw, name, sizeof(name));
             std::unique_ptr<LRCodec, decltype(&lr_free_codec)> codec(raw, lr_free_codec);
             if (SUCCEEDED(open)) QVERIFY(codec && lr_codec_is_hardware(raw));
+            if (id == LR_VIDEO_CODEC_H264)
+                QCOMPARE(h264Nv12.toBool(), SUCCEEDED(open) &&
+                         SUCCEEDED(Nv12Presenter(device.Get()).checkConversion(DXGI_FORMAT_NV12)));
             if (id == LR_VIDEO_CODEC_AV1)
                 QCOMPARE(av1Nv12.toBool(), SUCCEEDED(open) &&
                          SUCCEEDED(Nv12Presenter(device.Get()).checkConversion(DXGI_FORMAT_NV12)));

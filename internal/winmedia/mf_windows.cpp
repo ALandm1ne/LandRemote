@@ -21,7 +21,14 @@
 #include <stdio.h>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <memory>
+
+namespace decode = landremote::decoder;
+using decode::PumpResult;
+using decode::PumpStatus;
+using decode::SoftPicture;
+using decode::SoftOutputStorage;
 
 // Resolve optional Media Foundation only when P1 starts. A Windows N machine
 // can still launch the program and run P0; never install a feature on its behalf.
@@ -134,17 +141,24 @@ struct QueueFence final : IMFAsyncCallback {
         armed = true;
         return S_OK;
     }
-    void join() {
-        if (armed) {
-            SetEvent(trigger);
-            WaitForSingleObject(passed, INFINITE);
-        }
+    bool join() {
+        return !armed || (SetEvent(trigger) && WaitForSingleObject(passed, 2000) == WAIT_OBJECT_0);
     }
+};
+
+// Only referenced by the codec and any picture which still owns this buffer.
+// The shared ownership count is checked on the codec's single producer thread.
+struct decode::AyuvSlot {
+    decode::PixelReservation reservation;
+    Ptr<IMFMediaBuffer> buffer;
+    DWORD bytes = 0, alignment = 0;
+    bool invalidated = false;
 };
 
 // One producer owns the pool. A lease holds the second reference until the
 // last presenter blit / retained redraw releases it, even across codec teardown.
 struct LRUploadSlot {
+    decode::PixelReservation reservation;
     Ptr<ID3D11Texture2D> texture;
     std::atomic<unsigned> refs{1};
     void Release() {
@@ -158,6 +172,9 @@ static GUID codedType(int codec) {
     return MFVideoFormat_H264;
 }
 
+// A wedged asynchronous queue may still hold borrowed transform references.
+// Never destroy those owners or keep opening replacements on that queue.
+static std::atomic<unsigned> stalledQueues{0};
 struct LRCodec {
     int level = 52;
     int codec = LR_VIDEO_CODEC_H264;
@@ -176,8 +193,17 @@ struct LRCodec {
     Ptr<IMFMediaEventGenerator> events;
     Ptr<ICodecAPI> api;
     Ptr<IMFSample> decoded;
-    Ptr<IMFMediaBuffer> ayuvBuffer;
-    DWORD ayuvBytes = 0, ayuvAlignment = 0;
+    std::shared_ptr<decode::PixelBudget> budget;
+    std::shared_ptr<decode::AyuvSlot> ayuvPool[2];
+    uint32_t maxWidth = 3840, maxHeight = 2160, maxAU = 4u << 20;
+    enum class Consumer { None, Ordinary, Private } consumer = Consumer::None;
+    unsigned formatChanges = 0;
+    bool inputAccepted = false;
+    struct {
+        HRESULT latencyAttribute = E_NOTIMPL, latencyOption = E_NOTIMPL, siting = E_NOTIMPL;
+        HRESULT supported = E_NOTIMPL, modifiable = E_NOTIMPL, set = E_NOTIMPL, get = E_NOTIMPL;
+        LONG actualWorkers = 0;
+    } tuningResult;
     std::unique_ptr<BYTE[]> scratch;
     DWORD scratchSize = 0;
     DWORD in = 0, out = 0;
@@ -193,7 +219,8 @@ struct LRCodec {
     LRColorMatrix matrix = LR_COLOR_MATRIX_UNKNOWN;
     LRColorRange range = LR_COLOR_RANGE_UNKNOWN;
     LRDecodeTransfers transfers{};
-    ~LRCodec() {
+    unsigned queueClass() const { return 1u << (2 * codec + int(enc)); }
+    bool shutdown() {
         decoded.reset();
         if (started && m.p) {
             m->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
@@ -206,7 +233,10 @@ struct LRCodec {
         // ShutdownObject invalidates the callback's owner, but cannot recall
         // an Invoke that already borrowed it. Keep the final COM references
         // (including the owner's critical section) alive past that queue turn.
-        if (fence.p) fence->join();
+        if (fence.p && !fence->join()) {
+            stalledQueues.fetch_or(queueClass());
+            return false;
+        }
         api.reset();
         events.reset();
         m.reset();
@@ -216,6 +246,7 @@ struct LRCodec {
         context.reset();
         device.reset();
         if (callbackQueue) mf().unlockQueue(callbackQueue);
+        return true;
     }
     HRESULT bindCallbackQueue() {
         Ptr<LRRealTimeClientEx> rt;
@@ -232,7 +263,7 @@ struct LRCodec {
     HRESULT poll() {
         if (!events.p)
             return S_OK;
-        for (;;) {
+        for (int i = 0; i < 64; ++i) {
             Ptr<IMFMediaEvent> ev;
             HRESULT hr = events->GetEvent(MF_EVENT_FLAG_NO_WAIT, ev.put());
             if (hr == MF_E_NO_EVENTS_AVAILABLE)
@@ -243,13 +274,18 @@ struct LRCodec {
             CHECK(status);
             MediaEventType type;
             CHECK(ev->GetType(&type));
-            if (type == METransformNeedInput)
+            if (type == METransformNeedInput) {
+                if (needs == INT_MAX) return E_UNEXPECTED;
                 ++needs;
-            if (type == METransformHaveOutput)
+            }
+            if (type == METransformHaveOutput) {
+                if (has == INT_MAX) return E_UNEXPECTED;
                 ++has;
+            }
             if (type == MEError)
                 return E_FAIL;
         }
+        return S_OK; // Bound a single poll even if new events arrive continuously.
     }
     HRESULT option(const GUID &key, ULONG val, bool boolean = false) {
         if (!api.p) return E_NOINTERFACE;
@@ -260,6 +296,21 @@ struct LRCodec {
         else
             v.ulVal = val;
         return api->SetValue(&key, &v); // Optional on vendor MFTs.
+    }
+    void requestWorkers(LONG count) {
+        if (!api.p || !count) return;
+        const auto &key = CODECAPI_AVDecNumWorkerThreads;
+        tuningResult.supported = api->IsSupported(&key);
+        tuningResult.modifiable = api->IsModifiable(&key);
+        VARIANT value{};
+        value.vt = VT_I4;
+        value.lVal = count;
+        tuningResult.set = api->SetValue(&key, &value);
+        VARIANT active{};
+        tuningResult.get = api->GetValue(&key, &active);
+        if (SUCCEEDED(tuningResult.get) && active.vt == VT_I4)
+            tuningResult.actualWorkers = active.lVal;
+        VariantClear(&active);
     }
     void useDevice(ID3D11Device *shared) {
         shared->AddRef();
@@ -321,12 +372,18 @@ struct LRCodec {
         return S_OK;
     }
     HRESULT readDecodedLayout(IMFMediaType *mt, bool isAYUV) {
+        GUID actual{};
+        CHECK(mt->GetGUID(MF_MT_SUBTYPE, &actual));
+        if (actual != (isAYUV ? MFVideoFormat_AYUV : MFVideoFormat_NV12))
+            return MF_E_INVALIDMEDIATYPE;
         UINT64 size = 0;
-        if (mt->GetUINT64(MF_MT_FRAME_SIZE, &size) == MF_E_ATTRIBUTENOTFOUND) {
+        HRESULT sizeHr = mt->GetUINT64(MF_MT_FRAME_SIZE, &size);
+        if (sizeHr == MF_E_ATTRIBUTENOTFOUND) {
             // The Microsoft decoder advertises a provisional NV12 type before the SPS.
-            if (!codedW) return S_OK;
+            if (!started) return S_OK;
             return MF_E_INVALIDMEDIATYPE;
         }
+        CHECK(sizeHr);
         if (surfaceMode) {
             UINT32 interlace = MFVideoInterlace_Unknown;
             HRESULT hr = mt->GetUINT32(MF_MT_INTERLACE_MODE, &interlace);
@@ -367,8 +424,7 @@ struct LRCodec {
             }
         }
         int w = int(size >> 32), h = int(UINT32(size));
-        const bool packed = isAYUV && software444();
-        if (w <= 0 || h <= 0 || w > 16384 || h > 16384 || (!packed && !frameBytes(w, h)))
+        if (w <= 0 || h <= 0 || w > 16384 || h > 16384 || (!isAYUV && !frameBytes(w, h)))
             return MF_E_INVALIDMEDIATYPE;
         MFVideoArea aperture{};
         UINT32 n = 0;
@@ -385,28 +441,40 @@ struct LRCodec {
         int visibleW = aperture.Area.cx, visibleH = aperture.Area.cy;
         if (!surfaceMode) { visibleW &= ~1; visibleH &= ~1; }
         if (aperture.OffsetX.fract || aperture.OffsetY.fract || x < 0 || y < 0 ||
-            (!packed && ((x | y | visibleW | visibleH) & 1)) ||
+            (!isAYUV && ((x | y | visibleW | visibleH) & 1)) ||
             visibleW <= 0 || visibleH <= 0 || visibleW > w - x || visibleH > h - y)
             return MF_E_INVALIDMEDIATYPE;
         UINT32 stride;
         // Microsoft.HEVCVideoExtension sets MF_MT_DEFAULT_STRIDE to coded width (w)
         // instead of packed byte stride (4 * w) on AYUV types both before and after
-        // stream change. Normalize that quirk to 4 * w; readAYUV still validates
+        // stream change. Normalize that quirk to 4 * w; withLockedAyuv validates
         // actual buffer/2D-pitch bounds before reading pixels.
-        if (FAILED(mt->GetUINT32(MF_MT_DEFAULT_STRIDE, &stride)) ||
-            (isAYUV && stride == UINT32(w)))
+        hr = mt->GetUINT32(MF_MT_DEFAULT_STRIDE, &stride);
+        if (hr != MF_E_ATTRIBUTENOTFOUND) CHECK(hr);
+        if (hr == MF_E_ATTRIBUTENOTFOUND || (isAYUV && stride == UINT32(w)))
             stride = isAYUV ? 4 * w : w;
-        if (stride < UINT32(isAYUV ? 4 * w : w) || stride > INT_MAX ||
-            uint64_t(stride) * (isAYUV ? h : h + h / 2) > UINT32_MAX)
+        if (isAYUV) {
+            const decode::AyuvLayout layout{w, h, int32_t(stride), x, y, visibleW, visibleH, matrix, range};
+            if (!decode::validAyuvLayout(layout, maxWidth, maxHeight))
+                return MF_E_INVALIDMEDIATYPE;
+        } else if (stride < UINT32(w) || stride > INT_MAX ||
+                   uint64_t(stride) * (h + h / 2) > UINT32_MAX) {
             return MF_E_INVALIDMEDIATYPE;
+        }
         codedW = w; codedH = h; pitch = int(stride);
         apX = x; apY = y; width = visibleW; height = visibleH;
         return S_OK;
     }
     HRESULT setDecodedType() {
+        // Invalidate the old layout before negotiation. A failed change can
+        // never leave a usable AYUV flag or dimensions from the prior type.
+        outputAYUV = false;
+        codedW = codedH = width = height = pitch = apX = apY = 0;
+        for (auto &slot : ayuvPool)
+            if (slot.use_count() == 1) slot.reset();
         auto trySubtype = [&](GUID wanted) -> HRESULT {
             const bool isAYUV = wanted == MFVideoFormat_AYUV;
-            for (DWORD i = 0;; ++i) {
+            for (DWORD i = 0; i < 128; ++i) {
                 Ptr<IMFMediaType> mt;
                 HRESULT hr = m->GetOutputAvailableType(out, i, mt.put());
                 if (FAILED(hr)) return hr;
@@ -415,11 +483,13 @@ struct LRCodec {
                     continue;
                 hr = m->SetOutputType(out, mt.p, 0);
                 if (SUCCEEDED(hr)) {
-                    outputAYUV = isAYUV;
                     if (supportsExplicitColor) CHECK(m->GetOutputCurrentType(out, mt.put()));
-                    return readDecodedLayout(mt.p, isAYUV);
+                    CHECK(readDecodedLayout(mt.p, isAYUV));
+                    outputAYUV = isAYUV;
+                    return S_OK;
                 }
             }
+            return MF_E_INVALIDMEDIATYPE;
         };
         HRESULT hr = trySubtype(rawType());
         // Before receiving a 4:4:4 SPS, Microsoft's H.265 MFT often advertises only NV12.
@@ -449,7 +519,11 @@ static HRESULT type(IMFMediaType **dst, const LRCodec &c, bool coded) {
     CHECK(t->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235));
     return coded ? S_OK : t->SetUINT32(MF_MT_DEFAULT_STRIDE, c.width);
 }
-static HRESULT setup(LRCodec *c, IMFActivate *act, bool tryDXVA, bool requireDXVA, ID3D11Device *shared, UINT32 target, UINT32 peak) {
+static HRESULT setup(LRCodec *c, IMFActivate *act, bool tryDXVA, bool requireDXVA, ID3D11Device *shared,
+                     UINT32 target, UINT32 peak, const decode::DecoderTuningV1 &tuning) {
+    // Before enableDXVA(), !dxva is true even for hardware candidates.
+    const bool softwareCandidate = !tryDXVA && !c->enc && shared && c->codec == LR_VIDEO_CODEC_HEVC && c->ayuv;
+    const UINT32 lowLatency = softwareCandidate ? tuning.lowLatency : TRUE;
     CHECK(act->ActivateObject(__uuidof(IMFTransform), c->m.out()));
     act->AddRef();
     c->activation.p=act;
@@ -458,17 +532,19 @@ static HRESULT setup(LRCodec *c, IMFActivate *act, bool tryDXVA, bool requireDXV
         UINT32 async = 0;
         attrs->GetUINT32(MF_TRANSFORM_ASYNC, &async);
         if (async) {
+            if (stalledQueues.load() & c->queueClass()) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
             CHECK(attrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE));
             CHECK(c->m->QueryInterface(__uuidof(IMFMediaEventGenerator), c->events.out()));
             CHECK(c->bindCallbackQueue());
         }
-        attrs->SetUINT32(MF_LOW_LATENCY, TRUE);
+        c->tuningResult.latencyAttribute = attrs->SetUINT32(MF_LOW_LATENCY, lowLatency);
     }
     HRESULT ids = c->m->GetStreamIDs(1, &c->in, 1, &c->out);
     if (ids != E_NOTIMPL)
         CHECK(ids);
     c->m->QueryInterface(LR_CODEC_API_IID, c->api.out());
-    c->option(CODECAPI_AVLowLatencyMode, 1, true);
+    c->tuningResult.latencyOption = c->option(CODECAPI_AVLowLatencyMode, lowLatency, true);
+    if (softwareCandidate) c->requestWorkers(tuning.workerThreads);
     Ptr<IMFMediaType> compressed, raw;
     CHECK(type(compressed.put(), *c, true));
     if (c->enc) {
@@ -507,14 +583,24 @@ static HRESULT setup(LRCodec *c, IMFActivate *act, bool tryDXVA, bool requireDXV
             if (requireDXVA) {
                 CHECK(hr);
             }
-        } else if (c->software444()) {
+        } else if (softwareCandidate) {
             // Only the uploader uses D3D11. Never install a manager on this MFT.
             c->useDevice(shared);
             CHECK(c->protectContext(true));
+            c->budget = std::make_shared<decode::PixelBudget>();
+            c->tuningResult.siting = compressed->SetUINT32(MF_MT_VIDEO_CHROMA_SITING,
+                                                           MFVideoChromaSubsampling_Cosited);
         }
         if (c->codec == LR_VIDEO_CODEC_H264 && !c->dxva)
             c->option(CODECAPI_AVDecVideoAcceleration_H264, 0, true);
-        CHECK(c->m->SetInputType(c->in, compressed.p, 0));
+        HRESULT hr = c->m->SetInputType(c->in, compressed.p, 0);
+        if (FAILED(hr) && SUCCEEDED(c->tuningResult.siting)) {
+            // A decoder may reject this optional input hint on a provisional type.
+            CHECK(compressed->DeleteItem(MF_MT_VIDEO_CHROMA_SITING));
+            c->tuningResult.siting = hr;
+            hr = c->m->SetInputType(c->in, compressed.p, 0);
+        }
+        CHECK(hr);
         CHECK(c->setDecodedType());
     }
     CHECK(c->m->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0));
@@ -539,11 +625,12 @@ extern "C" int32_t lr_test_set_bitrate(LRCodec *c, uint32_t target, uint32_t pea
 static HRESULT openCodec(int encode, int width, int height, int fps, uint32_t bitrate, uint32_t peak, int level, int allow_hw,
                          LRCodec **out, char *name, int cap, int32_t *hw_fallback, uint32_t *bitrate_limit,
                          ID3D11Device *shared, bool supportsExplicitColor = false,
-                         int codec = LR_VIDEO_CODEC_H264, int chroma = LR_CHROMA_420) {
+                         int codec = LR_VIDEO_CODEC_H264, int chroma = LR_CHROMA_420,
+                         const decode::DecoderTuningV1 &tuning = {}) {
     const bool hevc = codec == LR_VIDEO_CODEC_HEVC;
     const bool av1 = codec == LR_VIDEO_CODEC_AV1;
     const bool ayuv = chroma == LR_CHROMA_444;
-    if (!out || !name || cap < 1 || !hw_fallback || !bitrate_limit ||
+    if (!out || !name || cap < 1 || !hw_fallback || !bitrate_limit || !tuning.valid() ||
         (!hevc && !av1 && codec != LR_VIDEO_CODEC_H264) || (av1 && encode) ||
         (chroma != LR_CHROMA_420 && !(hevc && ayuv && shared && !encode))) return E_INVALIDARG;
     *out = nullptr;
@@ -602,7 +689,7 @@ static HRESULT openCodec(int encode, int width, int height, int fps, uint32_t bi
             }
             if (encode) c->level = level;
             const bool tryDXVA = !encode && path != Software;
-            last = setup(c, a[i], tryDXVA, tryDXVA && (shared || path == DXVA), shared, bitrate, peak);
+            last = setup(c, a[i], tryDXVA, tryDXVA && (shared || path == DXVA), shared, bitrate, peak, tuning);
             if (path != Software && FAILED(last) && last != MF_E_TOPO_CODEC_NOT_FOUND)
                 hardwareError = last;
             if (SUCCEEDED(last)) {
@@ -620,7 +707,7 @@ static HRESULT openCodec(int encode, int width, int height, int fps, uint32_t bi
                 *out = c;
                 break;
             }
-            delete c;
+            lr_free_codec(c);
         }
         for (UINT32 i = 0; i < n; i++)
             a[i]->Release();
@@ -674,13 +761,33 @@ extern "C" int32_t lr_open_software_hevc444_decoder(ID3D11Device *device, LRCode
                      device, true, LR_VIDEO_CODEC_HEVC, LR_CHROMA_444);
 }
 extern "C" int lr_codec_is_hardware(const LRCodec *c) { return c && c->hardware; }
-extern "C" void lr_free_codec(LRCodec *c) { delete c; }
+extern "C" void lr_free_codec(LRCodec *c) {
+    // A timed-out queue is quarantined until process exit. Its callback and
+    // every COM object it could still reference remain owned together.
+    if (c && c->shutdown()) delete c;
+}
+std::shared_ptr<decode::PixelBudget> decode::pixelBudget(LRCodec *c) {
+    if (!c) return {};
+    if (!c->budget) c->budget = std::make_shared<PixelBudget>();
+    return c->budget;
+}
+int32_t decode::setDecodeLimits(LRCodec *c, uint32_t maxWidth, uint32_t maxHeight, uint32_t maxAU,
+                                const std::shared_ptr<PixelBudget> &budget) {
+    if (!c || c->enc || !maxWidth || !maxHeight || !maxAU) return E_INVALIDARG;
+    if (c->inputAccepted || c->consumer != LRCodec::Consumer::None) return MF_E_INVALIDREQUEST;
+    c->maxWidth = std::min(maxWidth, 3840u);
+    c->maxHeight = std::min(maxHeight, 2160u);
+    c->maxAU = std::min(maxAU, 4u << 20);
+    if (budget) c->budget = budget;
+    return S_OK;
+}
 // nextSample polls NeedInput events even when no output is ready.
 extern "C" int lr_has_input_credit(LRCodec *c) { return !c->events.p || c->needs > 0; }
 extern "C" int32_t lr_push(LRCodec *c, const uint8_t *data, int len, int64_t ts, int key,
                            int32_t *force_status) {
     *force_status = S_OK;
-    if (len <= 0 || (c->enc && size_t(len) != frameBytes(c->width, c->height)))
+    if (!data || len <= 0 || (c->enc && size_t(len) != frameBytes(c->width, c->height)) ||
+        (!c->enc && uint32_t(len) > c->maxAU))
         return E_INVALIDARG;
     CHECK(c->poll());
     if (c->events.p && !c->needs)
@@ -704,6 +811,8 @@ extern "C" int32_t lr_push(LRCodec *c, const uint8_t *data, int len, int64_t ts,
     if (hr == MF_E_NOTACCEPTING)
         return LR_NOT_ACCEPTING;
     CHECK(hr);
+    if (hr != S_OK) return E_UNEXPECTED;
+    c->inputAccepted = true;
     if (c->events.p)
         --c->needs;
     return S_OK;
@@ -814,6 +923,35 @@ extern "C" int lr_test_padded_nv12() {
     return 1;
 }
 #endif
+// Check the aggregate before any MF operation that may allocate a contiguous
+// copy. A DXVA surface never enters this path.
+static HRESULT sampleBounds(IMFSample *sample, DWORD count, Ptr<IMFMediaBuffer> &buffer,
+                            uint64_t &bytes, DWORD &capacity) {
+    if (!count || count > 8) return MF_E_INVALIDMEDIATYPE;
+    bytes = 0;
+    for (DWORD i = 0; i < count; ++i) {
+        CHECK(sample->GetBufferByIndex(i, buffer.put()));
+        DWORD current = 0;
+        CHECK(buffer->GetCurrentLength(&current));
+        CHECK(buffer->GetMaxLength(&capacity));
+        if (!current || current > capacity || capacity > decode::kMaxAyuvBytes ||
+            (bytes += current) > decode::kMaxAyuvBytes)
+            return MF_E_INVALIDMEDIATYPE;
+    }
+    return S_OK;
+}
+
+static HRESULT boundedContiguous(IMFSample *sample, DWORD count, Ptr<IMFMediaBuffer> &buffer) {
+    if (count == 1) return sample->GetBufferByIndex(0, buffer.put());
+    uint64_t bytes;
+    DWORD capacity, actual;
+    CHECK(sampleBounds(sample, count, buffer, bytes, capacity));
+    CHECK(mf().buffer(DWORD(bytes), buffer.put()));
+    CHECK(sample->CopyToBuffer(buffer.p));
+    CHECK(buffer->GetCurrentLength(&actual));
+    return actual == bytes ? S_OK : MF_E_INVALIDMEDIATYPE;
+}
+
 static HRESULT copyDecoded(LRCodec &c, BYTE *dst, int cap, int *len, int64_t *sample_time,
                            int *width, int *height) {
     if (!c.codedW)
@@ -826,12 +964,8 @@ static HRESULT copyDecoded(LRCodec &c, BYTE *dst, int cap, int *len, int64_t *sa
     Ptr<IMFMediaBuffer> bytes;
     DWORD count;
     CHECK(c.decoded->GetBufferCount(&count));
-    if (c.codec == LR_VIDEO_CODEC_AV1 && count != 1) return MF_E_INVALIDMEDIATYPE;
-    if (count == 1) {
-        CHECK(c.decoded->GetBufferByIndex(0, bytes.put()));
-    } else {
-        CHECK(c.decoded->ConvertToContiguousBuffer(bytes.put()));
-    }
+    if ((c.dxva || c.codec == LR_VIDEO_CODEC_AV1) && count != 1) return MF_E_INVALIDMEDIATYPE;
+    CHECK(boundedContiguous(c.decoded.p, count, bytes));
     Ptr<IMFDXGIBuffer> surface;
     HRESULT query = bytes->QueryInterface(__uuidof(IMFDXGIBuffer), surface.out());
     if (SUCCEEDED(query)) {
@@ -868,73 +1002,153 @@ static HRESULT readPending(LRCodec &c, BYTE *dst, int cap, int *len, int64_t *sa
     return hr;
 }
 
-// Exactly one MFT output pump for both consumers. Decoder outputs stay owned by
-// c->decoded until the caller copies bytes or transfers a verified sample lease.
-static HRESULT nextSample(LRCodec *c, Ptr<IMFSample> &sample) {
-    if (sample.p) return S_OK; // byte API size probe kept its output
-    CHECK(c->poll());
-    if (c->events.p && !c->has)
-        return S_FALSE;
-    for (int tries = 0; tries < 3; ++tries) {
-        MFT_OUTPUT_STREAM_INFO info{};
-        CHECK(c->m->GetOutputStreamInfo(c->out, &info));
-        Ptr<IMFSample> supplied, provided;
-        Ptr<IMFMediaBuffer> buf;
-        MFT_OUTPUT_DATA_BUFFER o{};
-        o.dwStreamID = c->out;
-        if (!(info.dwFlags &
-              (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES))) {
-            const bool upload = c->software444();
-            if ((c->surfaceMode && !upload) || c->codec == LR_VIDEO_CODEC_AV1) return MF_E_INVALIDMEDIATYPE;
-            DWORD bytes = info.cbSize;
-            const DWORD alignment = info.cbAlignment ? info.cbAlignment - 1 : 0;
-            if (upload) {
-                // The pre-SPS type may still have an NV12 stride. A 4K packed
-                // frame already exceeds the byte path's 16 MiB limit.
-                const DWORD pitch = DWORD(std::max(c->pitch, c->codedW * 4));
-                bytes = std::max(bytes, pitch * DWORD(c->codedH));
-                if (bytes > 4u * 16384 * 16384) return MF_E_INVALIDMEDIATYPE;
-                if (!bytes) bytes = 4 * W * H;
-                // Only the texture escapes lr_pop_surface. Reuse the CPU
-                // storage between polls, with fresh sample attributes.
-                if (!c->ayuvBuffer.p || bytes != c->ayuvBytes || alignment != c->ayuvAlignment) {
-                    CHECK(mf().aligned(bytes, alignment, c->ayuvBuffer.put()));
-                    c->ayuvBytes = bytes;
-                    c->ayuvAlignment = alignment;
-                }
-                CHECK(c->ayuvBuffer->SetCurrentLength(0));
-            } else {
-                if (bytes > 16 * 1024 * 1024) return E_INVALIDARG;
-                if (!bytes) bytes = c->enc ? DWORD(frameBytes(c->width, c->height))
-                                           : DWORD(size_t(c->pitch) * (c->codedH + c->codedH / 2));
-                CHECK(mf().aligned(bytes ? bytes : RAW, alignment, buf.put()));
-            }
-            CHECK(mf().sample(supplied.put()));
-            CHECK(supplied->AddBuffer(upload ? c->ayuvBuffer.p : buf.p));
-            o.pSample = supplied.p;
-        }
-        DWORD status = 0;
-        HRESULT hr = c->m->ProcessOutput(0, 1, &o, &status);
-        if (o.pEvents)
-            o.pEvents->Release();
-        if (o.pSample != supplied.p)
-            provided.p = o.pSample;
-        if (hr == MF_E_TRANSFORM_STREAM_CHANGE && !c->enc) {
-            CHECK(c->setDecodedType());
-            continue;
-        }
-        if (c->events.p)
-            --c->has;
-        if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT)
-            return S_FALSE;
-        CHECK(hr);
-        if (!o.pSample)
-            return S_FALSE;
-        auto &owner = o.pSample == supplied.p ? supplied : provided;
-        std::swap(sample.p, owner.p);
+static HRESULT prepareOutput(LRCodec &c, const MFT_OUTPUT_STREAM_INFO &info, Ptr<IMFSample> &supplied,
+                             std::shared_ptr<decode::AyuvSlot> &lease) {
+    if (info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES))
         return S_OK;
+    const bool upload = c.software444();
+    if ((c.surfaceMode && !upload) || c.codec == LR_VIDEO_CODEC_AV1) return MF_E_INVALIDMEDIATYPE;
+    // StreamInfo specifies alignment in bytes. MFCreateAlignedMemoryBuffer takes a mask.
+    if (info.cbAlignment > 8192 || (info.cbAlignment & (info.cbAlignment - 1)))
+        return MF_E_INVALIDMEDIATYPE;
+    const DWORD mask = info.cbAlignment ? info.cbAlignment - 1 : 0;
+    uint64_t bytes = info.cbSize;
+    Ptr<IMFMediaBuffer> buffer;
+    if (upload) {
+        // Before the first SPS the extension can still be configured for NV12.
+        // The temporary destination must be large enough for packed output too.
+        const uint64_t pitch = c.pitch < 0 ? -int64_t(c.pitch) : c.pitch;
+        bytes = std::max(bytes, std::max(pitch, uint64_t(c.codedW) * 4) * c.codedH);
+        if (!bytes) bytes = 4 * W * H;
+        if (bytes > decode::kMaxAyuvBytes) return MF_E_INVALIDMEDIATYPE;
+        for (auto &slot : c.ayuvPool) {
+            if (slot.use_count() > 1) continue;
+            if (!slot || slot->invalidated || slot->bytes != bytes || slot->alignment != mask) {
+                slot.reset();
+                auto fresh = std::make_shared<decode::AyuvSlot>();
+                if (!fresh->reservation.reserve(c.budget, bytes + mask)) return E_OUTOFMEMORY;
+                CHECK(mf().aligned(DWORD(bytes), mask, fresh->buffer.put()));
+                fresh->bytes = DWORD(bytes);
+                fresh->alignment = mask;
+                slot = std::move(fresh);
+            }
+            lease = slot;
+            break;
+        }
+        if (!lease) return DXGI_ERROR_WAS_STILL_DRAWING;
+        CHECK(lease->buffer->SetCurrentLength(0));
+    } else {
+        if (!bytes) bytes = c.enc ? frameBytes(c.width, c.height)
+                                  : uint64_t(c.pitch) * (c.codedH + c.codedH / 2);
+        if (bytes > (16u << 20)) return E_INVALIDARG;
+        CHECK(mf().aligned(bytes ? DWORD(bytes) : RAW, mask, buffer.put()));
     }
-    return MF_E_INVALIDMEDIATYPE;
+    CHECK(mf().sample(supplied.put()));
+    return supplied->AddBuffer(upload ? lease->buffer.p : buffer.p);
+}
+
+// The 0x300 field is an enum. In particular NO_SAMPLE overlaps both FORMAT_CHANGE
+// and STREAM_END. The pSample originally supplied by us is not output evidence.
+static PumpStatus outputStatus(HRESULT hr, DWORD flags, DWORD status, bool sample, bool separate,
+                               bool events, bool async) {
+    const auto result = [=](PumpResult r, HRESULT code) -> PumpStatus {
+        return {r, code, (flags & MFT_OUTPUT_DATA_BUFFER_INCOMPLETE) != 0, async};
+    };
+    if (status || (flags & ~(0x300u | MFT_OUTPUT_DATA_BUFFER_INCOMPLETE)))
+        return result(PumpResult::Failed, E_UNEXPECTED);
+    const DWORD state = flags & 0x300;
+    if (hr == MF_E_TRANSFORM_STREAM_CHANGE)
+        return result(PumpResult::FormatChanged, S_FALSE);
+    if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT)
+        return result(PumpResult::NeedInput, S_FALSE);
+    if (hr != S_OK) return result(PumpResult::Failed, FAILED(hr) ? hr : E_UNEXPECTED);
+    if (state && separate) return result(PumpResult::Failed, E_UNEXPECTED);
+    switch (state) {
+    case MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE:
+        return result(PumpResult::FormatChanged, S_FALSE);
+    case MFT_OUTPUT_DATA_BUFFER_STREAM_END:
+        return result(PumpResult::StreamEnded, MF_E_END_OF_STREAM);
+    case MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE:
+        return result(PumpResult::EventOnly, S_FALSE);
+    }
+    if (sample) return result(PumpResult::Picture, S_OK);
+    if (events) return result(PumpResult::EventOnly, S_FALSE);
+    return result(PumpResult::Failed, E_UNEXPECTED);
+}
+
+// One call consumes exactly one real asynchronous credit, including a stream
+// change, a skipped sample or an error. INCOMPLETE never grants another credit.
+static PumpStatus pumpOutput(LRCodec &c, Ptr<IMFSample> &sample, std::shared_ptr<decode::AyuvSlot> &lease) {
+    HRESULT hr = c.poll();
+    if (FAILED(hr)) return {PumpResult::Failed, hr};
+    if (c.events.p && !c.has) return {PumpResult::NeedOutputCredit, S_FALSE};
+
+    MFT_OUTPUT_STREAM_INFO info{};
+    hr = c.m->GetOutputStreamInfo(c.out, &info);
+    if (FAILED(hr)) return {PumpResult::Failed, hr};
+    Ptr<IMFSample> supplied, provided;
+    hr = prepareOutput(c, info, supplied, lease);
+    if (FAILED(hr)) return {PumpResult::Failed, hr};
+    MFT_OUTPUT_DATA_BUFFER o{};
+    o.dwStreamID = c.out;
+    o.pSample = supplied.p;
+    DWORD status = 0;
+    hr = c.m->ProcessOutput(0, 1, &o, &status);
+    if (c.events.p) --c.has;
+    const bool events = o.pEvents != nullptr;
+    if (o.pEvents) o.pEvents->Release();
+    // A different sample may still wrap our buffer. Retain the slot until
+    // preparePicture can inspect the actual buffer and establish ownership.
+    if (o.pSample != supplied.p) provided.p = o.pSample;
+    // The Microsoft H.264 MFT reports NEW_STREAMS even on a size change
+    // of stream zero. Accept that only after proving the topology unchanged.
+    if (status == MFT_PROCESS_OUTPUT_STATUS_NEW_STREAMS &&
+        (hr == MF_E_TRANSFORM_STREAM_CHANGE || (o.dwStatus & 0x300) == MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE)) {
+        DWORD inputs = 0, outputs = 0;
+        if (SUCCEEDED(c.m->GetStreamCount(&inputs, &outputs)) && inputs == 1 && outputs == 1) {
+            DWORD in = 0, out = 0;
+            const HRESULT ids = c.m->GetStreamIDs(1, &in, 1, &out);
+            if ((ids == E_NOTIMPL || SUCCEEDED(ids)) && in == c.in && out == c.out)
+                status = 0;
+        }
+    }
+    auto result = outputStatus(hr, o.dwStatus, status, o.pSample, provided.p, events, c.events.p);
+    if (o.dwStreamID != c.out)
+        return {PumpResult::Failed, E_UNEXPECTED, result.incomplete, result.consumedCredit};
+    if (result.result == PumpResult::FormatChanged) {
+        // Release the old sample before the MFT is asked to change its pool.
+        supplied.reset();
+        provided.reset();
+        lease.reset();
+        if (c.enc || ++c.formatChanges > 4)
+            return {PumpResult::Failed, MF_E_INVALIDMEDIATYPE, result.incomplete, result.consumedCredit};
+        hr = c.setDecodedType();
+        if (FAILED(hr)) {
+            const auto reason = hr == MF_E_NO_MORE_TYPES || hr == MF_E_INVALIDMEDIATYPE
+                ? PumpResult::UnsupportedOutput : PumpResult::Failed;
+            return {reason, hr, result.incomplete, result.consumedCredit};
+        }
+    } else if (result.result == PumpResult::Picture) {
+        auto &owner = provided.p ? provided : supplied;
+        std::swap(sample.p, owner.p);
+        c.formatChanges = 0;
+    }
+    return result;
+}
+
+static HRESULT nextSample(LRCodec *c, Ptr<IMFSample> &sample) {
+    if (c->consumer == LRCodec::Consumer::Private) return MF_E_INVALIDREQUEST;
+    c->consumer = LRCodec::Consumer::Ordinary;
+    if (sample.p) return S_OK; // byte API size probe kept its output
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
+    for (int calls = 0; calls < 4; ++calls) {
+        std::shared_ptr<decode::AyuvSlot> lease;
+        const auto s = pumpOutput(*c, sample, lease);
+        if (s.result != PumpResult::FormatChanged || c->events.p ||
+            std::chrono::steady_clock::now() >= deadline)
+            return s.hr;
+    }
+    return S_FALSE;
 }
 extern "C" int32_t lr_pop(LRCodec *c, uint8_t *dst, int cap, int *len, int64_t *sample_time,
                           int *width, int *height) {
@@ -946,7 +1160,9 @@ extern "C" int32_t lr_pop(LRCodec *c, uint8_t *dst, int cap, int *len, int64_t *
     if (!c->enc) return readPending(*c, dst, cap, len, sample_time, width, height);
     CHECK(encoded->GetSampleTime(sample_time));
     Ptr<IMFMediaBuffer> bytes;
-    CHECK(encoded->ConvertToContiguousBuffer(bytes.put()));
+    DWORD count;
+    CHECK(encoded->GetBufferCount(&count));
+    CHECK(boundedContiguous(encoded.p, count, bytes));
     BYTE *p;
     DWORD n;
     CHECK(bytes->Lock(&p, nullptr, &n));
@@ -958,76 +1174,149 @@ extern "C" int32_t lr_pop(LRCodec *c, uint8_t *dst, int cap, int *len, int64_t *
     return S_OK;
 }
 
-// Q16 coefficients rounded once from Kr/Kb (709, 601, 2020 respectively).
-// Limited range scales luma by 255/219 and chroma by 255/224. Round only
-// after adding the signed chroma terms so out-of-range inputs clip correctly.
-void landremote::decoder::convertAyuvToRgba(const uint8_t *scan0, int pitch, int x, int y, int width, int height,
-                                           LRColorMatrix matrix, LRColorRange range, uint8_t *rgba) {
-    struct Coefficients { int32_t y, rv, gu, gv, bu; };
-    constexpr Coefficients limited[] = {
-        {76309, 117489, 13975, 34925, 138438},
-        {76309, 104597, 25675, 53279, 132201},
-        {76309, 110014, 12277, 42626, 140363},
-    };
-    constexpr Coefficients full[] = {
-        {65536, 103206, 12276, 30679, 121609},
-        {65536,  91881, 22553, 46802, 116130},
-        {65536,  96639, 10784, 37444, 123299},
-    };
-    const int index = matrix == LR_COLOR_MATRIX_BT601 ? 1 : matrix == LR_COLOR_MATRIX_BT2020 ? 2 : 0;
-    const bool isFull = range == LR_COLOR_RANGE_FULL;
-    const auto k = (isFull ? full : limited)[index];
-    const int32_t bias = 32768 - (isFull ? 0 : 16 * k.y);
-    for (int row = 0; row < height; ++row) {
-        const uint8_t *src = scan0 + ptrdiff_t(y + row) * pitch + 4 * x;
-        uint8_t *dst = rgba + size_t(row) * width * 4;
-        for (int i = 0; i < width * 4; i += 4) {
-            // MFVideoFormat_AYUV is little-endian V, U, Y, A.
-            const int32_t v = src[i] - 128, u = src[i + 1] - 128;
-            const int32_t luma = src[i + 2] * k.y + bias;
-            dst[i]     = clip((luma + v * k.rv) >> 16);
-            dst[i + 1] = clip((luma - u * k.gu - v * k.gv) >> 16);
-            dst[i + 2] = clip((luma + u * k.bu) >> 16);
-            dst[i + 3] = 255;
-        }
-    }
+void decode::convertAyuvToRgba(const uint8_t *scan0, int pitch, int x, int y, int width, int height,
+                               LRColorMatrix matrix, LRColorRange range, uint8_t *rgba) {
+    if (!rgba || width <= 0 || height <= 0 || x < 0 || y < 0 ||
+        x > 4096 - width || y > 2304 - height) return;
+    const AyuvReadView view{scan0, pitch, uint32_t(x + width), uint32_t(y + height),
+                            uint32_t(x), uint32_t(y), uint32_t(width), uint32_t(height), matrix, range};
+    if (validAyuvView(view)) convertAyuvScalar(view, rgba);
 }
 
-static HRESULT readAYUV(const landremote::decoder::AyuvLayout &c, IMFMediaBuffer *buffer, BYTE *dst) {
-    BYTE *scan0 = nullptr, *start = nullptr;
-    LONG pitch = 0;
-    DWORD length = 0;
+static HRESULT surfaceMetadata(const LRCodec &c, IMFSample *sample, DWORD &count, int64_t &time) {
+    if (!c.codedW || c.outputAYUV != c.ayuv || uint32_t(c.width) > c.maxWidth ||
+        uint32_t(c.height) > c.maxHeight || uint32_t(c.codedW) > c.maxWidth + 256 ||
+        uint32_t(c.codedH) > std::min(c.maxHeight + 256, 2304u))
+        return MF_E_INVALIDMEDIATYPE;
+    CHECK(sample->GetBufferCount(&count));
+    if (!count || count > 8 || (c.dxva && count != 1)) return MF_E_INVALIDMEDIATYPE;
+    UINT32 interlaced = 0;
+    const HRESULT hr = sample->GetUINT32(MFSampleExtension_Interlaced, &interlaced);
+    if ((FAILED(hr) && (hr != MF_E_ATTRIBUTENOTFOUND || c.mixedInterlace)) || interlaced)
+        return MF_E_INVALIDMEDIATYPE;
+    return sample->GetSampleTime(&time);
+}
+
+static HRESULT preparePicture(LRCodec &c, Ptr<IMFSample> &sample, SoftPicture &picture) {
+    DWORD count;
+    CHECK(surfaceMetadata(c, sample.p, count, picture.pts100ns));
+    auto &layout = picture.layout;
+    layout = {c.codedW, c.codedH, c.pitch, c.apX, c.apY, c.width, c.height, c.matrix, c.range};
+    if (!c.outputAYUV || !decode::validAyuvLayout(layout, c.maxWidth, c.maxHeight))
+        return MF_E_INVALIDMEDIATYPE;
+    const uint64_t tight = uint64_t(c.codedW) * c.codedH * 4;
+    picture.budget = c.budget;
+    Ptr<IMFMediaBuffer> buffer;
+    uint64_t bytes = 0;
+    DWORD capacity = 0;
+    CHECK(sampleBounds(sample.p, count, buffer, bytes, capacity));
+    if (bytes < tight) return MF_E_INVALIDMEDIATYPE;
+    if (count > 1) {
+        // Only an exactly tight split image has a known contiguous representation.
+        if (bytes != tight || c.pitch != 4 * c.codedW) return MF_E_INVALIDMEDIATYPE;
+        if (!picture.reservation.reserve(c.budget, bytes)) return E_OUTOFMEMORY;
+        CHECK(mf().buffer(DWORD(bytes), buffer.put()));
+        CHECK(sample->CopyToBuffer(buffer.p));
+        DWORD current = 0;
+        CHECK(buffer->GetCurrentLength(&current));
+        if (current != bytes) return MF_E_INVALIDMEDIATYPE;
+        picture.cpuRowCopyBytes = current;
+        picture.storage = SoftOutputStorage::OwnedContiguous;
+        picture.slot.reset();
+    } else {
+        if (picture.slot && picture.slot->buffer.p != buffer.p) {
+            Ptr<IUnknown> supplied, actual;
+            CHECK(picture.slot->buffer->QueryInterface(IID_IUnknown, supplied.out()));
+            CHECK(buffer->QueryInterface(IID_IUnknown, actual.out()));
+            if (supplied.p != actual.p) picture.slot.reset();
+        }
+        if (!picture.slot && !picture.reservation.reserve(c.budget, capacity)) return E_OUTOFMEMORY;
+        picture.storage = picture.slot ? SoftOutputStorage::CallerProvided : SoftOutputStorage::MftProvided;
+        picture.sample = {std::exchange(sample.p, nullptr), [](IMFSample *p) { p->Release(); }};
+    }
+    picture.buffer = {std::exchange(buffer.p, nullptr), [](IMFMediaBuffer *p) { p->Release(); }};
+    return S_OK;
+}
+
+static PumpStatus popPicture(LRCodec *c, SoftPicture &out, LRCodec::Consumer consumer) {
+    if (!c || out.buffer || out.sample) return {PumpResult::Failed, E_INVALIDARG};
+    if (!c->software444() || (c->consumer != LRCodec::Consumer::None && c->consumer != consumer))
+        return {PumpResult::Failed, MF_E_INVALIDREQUEST};
+    c->consumer = consumer;
+    SoftPicture fresh;
+    Ptr<IMFSample> sample;
+    auto status = pumpOutput(*c, sample, fresh.slot);
+    if (status.result != PumpResult::Picture) return status;
+    status.hr = preparePicture(*c, sample, fresh);
+    if (SUCCEEDED(status.hr)) out = std::move(fresh);
+    else status.result = status.hr == MF_E_INVALIDMEDIATYPE ? PumpResult::UnsupportedOutput : PumpResult::Failed;
+    return status;
+}
+
+PumpStatus decode::popSoftwarePicture(LRCodec *c, SoftPicture &out) {
+    return popPicture(c, out, LRCodec::Consumer::Private);
+}
+
+static HRESULT lockedRead(const decode::AyuvLayout &layout, IMFMediaBuffer *buffer,
+                          const std::shared_ptr<decode::PixelBudget> &budget, uint64_t &copied,
+                          decode::AyuvReadFn read, void *opaque, const SoftPicture *picture) {
+    if (!buffer || !read) return E_INVALIDARG;
+    if (picture && picture->invalidated) return MF_E_INVALIDREQUEST;
+    if (!decode::validAyuvLayout(layout)) return MF_E_INVALIDMEDIATYPE;
+    const DWORD row = 4u * layout.codedW;
+    const DWORD tight = row * layout.codedH;
     Ptr<IMF2DBuffer2> two;
     Ptr<IMF2DBuffer> one;
     HRESULT hr = buffer->QueryInterface(__uuidof(IMF2DBuffer2), two.out());
     if (hr == E_NOINTERFACE) hr = buffer->QueryInterface(__uuidof(IMF2DBuffer), one.out());
     if (hr != E_NOINTERFACE) CHECK(hr);
+
+    BYTE *scan0 = nullptr, *start = nullptr;
+    LONG pitch = 0;
+    DWORD length = 0;
+    decode::PixelReservation reservation;
+    std::unique_ptr<BYTE[]> copy;
     if (two.p) {
         CHECK(two->Lock2DSize(MF2DBuffer_LockFlags_Read, &scan0, &pitch, &start, &length));
     } else if (one.p) {
-        // Lock2D supplies a signed pitch but no allocation bounds. Verify the
-        // logical image size before using the buffer's native scan lines.
+        // IMF2DBuffer::Lock2D has no physical bounds. The canonical copy
+        // normalizes both direction and padding without exposing native rows.
         CHECK(one->GetContiguousLength(&length));
-        if (length < DWORD(4 * c.codedW * c.codedH)) return MF_E_INVALIDMEDIATYPE;
-        CHECK(one->Lock2D(&scan0, &pitch));
+        if (length != tight) return MF_E_INVALIDMEDIATYPE;
+        if (!reservation.reserve(budget, length)) return E_OUTOFMEMORY;
+        copy.reset(new (std::nothrow) BYTE[length]);
+        if (!copy) return E_OUTOFMEMORY;
+        CHECK(one->ContiguousCopyTo(copy.get(), length));
+        copied += length;
+        start = scan0 = copy.get();
+        pitch = LONG(row);
     } else {
-        CHECK(buffer->Lock(&scan0, nullptr, &length));
-        start = scan0;
-        pitch = length == DWORD(4 * c.codedW * c.codedH) ? 4 * c.codedW : c.pitch;
+        DWORD capacity = 0;
+        CHECK(buffer->Lock(&start, &capacity, &length));
+        if (length > capacity || capacity > decode::kMaxAyuvBytes) length = 0;
+        pitch = length == tight ? (layout.pitch < 0 ? -LONG(row) : LONG(row)) : layout.pitch;
+        // A plain Lock returns the start of storage, not necessarily logical row zero.
+        const uint64_t offset = pitch < 0 ? uint64_t(-int64_t(pitch)) * (layout.codedH - 1) : 0;
+        if (start && offset < length && uintptr_t(start) <= UINTPTR_MAX - offset)
+            scan0 = start + offset;
     }
-    const int64_t stride = pitch < 0 ? -int64_t(pitch) : pitch;
-    bool valid = scan0 && stride >= 4 * c.codedW;
-    if (!one.p) {
-        const int64_t offset = int64_t(uintptr_t(scan0)) - int64_t(uintptr_t(start));
-        const int64_t last = offset + int64_t(c.codedH - 1) * pitch;
-        valid = valid && start && std::min(offset, last) >= 0 &&
-                std::max(offset, last) + 4 * c.codedW <= length;
+    decode::AyuvReadView view;
+    hr = decode::makeAyuvReadView(layout, scan0, pitch, start, length, view)
+        ? read(opaque, view) : MF_E_INVALIDMEDIATYPE;
+    const HRESULT unlock = two.p ? two->Unlock2D() : one.p ? S_OK : buffer->Unlock();
+    if (FAILED(unlock)) {
+        if (picture) {
+            picture->invalidated = true;
+            if (picture->slot) picture->slot->invalidated = true;
+        }
+        return unlock;
     }
-    if (valid)
-        landremote::decoder::convertAyuvToRgba(scan0, pitch, c.apX, c.apY, c.width, c.height,
-                                              c.matrix, c.range, dst);
-    CHECK(two.p ? two->Unlock2D() : one.p ? one->Unlock2D() : buffer->Unlock());
-    return valid ? S_OK : MF_E_INVALIDMEDIATYPE;
+    return hr;
+}
+
+int32_t decode::withLockedAyuv(const SoftPicture &picture, AyuvReadFn read, void *opaque) {
+    return lockedRead(picture.layout, picture.buffer.get(), picture.budget, picture.cpuRowCopyBytes,
+                      read, opaque, &picture);
 }
 
 landremote::decoder::AyuvUploader::~AyuvUploader() {
@@ -1035,30 +1324,27 @@ landremote::decoder::AyuvUploader::~AyuvUploader() {
         if (slot) slot->Release();
 }
 
-int32_t landremote::decoder::AyuvUploader::upload(ID3D11DeviceContext *context, IMFMediaBuffer *buffer,
-                                                const AyuvLayout &c, int64_t time, LRDecodedSurface *out) {
+int32_t decode::AyuvUploader::upload(ID3D11DeviceContext *context, IMFMediaBuffer *buffer,
+                                     const AyuvLayout &c, int64_t time, LRDecodedSurface *out,
+                                     AyuvConvertFn convert, const SoftPicture *picture) {
     if (!context || !buffer || !out || out->texture || out->sample || out->upload) return E_INVALIDARG;
-    if (c.codedW <= 0 || c.codedH <= 0 || c.codedW > 16384 || c.codedH > 16384 ||
-        c.apX < 0 || c.apY < 0 || c.width <= 0 || c.height <= 0 ||
-        c.width > c.codedW - c.apX || c.height > c.codedH - c.apY)
-        return MF_E_INVALIDMEDIATYPE;
-    const size_t bytes = 4 * c.width * c.height;
-    if (bytes > capacity) {
-        auto fresh = new (std::nothrow) BYTE[bytes];
-        if (!fresh) return E_OUTOFMEMORY;
-        rgba.reset(fresh);
-        capacity = bytes;
-    }
+    if (!validAyuvLayout(c)) return MF_E_INVALIDMEDIATYPE;
+    if (!budget) budget = picture ? picture->budget : std::make_shared<PixelBudget>();
+    if (picture && picture->budget != budget) return MF_E_INVALIDREQUEST;
+    const size_t bytes = size_t(4) * c.width * c.height;
     for (auto &slot : pool) {
         if (!slot) {
             slot = new (std::nothrow) LRUploadSlot;
             if (!slot) return E_OUTOFMEMORY;
         }
         if (slot->refs.load(std::memory_order_acquire) != 1) continue;
-        CHECK(readAYUV(c, buffer, rgba.get()));
         D3D11_TEXTURE2D_DESC desc{};
         if (slot->texture.p) slot->texture->GetDesc(&desc);
         if (desc.Width != UINT(c.width) || desc.Height != UINT(c.height)) {
+            slot->texture.reset();
+            slot->reservation.reset();
+            PixelReservation fresh;
+            if (!fresh.reserve(budget, bytes)) return E_OUTOFMEMORY;
             desc.Width = c.width;
             desc.Height = c.height;
             desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
@@ -1068,8 +1354,41 @@ int32_t landremote::decoder::AyuvUploader::upload(ID3D11DeviceContext *context, 
             Ptr<ID3D11Device> device;
             context->GetDevice(device.put());
             CHECK(device->CreateTexture2D(&desc, nullptr, slot->texture.put()));
+            slot->reservation = std::move(fresh);
         }
+        if (bytes > capacity) {
+            rgba.reset();
+            capacity = 0;
+            scratch.reset();
+            PixelReservation fresh;
+            if (!fresh.reserve(budget, bytes)) return E_OUTOFMEMORY;
+            rgba.reset(new (std::nothrow) BYTE[bytes]);
+            if (!rgba) return E_OUTOFMEMORY;
+            scratch = std::move(fresh);
+            capacity = bytes;
+        }
+        using Clock = std::chrono::steady_clock;
+        struct Convert {
+            AyuvConvertFn run;
+            uint8_t *pixels;
+            uint64_t us = 0;
+        } job{convert ? convert : convertAyuvScalar, rgba.get()};
+        auto read = [](void *opaque, const AyuvReadView &view) -> int32_t {
+            auto &job = *static_cast<Convert *>(opaque);
+            const auto start = Clock::now();
+            job.run(view, job.pixels);
+            job.us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count();
+            return S_OK;
+        };
+        uint64_t copied = 0;
+        CHECK(lockedRead(c, buffer, budget, copied, read, &job, picture));
+        const auto start = Clock::now();
         context->UpdateSubresource(slot->texture.p, 0, nullptr, rgba.get(), c.width * 4, 0);
+        if (picture) {
+            picture->uploadCpuUs = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count();
+            picture->cpuRowCopyBytes += copied;
+            picture->convertUs = job.us;
+        }
         slot->refs.fetch_add(1, std::memory_order_relaxed);
         slot->texture->AddRef();
         *out = {nullptr, slot->texture.p, 0, 0, 0, c.width, c.height, time,
@@ -1085,50 +1404,52 @@ static thread_local bool testSystemSample = false;
 extern "C" int lr_test_outstanding_leases() { return testOutstandingLeases; }
 extern "C" void lr_test_next_system_sample() { testSystemSample = true; }
 #endif
+int32_t decode::uploadSoftwarePicture(LRCodec *c, const SoftPicture &picture, LRDecodedSurface *out,
+                                      AyuvConvertFn convert) {
+    if (!c || !c->software444() || picture.budget != c->budget) return MF_E_INVALIDREQUEST;
+    CHECK(c->uploader.upload(c->context.p, picture.buffer.get(), picture.layout, picture.pts100ns,
+                             out, convert, &picture));
+    ++c->transfers.uploaded_frames;
+#ifdef LANDREMOTE_OWN_WINDOW_TEST
+    ++testOutstandingLeases;
+#endif
+    return S_OK;
+}
+
 extern "C" int32_t lr_pop_surface(LRCodec *c, LRDecodedSurface *out) {
     if (!c || !out || out->sample || out->texture || out->upload) return E_INVALIDARG;
     if (!c->surfaceMode || (!c->dxva && !c->software444())) return MF_E_INVALIDREQUEST;
+    if (c->software444()) {
+        SoftPicture picture;
+        const auto s = popPicture(c, picture, LRCodec::Consumer::Ordinary);
+        if (s.result != PumpResult::Picture) return s.hr;
+        return decode::uploadSoftwarePicture(c, picture, out);
+    }
     HRESULT hr = nextSample(c, c->decoded);
     if (hr != S_OK) return hr;
     Ptr<IMFSample> sample;
-    std::swap(sample.p, c->decoded.p); // release on *every* validation failure
-    DWORD n = 0;
-    CHECK(sample->GetBufferCount(&n));
-    if (!c->codedW || !n || (n != 1 && c->dxva)) return MF_E_INVALIDMEDIATYPE;
-    UINT32 interlaced = 0;
-    hr = sample->GetUINT32(MFSampleExtension_Interlaced, &interlaced);
-    if ((FAILED(hr) && (hr != MF_E_ATTRIBUTENOTFOUND || c->mixedInterlace)) || interlaced)
-        return MF_E_INVALIDMEDIATYPE;
-    Ptr<IMFMediaBuffer> buffer;
+    std::swap(sample.p, c->decoded.p);
+    DWORD count;
     int64_t time;
-    CHECK(sample->GetSampleTime(&time));
-    if (n == 1) CHECK(sample->GetBufferByIndex(0, buffer.put()));
-    else CHECK(sample->ConvertToContiguousBuffer(buffer.put()));
-    if (c->software444()) {
-        // Never interpret the provisional pre-SPS NV12 type as packed 4:4:4.
-        if (!c->outputAYUV) return MF_E_INVALIDMEDIATYPE;
-        const landremote::decoder::AyuvLayout layout{c->codedW, c->codedH, c->pitch, c->apX, c->apY,
-                                                    c->width, c->height, c->matrix, c->range};
-        CHECK(c->uploader.upload(c->context.p, buffer.p, layout, time, out));
-    } else {
-        Ptr<IMFDXGIBuffer> dxgi;
-        Ptr<ID3D11Texture2D> texture;
-        UINT slice;
-        D3D11_TEXTURE2D_DESC desc{};
+    CHECK(surfaceMetadata(*c, sample.p, count, time));
+    Ptr<IMFMediaBuffer> buffer;
+    CHECK(sample->GetBufferByIndex(0, buffer.put()));
+    Ptr<IMFDXGIBuffer> dxgi;
+    Ptr<ID3D11Texture2D> texture;
+    UINT slice;
+    D3D11_TEXTURE2D_DESC desc{};
 #ifdef LANDREMOTE_OWN_WINDOW_TEST
-        if (testSystemSample) {
-            testSystemSample = false;
-            CHECK(mf().buffer(16, buffer.put())); // exercise the real IMFDXGIBuffer QI failure
-        }
-#endif
-        CHECK(buffer->QueryInterface(__uuidof(IMFDXGIBuffer), dxgi.out()));
-        CHECK(decodedTexture(*c, dxgi.p, texture, slice, desc));
-        *out = {sample.p, texture.p, slice, c->apX, c->apY, c->width, c->height, time, c->matrix, c->range, nullptr};
-        sample.p = nullptr;
-        texture.p = nullptr;
+    if (testSystemSample) {
+        testSystemSample = false;
+        CHECK(mf().buffer(16, buffer.put())); // exercise the real IMFDXGIBuffer QI failure
     }
-    if (c->dxva) ++c->transfers.leased_frames;
-    else ++c->transfers.uploaded_frames;
+#endif
+    CHECK(buffer->QueryInterface(__uuidof(IMFDXGIBuffer), dxgi.out()));
+    CHECK(decodedTexture(*c, dxgi.p, texture, slice, desc));
+    *out = {sample.p, texture.p, slice, c->apX, c->apY, c->width, c->height, time, c->matrix, c->range, nullptr};
+    sample.p = nullptr;
+    texture.p = nullptr;
+    ++c->transfers.leased_frames;
 #ifdef LANDREMOTE_OWN_WINDOW_TEST
     ++testOutstandingLeases;
 #endif
