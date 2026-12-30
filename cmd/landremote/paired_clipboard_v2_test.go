@@ -624,10 +624,18 @@ func TestLazyClipboardRevocation(t *testing.T) {
 			m := virtual.manager
 			// Stall the source so each transition must actively interrupt a
 			// read, without relying on its network timeout to fail the test.
+			// InstallRemoteFiles publishes c.virtual before pushFile commits the
+			// staged offer on the sharing goroutine; wait for CommitRemote to
+			// clear m.staged before replacing the offer with the stalled source.
 			p := blockedPaste{make(chan struct{})}
 			offer.OfferID.UpdateID++
-			if err := m.InstallRemote(ctx, offer, time.Minute, p, nil); err != nil {
-				t.Fatal(err)
+			var installErr error
+			sharingWait(t, "commit staged offer", func() bool {
+				installErr = m.InstallRemote(ctx, offer, time.Minute, p, nil)
+				return !errors.Is(installErr, clipboardwire.ErrFileBusy)
+			})
+			if installErr != nil {
+				t.Fatal(installErr)
 			}
 			stream, err := m.Open(ctx, offer.OfferID, 0)
 			if err != nil {
