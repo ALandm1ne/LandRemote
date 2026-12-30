@@ -240,10 +240,12 @@ class VideoDecoder internal constructor(
         val listener = MediaCodec.OnFrameRenderedListener { source, ptsUs, _ ->
             if (!retired && source === codec) {
                 val rendered = table.consume(generation, ptsUs, SystemClock.elapsedRealtimeNanos())
-                if (rendered != null && latest.getAndSet(rendered) == null) {
+                if (rendered != null) {
+                    latest.set(rendered)
                     main.post {
-                        val frame = latest.getAndSet(null)
-                        if (!retired && frame != null) onRendered(frame)
+                        // Preserve FIFO order after Go's preceding FrameGeometryEvent on the main
+                        // looper while still skipping any frame superseded by a newer decode.
+                        if (!retired && latest.compareAndSet(rendered, null)) onRendered(rendered)
                     }
                 }
             }

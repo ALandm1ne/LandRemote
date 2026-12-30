@@ -54,6 +54,7 @@ class ControlCoordinator(
     private val keyboard = KeyboardMapper()
     private val shortcuts = ShortcutBar()
     private val geometry = linkedMapOf<ULong, FrameGeometryEvent>()
+    private var highestGeometrySeq = 0uL
     private var epoch = 0uL
     private var config = 0L
     internal var waitingForConfig = false
@@ -121,6 +122,7 @@ class ControlCoordinator(
         switchedBootstrap = waitingForConfig && lastSeq == 0uL
         waitingForConfig = false
         geometry.clear()
+        highestGeometrySeq = 0uL
         lastArrival = null
         gate.revoke()
         token = 0uL
@@ -138,6 +140,7 @@ class ControlCoordinator(
         lease = null
         lastArrival = null
         geometry.clear()
+        highestGeometrySeq = 0uL
         waitingForConfig = true
         // Keep the session's presentation serial and generation monotonic.
     }
@@ -179,9 +182,15 @@ class ControlCoordinator(
                     return stop("远端显示已变化，已停止控制")
                 }
                 if (event.configId != config || event.auSeq <= lastSeq ||
-                    geometry.size >= 64 || geometry.put(event.auSeq, event) != null) {
+                    event.auSeq <= highestGeometrySeq || geometry.containsKey(event.auSeq)) {
                     return stop("画面标识异常，已停止控制")
                 }
+                while (geometry.size >= 64) {
+                    val oldest = geometry.keys.firstOrNull() ?: break
+                    geometry.remove(oldest)
+                }
+                geometry[event.auSeq] = event
+                highestGeometrySeq = event.auSeq
                 return
             }
             is ForegroundChallengeEvent -> {

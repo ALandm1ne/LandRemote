@@ -561,4 +561,19 @@ class ControlCoordinatorTest : ControlPort {
         owner.event(ForegroundVerifiedEvent(1uL, 10uL, 3uL, 3uL))
         assertTrue(owner.ui.inputReady)
     }
+
+    @Test fun slidingGeometryWindowSurvivesResizeBurstAndStillRejectsRollback() {
+        bootstrap()
+        owner.resize()
+        for (seq in 3uL..80uL) {
+            owner.event(FrameGeometryEvent(1uL, 7, seq, 1uL, false, 2uL, 3uL,
+                0, 0, 100, 100, 100, 100, PixelRect(0, 0, 100, 100)))
+        }
+        assertNull(stopped)
+        owner.rendered(PresentReceipt(true, true, true, 100, 100, 80uL, -1, 9, 1uL, 7), now, layout)
+        assertNull(stopped)
+        owner.event(FrameGeometryEvent(1uL, 7, 80uL, 1uL, false, 2uL, 3uL,
+            0, 0, 100, 100, 100, 100, PixelRect(0, 0, 100, 100)))
+        assertEquals("画面标识异常，已停止控制", stopped)
+    }
 }
