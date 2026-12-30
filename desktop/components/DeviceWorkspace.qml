@@ -108,12 +108,13 @@ Pane {
         switch (route.toLowerCase()) {
         case "lan": parts.push(qsTr("局域网")); break
         case "direct": case "p2p": parts.push(qsTr("直连")); break
+        case "signal": parts.push(qsTr("信令")); break
         case "turn": case "relay": parts.push(qsTr("中继")); break
         case "ipv6": parts.push("IPv6"); break
         case "mesh": parts.push("Mesh"); break
         default: if (route && route !== "unknown") parts.push(route)
         }
-        if (Number.isFinite(row.lastRttMs) && row.lastRttMs >= 0)
+        if (Number.isFinite(row.lastRttMs) && row.lastRttMs > 0)
             parts.push(qsTr("%1 ms").arg(Math.round(row.lastRttMs)))
         return parts.join(" · ")
     }

@@ -347,8 +347,13 @@ Item {
             viewport: client
             viewerShortcuts: client.shortcuts
             // Prefer a live decision over the one-use viewerSession snapshot.
-            remoteHostUpdate: client["remoteHostUpdate"] ?? client.session.remoteHostUpdate
-                ?? root.descriptor.remoteHostUpdate
+            remoteHostUpdate: {
+                const live = client["remoteHostUpdate"]
+                if (live && Object.keys(live).length > 0) return live
+                const sessionUpdate = client.session.remoteHostUpdate
+                if (sessionUpdate && Object.keys(sessionUpdate).length > 0) return sessionUpdate
+                return root.descriptor.remoteHostUpdate
+            }
             canRequestHostUpdate: root.canControl && client.session.phase === "connected"
                 && typeof client["requestRemoteHostUpdate"] === "function"
             fileManagerName: "viewerFileManager"
