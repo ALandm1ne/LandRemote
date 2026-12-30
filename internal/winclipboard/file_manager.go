@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"landremote/internal/clipboardwire"
+	diag "landremote/internal/interactiondiag"
 )
 
 // FileStreamSource transfers ownership of exactly the requested bytes. It
@@ -29,7 +30,7 @@ type DelayedFileOfferManager struct {
 	lifetime                clipboardwire.FileLifetime
 	remote, staged          *remoteFiles
 	next                    atomic.Uint64
-	reportedLoss            atomic.Bool
+	ingress                 clipboardwire.OfferIngress
 	streams, pulls, formats chan struct{}
 }
 
@@ -87,6 +88,7 @@ func (w *Watcher) ApplyDelayedPolicy(m *DelayedFileOfferManager, p clipboardwire
 }
 
 func (m *DelayedFileOfferManager) discardRemoteLocked() {
+	m.ingress = clipboardwire.OfferIngress{Seen: m.ingress.Seen}
 	if m.staged != nil {
 		m.staged.lifetime.Revoke()
 		m.staged = nil
@@ -152,6 +154,7 @@ func (m *DelayedFileOfferManager) FormatSender(req clipboardwire.Message, data [
 func (m *DelayedFileOfferManager) RevokeRemote(id clipboardwire.Ref) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.ingress.Revoke(id)
 	if m.staged != nil && m.staged.offer.OfferID == id {
 		m.staged.lifetime.Revoke()
 		m.staged = nil
@@ -160,6 +163,27 @@ func (m *DelayedFileOfferManager) RevokeRemote(id clipboardwire.Ref) {
 		m.remote = nil
 		m.lifetime.Revoke()
 	}
+}
+
+// ApplyFileRevoke is called by the ordered receiver only after negotiation.
+func (m *DelayedFileOfferManager) ApplyFileRevoke(v clipboardwire.FileRevoke) error {
+	if !m.local.FileRevoke || !m.peer.FileRevoke || !m.local.LazyFiles || !m.peer.LazyFiles ||
+		m.local.Version != clipboardwire.Version2 || m.peer.Version != clipboardwire.Version2 || v.Validate() != nil {
+		return ErrUnsupported
+	}
+	diag.Record(diag.Event{Stage: diag.OfferRevokeReceived, Operation: v.OfferID.UpdateID, GrantRev: v.OfferID.Generation, Cause: uint16(v.Reason)})
+	m.RevokeRemote(v.OfferID)
+	return nil
+}
+
+func (m *DelayedFileOfferManager) lease(id clipboardwire.Ref) (context.Context, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r, err := m.currentLocked(id)
+	if err != nil {
+		return nil, err
+	}
+	return r.ctx, nil
 }
 
 // InstallRemote accepts only complete groups. No pull runs until an explicit
@@ -186,15 +210,62 @@ func (m *DelayedFileOfferManager) StageRemote(ctx context.Context, o clipboardwi
 	if m.staged != nil {
 		return clipboardwire.ErrFileBusy
 	}
+	if err := m.ingress.Seen.Advance(o.OfferID); err != nil {
+		return err
+	}
+	m.ingress = clipboardwire.OfferIngress{Seen: m.ingress.Seen, Published: m.ingress.Published, Candidate: o.OfferID}
+	return m.stageLocked(ctx, o, ttl, source, render)
+}
+
+// PushRemoteOffer runs on the ordered receiver. The first valid fragment
+// supersedes unfinished work, including a candidate queued on the STA.
+// A non-nil result is already staged. Install and commit it off the receiver
+// so range responses and revocation never wait for native publication.
+func (m *DelayedFileOfferManager) PushRemoteOffer(ctx context.Context, frame []byte, ttl time.Duration, source FileStreamSource, render RenderHandler) (*clipboardwire.FileOffer, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.allowed {
+		return nil, ErrPaused
+	}
+	before := m.ingress.Seen
+	o, err := m.ingress.Push(frame)
+	if before != m.ingress.Seen && m.staged != nil {
+		m.staged.lifetime.Revoke()
+		m.staged = nil
+	}
+	if err != nil || o == nil {
+		return nil, err
+	}
+	if source == nil || o.Format != 0 && render == nil {
+		m.ingress.Revoke(o.OfferID)
+		return nil, ErrUnsupported
+	}
+	if err := m.stageLocked(ctx, *o, ttl, source, render); err != nil {
+		return nil, err
+	}
+	o.Entries = slices.Clone(o.Entries)
+	return o, nil
+}
+
+func (m *DelayedFileOfferManager) stageLocked(ctx context.Context, o clipboardwire.FileOffer, ttl time.Duration, source FileStreamSource, render RenderHandler) error {
 	lifetime, lease, err := m.lifetime.Stage(ctx, o.OfferID, ttl)
 	if err != nil {
+		m.ingress.Revoke(o.OfferID)
 		return err
 	}
 	r := &remoteFiles{ctx: lease, lifetime: lifetime, offer: o, source: source, render: render, cache: make(map[clipboardwire.Format]Rendered, 2)}
 	m.staged = r
+	id := o.OfferID
+	diag.Record(diag.Event{Stage: diag.OfferStaged, Operation: id.UpdateID, GrantRev: id.Generation})
 	context.AfterFunc(lease, func() {
+		cause := clipboardwire.RevokeReplaced
+		if lease.Err() == context.DeadlineExceeded {
+			cause = clipboardwire.RevokeExpired
+		}
+		diag.Record(diag.Event{Stage: diag.LeaseRetired, Operation: id.UpdateID, GrantRev: id.Generation, Cause: uint16(cause)})
 		m.mu.Lock()
 		defer m.mu.Unlock()
+		m.ingress.Revoke(id)
 		if m.staged == r {
 			m.staged = nil
 		}
@@ -217,9 +288,13 @@ func (m *DelayedFileOfferManager) CommitRemote(id clipboardwire.Ref) error {
 	if r == nil || r.ctx.Err() != nil || r.offer.OfferID != id {
 		return clipboardwire.ErrFileStale
 	}
+	if err := m.ingress.Commit(id); err != nil {
+		return err
+	}
 	m.server.Revoke()
 	m.lifetime.Revoke()
 	m.lifetime, m.remote, m.staged = r.lifetime, r, nil
+	diag.Record(diag.Event{Stage: diag.LeaseGranted, Operation: id.UpdateID, GrantRev: id.Generation})
 	return nil
 }
 

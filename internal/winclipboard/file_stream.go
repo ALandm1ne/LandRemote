@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"landremote/internal/clipboardwire"
+	diag "landremote/internal/interactiondiag"
 )
 
 // RemoteFileStream backs a FileContents IStream. Its cursor and one sliding
@@ -24,6 +25,7 @@ type RemoteFileStream struct {
 	size        int64
 	fingerprint [32]byte
 
+	cursor     chan struct{} // single owner of position and cache updates; cancellation bypasses it
 	mu         sync.Mutex
 	source     FileStreamSource
 	pos, start int64
@@ -58,17 +60,20 @@ func (m *DelayedFileOfferManager) Open(paste context.Context, id clipboardwire.R
 	ctx, cancel := context.WithCancelCause(r.ctx)
 	entry := r.offer.Entries[index]
 	s := &RemoteFileStream{
-		ctx: ctx, paste: paste, cancel: cancel, manager: m, source: r.source,
+		cursor: make(chan struct{}, 1), ctx: ctx, paste: paste, cancel: cancel, manager: m, source: r.source,
 		id: id, index: index, size: entry.Size, fingerprint: entry.Fingerprint,
 	}
+	diag.Record(diag.Event{Stage: diag.StreamOpen, Operation: id.UpdateID, GrantRev: id.Generation, FileIndex: index})
 	stop := context.AfterFunc(paste, func() { cancel(paste.Err()) })
 	s.cleanup = sync.OnceFunc(func() {
 		stop()
 		s.mu.Lock()
+		clear(s.cache)
 		s.cache = nil
 		s.source = nil
 		s.mu.Unlock()
 		<-m.streams
+		diag.Record(diag.Event{Stage: diag.StreamRelease, Operation: id.UpdateID, GrantRev: id.Generation, FileIndex: index})
 	})
 	context.AfterFunc(ctx, s.cleanup)
 	return s, nil
@@ -91,7 +96,21 @@ func (s *RemoteFileStream) err() error {
 	return s.paste.Err()
 }
 
+func (s *RemoteFileStream) acquire() error {
+	select {
+	case s.cursor <- struct{}{}:
+		return nil
+	case <-s.ctx.Done():
+		return s.err()
+	}
+}
+func (s *RemoteFileStream) release() { <-s.cursor }
+
 func (s *RemoteFileStream) Seek(offset int64, whence int) (int64, error) {
+	if err := s.acquire(); err != nil {
+		return 0, err
+	}
+	defer s.release()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.err(); err != nil {
@@ -115,23 +134,53 @@ func (s *RemoteFileStream) Seek(offset int64, whence int) (int64, error) {
 }
 
 func (s *RemoteFileStream) Read(p []byte) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	n, err := s.readAt(p, s.pos)
-	if err != nil && err != io.EOF {
-		// COM reports zero bytes on failure. A retry must start at the
-		// original cursor, including when a later cache refill failed.
-		clear(p[:n])
-		return 0, err
-	}
-	s.pos += int64(n)
+	_, n, err := s.readChecked(p, nil)
 	return n, err
 }
 
-func (s *RemoteFileStream) ReadAt(p []byte, off int64) (int, error) {
+// Check the COM/desktop grant before committing the cursor. No state lock
+// is held across an external callback or a request for a new range.
+func (s *RemoteFileStream) readChecked(p []byte, valid func() bool) (int64, int, error) {
+	if err := s.acquire(); err != nil {
+		return 0, 0, err
+	}
+	defer s.release()
+	off := s.pos
+	n, err := s.readAt(p, off)
+	if valid != nil && !valid() {
+		err = ErrPaused
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.readAt(p, off)
+	if err == nil || err == io.EOF {
+		if cause := s.err(); cause != nil {
+			err = cause
+		}
+	}
+	if err != nil && err != io.EOF {
+		clear(p[:n])
+		return off, 0, err
+	}
+	s.pos += int64(n)
+	return off, n, err
+}
+
+func (s *RemoteFileStream) ReadAt(p []byte, off int64) (int, error) {
+	if err := s.acquire(); err != nil {
+		return 0, err
+	}
+	defer s.release()
+	n, err := s.readAt(p, off)
+	if err == nil || err == io.EOF {
+		if cause := s.err(); cause != nil {
+			err = cause
+		}
+	}
+	if err != nil && err != io.EOF {
+		clear(p[:n])
+		return 0, err
+	}
+	return n, err
 }
 
 func (s *RemoteFileStream) readAt(p []byte, off int64) (int, error) {
@@ -146,30 +195,54 @@ func (s *RemoteFileStream) readAt(p []byte, off int64) (int, error) {
 		if off >= s.size {
 			return n, io.EOF
 		}
+		s.mu.Lock()
+		if err := s.err(); err != nil {
+			s.mu.Unlock()
+			return n, err
+		}
 		if off < s.start || off-s.start >= int64(len(s.cache)) {
+			s.mu.Unlock()
 			if err := s.refill(off); err != nil {
 				return n, err
 			}
-		}
-		if err := s.err(); err != nil {
-			return n, err
+			continue
 		}
 		copied := copy(p[n:], s.cache[off-s.start:])
+		s.mu.Unlock()
 		n += copied
 		off += int64(copied)
 	}
 	return n, nil
 }
 
-func (s *RemoteFileStream) refill(off int64) error {
+func (s *RemoteFileStream) refill(off int64) (err error) {
+	s.mu.Lock()
+	m, source := s.manager, s.source
+	s.mu.Unlock()
 	if err := s.err(); err != nil {
 		return err
 	}
-	m, source := s.manager, s.source
+
 	req := clipboardwire.FileContentPullReq{
 		OfferID: s.id, FileIndex: s.index, Offset: off, RequestID: m.next.Add(1),
 		Length: uint32(min(s.size-off, clipboardwire.MaxFileRangeBytes)),
 	}
+	event := diag.Event{Stage: diag.StreamRangeBegin, Operation: s.id.UpdateID, GrantRev: s.id.Generation, RequestID: req.RequestID, FileIndex: s.index, Offset: uint64(off), Expected: req.Length}
+	event.ParentSequence = diag.Record(event)
+	defer func() {
+		event.Stage = diag.StreamRangeComplete
+		if err != nil {
+			event.Stage = diag.StreamRangeCancel
+			event.Cause = uint16(clipboardwire.FileErrorCode(err))
+			var code clipboardwire.FileCancelError
+			if errors.As(err, &code) {
+				event.Cause = uint16(code)
+			}
+		} else {
+			event.Actual = req.Length
+		}
+		diag.Record(event)
+	}()
 	ctx, cancel := context.WithTimeout(s.ctx, clipboardwire.FileRequestTimeout)
 	defer cancel()
 	data, err := waitForPull(ctx, m.pulls, func() ([]byte, error) { return source.Pull(ctx, req) })
@@ -193,6 +266,11 @@ func (s *RemoteFileStream) refill(off int64) error {
 	if off == 0 && int64(len(data)) == s.size && s.fingerprint != ([32]byte{}) && sha256.Sum256(data) != s.fingerprint {
 		m.RevokeRemote(s.id)
 		return clipboardwire.ErrFileStale
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.err(); err != nil {
+		return err
 	}
 	if cap(s.cache) < len(data) {
 		s.cache = make([]byte, len(data))

@@ -39,7 +39,10 @@ func (p dropPoint) window() uintptr {
 
 func windowKind(root uintptr) string {
 	var name [256]uint16
-	className.Call(root, uintptr(unsafe.Pointer(&name[0])), uintptr(len(name)))
+	n, _, _ := className.Call(root, uintptr(unsafe.Pointer(&name[0])), uintptr(len(name)))
+	if n == 0 {
+		return ""
+	}
 	view, _ := windows.UTF16PtrFromString("SHELLDLL_DefView")
 	child, _, _ := findWindow.Call(root, 0, uintptr(unsafe.Pointer(view)), 0)
 	return classify(windows.UTF16ToString(name[:]), child != 0)
@@ -101,11 +104,11 @@ func findOLEWindow(hit, root uintptr, owner func(uintptr) (uint32, error), hint 
 			return dropCandidate{window: h, pid: pid}, nil
 		}
 		if h == root {
-			break
+			return dropCandidate{}, nil
 		}
 		h = parent(h)
 	}
-	return dropCandidate{}, nil
+	return dropCandidate{}, ErrNoDropRoute
 }
 
 func (u *UserContext) downloads() (string, error) {

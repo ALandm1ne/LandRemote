@@ -65,101 +65,45 @@ type Options struct {
 }
 
 type Watcher struct {
-	mu              sync.Mutex
-	opts            Options
-	ops             clipboardOps
-	paused          atomic.Bool
-	closing         atomic.Bool
-	render          renderer
-	snapshot        *snapshot
-	assemblySeq     uint32
-	listening       bool
-	transitionErr   error
-	blocked, closed bool
-	localFiles      *fileCopyIdentity
-	lastSeq         uint32
-	next            uint64
-	echo            clipboardwire.EchoFilter
-	assembly        clipboardwire.Reassembler
-	pending         *clipboardwire.Item
-	pendingSeq      uint32
-	stop            func() error
-	installFiles    func(*DelayedFileOfferManager, clipboardwire.Ref, uint32) (uint32, error)
-	ownsFiles       func() bool
-	fileInstalls    chan func()
-	closeMu         sync.Mutex
+	mu               sync.Mutex
+	opts             Options
+	ops              clipboardOps
+	paused           atomic.Bool
+	closing          atomic.Bool
+	render           renderer
+	snapshot         *snapshot
+	assemblySeq      uint32
+	listening        bool
+	transitionErr    error
+	blocked, closed  bool
+	localFiles       *fileCopyIdentity
+	lastSeq          uint32
+	next             uint64
+	echo             clipboardwire.EchoFilter
+	assembly         clipboardwire.Reassembler
+	pending          *clipboardwire.Item
+	pendingSeq       uint32
+	stop             func() error
+	publicationMu    sync.Mutex
+	publicationEpoch uint64
+	transition       atomic.Uint64
+	publishedManager *DelayedFileOfferManager
+	publishedID      clipboardwire.Ref
+	installFiles     func(*DelayedFileOfferManager, clipboardwire.Ref, uint32, uint64, uint64) (InstallResult, error)
+	runSTA           func(func(func() bool)) error
+	expireFiles      func()
+	ownsFiles        func() bool
+	fileInstalls     chan func()
+	closeMu          sync.Mutex
 }
 
 func (w *Watcher) allowed() bool {
 	return !w.closed && !w.closing.Load() && !w.paused.Load() && w.opts.Allowed != nil && w.opts.Allowed()
 }
 
-// The range worker never takes Watcher.mu. Serialize validation with the
-// notification worker and retire the callback before a later copy can start.
-type fileCopyIdentity struct {
-	mu         sync.Mutex
-	seq        uint32 // zero permanently retires the identity
-	owner      uintptr
-	paths      []string
-	sameSource func(func() bool) bool
-}
-
-type fileClipboard interface {
-	readHDROP(owner uintptr, allowed func() bool) (Content, uint32, error)
-}
-
-func (id *fileCopyIdentity) current(w *Watcher) uint32 {
-	id.mu.Lock()
-	defer id.mu.Unlock()
-	if id.seq == 0 {
-		return 0
-	}
-	allowed := func() bool {
-		return !w.closing.Load() && !w.paused.Load() && w.opts.Allowed() &&
-			w.permit(clipboardwire.KindFileList) && w.permit(clipboardwire.KindText)
-	}
-	if allowed() {
-		seq := w.ops.sequence()
-		if seq == id.seq {
-			return seq
-		}
-		// Until metadata enumeration binds the root identities, fail closed.
-		ops, ok := w.ops.(fileClipboard)
-		if ok && seq != 0 && id.owner != 0 && id.sameSource != nil {
-			c, observed, err := ops.readHDROP(id.owner, allowed)
-			if err == nil && observed != 0 && c.fileOwner == id.owner &&
-				c.Item.Kind == clipboardwire.KindFileList && slices.Equal(c.LocalPaths, id.paths) &&
-				id.sameSource(allowed) && allowed() && w.ops.sequence() == observed {
-				id.seq = observed
-				return observed
-			}
-		}
-	}
-	id.revokeLocked(w)
-	return 0
-}
-
-func (id *fileCopyIdentity) revoke(w *Watcher) {
-	id.mu.Lock()
-	defer id.mu.Unlock()
-	id.revokeLocked(w)
-}
-
-func (id *fileCopyIdentity) revokeLocked(w *Watcher) {
-	if id.seq == 0 {
-		return
-	}
-	id.seq = 0
-	if w.opts.InvalidateFiles != nil {
-		w.opts.InvalidateFiles()
-	}
-}
-
 func (w *Watcher) retireLocalFiles() {
 	if id := w.localFiles; id != nil {
-		id.mu.Lock()
-		id.seq = 0
-		id.mu.Unlock()
+		id.retire(nil, clipboardwire.RevokeReplaced)
 		w.localFiles = nil
 	}
 }
@@ -175,9 +119,12 @@ func (w *Watcher) reset() {
 func (w *Watcher) gate() bool {
 	ops, native := w.ops.(delayedOps)
 	if !w.allowed() {
+		w.transition.Add(1)
+		w.retirePublished()
 		w.blocked = true
 		if w.localFiles != nil {
-			w.localFiles.revoke(w)
+			w.localFiles.retire(nil, clipboardwire.RevokePolicy)
+			w.localFiles.invalidateLocked(w)
 		}
 		w.reset()
 		if native && w.listening {
@@ -221,6 +168,7 @@ func (w *Watcher) cancelRender() {
 func (w *Watcher) SetSuspended(p bool) error {
 	if p {
 		// Interrupt a clipboard open retry or a read already holding mu.
+		w.transition.Add(1)
 		w.paused.Store(true)
 		w.cancelRender()
 	}
@@ -233,6 +181,7 @@ func (w *Watcher) SetSuspended(p bool) error {
 }
 
 func (w *Watcher) ResetBaseline() {
+	w.transition.Add(1)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.reset()
@@ -248,19 +197,29 @@ func (w *Watcher) read() (Content, error) {
 	seq := w.ops.sequence()
 	if w.localFiles != nil && (seq == 0 || w.lastSeq != seq) {
 		id := w.localFiles
-		if accepted := id.current(w); accepted != 0 {
+		w.mu.Unlock()
+		accepted := id.current(w)
+		w.mu.Lock()
+		if w.localFiles != id || !w.allowed() {
+			return Content{}, ErrNoUpdate
+		}
+		if accepted != 0 {
 			w.lastSeq = accepted
 			return Content{}, ErrNoUpdate
 		}
+		id.invalidateLocked(w)
 		w.localFiles = nil
 		seq = w.ops.sequence()
-	} else if w.opts.InvalidateFiles != nil && (seq == 0 || w.lastSeq != seq) {
+	} else if (w.publishedManager != nil || w.opts.InvalidateFiles != nil) && (seq == 0 || w.lastSeq != seq) {
 		// OLE can materialize a format without transferring ownership.
-		if seq != 0 && w.ownsFiles != nil && w.ownsFiles() {
+		if w.ownsFiles != nil && w.ownsFiles() {
 			w.lastSeq = seq
 			return Content{}, ErrNoUpdate
 		}
-		w.opts.InvalidateFiles()
+		w.retirePublished()
+		if w.opts.InvalidateFiles != nil {
+			w.opts.InvalidateFiles()
+		}
 	}
 	if w.snapshot != nil && w.snapshot.seq != seq {
 		w.dropSnapshot()
@@ -290,9 +249,9 @@ func (w *Watcher) read() (Content, error) {
 	if w.opts.LazyFiles && c.Item.Kind == clipboardwire.KindFileList {
 		// The legacy digest requires a flat v1 file list. Lazy offers
 		// validate and hash the complete descriptor group separately.
-		id := &fileCopyIdentity{seq: seq, owner: c.fileOwner, paths: slices.Clone(c.LocalPaths)}
+		id := &fileCopyIdentity{watcher: w, generation: w.next + 1, seq: seq, owner: c.fileOwner, paths: slices.Clone(c.LocalPaths)}
 		w.localFiles, c.identity = id, id
-		c.FileCurrent = func() bool { return id.current(w) != 0 }
+		c.FileCurrent = id.compatibleGate
 	} else if w.opts.OnOffer == nil || c.Item.Kind == clipboardwire.KindFileList {
 		sum, err := clipboardwire.Digest(c.Item)
 		if err != nil {
@@ -331,53 +290,30 @@ func (w *Watcher) FileSequence() uint32 { return w.ops.sequence() }
 // InstallRemoteFiles publishes a complete offer on the listener's STA.
 // A local copy during reassembly or while waiting for the STA wins.
 func (w *Watcher) InstallRemoteFiles(m *DelayedFileOfferManager, id clipboardwire.Ref, expected uint32) error {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if !w.gate() || !w.permit(clipboardwire.KindFileList) || !w.permit(clipboardwire.KindText) {
-		return ErrPaused
-	}
-	if !w.opts.LazyFiles || w.installFiles == nil {
-		return ErrUnsupported
-	}
-	if expected == 0 || w.ops.sequence() != expected || id.Origin == w.opts.originID() || w.echo.SuppressOffer(id) {
+	result, err := w.InstallRemoteFilesResult(m, id, expected)
+	if result.Outcome == InstallSuppressed && err == nil {
 		return ErrNoUpdate
 	}
-	// A previous local pull must not interpret our own OleSetClipboard
-	// as a third-party copy and revoke the new, staged offer. The STA uses
-	// only the desktop gate and manager, never this local identity lock.
-	previous := w.localFiles
-	if previous != nil {
-		previous.mu.Lock()
-		defer previous.mu.Unlock()
-	}
-	seq, err := w.installFiles(m, id, expected)
-	if err != nil {
-		return err
-	}
-	if previous != nil {
-		previous.seq = 0
-		w.localFiles = nil
-	}
-	w.lastSeq = seq
-	w.pending = nil
-	w.dropSnapshot()
-	w.echo.RecordOffer(id, seq)
-	return nil
+	return err
 }
 
 // Read consumes a fresh, authorized user copy.
 func (w *Watcher) Read() (Content, error) {
+	w.publicationMu.Lock()
+	defer w.publicationMu.Unlock()
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.read()
 }
 
 func (w *Watcher) notify() {
+	w.publicationMu.Lock()
 	var cleanup func()
 	var offer clipboardwire.Message
 	w.mu.Lock()
 	defer func() {
 		w.mu.Unlock()
+		w.publicationMu.Unlock()
 		if cleanup != nil {
 			cleanup()
 		}
@@ -434,6 +370,8 @@ func (w *Watcher) write(c Content) error {
 		w.lastSeq = seq
 	}
 	if e == nil {
+		w.retirePublished()
+		w.retireLocalFiles()
 		w.echo.Record(c.Item, seq)
 		w.pending = nil
 		w.dropSnapshot()
@@ -445,6 +383,8 @@ func (w *Watcher) write(c Content) error {
 }
 
 func (w *Watcher) Write(c Content) error {
+	w.publicationMu.Lock()
+	defer w.publicationMu.Unlock()
 	c.expectedSeq = w.ops.sequence()
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -454,6 +394,8 @@ func (w *Watcher) Write(c Content) error {
 // Push applies complete text/image updates. File announcements are returned for
 // local transfer staging. Pass the result to WriteStaged after transfer.
 func (w *Watcher) Push(b []byte) (*clipboardwire.Item, error) {
+	w.publicationMu.Lock()
+	defer w.publicationMu.Unlock()
 	expected := w.ops.sequence()
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -503,6 +445,8 @@ func (w *Watcher) Push(b []byte) (*clipboardwire.Item, error) {
 // WriteStaged publishes transferred local paths only while their original file
 // announcement is current. A desktop transition invalidates outstanding staging.
 func (w *Watcher) WriteStaged(i clipboardwire.Item, localPaths []string) error {
+	w.publicationMu.Lock()
+	defer w.publicationMu.Unlock()
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if !w.gate() {
@@ -526,6 +470,7 @@ func (w *Watcher) Close() error {
 		w.cancelRender()
 		w.mu.Lock()
 		w.closed = true
+		w.retirePublished()
 		w.reset()
 		w.mu.Unlock()
 	}

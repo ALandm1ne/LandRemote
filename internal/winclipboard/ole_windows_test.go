@@ -6,7 +6,6 @@ import (
 	"io"
 	"runtime"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 	"unsafe"
@@ -43,7 +42,7 @@ func TestOLEVirtualFiles(t *testing.T) {
 	defer obj.release()
 	ptr := uintptr(unsafe.Pointer(obj))
 	var out *oleObject
-	hr, _, _ := syscall.SyscallN(oleDataTable[0], ptr, uintptr(unsafe.Pointer(&iidDataObject)), uintptr(unsafe.Pointer(&out)))
+	hr, _, _ := callOLE(oleDataTable[0], ptr, uintptr(unsafe.Pointer(&iidDataObject)), uintptr(unsafe.Pointer(&out)))
 	if hr != 0 || out != obj || out.release() != 1 {
 		t.Fatalf("QueryInterface(IDataObject): %#x %p", hr, out)
 	}
@@ -51,25 +50,25 @@ func TestOLEVirtualFiles(t *testing.T) {
 		t.Fatal("IDataObject exposed IStream")
 	}
 	var enum *struct{ table *[4]uintptr }
-	hr, _, _ = syscall.SyscallN(oleDataTable[8], ptr, 1, uintptr(unsafe.Pointer(&enum)))
+	hr, _, _ = callOLE(oleDataTable[8], ptr, 1, uintptr(unsafe.Pointer(&enum)))
 	if hr != 0 || enum == nil {
 		t.Fatalf("EnumFormatEtc: %#x", hr)
 	}
-	defer syscall.SyscallN(enum.table[2], uintptr(unsafe.Pointer(enum)))
+	defer callOLE(enum.table[2], uintptr(unsafe.Pointer(enum)))
 	var formats [2]oleFormat
 	var n uint32
-	hr, _, _ = syscall.SyscallN(enum.table[3], uintptr(unsafe.Pointer(enum)), 2, uintptr(unsafe.Pointer(&formats[0])), uintptr(unsafe.Pointer(&n)))
+	hr, _, _ = callOLE(enum.table[3], uintptr(unsafe.Pointer(enum)), 2, uintptr(unsafe.Pointer(&formats[0])), uintptr(unsafe.Pointer(&n)))
 	if hr != 0 || n != 2 || formats[0].id != f.descriptor || formats[1].id != f.contents {
 		t.Fatalf("IEnumFORMATETC::Next: %#x %d %+v", hr, n, formats)
 	}
 	for i := range formats {
-		if hr, _, _ = syscall.SyscallN(oleDataTable[5], ptr, uintptr(unsafe.Pointer(&formats[i]))); hr != 0 {
+		if hr, _, _ = callOLE(oleDataTable[5], ptr, uintptr(unsafe.Pointer(&formats[i]))); hr != 0 {
 			t.Fatalf("format probe %d %#x", i, hr)
 		}
 	}
 	release := windows.NewLazySystemDLL("ole32.dll").NewProc("ReleaseStgMedium")
 	var desc, medium oleMedium
-	hr, _, _ = syscall.SyscallN(oleDataTable[3], ptr, uintptr(unsafe.Pointer(&formats[0])), uintptr(unsafe.Pointer(&desc)))
+	hr, _, _ = callOLE(oleDataTable[3], ptr, uintptr(unsafe.Pointer(&formats[0])), uintptr(unsafe.Pointer(&desc)))
 	if hr != 0 || desc.kind != tymedGlobal || desc.release != 0 || desc.value == 0 {
 		t.Fatalf("descriptor: %#x %+v", hr, desc)
 	}
@@ -87,7 +86,7 @@ func TestOLEVirtualFiles(t *testing.T) {
 		}
 	}
 	q.index = 1
-	hr, _, _ = syscall.SyscallN(oleDataTable[3], ptr, uintptr(unsafe.Pointer(&q)), uintptr(unsafe.Pointer(&medium)))
+	hr, _, _ = callOLE(oleDataTable[3], ptr, uintptr(unsafe.Pointer(&q)), uintptr(unsafe.Pointer(&medium)))
 	if hr != 0 || medium.kind != tymedStream || medium.release != 0 || medium.value == 0 {
 		t.Fatalf("FileContents: %#x %+v", hr, medium)
 	}
@@ -95,27 +94,27 @@ func TestOLEVirtualFiles(t *testing.T) {
 	runtime.GC()
 	stream := medium.value
 	var st oleStat
-	hr, _, _ = syscall.SyscallN(oleStreamTable[12], stream, uintptr(unsafe.Pointer(&st)), 1)
+	hr, _, _ = callOLE(oleStreamTable[12], stream, uintptr(unsafe.Pointer(&st)), 1)
 	if hr != 0 || st.kind != 2 || st.size != uint64(offer.Entries[1].Size) {
 		t.Fatalf("Stat: %#x %+v", hr, st)
 	}
 	var pos uint64
 	if unsafe.Sizeof(uintptr(0)) == 8 {
-		hr, _, _ = syscall.SyscallN(oleStreamTable[5], stream, ^uintptr(2), io.SeekEnd, uintptr(unsafe.Pointer(&pos)))
+		hr, _, _ = callOLE(oleStreamTable[5], stream, ^uintptr(2), io.SeekEnd, uintptr(unsafe.Pointer(&pos)))
 	} else {
-		hr, _, _ = syscall.SyscallN(oleStreamTable[5], stream, ^uintptr(2), ^uintptr(0), io.SeekEnd, uintptr(unsafe.Pointer(&pos)))
+		hr, _, _ = callOLE(oleStreamTable[5], stream, ^uintptr(2), ^uintptr(0), io.SeekEnd, uintptr(unsafe.Pointer(&pos)))
 	}
 	if hr != 0 || pos != st.size-3 || calls.Load() != 0 {
 		t.Fatalf("Seek: %#x pos=%d pulls=%d", hr, pos, calls.Load())
 	}
 	var clone *oleObject
-	hr, _, _ = syscall.SyscallN(oleStreamTable[13], stream, uintptr(unsafe.Pointer(&clone)))
+	hr, _, _ = callOLE(oleStreamTable[13], stream, uintptr(unsafe.Pointer(&clone)))
 	if hr != 0 || clone == nil || calls.Load() != 0 {
 		t.Fatalf("Clone: %#x", hr)
 	}
 	defer clone.release()
 	var buf [4]byte
-	hr, _, _ = syscall.SyscallN(oleStreamTable[3], stream, uintptr(unsafe.Pointer(&buf[0])), 4, uintptr(unsafe.Pointer(&n)))
+	hr, _, _ = callOLE(oleStreamTable[3], stream, uintptr(unsafe.Pointer(&buf[0])), 4, uintptr(unsafe.Pointer(&n)))
 	if hr != 1 || n != 3 || string(buf[:n]) != "abc" || calls.Load() != 1 {
 		t.Fatalf("Read: %#x n=%d %q pulls=%d", hr, n, buf, calls.Load())
 	}
@@ -204,7 +203,7 @@ func isolatedOLEFiles(t *testing.T, isolated func() bool) {
 	if hr, _, _ := ole.NewProc("OleGetClipboard").Call(uintptr(unsafe.Pointer(&obj))); int32(hr) < 0 || obj == nil {
 		t.Fatalf("OleGetClipboard: %#x", hr)
 	}
-	defer syscall.SyscallN(obj.table[2], uintptr(unsafe.Pointer(obj)))
+	defer callOLE(obj.table[2], uintptr(unsafe.Pointer(obj)))
 	release := ole.NewProc("ReleaseStgMedium")
 	get := func(name string, index int32, kind uint32) *oleMedium {
 		t.Helper()
@@ -212,7 +211,7 @@ func isolatedOLEFiles(t *testing.T, isolated func() bool) {
 		format, _, _ := registerFormat.Call(uintptr(unsafe.Pointer(s)))
 		q := oleFormat{id: uint16(format), aspect: aspectContent, index: index, medium: kind}
 		var out oleMedium
-		hr, _, _ := syscall.SyscallN(obj.table[3], uintptr(unsafe.Pointer(obj)), uintptr(unsafe.Pointer(&q)), uintptr(unsafe.Pointer(&out)))
+		hr, _, _ := callOLE(obj.table[3], uintptr(unsafe.Pointer(obj)), uintptr(unsafe.Pointer(&q)), uintptr(unsafe.Pointer(&out)))
 		if int32(hr) < 0 || out.kind != kind || out.value == 0 {
 			t.Fatalf("GetData(%s): %#x %+v", name, hr, out)
 		}
@@ -237,12 +236,12 @@ func isolatedOLEFiles(t *testing.T, isolated func() bool) {
 	})(unsafe.Pointer(medium)).stream
 	buf := make([]byte, len(data))
 	var n uint32
-	hr, _, _ := syscall.SyscallN(stream.table[3], medium.value, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)), uintptr(unsafe.Pointer(&n)))
+	hr, _, _ := callOLE(stream.table[3], medium.value, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)), uintptr(unsafe.Pointer(&n)))
 	if hr != 0 || int(n) != len(buf) || !bytes.Equal(buf, data) || calls.Load() != 1 {
 		t.Fatalf("private OLE read: %#x %d %q calls=%d", hr, n, buf, calls.Load())
 	}
 	m.Revoke()
-	hr, _, _ = syscall.SyscallN(stream.table[3], medium.value, uintptr(unsafe.Pointer(&buf[0])), 1, uintptr(unsafe.Pointer(&n)))
+	hr, _, _ = callOLE(stream.table[3], medium.value, uintptr(unsafe.Pointer(&buf[0])), 1, uintptr(unsafe.Pointer(&n)))
 	if int32(hr) >= 0 || n != 0 || calls.Load() != 1 {
 		t.Fatalf("revoked OLE stream still live: %#x %d", hr, n)
 	}

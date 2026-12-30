@@ -2,15 +2,24 @@ package winclipboard
 
 import (
 	"context"
-	"fmt"
 	"io"
-	"os"
 	"syscall"
 	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+	diag "landremote/internal/interactiondiag"
 )
+
+// COM can call back into Go on the same thread. SyscallN keeps uintptr
+// arguments live but a reentrant callback can grow and relocate its caller's
+// stack. Force buffers and out parameters to escape before taking the ABI
+// boundary. Convert each Go pointer at the call site.
+//
+//go:uintptrescapes
+func callOLE(method uintptr, args ...uintptr) (uintptr, uintptr, syscall.Errno) {
+	return syscall.SyscallN(method, args...)
+}
 
 // STATSTG for an unnamed, read-only stream.
 type oleStat struct {
@@ -73,7 +82,7 @@ func (s *oleState) watchRead() func() {
 		tick := time.NewTicker(interval)
 		defer tick.Stop()
 		for {
-			if !s.current() {
+			if !s.access(VirtualRead) {
 				s.manager.RevokeRemote(s.id)
 				return
 			}
@@ -92,14 +101,18 @@ func (s *oleState) watchRead() func() {
 	}
 }
 
-func (s *oleState) reverted(phase string) windows.Handle {
-	if !s.manager.reportedLoss.Swap(true) {
-		fmt.Fprintf(os.Stderr, "clipboard file revoked phase=%s fileIndex=%d\n", phase, s.stream.index)
+func (s *oleState) failure(stage uint16, hr windows.Handle) windows.Handle {
+	e := diag.Event{Stage: stage, HRESULT: uint32(hr), Operation: s.id.UpdateID, GrantRev: s.id.Generation, FileIndex: s.stream.index}
+	diag.Record(e)
+	if s.hooks.Failed != nil {
+		s.hooks.Failed(uint32(hr))
 	}
-	return windows.STG_E_REVERTED
+	return hr
 }
 
 func (o *oleObject) read(p *byte, size uint32, read *uint32) windows.Handle {
+	o.addRef()
+	defer o.release()
 	if read != nil {
 		*read = 0
 	}
@@ -107,20 +120,21 @@ func (o *oleObject) read(p *byte, size uint32, read *uint32) windows.Handle {
 		return windows.STG_E_INVALIDPOINTER
 	}
 	s := o.state()
-	if !s.current() {
-		return s.reverted("before_read")
+	if !s.access(VirtualRead) {
+		return s.failure(diag.StreamReadFailed, windows.STG_E_REVERTED)
 	}
 	buf := unsafe.Slice(p, size)
 	stop := s.watchRead()
-	n, err := s.stream.Read(buf)
+	off, n, err := s.stream.readChecked(buf, func() bool { return s.access(VirtualRead) })
 	stop()
-	if !s.current() {
-		clear(buf[:n])
-		return s.reverted("after_read")
-	}
 	if err != nil && err != io.EOF {
-		clear(buf[:n])
-		return windows.STG_E_READFAULT
+		if !s.access(VirtualRead) {
+			return s.failure(diag.StreamReadFailed, windows.STG_E_REVERTED)
+		}
+		return s.failure(diag.StreamReadFailed, windows.STG_E_READFAULT)
+	}
+	if n > 0 && s.hooks.Read != nil {
+		s.hooks.Read(s.stream.index, uint64(off), uint32(n))
 	}
 	if read != nil {
 		*read = uint32(n)
@@ -133,7 +147,7 @@ func (o *oleObject) read(p *byte, size uint32, read *uint32) windows.Handle {
 
 func (o *oleObject) seek(offset int64, origin uint32, pos *uint64) windows.Handle {
 	s := o.state()
-	if !s.current() {
+	if !s.access(VirtualRead) {
 		return windows.STG_E_REVERTED
 	}
 	n, err := s.stream.Seek(offset, int(origin))
@@ -152,7 +166,7 @@ func (o *oleObject) stat(out *oleStat, _ uint32) windows.Handle {
 	}
 	*out = oleStat{}
 	s := o.state()
-	if !s.current() {
+	if !s.access(VirtualRead) {
 		return windows.STG_E_REVERTED
 	}
 	*out = oleStat{kind: 2, size: uint64(s.stream.Size())} // STGTY_STREAM
@@ -165,7 +179,7 @@ func (o *oleObject) clone(out **oleObject) windows.Handle {
 	}
 	*out = nil
 	s := o.state()
-	if !s.current() {
+	if !s.access(VirtualRead) {
 		return windows.STG_E_REVERTED
 	}
 	pos, err := s.stream.Seek(0, io.SeekCurrent)
@@ -180,7 +194,7 @@ func (o *oleObject) clone(out **oleObject) windows.Handle {
 		_ = clone.Close()
 		return windows.STG_E_REVERTED
 	}
-	*out = s.object(clone)
+	*out = s.newStream(clone, s.apartment)
 	return windows.S_OK
 }
 
@@ -189,6 +203,9 @@ func (o *oleObject) clone(out **oleObject) windows.Handle {
 type oleDestination struct{ table *[5]uintptr }
 
 func (o *oleObject) copyTo(dst *oleDestination, count uint64, read, written *uint64) windows.Handle {
+	// A destination can release its source reference during Write.
+	o.addRef()
+	defer o.release()
 	if read != nil {
 		*read = 0
 	}
@@ -207,16 +224,16 @@ func (o *oleObject) copyTo(dst *oleDestination, count uint64, read, written *uin
 				*read += uint64(n)
 			}
 			var put uint32
-			status, _, _ := syscall.SyscallN(dst.table[4], uintptr(unsafe.Pointer(dst)),
+			status, _, _ := callOLE(dst.table[4], uintptr(unsafe.Pointer(dst)),
 				uintptr(unsafe.Pointer(&buf[0])), uintptr(n), uintptr(unsafe.Pointer(&put)))
 			if written != nil {
 				*written += uint64(put)
 			}
 			if int32(status) < 0 {
-				return windows.Handle(uint32(status))
+				return o.state().failure(diag.StreamWriteFailed, windows.Handle(uint32(status)))
 			}
 			if put != n {
-				return windows.STG_E_WRITEFAULT
+				return o.state().failure(diag.StreamWriteFailed, windows.STG_E_WRITEFAULT)
 			}
 			count -= uint64(n)
 		}

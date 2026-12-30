@@ -138,6 +138,7 @@ func (n native) fulfill(id uintptr, cachedOnly bool) {
 	w := n.w
 	r := &w.render
 	r.mu.Lock()
+	epoch := r.epoch
 	done := r.published[id]
 	r.mu.Unlock()
 	if done || !n.owns() {
@@ -167,14 +168,14 @@ func (n native) fulfill(id uintptr, cachedOnly bool) {
 		}
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		return r.offer.Ref == ref && !r.published[id]
+		return r.epoch == epoch && r.offer.Ref == ref && !r.published[id]
 	}
 	if !valid() || put(format, valid) != nil {
 		return
 	}
 	seq := n.sequence()
 	r.mu.Lock()
-	if r.offer.Ref == ref {
+	if r.epoch == epoch && r.offer.Ref == ref {
 		r.published[id] = true
 		w.echo.RecordMaterialized(ref, seq, v.SHA256)
 	}

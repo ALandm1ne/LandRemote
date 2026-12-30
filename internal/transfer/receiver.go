@@ -14,6 +14,7 @@ type Receiver struct {
 	mu        sync.Mutex
 	t         Transport
 	store     FileStore
+	tx        ReceiveTransaction
 	approve   func(Offer) error
 	id        uint64
 	pageTotal uint32
@@ -48,6 +49,17 @@ func NewReceiver(t Transport, store FileStore, approve func(Offer) error) *Recei
 }
 
 func (r *Receiver) clear() error {
+	if r.tx != nil {
+		var err error
+		if r.current != nil {
+			if err = r.current.Abort(); err != nil {
+				err = errors.Join(err, r.current.TerminalAbort())
+			}
+		}
+		err = errors.Join(err, r.tx.Abort())
+		r.reset()
+		return err
+	}
 	if r.current != nil {
 		if err := r.current.Abort(); err != nil {
 			return err
@@ -58,6 +70,7 @@ func (r *Receiver) clear() error {
 }
 
 func (r *Receiver) reset() {
+	r.tx = nil
 	r.current = nil
 	r.id = 0
 	r.pageTotal = 0
@@ -87,7 +100,10 @@ func (r *Receiver) TerminalDisconnect() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if first := r.disconnect(); first != nil {
-		err := r.current.TerminalAbort()
+		var err error
+		if r.current != nil {
+			err = r.current.TerminalAbort()
+		}
 		r.reset()
 		return errors.Join(first, err)
 	}
@@ -148,8 +164,17 @@ func (r *Receiver) Handle(b []byte) (err error) {
 		return malformed
 	}
 	f := r.offer.Files[r.index]
+	if r.tx != nil {
+		if e := r.tx.Validate(); e != nil {
+			return e
+		}
+	}
 	if r.current == nil {
-		r.current, e = r.store.Create(r.dir, f)
+		if r.tx != nil {
+			r.current, e = r.tx.Create(f)
+		} else {
+			r.current, e = r.store.Create(r.dir, f)
+		}
 		if e != nil {
 			return e
 		}
@@ -181,7 +206,7 @@ func (r *Receiver) Handle(b []byte) (err error) {
 			return malformed
 		}
 		name, e := r.current.Commit(d.Size, [32]byte(sum))
-		if e != nil {
+		if e != nil && name == "" {
 			return e
 		}
 		r.current = nil
@@ -189,10 +214,19 @@ func (r *Receiver) Handle(b []byte) (err error) {
 		r.index++
 		r.offset = 0
 		r.change(func(p *Progress) { p.FilesDone++ })
+		if e != nil {
+			return e
+		}
 		if e = sendControl(r.t, Ack, id, FileAck{TransferID: id, FileID: f.FileID, SavedName: name, OK: true}); e != nil {
 			return e
 		}
 		if r.index == len(r.offer.Files) {
+			if r.tx != nil {
+				if e = r.tx.Finish(); e != nil {
+					return e
+				}
+				r.tx = nil
+			}
 			if e = sendControl(r.t, Completed, id, Complete{TransferID: id, OK: true}); e != nil {
 				return e
 			}
@@ -256,11 +290,29 @@ func (r *Receiver) page(id uint64, p []byte) error {
 	if e := r.approve(o); e != nil {
 		return reject(e)
 	}
-	dir, e := r.store.Resolve(o)
-	if e != nil {
-		return reject(e)
+	if o.TargetKind == DropTicket {
+		store, ok := r.store.(TransactionalStore)
+		if !ok {
+			return reject(errors.New("drop tickets not negotiated"))
+		}
+		tx, e := store.BeginReceive(o)
+		if e != nil {
+			return reject(e)
+		}
+		if tx == nil {
+			return reject(errors.New("missing drop transaction"))
+		}
+		r.tx = tx
+		if e = tx.Validate(); e != nil {
+			return reject(e)
+		}
+	} else {
+		dir, e := r.store.Resolve(o)
+		if e != nil {
+			return reject(e)
+		}
+		r.dir = dir
 	}
-	r.dir = dir
 	r.offer = o
 	return sendControl(r.t, Accepted, id, Accept{TransferID: id})
 }

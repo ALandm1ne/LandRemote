@@ -5,10 +5,12 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 	"landremote/internal/clipboardwire"
+	diag "landremote/internal/interactiondiag"
 )
 
 var (
@@ -39,57 +41,108 @@ const (
 )
 
 type oleFiles struct {
-	manager              *DelayedFileOfferManager
-	id                   clipboardwire.Ref
-	allowed              func() bool
-	descriptor, contents uint16
-	closed               atomic.Bool
+	manager                      *DelayedFileOfferManager
+	id                           clipboardwire.Ref
+	allowed                      func() bool
+	descriptor, contents, effect uint16
+	hooks                        VirtualHooks
+	async                        asyncOperation
+	closed                       atomic.Bool
 }
 
-// Run both installation and cleanup on the listener's OLE apartment.
-// Never OleFlushClipboard: that would synchronously materialize the files.
+// OleIsCurrentClipboard is an observation, never a license to clear the
+// clipboard. Between two OLE calls another application can become owner.
+func reconcile(obj *oleObject, id clipboardwire.Ref) uint32 {
+	var hr uintptr
+	for _, d := range []time.Duration{0, 10, 20} {
+		if d != 0 {
+			time.Sleep(d * time.Millisecond)
+		}
+		hr, _, _ = oleIsCurrentClipboard.Call(uintptr(unsafe.Pointer(obj)))
+		diag.Record(diag.Event{Stage: diag.PublicationReconciled, Operation: id.UpdateID, GrantRev: id.Generation, HRESULT: uint32(hr)})
+		if int32(hr) >= 0 {
+			break
+		}
+	}
+	return uint32(hr)
+}
+
+// Only failure to open proves that this operation made no changes.
+// OleSetClipboard may already have emptied the clipboard when it fails
+// to set a format or close it. Never infer ownership from the HWND alone.
+func failedPublication(hr uint32, check func() uint32) InstallOutcome {
+	if hr == uint32(windows.CLIPBRD_E_CANT_OPEN) {
+		return InstallUnchanged
+	}
+	if check() == 0 {
+		return InstallPartial
+	}
+	return InstallUnknown
+}
+
 func setOLEFiles(manager *DelayedFileOfferManager, id clipboardwire.Ref, allowed func() bool) (func(), uintptr, error) {
-	register := func(name string) uint16 {
-		s, _ := windows.UTF16PtrFromString(name)
-		n, _, _ := registerFormat.Call(uintptr(unsafe.Pointer(s)))
-		return uint16(n)
+	return publishOLE(manager, id, allowed, 0, nil)
+}
+func publishOLE(manager *DelayedFileOfferManager, id clipboardwire.Ref, allowed func() bool, epoch uint64, result *InstallResult) (func(), uintptr, error) {
+	v, err := NewVirtualObject(manager, id, VirtualHooks{Authorize: func(VirtualAccess) bool { return allowed() }})
+	if err != nil {
+		return nil, 0, err
 	}
-	f := &oleFiles{manager: manager, id: id, allowed: allowed,
-		descriptor: register("FileGroupDescriptorW"), contents: register("FileContents")}
-	if f.descriptor == 0 || f.contents == 0 {
-		return nil, 0, ErrUnsupported
-	}
-	if !f.current() {
+	if !allowed() {
+		v.Close()
 		return nil, 0, ErrPaused
 	}
-	obj := f.object(nil)
-	if hr, _, _ := oleSetClipboard.Call(uintptr(unsafe.Pointer(obj))); int32(hr) < 0 {
-		obj.release()
+	event := diag.Event{Stage: diag.PublicationNativeStarted, PublishRev: epoch, Operation: id.UpdateID, GrantRev: id.Generation}
+	event.ParentSequence = diag.Record(event)
+	hr, _, _ := oleSetClipboard.Call(v.Pointer())
+	event.HRESULT, event.Stage = uint32(hr), diag.PublicationNativeReturned
+	diag.Record(event)
+	if result != nil {
+		result.HRESULT = uint32(hr)
+	}
+	if int32(hr) < 0 {
+		v.files.closed.Store(true)
+		outcome := failedPublication(uint32(hr), func() uint32 { return reconcile(v.obj, id) })
+		if result != nil {
+			result.Outcome = outcome
+		}
+		v.Close()
 		return nil, 0, ErrUnsupported
 	}
 	cleanup := sync.OnceFunc(func() {
-		f.closed.Store(true)
-		if hr, _, _ := oleIsCurrentClipboard.Call(uintptr(unsafe.Pointer(obj))); int32(hr) == 0 {
-			oleSetClipboard.Call(0)
-		}
-		obj.release()
+		v.files.closed.Store(true)
+		manager.RevokeRemote(id)
+		reconcile(v.obj, id)
+		v.Close()
+		diag.Record(diag.Event{Stage: diag.PublicationRetired, PublishRev: epoch, Operation: id.UpdateID, GrantRev: id.Generation})
 	})
-	// Sample before the COM identity check. A later copy may already
-	// have installed a different owner's window when this call returns.
 	hwnd, _, _ := owner.Call()
-	if hr, _, _ := oleIsCurrentClipboard.Call(uintptr(unsafe.Pointer(obj))); hwnd == 0 || int32(hr) != 0 {
+	check := reconcile(v.obj, id)
+	if result != nil {
+		result.OwnerCurrent = check == 0 && hwnd != 0
+		result.Outcome = InstallPartial
+		if check == 1 {
+			result.Outcome = InstallReplaced
+		} else if int32(check) < 0 {
+			result.Outcome = InstallUnknown
+			result.HRESULT = check
+		}
+	}
+	if hwnd == 0 || check != 0 {
 		cleanup()
 		return nil, 0, ErrNoUpdate
 	}
-	if !f.current() {
+	if !v.files.current() {
 		cleanup()
 		return nil, 0, ErrPaused
 	}
 	return cleanup, hwnd, nil
 }
 
-func (f *oleFiles) current() bool {
-	if f.closed.Load() || !f.allowed() {
+func (f *oleFiles) current() bool { return f.access(VirtualProbe) }
+
+func (f *oleFiles) access(access VirtualAccess) bool {
+	if f.closed.Load() || f.allowed != nil && !f.allowed() || f.hooks.Authorize != nil && !f.hooks.Authorize(access) {
 		return false
 	}
 	f.manager.mu.Lock()
@@ -102,14 +155,17 @@ func (f *oleFiles) current() bool {
 // reference belongs to the publisher (IDataObject) or caller (IStream).
 // Keep the Go state alive until COM releases the last marshaled reference.
 type oleObject struct {
-	table uintptr
-	refs  atomic.Uint32
+	table      uintptr
+	asyncTable uintptr
+	refs       atomic.Uint32
 }
 
 type oleState struct {
 	*oleFiles
-	stream *RemoteFileStream
-	pin    runtime.Pinner
+	stream    *RemoteFileStream
+	pin       runtime.Pinner
+	apartment *streamApartment
+	issued    atomic.Bool
 }
 
 var oleObjects sync.Map // *oleObject -> *oleState
@@ -119,6 +175,7 @@ func (f *oleFiles) object(stream *RemoteFileStream) *oleObject {
 	if stream != nil {
 		obj.table = uintptr(unsafe.Pointer(&oleStreamTable[0]))
 	}
+	obj.asyncTable = uintptr(unsafe.Pointer(&oleAsyncTable[0]))
 	obj.refs.Store(1)
 	state := &oleState{oleFiles: f, stream: stream}
 	state.pin.Pin(obj)
@@ -140,6 +197,12 @@ func (o *oleObject) release() uintptr {
 		s := v.(*oleState)
 		if s.stream != nil {
 			_ = s.stream.Close()
+			if s.issued.Load() && s.hooks.Release != nil {
+				s.hooks.Release(s.stream.index)
+			}
+			if s.apartment != nil {
+				s.apartment.release()
+			}
 		}
 		s.pin.Unpin()
 	}
@@ -154,14 +217,22 @@ var (
 )
 
 func (o *oleObject) query(iid *windows.GUID, out **oleObject) windows.Handle {
+	if out != nil {
+		*out = nil
+	}
 	if iid == nil || out == nil {
 		return windows.E_POINTER
 	}
-	*out = nil
 	stream := o.state().stream != nil
 	switch {
 	case *iid == iidUnknown:
 	case stream && (*iid == iidStream || *iid == iidSequential):
+	case !stream && *iid == iidAsync && o.state().hooks.AsyncStart != nil:
+		o.addRef()
+		// QueryInterface writes a void**. The secondary interface is a
+		// single vtable pointer, not a second complete oleObject.
+		*(*unsafe.Pointer)(unsafe.Pointer(out)) = unsafe.Pointer(&o.asyncTable)
+		return windows.S_OK
 	case !stream && *iid == iidDataObject:
 	default:
 		return windows.E_NOINTERFACE
@@ -208,9 +279,12 @@ func (o *oleObject) enumData(direction uint32, out *uintptr) windows.Handle {
 	if !f.current() {
 		return windows.E_ACCESSDENIED
 	}
-	formats := [...]oleFormat{
+	formats := []oleFormat{
 		{id: f.descriptor, aspect: aspectContent, index: -1, medium: tymedGlobal},
 		{id: f.contents, aspect: aspectContent, index: -1, medium: tymedStream},
+	}
+	if f.effect != 0 {
+		formats = append(formats, oleFormat{id: f.effect, aspect: aspectContent, index: -1, medium: tymedGlobal})
 	}
 	hr, _, _ := enumFormats.Call(uintptr(len(formats)), uintptr(unsafe.Pointer(&formats[0])), uintptr(unsafe.Pointer(out)))
 	return windows.Handle(uint32(hr))
@@ -228,7 +302,10 @@ func (o *oleObject) queryData(q *oleFormat) windows.Handle {
 		return windows.DV_E_DVASPECT
 	}
 	switch q.id {
-	case f.descriptor:
+	case f.descriptor, f.effect:
+		if q.id == 0 {
+			return windows.DV_E_FORMATETC
+		}
 		if q.index != -1 {
 			return windows.DV_E_LINDEX
 		}
@@ -256,6 +333,8 @@ func (o *oleObject) queryData(q *oleFormat) windows.Handle {
 }
 
 func (o *oleObject) getData(q *oleFormat, out *oleMedium) windows.Handle {
+	o.addRef()
+	defer o.release()
 	if out == nil {
 		return windows.E_POINTER
 	}
@@ -268,16 +347,35 @@ func (o *oleObject) getData(q *oleFormat, out *oleMedium) windows.Handle {
 		if q.index < 0 {
 			return windows.DV_E_LINDEX
 		}
+		if !f.access(VirtualContent) {
+			return windows.E_ACCESSDENIED
+		}
 		s, err := f.manager.Open(context.Background(), f.id, uint32(q.index))
 		if err != nil {
 			return windows.STG_E_ACCESSDENIED
 		}
-		*out = oleMedium{kind: tymedStream, value: uintptr(unsafe.Pointer(f.object(s)))}
+		if f.hooks.MTA {
+			return f.marshalStream(s, out)
+		}
+		if !f.access(VirtualRead) {
+			s.Close()
+			return windows.STG_E_REVERTED
+		}
+		*out = oleMedium{kind: tymedStream, value: uintptr(unsafe.Pointer(f.newStream(s, nil)))}
 		return windows.S_OK
 	}
-	b, err := f.manager.Descriptor(f.id)
-	if err != nil {
-		return windows.E_ACCESSDENIED
+	b := []byte{1, 0, 0, 0} // DROPEFFECT_COPY
+	access := VirtualProbe
+	if q.id == f.descriptor {
+		access = VirtualDescriptor
+		if !f.access(access) {
+			return windows.E_ACCESSDENIED
+		}
+		var err error
+		b, err = f.manager.Descriptor(f.id)
+		if err != nil {
+			return windows.E_ACCESSDENIED
+		}
 	}
 	h, _, _ := alloc.Call(0x42, uintptr(len(b))) // GMEM_MOVEABLE | GMEM_ZEROINIT
 	if h == 0 {
@@ -290,9 +388,12 @@ func (o *oleObject) getData(q *oleFormat, out *oleMedium) windows.Handle {
 	}
 	move.Call(p, uintptr(unsafe.Pointer(&b[0])), uintptr(len(b)))
 	unlock.Call(h)
-	if !f.current() {
+	if !f.access(access) {
 		free.Call(h)
 		return windows.E_ACCESSDENIED
+	}
+	if q.id == f.descriptor && f.hooks.Descriptor != nil {
+		f.hooks.Descriptor()
 	}
 	*out = oleMedium{kind: tymedGlobal, value: h}
 	return windows.S_OK

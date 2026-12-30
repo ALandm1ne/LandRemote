@@ -25,7 +25,7 @@ const (
 // IsFileFrame classifies the envelope only. The endpoint still validates
 // the complete offer or range frame before granting access.
 func IsFileFrame(b []byte) bool {
-	return len(b) >= 2 && b[0] == Version2 && Opcode(b[1]) >= OpFileOffer && Opcode(b[1]) <= OpFileCancel
+	return len(b) >= 2 && b[0] == Version2 && Opcode(b[1]) >= OpFileOffer && Opcode(b[1]) <= OpFileRevoke
 }
 
 var (
@@ -36,8 +36,9 @@ var (
 // FileCapabilities can accompany the existing clipboard version in signaling.
 // An omitted capability, including in a legacy agent, defaults to false.
 type FileCapabilities struct {
-	Version   uint8
-	LazyFiles bool
+	Version    uint8
+	LazyFiles  bool
+	FileRevoke bool
 }
 
 // FilePolicy is the effective grant after checking both endpoints. Unknown,
@@ -49,6 +50,7 @@ type FilePolicy struct {
 type FileNegotiation struct {
 	Allowed          bool
 	FallbackToSlice3 bool
+	FileRevoke       bool
 }
 
 // FallbackToSlice3 selects a protocol only. A denied grant must never
@@ -56,7 +58,7 @@ type FileNegotiation struct {
 func NegotiateFiles(local, peer FileCapabilities, policy FilePolicy) FileNegotiation {
 	allowed := policy.ClipboardEnabled && policy.FilesEnabled && policy.OrdinaryDesktop
 	lazy := allowed && local.Version == Version2 && peer.Version == Version2 && local.LazyFiles && peer.LazyFiles
-	return FileNegotiation{Allowed: allowed, FallbackToSlice3: !lazy}
+	return FileNegotiation{Allowed: allowed, FallbackToSlice3: !lazy, FileRevoke: lazy && local.FileRevoke && peer.FileRevoke}
 }
 
 func isValidFileRef(id Ref) bool {
