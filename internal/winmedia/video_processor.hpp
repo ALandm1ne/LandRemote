@@ -1,5 +1,6 @@
 #pragma once
 #include "common.hpp"
+#include "damage.hpp"
 #include <d3d11_1.h>
 
 inline bool videoProcessingUnsupported(HRESULT hr) {
@@ -104,5 +105,12 @@ struct VideoProcessor {
         stream.Enable = TRUE;
         stream.pInputSurface = input;
         return context->VideoProcessorBlt(processor.p, output, 0, 1, &stream);
+    }
+    HRESULT blitPartial(ID3D11VideoProcessorInputView *input, ID3D11VideoProcessorOutputView *output,
+                        RECT source, RECT dest, const RefreshPlan &plan) {
+        // Keep the full-frame sampling transform. Only the write mask changes.
+        for (int i = 0; i < plan.count; ++i)
+            CHECK(blit(input, output, source, dest, plan.rects[i]));
+        return S_OK;
     }
 };

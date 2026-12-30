@@ -178,6 +178,135 @@ func tickDesktopSurface(t *testing.T, d *desktopSource, at time.Time, raw []byte
 	}
 }
 
+func TestDesktopSourceStaticRefinement(t *testing.T) {
+	for _, event := range []string{"quiet", "motion", "busy", "key", "transition", "loss", "login"} {
+		t.Run(event, func(t *testing.T) {
+			c := &desktopSurfaceFixture{fixtureCapture: fixtureCapture{fresh: true}}
+			d := c.source(SourceControl{Mode: ViewerControlSim})
+			defer d.close()
+			d.ready = true // ordinary motion after the initial IDR
+			if event == "login" {
+				d.capturedDesktop = hostaccess.LoginScreen
+				d.observeDesktop = func() (hostaccess.Desktop, string) { return hostaccess.LoginScreen, "" }
+				d.allowLogin = func() bool { return true }
+			}
+			start := time.Unix(100, 0)
+			raw := make([]byte, FrameBytes(2, 2))
+			tick := func(ms int, key, wantDue, accept bool) {
+				t.Helper()
+				at := start.Add(time.Duration(ms) * time.Millisecond)
+				due, err := d.next(at, raw, key)
+				if err != nil || due != wantDue {
+					t.Fatalf("at %d ms due=%t want=%t err=%v", ms, due, wantDue, err)
+				}
+				if due && d.ready {
+					d.recordSubmission(at, raw, key, accept)
+				}
+				if accept {
+					d.accepted(at, int64(ms), raw)
+				}
+			}
+			checkDeadline := func(ms int) {
+				t.Helper()
+				var want time.Time
+				if ms != 0 {
+					want = start.Add(time.Duration(ms) * time.Millisecond)
+				}
+				if d.refinePending != (ms != 0) || !d.refineDue.Equal(want) {
+					t.Fatalf("pending=%t deadline=%v want=%v", d.refinePending, d.refineDue, want)
+				}
+			}
+			tick(0, false, true, true)
+			c.fresh = false
+			tick(16, false, true, true)
+			if event == "login" {
+				checkDeadline(0)
+				tick(32, false, true, true) // login retains both fast repeats
+				tick(140, false, false, false)
+				return
+			}
+			checkDeadline(140)
+			tick(32, false, false, false)
+			switch event {
+			case "quiet":
+				tick(139, false, false, false)
+				tick(140, false, true, true)
+				checkDeadline(0)
+				tick(339, false, false, false)
+				tick(340, false, true, true) // unchanged 200 ms keepalive
+			case "motion":
+				c.fresh = true
+				raw[1]++
+				tick(50, false, true, false) // even rejected motion cancels
+				checkDeadline(0)
+				tick(51, false, true, true)
+				checkDeadline(191)
+				tick(67, false, true, true)
+				tick(140, false, false, false)
+				tick(190, false, false, false)
+				tick(191, false, true, true)
+			case "busy":
+				tick(140, false, true, false)
+				checkDeadline(140)
+				tick(156, false, true, true)
+				tick(172, false, false, false)
+				if d.stats.repeatInputs != (inputCounts{3, 2, 1}) {
+					t.Fatal(d.stats.repeatInputs)
+				}
+			case "key":
+				tick(50, true, true, true)
+				tick(140, false, false, false)
+			case "transition":
+				d.transition()
+			case "loss":
+				c.grabErr = ErrCaptureLost
+				tick(50, false, true, true)
+				if d.ready || raw[0] != 24 {
+					t.Fatal("expected neutral placeholder")
+				}
+			}
+			checkDeadline(0)
+		})
+	}
+}
+
+func TestDesktopSourceCPURecoveryHoldsFrame(t *testing.T) {
+	c := &desktopSurfaceFixture{fixtureCapture: fixtureCapture{fresh: true}}
+	d := c.source(SourceControl{})
+	defer d.close()
+	d.ready = true
+	start := time.Unix(100, 0)
+	raw := make([]byte, FrameBytes(2, 2))
+	if due, err := d.next(start, raw, false); err != nil || !due {
+		t.Fatal(due, err)
+	}
+	d.accepted(start, 1, raw)
+	if !d.refinePending {
+		t.Fatal("expected pending refinement")
+	}
+	// Simulate readback overwriting raw before ReleaseFrame reports access loss.
+	raw[0] = 231
+	c.fresh = false
+	d.pacer.pending.retain(raw, start, true)
+	recoveredAt := start.Add(10 * time.Millisecond)
+	for _, ms := range []int{0, 140, 240, 1999} {
+		c.recoveries = 1
+		at := recoveredAt.Add(time.Duration(ms) * time.Millisecond)
+		if due, err := d.next(at, raw, ms == 0); due || err != nil {
+			t.Fatalf("at %d ms submitted invalid CPU pixels: due=%t err=%v", ms, due, err)
+		}
+		if !d.awaitFresh || d.awaitFreshSince != recoveredAt || len(d.pacer.pending.pixels) != 0 ||
+			d.refinePending || !d.refineDue.IsZero() {
+			t.Fatal("recovery kept stale work or extended the deadline")
+		}
+	}
+	c.fresh = true
+	if due, err := d.next(recoveredAt.Add(freshWaitTimeout), raw, false); !due || err != nil ||
+		d.awaitFresh || raw[0] != 42 {
+		t.Fatalf("verified CPU pixels did not resume delivery: due=%t err=%v", due, err)
+	}
+}
+
 func TestDesktopDXGIRecoveryHoldsFrame(t *testing.T) {
 	for _, finish := range []string{"fresh", "timeout", "desktop switch"} {
 		t.Run(finish, func(t *testing.T) {
