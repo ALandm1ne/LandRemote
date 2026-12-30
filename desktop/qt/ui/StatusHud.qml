@@ -68,7 +68,10 @@ Rectangle {
         }
         Metric {
             objectName: "hudBitrate"
-            text: ((hud.stats.bitrateKbps || 0) / 1000).toFixed(1) + " Mbps"
+            text: {
+                const kbps = hud.stats.bitrateKbps || 0
+                return kbps > 0 && kbps < 1000 ? Math.round(kbps) + " kbps" : (kbps / 1000).toFixed(1) + " Mbps"
+            }
         }
         Metric {
             objectName: "hudLatency"

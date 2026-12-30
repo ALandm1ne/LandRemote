@@ -2537,19 +2537,41 @@ private slots:
         wire.send(MediaState,media);
         QTRY_COMPARE(client->media(), media.toVariantMap());
         QCOMPARE(client->telemetry()["codec"].toString(), "HEVC 4:4:4");
-        client->applyMediaPrefs({{"videoCodec","hevc"},{"chroma444",true}});
-        QTRY_COMPARE(wire.count(SetMediaPrefs),1);
-        prefs["videoCodec"] = "hevc";
-        prefs["chroma444"] = true;
-        QCOMPARE(QJsonDocument::fromJson(wire.payloads.value(SetMediaPrefs)).object(), prefs);
         QVERIFY(click(window,"quickSettingsButton"));
         QVERIFY(click(window,"qualityButton"));
         auto *toggle = window->findChild<QQuickItem *>("chroma444Switch");
         QTRY_VERIFY(toggle && toggle->isVisible());
+        auto *menu = window->findChild<QObject *>("qualityMenu");
+        QVERIFY(menu);
+        auto *options = menu->property("contentItem").value<QQuickItem *>();
+        QVERIFY(options);
+        auto *av1 = buttonWithText(options, "AV1");
+        QVERIFY(av1 && QMetaObject::invokeMethod(av1, "click"));
+        QTRY_COMPARE(wire.count(SetMediaPrefs),1);
+        prefs["videoCodec"] = "av1";
+        QCOMPARE(QJsonDocument::fromJson(wire.payloads.value(SetMediaPrefs)).object(), prefs);
+        QVERIFY(av1->property("highlighted").toBool());
+        for (const auto *label : {"自动", "H.264", "HEVC", "AV1"}) {
+            auto *button = buttonWithText(av1->parentItem(), label);
+            QVERIFY2(button, label);
+            auto *text = button->property("contentItem").value<QQuickItem *>();
+            QVERIFY(text);
+            QTRY_VERIFY(text->width() > 0 && !text->property("truncated").toBool());
+        }
+        client->applyMediaPrefs({{"videoCodec","hevc"},{"chroma444",true}});
+        QTRY_COMPARE(wire.count(SetMediaPrefs),2);
+        prefs["videoCodec"] = "hevc";
+        prefs["chroma444"] = true;
+        QCOMPARE(QJsonDocument::fromJson(wire.payloads.value(SetMediaPrefs)).object(), prefs);
         saveFixtureImage(window, "viewer-quality-v2.png");
         media["experimentalFeatures"] = false;
+        media["activeCodec"] = "av1";
+        media["activeChroma"] = "4:2:0";
         wire.send(MediaState,media);
         QTRY_VERIFY(!toggle->isVisible());
+        auto *capture = window->findChild<QQuickItem *>("hudCapture");
+        QVERIFY(capture && capture->isVisible());
+        QTRY_COMPARE(capture->property("text").toString(), "— · AV1");
         wire.send(VideoConfig,{{"configId",7},{"epoch","9007199254740999"},{"codec","hevc"},{"profile","main_444"},
             {"level",52},{"tier","high"},{"framing","annexb"},{"codedW",0},{"codedH",0},{"visibleX",0},{"visibleY",0},
             {"visibleW",0},{"visibleH",0},{"chroma","4:4:4"},{"bitDepth",8},{"primaries","bt709"},{"transfer","bt709"},
@@ -2689,6 +2711,13 @@ private slots:
             QCOMPARE(actual,expected);
         };
         checkRows({"01:01:01","UDP LAN","59 fps","13.7 Mbps"});
+        auto *bitrateRow = hud->findChild<QQuickItem *>("hudBitrate");
+        QVERIFY(bitrateRow);
+        stats["bitrateKbps"] = 600;
+        send(Telemetry, stats);
+        QTRY_COMPARE(bitrateRow->property("text").toString(), "600 kbps");
+        QVERIFY(!bitrateRow->property("truncated").toBool());
+        stats["bitrateKbps"] = 13700;
         auto *route = hud->findChild<QQuickItem *>("hudTransport");
         QVERIFY(route);
         const auto normal = route->property("color").value<QColor>();

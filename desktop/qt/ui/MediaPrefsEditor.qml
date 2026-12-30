@@ -18,6 +18,7 @@ ColumnLayout {
     property bool inSession: false
     property var stats: ({})
     readonly property bool formatControls: quality && (!inSession || prefs.videoCodec !== undefined)
+    readonly property int videoControlWidth: 248
     readonly property int bitrate: prefs.bitrateMbps || 0
     readonly property int fpsCap: prefs.fpsCap || 0
     readonly property int targetFps: (stats.requestedFpsCap ?? prefs.fpsCap) || stats.monitorRefreshHz || monitorRefreshHz
@@ -153,17 +154,17 @@ ColumnLayout {
             Layout.bottomMargin: Views.Theme.spaceXS
             textRole: "numeric"
             text: (editor.measuredMbps < 0 ? "" : qsTr("实测 %1 Mbps · ").arg(editor.measuredMbps.toFixed(1)))
-                + (editor.bitrate ? qsTr("手动范围 1–300 Mbps") : qsTr("按分辨率和帧率调整，最高 60 Mbps。"))
+                + (editor.bitrate ? qsTr("手动范围 1–300 Mbps") : qsTr("按链路质量与分辨率自适应（0.3–60 Mbps）"))
         }
 
         Divider {}
         PropertyRow {
-            Views.PlainLabel { text: qsTr("帧率上限"); Layout.fillWidth: true }
+            Views.PlainLabel { text: qsTr("帧率上限"); Layout.fillWidth: true; Layout.minimumWidth: implicitWidth }
             Views.KleinComboBox {
                 id: fpsPicker
                 objectName: "fpsPicker"
                 Accessible.name: qsTr("帧率上限")
-                Layout.preferredWidth: 210
+                Layout.preferredWidth: editor.videoControlWidth
                 Layout.minimumWidth: 0
                 model: editor.fpsChoices.map(rate => ({
                     value: rate,
@@ -220,20 +221,22 @@ ColumnLayout {
         visible: editor.quality
         PropertyRow {
             visible: editor.formatControls
-            Views.PlainLabel { Layout.fillWidth: true; text: qsTr("视频编码") }
+            Views.PlainLabel { text: qsTr("视频编码"); Layout.fillWidth: true; Layout.minimumWidth: implicitWidth }
             Choices {
                 Accessible.name: qsTr("视频编码")
-                values: ["auto", "h264", "hevc"]
-                labels: [qsTr("自动"), "H.264", "HEVC"]
+                Layout.preferredWidth: editor.videoControlWidth
+                values: ["auto", "h264", "hevc", "av1"]
+                labels: [qsTr("自动"), "H.264", "HEVC", "AV1"]
                 current: editor.prefs.videoCodec || "auto"
                 onChosen: codec => editor.edited({videoCodec: codec})
             }
         }
         PropertyRow {
             visible: editor.quality
-            Views.PlainLabel { Layout.fillWidth: true; text: qsTr("编码策略") }
+            Views.PlainLabel { text: qsTr("编码策略"); Layout.fillWidth: true; Layout.minimumWidth: implicitWidth }
             Choices {
                 Accessible.name: qsTr("编码策略")
+                Layout.preferredWidth: editor.videoControlWidth
                 values: ["auto", "software"]; labels: [qsTr("硬件优先"), qsTr("兼容软编 (H.264)")]
                 shortLabels: [qsTr("硬件优先"), qsTr("兼容软编")]
                 current: editor.prefs.encoderMode

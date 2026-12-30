@@ -340,7 +340,8 @@ func (m *qtDecodeCapsMsg) endpoint() (rendezvous.VideoEndpointCaps, error) {
 		if codec == "h264" && !c.NV12 {
 			return caps, errors.New("Qt baseline unavailable")
 		}
-		caps.Codecs[codec] = rendezvous.VideoCodecCaps{NV12: c.NV12, P010: c.P010, YUV444: c.YUV444, FrameProof: codec == "h264" || codec == "hevc"}
+		// The v2 sink extracts receipt tags for all three codecs above.
+		caps.Codecs[codec] = rendezvous.VideoCodecCaps{NV12: c.NV12, P010: c.P010, YUV444: c.YUV444, FrameProof: true}
 	}
 	return caps, nil
 }
@@ -396,8 +397,11 @@ func qtConfigFor(id uint32, epoch uint64, f rendezvous.VideoFormat) qtVideoConfi
 	// the coded and visible rectangles from the first random access unit.
 	m := qtVideoConfigMsg{ConfigID: id, Epoch: strconv.FormatUint(epoch, 10), Codec: f.Codec, Profile: f.Profile, Level: f.Level,
 		Framing: f.Framing, Chroma: f.Chroma, BitDepth: f.BitDepth, Primaries: "bt709", Transfer: "bt709", Matrix: "bt709", Range: "limited", MaxAU: f.MaxAU}
-	if m.Codec == "hevc" {
+	switch m.Codec {
+	case "hevc":
 		m.Tier = "high"
+	case "av1":
+		m.Tier = "main"
 	}
 	if m.MaxAU == 0 {
 		m.MaxAU = winmedia.MaxAU
@@ -854,6 +858,10 @@ func (p *qtViewerPipe) enqueueControl(f qtFrame) bool {
 		if codec == "" {
 			codec = rendezvous.VideoCodecAuto
 		}
+		activeCodec := p.format.Codec
+		if activeCodec == rendezvous.VideoCodecAV1 {
+			activeCodec = "AV1"
+		}
 		f = qtJSON(qtMsgMediaState, struct {
 			qtMediaState
 			VideoCodec           string `json:"videoCodec"`
@@ -861,7 +869,7 @@ func (p *qtViewerPipe) enqueueControl(f qtFrame) bool {
 			ActiveCodec          string `json:"activeCodec"`
 			ActiveChroma         string `json:"activeChroma"`
 			ExperimentalFeatures bool   `json:"experimentalFeatures"`
-		}{state, codec, state.chroma444, p.format.Codec, p.format.Chroma, state.experimentalFeatures})
+		}{state, codec, state.chroma444, activeCodec, p.format.Chroma, state.experimentalFeatures})
 	}
 	p.controls = append(p.controls, f)
 	p.notify()
