@@ -26,6 +26,7 @@ import (
 
 	"landremote/internal/input"
 	"landremote/internal/input/inputtest"
+	"landremote/internal/inputwire"
 	"landremote/internal/rendezvous"
 	"landremote/internal/transfer"
 	"landremote/internal/winaudio"
@@ -1794,7 +1795,7 @@ func TestViewerPipeViewportGolden(t *testing.T) {
 
 func TestViewerPipeLegacyDescriptorRejectsEnhancedHello(t *testing.T) {
 	token := strings.Repeat("ab", 32)
-	for _, cap := range []string{"", "viewportControls", "frameGeometryV1", "renderResizeV1", "mappedFileDropV1", "present3"} {
+	for _, cap := range []string{"", "viewportControls", "frameGeometryV1", "renderResizeV1", "mappedFileDropV1", "present3", "gamingInputV1"} {
 		t.Run(cap, func(t *testing.T) {
 			p := newQtViewerPipe(nil, qtViewerSession{Token: token})
 			server, client := net.Pipe()
@@ -2008,6 +2009,9 @@ func TestViewerPipeV2HelloValidation(t *testing.T) {
 		`{"version":2,"decodeCaps":{"maxWidth":16385}}`, `{"version":2,"decodeCaps":{"maxHeight":-1}}`,
 		`{"version":2,"decodeCaps":{"maxFps":4294967295}}`, `{"version":2,"decodeCaps":{"codecs":{"hevc":{"nv12":null}}}}`,
 		`{"version":2,"decodeCaps":{"codecs":{"hevc":{"NV12":true}}}}`,
+		`{"version":1,"capabilities":{"gamingInputV1":true}}`,
+		`{"version":2,"capabilities":{"gamingInputV1":null}}`,
+		`{"version":2,"capabilities":{"gamingInputV1":true,"gamingInputV1":false}}`,
 	} {
 		var h qtHelloMsg
 		if decodeQtJSON([]byte(raw), &h) == nil && validateQtHello([]byte(raw), h) {
@@ -2501,6 +2505,8 @@ func TestViewerPipeExtensionClosesChannel(t *testing.T) {
 		payload        string
 	}{
 		{"unnegotiated", false, true, qtPresent3, 1024, ""},
+		{"unnegotiated game mode", false, true, qtGamingModeRequest, 128, ""},
+		{"unnegotiated game report", false, true, qtGamingInputBatch, 128, ""},
 		{"wrong direction", true, true, qtFrameGeometry, 512, ""},
 		{"reserved", true, true, 42, 128, ""},
 		{"oversize", true, true, qtPresent3, 1025, ""},
@@ -2577,5 +2583,280 @@ func TestViewerPipeV2AckDeadline(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("missing ConfigAck deadline")
+	}
+}
+
+func TestQtViewerGamePipeNegotiation(t *testing.T) {
+	for _, tc := range []struct {
+		name                                string
+		offer, readOnly, ephemeral, enabled bool
+	}{
+		{"paired", true, false, false, true},
+		{"old viewer", false, false, false, false},
+		{"read only", true, true, false, false},
+		{"assistance", true, false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			p, err := openQtViewerPipe(strings.Repeat("c", 64), "host", tc.readOnly)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p.parent = localViewerTestIdentity(t)
+			p.session.ServerPID, p.session.Ephemeral = uint32(os.Getpid()), tc.ephemeral
+			s := p.snapshot()
+			go p.serve(cancel)
+			defer p.finish("test")
+			c, err := winio.DialPipeContext(ctx, s.PipeName)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			deadline, _ := ctx.Deadline()
+			_ = c.SetDeadline(deadline)
+			hello := qtHelloMsg{Version: 2, Token: s.Token}
+			if tc.offer {
+				hello.Capabilities = &qtWireCapabilities{GamingInputV1: true}
+			}
+			if err := writeQtFrame(c, qtJSON(qtHello, hello)); err != nil {
+				t.Fatal(err)
+			}
+			if f, err := readQtFrame(c, qtServerMessage); err != nil || f.kind != qtSessionState {
+				t.Fatal("first reply", f.kind, err)
+			}
+			<-p.ready
+			for _, k := range []qtFrameType{qtGamingModeRequest, qtGamingInputBatch, qtGamingInputState} {
+				fromQt := k != qtGamingInputState
+				if p.permitsFrame(k, fromQt) != tc.enabled || p.permitsFrame(k, !fromQt) {
+					t.Fatalf("incorrect game negotiation or direction for kind %d", k)
+				}
+			}
+			if !tc.enabled {
+				return
+			}
+
+			// Stale writes must be dropped by the reader before taking up
+			// space in the input queue for the new attachment.
+			p.mu.Lock()
+			p.state.Phase, p.state.ControlAuthorized = "connected", true
+			p.generation, p.epoch, p.acked = 2, 7, true
+			p.mu.Unlock()
+			for _, gen := range []int{1, 2} {
+				mode := qtJSON(qtGamingModeRequest, map[string]any{"type": "relative_mouse_mode", "generation": gen, "enabled": true})
+				if err := writeQtFrame(c, mode); err != nil {
+					t.Fatal(err)
+				}
+			}
+			select {
+			case f := <-p.in:
+				if f.kind != qtGamingModeRequest || f.target == nil || f.target.epoch != 7 || !bytes.Contains(f.data, []byte(`"generation":2`)) {
+					t.Fatalf("unexpected queued game frame: %+v %s", f.target, f.data)
+				}
+			case <-ctx.Done():
+				t.Fatal("missing current generation", ctx.Err())
+			}
+		})
+	}
+}
+
+const (
+	qtTestGameLock  = `{"type":"relative_mouse_mode","generation":1,"enabled":true}`
+	qtTestGameDelta = `{"type":"relative_mouse_delta","generation":1,"dx":-32767,"dy":32767,"buttons":31,"wheelX":-1200,"wheelY":1200}`
+	qtTestGamePad   = `{"type":"gamepad_state","generation":1,"connected":true,"buttons":0,"lt":0,"rt":0,"lx":0,"ly":0,"rx":0,"ry":0}`
+)
+
+func TestQtViewerGamePipeJSON(t *testing.T) {
+	p := &qtViewerPipe{version: 2, gamingInput: true}
+	for k, limit := range map[qtFrameType]uint32{qtGamingModeRequest: 1024, qtGamingInputBatch: 1024, qtGamingInputState: 2048} {
+		if !k.validSize(limit) || k.validSize(limit+1) || k.validSize(2) || (k + 256).validSize(128) {
+			t.Fatalf("invalid frame bounds for %d", k)
+		}
+	}
+	// Even during reconnect, consume well-formed messages and reject
+	// malformed ones before they can reach a newly attached controller.
+	check := func(k qtFrameType, raw string, valid bool) {
+		t.Helper()
+		err := p.handle(qtFrame{kind: k, data: []byte(raw)}, &qtPresentation{}, winmedia.SinkControl{}, false)
+		if (err == nil) != valid {
+			t.Fatalf("kind %d %s: %v", k, raw, err)
+		}
+	}
+	check(qtGamingModeRequest, qtTestGameLock, true)
+	check(qtGamingInputBatch, qtTestGameDelta, true)
+	check(qtGamingInputBatch, qtTestGamePad, true)
+	check(qtGamingInputBatch, strings.Replace(qtTestGamePad, "true", "false", 1), true)
+	check(qtGamingInputBatch, `{"type":"gamepad_state","generation":1,"connected":true,"buttons":4096,"lt":255,"rt":1,"lx":-32768,"ly":32767,"rx":1,"ry":-1}`, true)
+	check(qtGamingInputBatch, `{"type":"relative_mouse_delta","generation":1,"dx":0,"dy":0,"buttons":0}`, true)
+	check(qtGamingModeRequest, qtTestGameDelta, false)
+	check(qtGamingInputBatch, qtTestGameLock, false)
+	check(qtGamingInputBatch, `{"type":"gamepad_rumble","generation":1}`, false)
+	for _, tc := range []struct{ base, old, replacement string }{
+		{qtTestGameLock, `"generation":1`, `"generation":0`},
+		{qtTestGameLock, `"enabled":true`, `"enabled":null`},
+		{qtTestGameLock, `"enabled":true`, `"enabled":true,"enabled":false`},
+		{qtTestGameLock, `"enabled":true`, `"Enabled":true`},
+		{qtTestGameLock, `,"enabled":true`, ``},
+		{qtTestGameDelta, `"dx":-32767`, `"dx":-32768`},
+		{qtTestGameDelta, `"dy":32767`, `"dy":1.5`},
+		{qtTestGameDelta, `"buttons":31`, `"buttons":32`},
+		{qtTestGameDelta, `"wheelY":1200`, `"wheelY":1201`},
+		{qtTestGameDelta, `"wheelX":-1200`, `"connected":true`},
+		{qtTestGamePad, `,"ry":0`, ``},
+		{qtTestGamePad, `"buttons":0`, `"buttons":1024`},
+		{qtTestGamePad, `"buttons":0`, `"buttons":3`},
+		{qtTestGamePad, `"lt":0`, `"lt":256`},
+		{qtTestGamePad, `"ry":0`, `"ry":32768`},
+		{qtTestGamePad, `true,"buttons":0`, `false,"buttons":4096`},
+	} {
+		kind := qtGamingInputBatch
+		if tc.base == qtTestGameLock {
+			kind = qtGamingModeRequest
+		}
+		check(kind, strings.Replace(tc.base, tc.old, tc.replacement, 1), false)
+	}
+}
+
+func TestQtViewerGamePairedAttachment(t *testing.T) {
+	const epoch = 7
+	p := newQtViewerPipe(nil, qtViewerSession{DeviceID: strings.Repeat("a", 64)})
+	p.version, p.gamingInput = 2, true
+	var original *pairedViewerInput
+	cfg := PairedVideoControllerConfig{OnViewerInput: func(in *pairedViewerInput) { original = in }}
+	p.configure(&cfg, t.TempDir())
+	router := newPairedViewerInput()
+	cfg.OnViewerInput(router)
+	if original != router || p.gameRouter != router {
+		t.Fatal("viewer input callback was not chained")
+	}
+	var sent [][]byte
+	v := &viewerInput{gameChannel: true, transportEpoch: epoch, connected: func() bool { return true }, send: func(b []byte) error {
+		sent = append(sent, bytes.Clone(b))
+		return nil
+	}}
+	router.Attach(v, func(err error) { t.Error(err) })
+	defer router.Detach(v)
+	ctl := winmedia.SinkControl{Event: router.event, Visibility: router.visibility,
+		Frame: func(_ []byte, shown bool, tag winmedia.FrameTag, tagged bool) error {
+			return router.presented(shown, tag, tagged)
+		}}
+	cfg.OnNegotiatedFormat(epoch, rendezvous.BaselineH264VideoFormat())
+	cfg.OnConnected(epoch, videoPath{}, "desktop")
+	q := qtPresentation{epoch: epoch}
+	handle := func(f qtFrame) {
+		t.Helper()
+		if err := p.handle(f, &q, ctl, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mode := qtFrame{kind: qtGamingModeRequest, data: []byte(qtTestGameLock)}
+	handle(mode)
+	if v.game != nil || len(sent) != 0 {
+		t.Fatal("input before ConfigAck")
+	}
+	// Drain the config as the writer would, acknowledge it, and present
+	// one tagged AU through the normal sink callbacks.
+	for f, _ := p.next(); f.kind != 0; f, _ = p.next() {
+	}
+	if err := p.acknowledge(qtConfigAckMsg{Epoch: epoch, ConfigID: p.configID, OK: true}, nil, time.Now()); err != nil || !p.acked {
+		t.Fatal("config", err)
+	}
+	tag := winmedia.FrameTag{Epoch: epoch<<32 | 3, Serial: 1, Proof: [16]byte{1}}
+	p.queueAU([]byte{0, 0, 1, 0x65, 1}, 123, tag, true, true, epoch)
+	if f, _ := p.next(); f.kind != qtVideoAU2 {
+		t.Fatal("missing video", f.kind)
+	}
+	p.videoSent(1, time.Now())
+	receipt := qtJSON(qtPresent2, qtPresent2Msg{Epoch: epoch, ConfigID: p.configID, Seq: 1, ReceivedNS: 123, Shown: true, Active: true, Tagged: true, Width: 640, Height: 480})
+	handle(receipt)
+	handle(receipt)
+	if v.game == nil || len(sent) != 2 || sent[0][0] != inputwire.MsgView || sent[1][0] != inputwire.MsgPresented {
+		t.Fatalf("sent extra bytes before host advertisement: %x", sent)
+	}
+	sent = nil
+	p.controls = nil
+	caps := append([]byte{gameCapsKind, gameVersion, inputwire.GameMaskMouseKeyboard}, "vigembus_not_installed"...)
+	if err := v.game.receive(webrtc.DataChannelMessage{Data: caps}); err != nil {
+		t.Fatal(err)
+	}
+	state, _ := p.next()
+	var status qtGameCapabilities
+	want := qtGameCapabilities{Type: "game_capabilities", Generation: 1, RelativeMouseSupported: true, GamepadReason: "vigembus_not_installed"}
+	if state.kind != qtGamingInputState || decodeQtJSON(state.data, &status) != nil || status != want {
+		t.Fatalf("unexpected capabilities: %s", state.data)
+	}
+	handle(qtFrame{kind: qtGamingInputBatch, data: []byte(qtTestGamePad)})
+	handle(qtFrame{kind: qtGamingInputBatch, data: []byte(qtTestGameDelta)})
+	handle(qtFrame{kind: qtGamingModeRequest, data: []byte(`{"type":"relative_mouse_mode","generation":2,"enabled":true}`)})
+	p.state.ReadOnly = true
+	handle(mode)
+	p.state.ReadOnly = false
+	v.transportEpoch++
+	handle(mode)
+	v.transportEpoch--
+	if len(sent) != 0 {
+		t.Fatalf("unavailable or stale input sent %x", sent)
+	}
+	handle(mode)
+	if len(sent) != 1 {
+		t.Fatalf("mouse request sent %x", sent)
+	}
+	open, err := inputwire.DecodeGame(inputwire.GameRoute{Label: inputwire.Label, Direction: inputwire.GameToHost}, false, sent[0])
+	if err != nil || open.Op != inputwire.GameOpen || open.Mask != inputwire.GameMaskMouseKeyboard {
+		t.Fatal("mouse request", open, err)
+	}
+	handle(qtFrame{kind: qtGamingModeRequest, data: []byte(`{"type":"relative_mouse_mode","generation":1,"enabled":false}`)})
+	if v.game.busy() {
+		t.Fatal("escape left mouse preparation armed")
+	}
+	caps = []byte{gameCapsKind, gameVersion, inputwire.GameMaskMouseKeyboard | inputwire.GameMaskGamepad}
+	if err := v.game.receive(webrtc.DataChannelMessage{Data: caps}); err != nil {
+		t.Fatal(err)
+	}
+	sent = nil
+	handle(qtFrame{kind: qtGamingInputBatch, data: []byte(qtTestGamePad)})
+	if len(sent) != 1 {
+		t.Fatalf("pad request sent %x", sent)
+	}
+	open, err = inputwire.DecodeGame(inputwire.GameRoute{Label: inputwire.Label, Direction: inputwire.GameToHost}, false, sent[0])
+	if err != nil || open.Op != inputwire.GameOpen || open.Mask != inputwire.GameMaskGamepad {
+		t.Fatal("pad request", open, err)
+	}
+
+	// Rumble and capability updates must remain tied to the generation
+	// that installed their callback, even across a late driver response.
+	p.controls = nil
+	motor := input.GamepadMotor{Low: 16383, High: 1234, DurationMS: 150}
+	v.game.rumble(motor)
+	state, _ = p.next()
+	var rumble qtGameRumble
+	if state.kind != qtGamingInputState || decodeQtJSON(state.data, &rumble) != nil || rumble != (qtGameRumble{"gamepad_rumble", 1, 16383, 1234, 150}) {
+		t.Fatalf("unexpected rumble: %s", state.data)
+	}
+	if !state.ageRumble(state.rumbleUntil.Add(-29*time.Millisecond)) || decodeQtJSON(state.data, &rumble) != nil ||
+		rumble.DurationMS != 29 || state.ageRumble(state.rumbleUntil) {
+		t.Fatal("pipe backlog extended rumble")
+	}
+	v.game.rumble(motor)
+	v.game.rumble(motor)
+	v.game.rumble(input.GamepadMotor{})
+	if len(p.controls) != 1 || !p.controls[0].rumbleUntil.IsZero() ||
+		decodeQtJSON(p.controls[0].data, &rumble) != nil || rumble.DurationMS != 0 {
+		t.Fatal("motor stop queued behind stale vibration")
+	}
+	v.game.rumble(motor)
+	handle(qtJSON(qtClearInput, struct{}{}))
+	if v.game.busy() || q.active || v.focused {
+		t.Fatal("focus loss left game request armed")
+	}
+	cfg.OnTearDown("link_lost")
+	cfg.OnNegotiatedFormat(epoch+1, rendezvous.BaselineH264VideoFormat())
+	cfg.OnConnected(epoch+1, videoPath{}, "desktop")
+	v.game.rumble(motor)
+	v.game.publish()
+	for _, f := range p.controls {
+		if f.kind == qtGamingInputState {
+			t.Fatalf("old game state survived reconnect: %s", f.data)
+		}
 	}
 }

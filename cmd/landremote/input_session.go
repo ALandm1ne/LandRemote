@@ -244,8 +244,18 @@ type inputChannel struct {
 func orderedInput(d *webrtc.DataChannel) bool {
 	return d.Label() == inputwire.Label && d.Ordered() && d.MaxPacketLifeTime() == nil && d.MaxRetransmits() == nil
 }
+
+func createInputChannel(pc *webrtc.PeerConnection, gaming bool) (*webrtc.DataChannel, error) {
+	var init *webrtc.DataChannelInit
+	if gaming {
+		protocol := gameProtocol
+		init = &webrtc.DataChannelInit{Protocol: &protocol}
+	}
+	return pc.CreateDataChannel(inputwire.Label, init)
+}
+
 func dispatchDesktopInput(h *input.Host, verified bool, m webrtc.DataChannelMessage) error {
-	if len(m.Data) > 0 && (m.Data[0] == inputwire.MsgTextCommit || m.Data[0] == inputwire.MsgMobileGuard || m.Data[0] == 12) {
+	if len(m.Data) > 0 && (m.Data[0] == inputwire.MsgTextCommit || m.Data[0] == inputwire.MsgMobileGuard || gamePacket(m.Data)) {
 		return inputwire.ErrWire
 	}
 	if len(m.Data) > 0 && m.Data[0] == input.MsgLockKeys {
@@ -278,7 +288,7 @@ func prepareInput(ctx context.Context, pc *webrtc.PeerConnection, h *hostInput, 
 		d.OnOpen(func() { c.open <- d })
 	}
 	if o.viewer {
-		d, e := pc.CreateDataChannel(inputwire.Label, nil)
+		d, e := createInputChannel(pc, false)
 		if e != nil {
 			return nil, e
 		}
@@ -343,6 +353,8 @@ func (c *inputChannel) verify(ctx context.Context, s Signaling, viewer bool, ep 
 // erects an epoch floor; a delayed decoder output cannot resume an old drag.
 type viewerInput struct {
 	mu             sync.Mutex
+	gameChannel    bool        // peer opted into the combined input profile
+	game           *viewerGame // owned by mu, never reused across attachments
 	send           func([]byte) error
 	focused        bool
 	cursor         input.CursorTimeline
@@ -365,9 +377,19 @@ func newViewerInput(d *webrtc.DataChannel, verified func() bool) *viewerInput {
 		}
 		return nil
 	}}
+	v.gameChannel = gameChannel(d)
 	d.OnMessage(func(m webrtc.DataChannelMessage) {
 		v.mu.Lock()
 		defer v.mu.Unlock()
+		if gamePacket(m.Data) {
+			if v.game != nil && v.connected() {
+				if err := v.game.receive(m); err != nil {
+					v.game.disable()
+					v.game, v.gameChannel = nil, false
+				}
+			}
+			return
+		}
 		_ = inputwire.DispatchCursor(&v.cursor, v.connected(), m.IsString, m.Data)
 	})
 	return v
@@ -386,6 +408,9 @@ func (v *viewerInput) active() bool {
 	return v.focused && v.epoch != 0
 }
 func (v *viewerInput) lost() error {
+	if v.game != nil {
+		v.game.stop(inputwire.GameMediaStale)
+	}
 	epoch := v.epoch
 	v.cursor.ClearThrough(epoch)
 	v.floor = max(v.floor, epoch)
@@ -399,6 +424,16 @@ func (v *viewerInput) lost() error {
 func (v *viewerInput) event(e winmedia.ViewerEvent) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	if v.game != nil && v.game.busy() {
+		switch {
+		case e.SendSAS || e.Event.Kind == 0 && e.LockState == nil && !e.Focused:
+			v.game.stop(inputwire.GameFocus)
+		case e.LockState != nil:
+			return nil
+		case e.Event.Kind != 0:
+			return v.game.key(e.Event)
+		}
+	}
 	if e.SendSAS {
 		if !v.focused || v.epoch == 0 {
 			return nil
@@ -468,7 +503,7 @@ func (v *viewerInput) presented(shown bool, t winmedia.FrameTag, tagged bool) er
 		return err
 	}
 	v.status.note(sentReceipt)
-	if v.epoch != t.Epoch && v.haveLocks {
+	if v.epoch != t.Epoch && v.haveLocks && (v.game == nil || !v.game.busy()) {
 		if err := v.send(input.EncodeLockKeys(t.Epoch, v.locks)); err != nil {
 			return err
 		}

@@ -19,7 +19,8 @@ enum Message : quint16 {
     SurfaceVisibility=35, DecoderRuntimeEvent=36, Present3=37, SourcePresentationState=38, DecodeLoadV1=39,
     HostUpdateCommand=40, HostUpdateState=41, ExtendedVideoConfig=44, ColorState=45, SetHDRPreference=46,
     ViewportState=50, SetViewportPrefs=51, RenderDemand=52, FrameGeometry=53, RenderStatus=54, ScalePolicy=55,
-    MappedPointer=56, MappedFileDrop=57, DisplayTransition=58, InputEvent2=60
+    MappedPointer=56, MappedFileDrop=57, DisplayTransition=58, InputEvent2=60,
+    GamingModeRequest=70, GamingInputBatch=71, GamingInputState=72
 };
 struct PresentationIdentity {
     quint64 presentId{}, sourceRevision{}, displayRevision{}, geometryRevision{};
@@ -40,7 +41,7 @@ struct ParsedFrame {
 };
 enum class Direction { FromGo, ToGo };
 std::optional<ParsedFrame> parseFrame(QByteArray wire, int version, Direction direction = Direction::FromGo,
-                                      bool present3 = false, bool viewportControls = false);
+                                      bool present3 = false, bool viewportControls = false, bool gamingInput = false);
 std::optional<landremote::decoder::VideoStreamConfig> parseVideoConfig(const QJsonObject &object);
 QByteArray encodeConfigAck(quint32 id, quint64 epoch, bool ok, const QString &reason);
 QByteArray encodePresent2(const landremote::render::FrameMeta &meta, bool shown, bool active);
@@ -51,7 +52,14 @@ QByteArray encodePresent3(const landremote::render::FrameMeta &meta, bool shown,
 class WriteQueue {
 public:
     using Clock = std::chrono::steady_clock;
-    struct Write { Message type; QByteArray bytes; quint64 ticket; bool pointerMove; };
+    enum class GameInput { None, Mouse, Pad, ReleaseMouse, ReleasePad };
+    struct Write {
+        Message type;
+        QByteArray bytes;
+        quint64 ticket;
+        bool pointerMove;
+        GameInput game = GameInput::None;
+    };
     bool enqueue(Write write);
     std::optional<Write> take(Clock::time_point now);
     std::optional<Clock::time_point> deadline() const;
@@ -77,7 +85,8 @@ public:
     QJsonObject waitForViewportState();
     void closeSession();
 private:
-    quint64 enqueue(Message type, QByteArray bytes, bool pointerMove = false);
+    quint64 enqueue(Message type, QByteArray bytes, bool pointerMove = false,
+                    WriteQueue::GameInput game = WriteQueue::GameInput::None);
     void run(const QString &path, QJsonObject hello);
     void writeLoop(HANDLE pipe);
     VideoHandler video_;
@@ -90,7 +99,7 @@ private:
     quint64 queued_ = 0, written_ = 0;
     int version_ = 1;
     bool authenticated_ = false;
-    bool present3_ = false;
+    bool present3_ = false, gamingInput_ = false;
     bool enhanced_ = false, viewportControls_ = false, viewportPending_ = false;
     QJsonObject capabilities_, viewportState_;
     std::shared_ptr<void> server_;

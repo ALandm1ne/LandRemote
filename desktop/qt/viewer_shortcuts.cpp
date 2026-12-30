@@ -38,7 +38,7 @@ bool parseBinding(QString value, ShortcutBinding &out) {
         const int n = value.mid(1).toInt();
         if (n >= 1 && n <= 12 && value == nameOf(VK_F1 + n - 1)) out.key = VK_F1 + n - 1;
     }
-    return out.key && !(out.key == VK_DELETE && m.ctrl && m.alt);
+    return out.key && !(out.key == VK_DELETE && m.ctrl && m.alt) && !relativeMouseShortcut(out.key, m);
 }
 }
 
@@ -63,6 +63,37 @@ HotkeyMods modifiers(Qt::KeyboardModifiers mods) {
             mods.testFlag(Qt::ShiftModifier), mods.testFlag(Qt::MetaModifier)};
 }
 
+bool relativeMouseShortcut(UINT vk, HotkeyMods m) {
+    return vk == 'G' && m.ctrl && m.alt && !m.shift && !m.win;
+}
+
+bool emergencyReleaseShortcut(UINT vk, HotkeyMods m) {
+    return vk == VK_ESCAPE && m.ctrl && m.alt && m.shift && !m.win;
+}
+
+void GameShortcuts::rescan(UINT vk, bool down) {
+    if (vk < state_.size()) state_[vk] = down ? Down : Up;
+}
+
+GameAction GameShortcuts::handle(UINT vk, bool down, DWORD flags, bool locked) {
+    if (vk >= state_.size() || (flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED)))
+        return GameAction::None;
+    auto &state = state_[vk];
+    const State prior = state;
+    if (!down) state = Up;
+    if (prior == Consumed) return GameAction::Consume;
+    if (!down || prior == Down) return GameAction::None;
+    state = Down;
+    const auto m = hotkeyModsFromKeys(held(VK_LCONTROL), held(VK_RCONTROL),
+                                      held(VK_LMENU), held(VK_RMENU), false,
+                                      held(VK_LSHIFT) || held(VK_RSHIFT), held(VK_LWIN) || held(VK_RWIN));
+    if (locked && (vk == VK_LWIN || vk == VK_RWIN || (vk == VK_TAB && m.alt)
+                   || (vk == VK_DELETE && m.ctrl && m.alt))) return GameAction::System;
+    if (!relativeMouseShortcut(vk, m) && !emergencyReleaseShortcut(vk, m)) return GameAction::None;
+    state = Consumed;
+    return vk == VK_ESCAPE ? GameAction::Release : GameAction::Toggle;
+}
+
 UINT virtualKey(int key) {
     if ((key >= 'A' && key <= 'Z') || (key >= '0' && key <= '9')) return UINT(key);
     if (key >= Qt::Key_F1 && key <= Qt::Key_F12) return VK_F1 + key - Qt::Key_F1;
@@ -72,6 +103,7 @@ UINT virtualKey(int key) {
     const auto index = symbols.indexOf(QChar(ushort(key)));
     if (key < 128 && index >= 0) return '0' + UINT(index);
     switch (key) {
+    case Qt::Key_Escape: return VK_ESCAPE;
     case Qt::Key_Underscore: return VK_OEM_MINUS;
     case Qt::Key_Plus: return VK_OEM_PLUS;
     case Qt::Key_BraceLeft: return VK_OEM_4;
@@ -83,7 +115,8 @@ UINT virtualKey(int key) {
 QString recordChord(int key, Qt::KeyboardModifiers mods) {
     const auto m = modifiers(mods);
     const UINT vk = virtualKey(key);
-    if (!vk || !(m.ctrl || m.alt || m.shift || m.win) || (m.ctrl && m.alt && vk == VK_DELETE)
+    if (!vk || vk == VK_ESCAPE || !(m.ctrl || m.alt || m.shift || m.win) || (m.ctrl && m.alt && vk == VK_DELETE)
+        || relativeMouseShortcut(vk, m)
         || mods.testFlag(Qt::KeypadModifier) || mods.testFlag(Qt::GroupSwitchModifier)) return {};
     QString text;
     if (m.ctrl) text += "Ctrl+";
