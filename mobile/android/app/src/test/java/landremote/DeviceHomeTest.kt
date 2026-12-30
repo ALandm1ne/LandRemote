@@ -46,4 +46,27 @@ class DeviceHomeTest {
             assertTrue(null.allows(mode))
         }
     }
+
+    @Test fun mergePeerStatusesPreservesFreshStateAcrossTransientUnknownUntilLeaseExpires() {
+        val peer = peers.first().deviceId
+        val ready = PeerStatus(peer, "ready", "ordinary-desktop", "desktop", updatedAt = 100L)
+        val first = mergePeerStatuses(emptyMap(), listOf(ready), nowMs = 1_000L)
+        assertEquals("ready", first[peer]?.status?.state)
+
+        // A transient timeout ("unknown") within the 30s lease keeps the fresh ready status.
+        val unknown = PeerStatus(peer, "unknown")
+        val kept = mergePeerStatuses(first, listOf(unknown), nowMs = 16_000L)
+        assertEquals("ready", kept[peer]?.status?.state)
+        assertEquals(1_000L, kept[peer]?.observedAtMs)
+
+        // An explicit offline observation overrides immediately.
+        val offline = PeerStatus(peer, "offline")
+        val wentOffline = mergePeerStatuses(kept, listOf(offline), nowMs = 17_000L)
+        assertEquals("offline", wentOffline[peer]?.status?.state)
+
+        // Once the 30s lease elapses, unknown replaces the expired status.
+        val expired = mergePeerStatuses(kept, listOf(unknown), nowMs = 31_000L)
+        assertEquals("unknown", expired[peer]?.status?.state)
+        assertTrue(prunePeerStatuses(kept, nowMs = 31_000L).isEmpty())
+    }
 }

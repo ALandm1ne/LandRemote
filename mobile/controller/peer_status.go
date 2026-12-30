@@ -12,7 +12,7 @@ import (
 
 const (
 	statusSession      = "status"
-	statusProbeTimeout = 2500 * time.Millisecond
+	statusProbeTimeout = 3500 * time.Millisecond
 	statusLease        = 30 * time.Second // same signed observation lifetime as the desktop tracker
 )
 

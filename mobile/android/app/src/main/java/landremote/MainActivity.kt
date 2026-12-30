@@ -88,8 +88,26 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
     private var onlineExpanded by mutableStateOf(true)
     private var offlineExpanded by mutableStateOf(true)
     private var probe by mutableStateOf<ControllerClient?>(null)
+    private var observedStatuses = emptyMap<String, ObservedPeerStatus>()
     private var statuses by mutableStateOf(emptyMap<String, PeerStatus>())
     private var directoryRevision by mutableStateOf(0L)
+    private var probeRetry by mutableStateOf(0L)
+    private var probeFailures = 0
+
+    private fun clearStatuses() {
+        observedStatuses = emptyMap()
+        statuses = emptyMap()
+    }
+
+    private fun applyStatuses(incoming: List<PeerStatus>) {
+        observedStatuses = mergePeerStatuses(observedStatuses, incoming, SystemClock.elapsedRealtime())
+        statuses = observedStatuses.mapValues { it.value.status }
+    }
+
+    private fun pruneStatuses() {
+        observedStatuses = prunePeerStatuses(observedStatuses, SystemClock.elapsedRealtime())
+        statuses = observedStatuses.mapValues { it.value.status }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -111,7 +129,7 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
                 form = null
                 selectedPeer = null
                 homeId = null
-                statuses = emptyMap()
+                clearStatuses()
                 signalSummary = null
                 verification = null
                 directory = null
@@ -139,8 +157,9 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
         }
         networks = NetworkObserver(applicationContext) { updated ->
             if (path?.generation != updated?.generation) {
+                val sameWifi = path?.allowed == true && updated?.allowed == true && path?.network == updated.network
                 stopProbe()
-                statuses = emptyMap()
+                if (sameWifi) pruneStatuses() else clearStatuses()
                 if (session != null) disconnect("网络已切换，请连接 Wi-Fi 后重试。")
                 if (currentCommand is Management.Pair) {
                     retireManagement()
@@ -251,7 +270,8 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
     override fun managed(source: ControllerClient, response: ControllerResponse) {
         if (source === probe) {
             if (foreground.refresh()) {
-                statuses = checkNotNull(response.statuses).associateBy { it.peerId }
+                probeFailures = 0
+                applyStatuses(checkNotNull(response.statuses))
                 stopProbe()
             }
             return
@@ -277,7 +297,7 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
             else -> {
                 // Never offer a stale record while reloading after a trust change.
                 directory = null
-                statuses = emptyMap()
+                clearStatuses()
                 verification = response.pairing
                 if (command is Management.RevokePeer) {
                     homeId = null
@@ -313,7 +333,7 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
             directory?.peers?.any { it.deviceId == peer && !it.revoked } != true) return
         if (!statuses[peer].allows(mode)) return
         stopProbe()
-        statuses = emptyMap()
+        pruneStatuses()
         val client = client(network.pinned(networks, factory), mode)
         viewer.mask()
         session = client
@@ -467,8 +487,14 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
     override fun failed(source: ControllerClient, code: String) {
         if (source === probe) {
             stopProbe()
-            statuses = emptyMap()
-            if (code != "store_locked" && code != "secret_store_unavailable" && code != "retirement_failed") return
+            if (code != "store_locked" && code != "secret_store_unavailable" && code != "retirement_failed") {
+                pruneStatuses()
+                probeFailures = (probeFailures + 1).coerceAtMost(3)
+                probeRetry++
+                return
+            }
+            probeFailures = 0
+            clearStatuses()
         } else if (source !== session && source !== management) return
         val message = when (code) {
             "store_locked" -> "请先解锁手机，再刷新设备列表。"
@@ -508,7 +534,7 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
         if (code == "store_locked" || code == "secret_store_unavailable") {
             locked = true
             directory = null
-            statuses = emptyMap()
+            clearStatuses()
             homeId = null
             verification = null
             signalSummary = null
@@ -516,7 +542,7 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
         }
         if (code == "peer_revoked" || code == "peer_unknown" || code == "sas_unconfirmed") {
             directory = null
-            statuses = emptyMap()
+            clearStatuses()
             homeId = null
             verification = null
             manage(Management.ListPeers)
@@ -576,7 +602,14 @@ class MainActivity : ComponentActivity(), ControllerClient.Listener {
         // directory or device page. Refresh even when ListPeers is unchanged.
         if (active == null && editor == null && management == null && model.foreground &&
             model.wifi && paired.isNotEmpty()) {
-            LaunchedEffect(path?.generation, directoryRevision) {
+            LaunchedEffect(path?.generation, directoryRevision, probeRetry) {
+                val backoff = when (probeFailures) {
+                    0 -> 0L
+                    1 -> 1_500L
+                    2 -> 5_000L
+                    else -> 15_000L
+                }
+                if (backoff > 0L) delay(backoff)
                 while (true) {
                     probeStatuses()
                     delay(15_000)

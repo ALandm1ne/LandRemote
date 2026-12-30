@@ -33,6 +33,35 @@ internal data class DeviceGroup(val online: Boolean, val peers: List<PeerRecord>
     val title get() = if (online) "在线设备" else "离线 / 未知设备"
 }
 
+internal const val PEER_STATUS_LEASE_MS = 30_000L
+
+internal data class ObservedPeerStatus(val status: PeerStatus, val observedAtMs: Long)
+
+internal fun prunePeerStatuses(
+    previous: Map<String, ObservedPeerStatus>, nowMs: Long, leaseMs: Long = PEER_STATUS_LEASE_MS,
+): Map<String, ObservedPeerStatus> = previous.filterValues { entry ->
+    nowMs - entry.observedAtMs in 0L until leaseMs
+}
+
+// Transient "unknown" timeouts must not flap a still-fresh observation into
+// offline/unknown. Explicit states (including "offline") apply immediately.
+internal fun mergePeerStatuses(
+    previous: Map<String, ObservedPeerStatus>, incoming: List<PeerStatus>, nowMs: Long,
+    leaseMs: Long = PEER_STATUS_LEASE_MS,
+): Map<String, ObservedPeerStatus> {
+    val fresh = prunePeerStatuses(previous, nowMs, leaseMs)
+    val merged = linkedMapOf<String, ObservedPeerStatus>()
+    for (item in incoming) {
+        val existing = fresh[item.peerId]
+        merged[item.peerId] = if (item.state == "unknown" && existing != null && existing.status.state != "unknown") {
+            existing
+        } else {
+            ObservedPeerStatus(item, nowMs)
+        }
+    }
+    return merged
+}
+
 internal fun PeerDirectory.confirmedHosts() = peers.filter { !it.revoked && it.deviceId !in pendingSas }
 
 private val PeerStatus?.online get() = when (this?.state) {
