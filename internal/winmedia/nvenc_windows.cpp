@@ -3,6 +3,8 @@
 #include "common.hpp"
 #include "nvenc_probe.hpp"
 #include "nvenc_av1_abi.hpp"
+#include "gpu_encoder.hpp"
+#include "nvenc_hdr_abi.hpp"
 #include <dxgi.h>
 #include <mferror.h>
 #include <algorithm>
@@ -322,3 +324,111 @@ extern "C" int32_t lr_nvenc_reconfigure(LRNVEncoder *e, int fps, uint32_t rate, 
     e->init.fps = fps;
     return S_OK;
 }
+
+extern "C" int32_t lr_nvenc_open_v2(void *device, const LRVideoSpecV1 *spec, const LRRateSpecV1 *rate,
+                                    LRGPUEncoder **out) {
+    CHECK(LRGPUEncoder::validate(device, spec, rate, out));
+    if (sizeof(void *) != 8) return DXGI_ERROR_UNSUPPORTED;
+    Ptr<ID3D11Device> shared;
+    CHECK(chooseDevice(static_cast<ID3D11Device *>(device), shared, 0));
+    return nv13::open(shared.p, *spec, *rate, out);
+}
+
+extern "C" int lr_gpu_encoder_has_credit(LRGPUEncoder *e) {
+    return e && !e->stopped && e->credit();
+}
+
+extern "C" int32_t lr_gpu_encoder_push(LRGPUEncoder *e, const LRGPUFrameV1 *f, int64_t ts, uint32_t key) {
+    if (!e || !f) return E_POINTER;
+    if (e->stopped) return MF_E_SHUTDOWN;
+    if (f->size < sizeof(*f) || f->version != 1 || f->flags || !f->generation ||
+        !f->texture || f->subresource || key > 1 || f->width != e->spec.width ||
+        f->height != e->spec.height || f->pixel_format != LR_PIX_P010 ||
+        f->encoding != LR_ENCODING_PQ2020) return E_INVALIDARG;
+    if (e->generation && f->generation != e->generation) return LR_E_GENERATION_STALE;
+    auto tex = static_cast<ID3D11Texture2D *>(f->texture);
+    D3D11_TEXTURE2D_DESC desc{};
+    Ptr<ID3D11Device> owner;
+    tex->GetDesc(&desc);
+    tex->GetDevice(owner.put());
+    if (owner.p != e->device.p || desc.Format != DXGI_FORMAT_P010 ||
+        desc.Width != f->width || desc.Height != f->height || desc.SampleDesc.Count != 1 ||
+        desc.ArraySize != 1 || desc.MipLevels != 1 || desc.Usage != D3D11_USAGE_DEFAULT)
+        return E_INVALIDARG;
+    CHECK(owner->GetDeviceRemovedReason());
+    HRESULT hr = e->push(tex, ts, key || !e->generation);
+    if (hr == S_OK) e->generation = f->generation;
+    return hr;
+}
+
+extern "C" int32_t lr_gpu_encoder_pop(LRGPUEncoder *e, uint8_t *dst, uint32_t cap, uint32_t *n, int64_t *ts) {
+    if (n) *n = 0;
+    if (ts) *ts = 0;
+    if (!e || !n || !ts || (!dst && cap)) return E_POINTER;
+    return e->stopped ? MF_E_SHUTDOWN : e->pop(dst, cap, n, ts);
+}
+
+extern "C" int32_t lr_gpu_encoder_header(LRGPUEncoder *e, uint8_t *dst, uint32_t cap, uint32_t *n) {
+    if (n) *n = 0;
+    if (!e || !n || !dst || !cap) return E_POINTER;
+    return e->stopped ? MF_E_SHUTDOWN : e->header(dst, cap, n);
+}
+
+extern "C" int32_t lr_gpu_encoder_reconfigure(LRGPUEncoder *e, const LRRateSpecV1 *rate) {
+    if (!e || !rate) return E_POINTER;
+    if (!LRGPUEncoder::validRate(*rate)) return E_INVALIDARG;
+    return e->stopped ? MF_E_SHUTDOWN : e->reconfigure(*rate);
+}
+
+extern "C" int32_t lr_gpu_encoder_stop(LRGPUEncoder *e, uint32_t timeout) {
+    if (!e) return E_POINTER;
+    if (!e->stopped) {
+        e->stopped = true;
+        e->stopStatus = e->stop(timeout);
+    }
+    return e->stopStatus;
+}
+
+extern "C" void lr_gpu_encoder_free(LRGPUEncoder *e) {
+    if (!e) return;
+    // stop detaches any stalled MFT into the existing queue quarantine.
+    // The dispatch handle itself is never borrowed by a callback.
+    lr_gpu_encoder_stop(e, 2000);
+    delete e;
+}
+
+#ifdef LANDREMOTE_OWN_WINDOW_TEST
+extern "C" int32_t lr_test_p010_create(uint32_t w, uint32_t h, void **device, void **texture) {
+    if (!device || !texture) return E_POINTER;
+    *device = *texture = nullptr;
+    if (w < 2 || h < 2 || w > 3840 || h > 2160 || ((w | h) & 1)) return E_INVALIDARG;
+    Ptr<ID3D11Device> d;
+    CHECK(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                            nullptr, 0, D3D11_SDK_VERSION, d.put(), nullptr, nullptr));
+    const size_t luma = size_t(w) * h;
+    std::unique_ptr<uint16_t[]> pattern(new(std::nothrow) uint16_t[luma * 3 / 2]);
+    if (!pattern) return E_OUTOFMEMORY;
+    for (uint32_t y = 0; y < h; ++y)
+        for (uint32_t x = 0; x < w; ++x)
+            pattern[y * w + x] = uint16_t((64 + x * 876 / (w - 1)) << 6);
+    std::fill(pattern.get() + luma, pattern.get() + luma * 3 / 2, uint16_t(512 << 6));
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = w;
+    desc.Height = h;
+    desc.Format = DXGI_FORMAT_P010;
+    desc.SampleDesc.Count = desc.MipLevels = desc.ArraySize = 1;
+    desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS; // same as the capture shader target
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    D3D11_SUBRESOURCE_DATA data{pattern.get(), w * 2, 0};
+    ID3D11Texture2D *tex = nullptr;
+    CHECK(d->CreateTexture2D(&desc, &data, &tex));
+    *device = d.p;
+    d.p = nullptr;
+    *texture = tex;
+    return S_OK;
+}
+extern "C" void lr_test_p010_free(void *device, void *texture) {
+    if (texture) static_cast<ID3D11Texture2D *>(texture)->Release();
+    if (device) static_cast<ID3D11Device *>(device)->Release();
+}
+#endif

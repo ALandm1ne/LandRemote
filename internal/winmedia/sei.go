@@ -1,6 +1,12 @@
 package winmedia
 
-import "landremote/internal/media"
+import (
+	"errors"
+	"slices"
+
+	"landremote/internal/av1"
+	"landremote/internal/media"
+)
 
 type FrameTag = media.FrameTag
 
@@ -14,12 +20,46 @@ func ExtractFrameTag(annexB []byte) (clean []byte, tag FrameTag, ok bool, err er
 	return media.ExtractFrameTag(annexB)
 }
 
-func AttachFrameTagForCodec(codec string, annexB []byte, tag FrameTag) ([]byte, error) {
-	return media.AttachFrameTagForCodec(codec, annexB, tag)
+// The shared AV1 tagger only recognizes SDR sequence headers. For a verified
+// HDR key, apply its usual metadata rules to the OBUs after the header and
+// restore the original prefix byte-for-byte without modifying the caller's AU.
+func AttachFrameTagForCodec(codec string, au []byte, tag FrameTag) ([]byte, error) {
+	tagged, err := media.AttachFrameTagForCodec(codec, au, tag)
+	if codec != "av1" || !errors.Is(err, av1.ErrUnsupported) {
+		return tagged, err
+	}
+	key, prefix, check := hdrAV1Frame(au, 0, 0, true)
+	if check != nil || !key {
+		return nil, err
+	}
+	tagged, err = media.AttachFrameTagForCodec(codec, au[prefix:], tag)
+	if err != nil {
+		return nil, err
+	}
+	if len(tagged) > av1.MaxAU-prefix {
+		return nil, av1.ErrResourceLimit
+	}
+	return slices.Concat(au[:prefix], tagged), nil
 }
 
-func ExtractFrameTagForCodec(codec string, annexB []byte) (clean []byte, tag FrameTag, ok bool, err error) {
-	return media.ExtractFrameTagForCodec(codec, annexB)
+func ExtractFrameTagForCodec(codec string, au []byte) (clean []byte, tag FrameTag, ok bool, err error) {
+	clean, tag, ok, err = media.ExtractFrameTagForCodec(codec, au)
+	if codec != "av1" || !errors.Is(err, av1.ErrUnsupported) {
+		return
+	}
+	key, prefix, check := hdrAV1Frame(au, 0, 0, false)
+	if check != nil || !key {
+		return
+	}
+	clean, tag, ok, err = media.ExtractFrameTagForCodec(codec, au[prefix:])
+	if err == nil {
+		if ok {
+			clean = slices.Concat(au[:prefix], clean)
+		} else {
+			clean = au
+		}
+	}
+	return
 }
 
 func addNAL(out, n []byte) []byte            { return media.AppendNAL(out, n) }

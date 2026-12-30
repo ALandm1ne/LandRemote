@@ -10,6 +10,7 @@ import (
 	"landremote/internal/hostaccess"
 	"landremote/internal/input"
 	"landremote/internal/media"
+	"landremote/internal/rendezvous"
 	"math"
 	"math/bits"
 	"sync/atomic"
@@ -197,7 +198,10 @@ func sourceKeyFrame(codec string, au []byte) bool {
 	return Keyframe(au)
 }
 func (k *keyRecovery) emittedForCodec(now time.Time, codec string, au []byte) bool {
-	if sourceKeyFrame(codec, au) {
+	return k.emittedPicture(now, sourceKeyFrame(codec, au))
+}
+func (k *keyRecovery) emittedPicture(now time.Time, key bool) bool {
+	if key {
 		*k = keyRecovery{lastIDR: now}
 		return true
 	}
@@ -293,6 +297,9 @@ type ActiveMediaStatus struct {
 	EncoderName                                          string
 }
 type SourceControl struct {
+	// Set the complete negotiated selection for HDR. A zero value preserves
+	// the existing VideoCodec and Chroma444 SDR controls.
+	VideoFormat         rendezvous.VideoFormat
 	VideoCodec          string // Negotiated codec. Empty selects H.264.
 	Chroma444           bool   // Requires HEVC with full-resolution chroma.
 	MaxH264Level        int
@@ -547,7 +554,12 @@ func InspectStrictHEVCRestart(au []byte, limits HEVCStreamLimits) (HEVCStreamInf
 // InspectKeyFrame requires in-band configuration before the first picture.
 func InspectKeyFrame(codec string, au []byte) (isKey, usable bool) {
 	if codec == "av1" {
-		return av1.InspectKeyFrame(au)
+		key, usable, err := av1.InspectTemporalUnit(au)
+		if errors.Is(err, av1.ErrUnsupported) {
+			key, _, err = hdrAV1Frame(au, 0, 0, false)
+			return key, key && err == nil
+		}
+		return key, usable
 	}
 	if codec == "" || codec == "h264" {
 		return InspectIDR(au)
@@ -723,6 +735,13 @@ func (n *normalizer) sample(b []byte) ([]byte, error) {
 	if isIDR {
 		if len(n.sps) == 0 || len(n.pps) == 0 {
 			return nil, errors.New("IDR missing H.264 parameter sets")
+		}
+		// Keep an access unit delimiter first, as for HEVC. Inserting
+		// SPS/PPS ahead of it can make the Windows decoder split the
+		// sample and synthesize a timestamp that has no receipt.
+		if ns[0][0]&31 == 9 {
+			add(ns[0])
+			ns = ns[1:]
 		}
 		add(n.sps)
 		add(n.pps)

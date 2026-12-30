@@ -10,8 +10,8 @@ enum { LR_CAP_420_8 = 1, LR_CAP_420_10 = 2, LR_CAP_444_8 = 4 };
 enum { LR_MAX_ADAPTERS = 16, LR_MAX_OUTPUTS = 32 };
 typedef struct {
     uint32_t adapterIndex, width, height, bitsPerColor;
-    float minLuminance, maxLuminance;
-    uint8_t primary, hdrCapable, hdrCapabilityKnown;
+    float minLuminance, maxLuminance, maxFullFrameLuminance, sdrWhiteNits;
+    uint8_t primary, hdrCapable, hdrCapabilityKnown, hdrActive, whiteKnown, targetUnambiguous, wideColor;
     char colorSpace[32];
 } LROutputCaps;
 typedef struct {
@@ -33,7 +33,7 @@ typedef struct {
 // Results of opening the actual DXVA-backed MFT on a video device.
 // NULL selects the default hardware adapter. No samples are submitted.
 struct ID3D11Device;
-typedef struct { int32_t nv12, ayuv; } LRDecoderCaps;
+typedef struct { int32_t nv12, ayuv, p010; } LRDecoderCaps;
 int32_t lr_probe_decoder_caps(struct ID3D11Device *device, LRDecoderCaps *out);
 int32_t lr_probe_hardware(LRHardwareCaps *out);
 

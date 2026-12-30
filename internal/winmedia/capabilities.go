@@ -29,13 +29,16 @@ type CodecSupport struct {
 }
 
 type OutputCapabilities struct {
-	Primary                    bool
-	Width, Height              uint32
-	BitsPerColor               uint32 // zero if GetDesc1 was unavailable
-	ColorSpace                 string
-	HDRCapable                 bool    // positive evidence, even if SDR is active
-	HDRCapabilityKnown         bool    // false when Windows provided no definitive answer
-	MaxLuminance, MinLuminance float32 // cd/m², zero if unknown
+	Primary                                  bool
+	Width, Height                            uint32
+	BitsPerColor                             uint32 // zero if GetDesc1 was unavailable
+	ColorSpace                               string
+	HDRCapable                               bool    // positive evidence, even if SDR is active
+	HDRCapabilityKnown                       bool    // false when Windows provided no definitive answer
+	HDRActive                                bool    // Windows may report a PQ space while HDR is inactive
+	MaxLuminance, MinLuminance               float32 // cd/m², zero if unknown
+	MaxFullFrameLuminance, SDRWhiteNits      float32
+	WhiteKnown, TargetUnambiguous, WideColor bool
 }
 
 type AdapterCapabilities struct {

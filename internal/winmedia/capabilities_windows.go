@@ -71,11 +71,11 @@ func probeNote(notes *[]string, name string, hr C.int32_t) {
 
 // DecoderSupport reports actual HEVC surface opens, not decoded pixels.
 type DecoderSupport struct {
-	NV12HRESULT, AYUVHRESULT uint32
+	NV12HRESULT, AYUVHRESULT, P010HRESULT uint32
 }
 
 func (d DecoderSupport) Formats() CodecFormats {
-	return CodecFormats{NV12: d.NV12HRESULT == 0, YUV444: d.AYUVHRESULT == 0}
+	return CodecFormats{NV12: d.NV12HRESULT == 0, YUV444: d.AYUVHRESULT == 0, P010: d.P010HRESULT == 0}
 }
 
 // ProbeDecoderSupport borrows a video-capable ID3D11Device for the duration
@@ -83,7 +83,7 @@ func (d DecoderSupport) Formats() CodecFormats {
 func ProbeDecoderSupport(device unsafe.Pointer) (DecoderSupport, error) {
 	var raw C.LRDecoderCaps
 	hr := C.lr_probe_decoder_caps((*C.struct_ID3D11Device)(device), &raw)
-	return DecoderSupport{uint32(raw.nv12), uint32(raw.ayuv)}, status("probe HEVC decoder", hr)
+	return DecoderSupport{uint32(raw.nv12), uint32(raw.ayuv), uint32(raw.p010)}, status("probe HEVC decoder", hr)
 }
 
 // ProbeHardwareCapabilities queries local hardware without opening capture,
@@ -127,11 +127,13 @@ func ProbeHardwareCapabilities() (HardwareCapabilities, error) {
 		out := OutputCapabilities{
 			Primary: o.primary != 0, Width: uint32(o.width), Height: uint32(o.height),
 			BitsPerColor: uint32(o.bitsPerColor), ColorSpace: C.GoString(&o.colorSpace[0]),
-			HDRCapable: o.hdrCapable != 0, HDRCapabilityKnown: o.hdrCapabilityKnown != 0,
+			HDRCapable: o.hdrCapable != 0, HDRCapabilityKnown: o.hdrCapabilityKnown != 0, HDRActive: o.hdrActive != 0,
 			MaxLuminance: float32(o.maxLuminance), MinLuminance: float32(o.minLuminance),
+			MaxFullFrameLuminance: float32(o.maxFullFrameLuminance), SDRWhiteNits: float32(o.sdrWhiteNits),
+			WhiteKnown: o.whiteKnown != 0, TargetUnambiguous: o.targetUnambiguous != 0, WideColor: o.wideColor != 0,
 		}
 		adapter.Outputs = append(adapter.Outputs, out)
-		if out.Primary && out.ColorSpace == ColorHDR10 {
+		if out.Primary && out.HDRActive {
 			caps.HDRActive = true
 		}
 	}

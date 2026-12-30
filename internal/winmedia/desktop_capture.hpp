@@ -1,7 +1,7 @@
 #pragma once
 #include "video_processor.hpp"
 #include "damage.hpp"
-#include <dxgi1_2.h>
+#include <dxgi1_5.h>
 #include <algorithm>
 #include <chrono>
 #include <memory>
@@ -325,6 +325,7 @@ inline HRESULT captureDevice(IDXGIAdapter *adapter, Ptr<ID3D11Device> &dev,
 
 struct DesktopDuplication {
     Ptr<IDXGIOutputDuplication> output;
+    DXGI_FORMAT acquiredFormat = DXGI_FORMAT_UNKNOWN;
     DamageScratch damage;
     LUID adapterLuid{};
     bool hasAdapterLuid = false;
@@ -341,6 +342,7 @@ struct DesktopDuplication {
 
     void resetOutputState() {
         output.reset();
+        acquiredFormat = DXGI_FORMAT_UNKNOWN;
         desktop.reset();
         composite.reset();
         patch.reset();
@@ -352,18 +354,19 @@ struct DesktopDuplication {
         pointerBytes.reset();
     }
     HRESULT open(HMONITOR monitor, int width, int height, Ptr<ID3D11Device> &dev,
-                 Ptr<ID3D11DeviceContext> &ctx) {
-        return openImpl(monitor, width, height, nullptr, dev, ctx);
+                 Ptr<ID3D11DeviceContext> &ctx, bool highPrecision = false, bool allowPQ = false) {
+        return openImpl(monitor, width, height, nullptr, dev, ctx, highPrecision, allowPQ);
     }
     HRESULT reopenOutput(HMONITOR monitor, int width, int height, ID3D11Device *existingDev) {
         if (!existingDev || !hasAdapterLuid) return DXGI_ERROR_UNSUPPORTED;
         resetOutputState();
         Ptr<ID3D11Device> unusedDev;
         Ptr<ID3D11DeviceContext> unusedCtx;
-        return openImpl(monitor, width, height, existingDev, unusedDev, unusedCtx);
+        return openImpl(monitor, width, height, existingDev, unusedDev, unusedCtx, false, false);
     }
     HRESULT openImpl(HMONITOR monitor, int width, int height, ID3D11Device *existingDev,
-                     Ptr<ID3D11Device> &dev, Ptr<ID3D11DeviceContext> &ctx) {
+                     Ptr<ID3D11Device> &dev, Ptr<ID3D11DeviceContext> &ctx,
+                     bool highPrecision, bool allowPQ) {
         Ptr<IDXGIFactory1> factory;
         CHECK(CreateDXGIFactory1(__uuidof(IDXGIFactory1), factory.out()));
         for (UINT i = 0;; ++i) {
@@ -392,13 +395,26 @@ struct DesktopDuplication {
                     CHECK(captureDevice(adapter.p, dev, ctx));
                     targetDev = dev.p;
                 }
-                CHECK(out->DuplicateOutput(targetDev, output.put()));
+                if (highPrecision) {
+                    Ptr<IDXGIOutput5> extended;
+                    CHECK(out->QueryInterface(__uuidof(IDXGIOutput5), extended.out()));
+                    // Offer RGB10 only on a verified full-range PQ/BT.2020 output.
+                    constexpr DXGI_FORMAT formats[] = {DXGI_FORMAT_R16G16B16A16_FLOAT,
+                        DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM};
+                    CHECK(extended->DuplicateOutput1(targetDev, 0, allowPQ ? 3 : 2, formats, output.put()));
+                } else {
+                    CHECK(out->DuplicateOutput(targetDev, output.put()));
+                }
                 DXGI_OUTDUPL_DESC format{};
                 output->GetDesc(&format);
                 // GDI supplies oriented pixels on rotated outputs.
                 if ((format.Rotation != DXGI_MODE_ROTATION_IDENTITY &&
                      format.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED) ||
                     format.ModeDesc.Width != UINT(width) || format.ModeDesc.Height != UINT(height))
+                    return DXGI_ERROR_UNSUPPORTED;
+                acquiredFormat = format.ModeDesc.Format;
+                if (highPrecision && acquiredFormat != DXGI_FORMAT_R16G16B16A16_FLOAT &&
+                    !(allowPQ && acquiredFormat == DXGI_FORMAT_R10G10B10A2_UNORM))
                     return DXGI_ERROR_UNSUPPORTED;
                 adapterLuid = ad.AdapterLuid;
                 hasAdapterLuid = true;

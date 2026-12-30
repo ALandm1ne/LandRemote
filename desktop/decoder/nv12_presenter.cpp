@@ -121,7 +121,8 @@ std::optional<Nv12Blit> planSurfaceBlit(const ViewportRequest &request, QSize fr
 
 struct Nv12Presenter::State {
     explicit State(ID3D11Device *gpu, std::shared_ptr<PixelBudget> pixels)
-        : budget(pixels ? std::move(pixels) : std::make_shared<PixelBudget>()), device(gpu), shader(gpu, budget) {
+        : budget(pixels ? std::move(pixels) : std::make_shared<PixelBudget>()), device(gpu),
+          shader(gpu, budget), p010(gpu, budget) {
         if (device) device->GetImmediateContext(&context);
     }
     struct SamplingFence {
@@ -277,6 +278,7 @@ struct Nv12Presenter::State {
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
     PackedAyuvPresenter shader;
+    P010Presenter p010;
     ComPtr<ID3D11VideoDevice> video;
     ComPtr<ID3D11VideoContext1> vc;
     ComPtr<ID3D11VideoProcessorEnumerator> formats;
@@ -345,17 +347,49 @@ Nv12Presenter::~Nv12Presenter() = default;
 
 HRESULT Nv12Presenter::checkConversion(DXGI_FORMAT format)
 {
+    if (format == DXGI_FORMAT_P010) return state_->p010.probe(true);
     if (format == packedFormat) return state_->shader.probe();
     if (!state_->device || !supportedInput(format)) return E_INVALIDARG;
     return state_->configure(format, 1280, 720, 1280, 720, frameRate_, format == rgbaFormat ? dstColor : defaultColor);
 }
 
-HRESULT Nv12Presenter::retireCompletedBlits() { return state_->retireSources(false); }
+P010Presenter &Nv12Presenter::p010() { return state_->p010; }
+
+HRESULT Nv12Presenter::retireCompletedBlits()
+{
+    if (state_->p010.pending()) LR_TRY(state_->p010.retire());
+    return state_->retireSources(false);
+}
 
 bool Nv12Presenter::hasPendingBlits() const
 {
     const auto &s = *state_;
-    return s.awaiting || std::any_of(s.pool.begin(), s.pool.end(), [](const auto &slot) { return slot.inFlight(); });
+    return s.awaiting || s.p010.pending() ||
+           std::any_of(s.pool.begin(), s.pool.end(), [](const auto &slot) { return slot.inFlight(); });
+}
+
+HRESULT Nv12Presenter::prepareSDR(const P010Presenter::Frame &frame, float whiteNits, render::SurfaceFrame &out)
+{
+    if (!frame || out.texture || out.viewport || out.lease) return E_INVALIDARG;
+    // Convert every visible sample once. Quick samples only the requested
+    // aperture-relative crop. No PQ data ever enters the legacy G22 VP.
+    const auto &meta = frame->meta;
+    auto plan = planSurfaceBlit(viewport_, {meta.width, meta.height}, DXGI_FORMAT_NV12);
+    if (!plan) return E_INVALIDARG;
+    plan->useFullAperture();
+    auto &s = *state_;
+    State::Slot *slot = nullptr;
+    LR_TRY(s.acquire(meta.width, meta.height, slot));
+    if (!slot->target)
+        LR_TRY(s.device->CreateRenderTargetView(slot->sampling->texture.Get(), nullptr, &slot->target));
+    LR_TRY(s.p010.drawSDR(frame, whiteNits, slot->target.Get()));
+    ++blits_;
+    budgetLimited_ = plan->budgetLimited;
+    plan->viewport.frame.mediaEpoch = meta.epoch;
+    plan->viewport.frame.configId = meta.configId;
+    slot->publish(plan->viewport, out);
+    out.meta = meta;
+    return S_OK;
 }
 
 HRESULT Nv12Presenter::uploadPacked(const AyuvReadView &view, QuickSurface &out)
@@ -370,6 +404,7 @@ HRESULT Nv12Presenter::prepareQuick(const QuickSurface &source, render::FrameMet
 {
     auto &s = *state_;
     if (s.awaiting) return DXGI_ERROR_WAS_STILL_DRAWING;
+    if (source.p010 || source.encoding == SurfaceEncoding::P010) return E_INVALIDARG;
     if (source.encoding != SurfaceEncoding::PackedVuya8) {
         if (source.packed) return E_INVALIDARG;
         return prepare(source.surface, meta, out);

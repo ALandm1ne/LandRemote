@@ -1,5 +1,6 @@
 #pragma once
 #include "media.h"
+#include "color_pipeline.h"
 #include "ayuv_contract.h"
 
 #ifdef __cplusplus
@@ -40,6 +41,13 @@ typedef struct LRDecodedSurface {
 // Do not copy an owning LRDecodedSurface.
 int32_t lr_pop_surface(LRCodec *codec, LRDecodedSurface *lease);
 void lr_release_surface(LRDecodedSurface *lease);
+
+// Only for verified 10-bit 4:2:0 PQ/BT.2020 streams. A successful open
+// configures DXVA, but the first real picture must still prove P010.
+// Pass an empty lease and a zeroed color with size/version initialized.
+int32_t lr_open_surface_decoder_v2(struct ID3D11Device *device, const LRVideoSpecV1 *spec,
+                                    LRCodec **out, char *name, int32_t capacity);
+int32_t lr_pop_surface_v2(LRCodec *codec, LRDecodedSurface *lease, LRDecodedColorV1 *color);
 
 typedef struct LRDecodeTransfers {
     uint64_t staging_copies;           // full DXGI subresource -> CPU-readable staging

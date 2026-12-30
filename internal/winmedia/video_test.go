@@ -122,6 +122,11 @@ func TestAnnexBParameterSets(t *testing.T) {
 	if !bytes.Equal(want, au) {
 		t.Fatalf("unexpected AU %x", au)
 	}
+	aud := []byte{0, 0, 0, 1, 9, 0x10}
+	au, e = n.sample([]byte{0, 0, 0, 2, 9, 0x10, 0, 0, 0, 2, 0x65, 0x55})
+	if e != nil || !bytes.Equal(au, append(aud, want...)) {
+		t.Fatalf("expected AUD before parameter sets: %x, %v", au, e)
+	}
 	if _, e = n.sample([]byte{0, 0, 0, 8, 1}); e == nil {
 		t.Fatal("accepted truncated sample")
 	}

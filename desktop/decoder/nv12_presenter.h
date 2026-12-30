@@ -1,5 +1,6 @@
 #pragma once
 #include "decode_surface.h"
+#include "p010_presenter.h"
 #include "viewport_request.h"
 #include <dxgicommon.h>
 #include <landremote/render/d3d11_surface_item.h>
@@ -40,6 +41,8 @@ public:
     explicit Nv12Presenter(ID3D11Device *device, std::shared_ptr<PixelBudget> budget = {});
     ~Nv12Presenter();
     HRESULT checkConversion(DXGI_FORMAT format);
+    P010Presenter &p010();
+    HRESULT prepareSDR(const P010Presenter::Frame &, float whiteNits, render::SurfaceFrame &);
     void setTargetBounds(UINT width, UINT height);
     void setViewport(const ViewportRequest &request) { viewport_ = request; }
     void setFrameRate(UINT fps) { frameRate_ = fps; }

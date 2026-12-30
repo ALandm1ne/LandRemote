@@ -2,6 +2,7 @@
 
 #include "common.hpp"
 #include "decode_surface.h"
+#include "gpu_encoder.hpp"
 #include <dxgi1_2.h>
 #include <d3d10.h>
 #include <mfapi.h>
@@ -30,6 +31,13 @@ using decode::PumpStatus;
 using decode::SoftPicture;
 using decode::SoftOutputStorage;
 
+// IMFTrackedSample from evr.h. Including evr.h pulls in strmif.h and
+// conflicts with Zig's ICodecAPI headers. MFCreateTrackedSample returns
+// this interface directly, so this path does not need a new IID library.
+struct LRTrackedSample : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE SetAllocator(IMFAsyncCallback *, IUnknown *) = 0;
+};
+
 // Resolve optional Media Foundation only when P1 starts. A Windows N machine
 // can still launch the program and run P0; never install a feature on its behalf.
 struct MFPlatform {
@@ -47,6 +55,9 @@ struct MFPlatform {
     decltype(&::MFTEnumEx) enumerate = get<decltype(enumerate)>("MFTEnumEx");
     using CreateManager = HRESULT (WINAPI *)(UINT *, IMFDXGIDeviceManager **);
     CreateManager deviceManager = get<CreateManager>("MFCreateDXGIDeviceManager");
+    using CreateTracked = HRESULT (WINAPI *)(LRTrackedSample **);
+    CreateTracked tracked = get<CreateTracked>("MFCreateTrackedSample");
+    decltype(&::MFCreateDXGISurfaceBuffer) surface = get<decltype(surface)>("MFCreateDXGISurfaceBuffer");
     decltype(&::MFAllocateSerialWorkQueue) serialQueue = get<decltype(serialQueue)>("MFAllocateSerialWorkQueue");
     decltype(&::MFUnlockWorkQueue) unlockQueue = get<decltype(unlockQueue)>("MFUnlockWorkQueue");
     decltype(&::MFCreateAsyncResult) result = get<decltype(result)>("MFCreateAsyncResult");
@@ -141,8 +152,8 @@ struct QueueFence final : IMFAsyncCallback {
         armed = true;
         return S_OK;
     }
-    bool join() {
-        return !armed || (SetEvent(trigger) && WaitForSingleObject(passed, 2000) == WAIT_OBJECT_0);
+    bool join(DWORD timeout) {
+        return !armed || (SetEvent(trigger) && WaitForSingleObject(passed, timeout) == WAIT_OBJECT_0);
     }
 };
 
@@ -179,8 +190,14 @@ struct LRCodec {
     int level = 52;
     int codec = LR_VIDEO_CODEC_H264;
     bool ayuv = false;
-    DXGI_FORMAT surfaceFormat() const { return ayuv ? DXGI_FORMAT_AYUV : DXGI_FORMAT_NV12; }
-    GUID rawType() const { return ayuv ? MFVideoFormat_AYUV : MFVideoFormat_NV12; }
+    bool p010 = false, outputP010 = false;
+    uint64_t outputGeneration = 0;
+    DXGI_FORMAT surfaceFormat() const {
+        return p010 ? DXGI_FORMAT_P010 : ayuv ? DXGI_FORMAT_AYUV : DXGI_FORMAT_NV12;
+    }
+    GUID rawType() const {
+        return p010 ? MFVideoFormat_P010 : ayuv ? MFVideoFormat_AYUV : MFVideoFormat_NV12;
+    }
     Ptr<ID3D11Device> device;
     Ptr<ID3D11DeviceContext> context;
     Ptr<IMFDXGIDeviceManager> manager;
@@ -220,7 +237,7 @@ struct LRCodec {
     LRColorRange range = LR_COLOR_RANGE_UNKNOWN;
     LRDecodeTransfers transfers{};
     unsigned queueClass() const { return 1u << (2 * codec + int(enc)); }
-    bool shutdown() {
+    bool shutdown(DWORD timeout = 2000) {
         decoded.reset();
         if (started && m.p) {
             m->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
@@ -233,7 +250,7 @@ struct LRCodec {
         // ShutdownObject invalidates the callback's owner, but cannot recall
         // an Invoke that already borrowed it. Keep the final COM references
         // (including the owner's critical section) alive past that queue turn.
-        if (fence.p && !fence->join()) {
+        if (fence.p && !fence->join(timeout)) {
             stalledQueues.fetch_or(queueClass());
             return false;
         }
@@ -343,6 +360,7 @@ struct LRCodec {
         // HEVC Main, HEVC Main 4:4:4 and DXVA_ModeAV1_VLD_Profile0. The
         // Qt MinGW UUID library does not export all DXVA profile GUIDs.
         constexpr GUID main420{0x5b11d51b,0x2f4c,0x4452,{0xbc,0xc3,0x09,0xf2,0xa1,0x16,0x0c,0xc0}};
+        constexpr GUID main10{0x107af0e0,0xef1a,0x4d19,{0xab,0xa8,0x67,0xa1,0x63,0x07,0x3d,0x13}};
         constexpr GUID main444{0x4008018f,0xf537,0x4b36,{0x98,0xcf,0x61,0xaf,0x8a,0x2c,0x1a,0x33}};
         constexpr GUID av1Main{0xb8be4ccb,0xcf53,0x46ba,{0x8d,0x59,0xd6,0xb8,0xa6,0xda,0x5d,0x2a}};
         bool matched = false;
@@ -350,7 +368,7 @@ struct LRCodec {
             GUID profile{};
             CHECK(video->GetVideoDecoderProfile(i, &profile));
             if ((codec == LR_VIDEO_CODEC_AV1 && profile == av1Main) ||
-                (codec == LR_VIDEO_CODEC_HEVC && profile == (ayuv ? main444 : main420)) ||
+                (codec == LR_VIDEO_CODEC_HEVC && profile == (p010 ? main10 : ayuv ? main444 : main420)) ||
                 (codec == LR_VIDEO_CODEC_H264 && (profile == D3D11_DECODER_PROFILE_H264_VLD_NOFGT ||
                                                  profile == D3D11_DECODER_PROFILE_H264_VLD_FGT))) {
                 BOOL supported = FALSE;
@@ -371,10 +389,10 @@ struct LRCodec {
         dxva = true;
         return S_OK;
     }
-    HRESULT readDecodedLayout(IMFMediaType *mt, bool isAYUV) {
+    HRESULT readDecodedLayout(IMFMediaType *mt, bool isAYUV, bool isP010 = false) {
         GUID actual{};
         CHECK(mt->GetGUID(MF_MT_SUBTYPE, &actual));
-        if (actual != (isAYUV ? MFVideoFormat_AYUV : MFVideoFormat_NV12))
+        if (actual != (isP010 ? MFVideoFormat_P010 : isAYUV ? MFVideoFormat_AYUV : MFVideoFormat_NV12))
             return MF_E_INVALIDMEDIATYPE;
         UINT64 size = 0;
         HRESULT sizeHr = mt->GetUINT64(MF_MT_FRAME_SIZE, &size);
@@ -401,11 +419,21 @@ struct LRCodec {
             CHECK(attribute(MF_MT_VIDEO_NOMINAL_RANGE, r));
             CHECK(attribute(MF_MT_VIDEO_PRIMARIES, primaries));
             CHECK(attribute(MF_MT_TRANSFER_FUNCTION, transfer));
+            if (isP010) {
+                // The verified stream supplies omitted fields. An explicit
+                // conflict must never silently select the SDR VP path.
+                if ((m && m != MFVideoTransferMatrix_BT2020_10) ||
+                    (r && r != MFNominalRange_16_235) ||
+                    (primaries && primaries != MFVideoPrimaries_BT2020) ||
+                    (transfer && transfer != MFVideoTransFunc_2084)) return LR_E_COLOR_INVALID;
+                m = MFVideoTransferMatrix_BT2020_10;
+                r = MFNominalRange_16_235;
+            }
             // The native window still consumes only studio-range BT.709.
             if (!supportsExplicitColor && ((m && m != MFVideoTransferMatrix_BT709) ||
                 (r && r != MFNominalRange_16_235) || (primaries && primaries != MFVideoPrimaries_BT709) ||
                 (transfer && transfer != MFVideoTransFunc_709))) return MF_E_INVALIDMEDIATYPE;
-            if (transfer && transfer != MFVideoTransFunc_709 && transfer != MFVideoTransFunc_22 &&
+            if (!isP010 && transfer && transfer != MFVideoTransFunc_709 && transfer != MFVideoTransFunc_22 &&
                 transfer != MFVideoTransFunc_2020) return MF_E_INVALIDMEDIATYPE;
             switch (m) {
             case MFVideoTransferMatrix_Unknown: matrix = LR_COLOR_MATRIX_UNKNOWN; break;
@@ -424,7 +452,7 @@ struct LRCodec {
             }
         }
         int w = int(size >> 32), h = int(UINT32(size));
-        if (w <= 0 || h <= 0 || w > 16384 || h > 16384 || (!isAYUV && !frameBytes(w, h)))
+        if (w <= 0 || h <= 0 || w > 16384 || h > 16384 || (!isAYUV && ((w | h) & 1)))
             return MF_E_INVALIDMEDIATYPE;
         MFVideoArea aperture{};
         UINT32 n = 0;
@@ -451,13 +479,13 @@ struct LRCodec {
         // actual buffer/2D-pitch bounds before reading pixels.
         hr = mt->GetUINT32(MF_MT_DEFAULT_STRIDE, &stride);
         if (hr != MF_E_ATTRIBUTENOTFOUND) CHECK(hr);
-        if (hr == MF_E_ATTRIBUTENOTFOUND || (isAYUV && stride == UINT32(w)))
-            stride = isAYUV ? 4 * w : w;
+        if (hr == MF_E_ATTRIBUTENOTFOUND || ((isAYUV || isP010) && stride == UINT32(w)))
+            stride = isAYUV ? 4 * w : isP010 ? 2 * w : w;
         if (isAYUV) {
             const decode::AyuvLayout layout{w, h, int32_t(stride), x, y, visibleW, visibleH, matrix, range};
             if (!decode::validAyuvLayout(layout, maxWidth, maxHeight))
                 return MF_E_INVALIDMEDIATYPE;
-        } else if (stride < UINT32(w) || stride > INT_MAX ||
+        } else if (stride < UINT32(isP010 ? 2 * w : w) || stride > INT_MAX ||
                    uint64_t(stride) * (h + h / 2) > UINT32_MAX) {
             return MF_E_INVALIDMEDIATYPE;
         }
@@ -468,7 +496,7 @@ struct LRCodec {
     HRESULT setDecodedType() {
         // Invalidate the old layout before negotiation. A failed change can
         // never leave a usable AYUV flag or dimensions from the prior type.
-        outputAYUV = false;
+        outputAYUV = outputP010 = false;
         codedW = codedH = width = height = pitch = apX = apY = 0;
         for (auto &slot : ayuvPool)
             if (slot.use_count() == 1) slot.reset();
@@ -484,17 +512,22 @@ struct LRCodec {
                 hr = m->SetOutputType(out, mt.p, 0);
                 if (SUCCEEDED(hr)) {
                     if (supportsExplicitColor) CHECK(m->GetOutputCurrentType(out, mt.put()));
-                    CHECK(readDecodedLayout(mt.p, isAYUV));
+                    const bool isP010 = wanted == MFVideoFormat_P010;
+                    // A provisional type can also carry provisional (SDR)
+                    // colorimetry. Read the actual type on first output.
+                    if (!p010 || started) CHECK(readDecodedLayout(mt.p, isAYUV, isP010));
                     outputAYUV = isAYUV;
+                    outputP010 = isP010;
+                    if (isP010) ++outputGeneration;
                     return S_OK;
                 }
             }
             return MF_E_INVALIDMEDIATYPE;
         };
         HRESULT hr = trySubtype(rawType());
-        // Before receiving a 4:4:4 SPS, Microsoft's H.265 MFT often advertises only NV12.
-        // Allow NV12 solely during pre-stream setup; once started (stream change), require AYUV.
-        if (hr == MF_E_NO_MORE_TYPES && codec == LR_VIDEO_CODEC_HEVC && ayuv && !started)
+        // Before sequence headers an extension may advertise only NV12.
+        // Never accept an actual NV12 picture or stream change for these modes.
+        if (hr == MF_E_NO_MORE_TYPES && (ayuv || p010) && !started)
             return trySubtype(MFVideoFormat_NV12);
         return hr;
     }
@@ -510,6 +543,26 @@ static HRESULT type(IMFMediaType **dst, const LRCodec &c, bool coded) {
     const UINT32 w = c.width > 0 ? UINT32(c.width) : 1280u;
     const UINT32 h = c.height > 0 ? UINT32(c.height) : 720u;
     CHECK(t->SetUINT64(MF_MT_FRAME_SIZE, (UINT64(w) << 32) | h));
+    if (c.p010) {
+        // eAVEncH265VProfile_Main_420_10. AV1 profile 0 also covers 10-bit 420.
+        if (coded) CHECK(t->SetUINT32(MF_MT_MPEG2_PROFILE, c.codec == LR_VIDEO_CODEC_HEVC ? 2u : 0u));
+        if (c.enc) {
+            CHECK(t->SetUINT64(MF_MT_FRAME_RATE, (UINT64(c.fps) << 32) | 1));
+            CHECK(t->SetUINT64(MF_MT_PIXEL_ASPECT_RATIO, (UINT64(1) << 32) | 1));
+            CHECK(t->SetUINT32(MF_MT_VIDEO_CHROMA_SITING, MFVideoChromaSubsampling_MPEG2));
+            if (coded) {
+                CHECK(t->SetUINT32(MF_MT_MPEG2_LEVEL, c.codec == LR_VIDEO_CODEC_HEVC ? 153 : 13));
+                CHECK(t->SetUINT32(MF_MT_AVG_BITRATE, c.bitrate));
+            } else {
+                CHECK(t->SetUINT32(MF_MT_DEFAULT_STRIDE, w * 2));
+                CHECK(t->SetUINT32(MF_MT_SAMPLE_SIZE, w * h * 3));
+            }
+        }
+        CHECK(t->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT2020_10));
+        CHECK(t->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT2020));
+        CHECK(t->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_2084));
+        return t->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
+    }
     if (!c.enc && c.codec == LR_VIDEO_CODEC_HEVC) return S_OK;
     CHECK(t->SetUINT64(MF_MT_FRAME_RATE, (UINT64(c.fps) << 32) | 1));
     CHECK(t->SetUINT64(MF_MT_PIXEL_ASPECT_RATIO, (UINT64(1) << 32) | 1));
@@ -519,8 +572,25 @@ static HRESULT type(IMFMediaType **dst, const LRCodec &c, bool coded) {
     CHECK(t->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235));
     return coded ? S_OK : t->SetUINT32(MF_MT_DEFAULT_STRIDE, c.width);
 }
+static HRESULT setP010EncoderOutput(LRCodec &c, IMFMediaType *requested) {
+    CHECK(c.m->SetOutputType(c.out, requested, 0));
+    Ptr<IMFMediaType> actual;
+    CHECK(c.m->GetOutputCurrentType(c.out, actual.put()));
+    GUID subtype{};
+    CHECK(actual->GetGUID(MF_MT_SUBTYPE, &subtype));
+    if (subtype != codedType(c.codec)) return MF_E_INVALIDMEDIATYPE;
+    for (auto key : {MF_MT_MPEG2_PROFILE, MF_MT_MPEG2_LEVEL, MF_MT_VIDEO_PRIMARIES,
+                     MF_MT_TRANSFER_FUNCTION, MF_MT_YUV_MATRIX, MF_MT_VIDEO_NOMINAL_RANGE}) {
+        UINT32 value = 0, expected = 0;
+        CHECK(requested->GetUINT32(key, &expected));
+        CHECK(actual->GetUINT32(key, &value));
+        if (value != expected) return LR_E_COLOR_INVALID;
+    }
+    return S_OK;
+}
 static HRESULT setup(LRCodec *c, IMFActivate *act, bool tryDXVA, bool requireDXVA, ID3D11Device *shared,
-                     UINT32 target, UINT32 peak, const decode::DecoderTuningV1 &tuning) {
+                     UINT32 target, UINT32 peak, const decode::DecoderTuningV1 &tuning,
+                     const LRRateSpecV1 *gpuRate = nullptr) {
     // Before enableDXVA(), !dxva is true even for hardware candidates.
     const bool softwareCandidate = !tryDXVA && !c->enc && shared && c->codec == LR_VIDEO_CODEC_HEVC && c->ayuv;
     const UINT32 lowLatency = softwareCandidate ? tuning.lowLatency : TRUE;
@@ -546,8 +616,35 @@ static HRESULT setup(LRCodec *c, IMFActivate *act, bool tryDXVA, bool requireDXV
     c->tuningResult.latencyOption = c->option(CODECAPI_AVLowLatencyMode, lowLatency, true);
     if (softwareCandidate) c->requestWorkers(tuning.workerThreads);
     Ptr<IMFMediaType> compressed, raw;
+    if (gpuRate) {
+        UINT32 aware = 0;
+        if (!attrs.p || !c->events.p || FAILED(attrs->GetUINT32(MF_SA_D3D11_AWARE, &aware)) || !aware)
+            return DXGI_ERROR_UNSUPPORTED;
+        c->useDevice(shared);
+        CHECK(c->protectContext(true));
+        UINT resetToken = 0;
+        CHECK(mf().deviceManager(&resetToken, c->manager.put()));
+        CHECK(c->manager->ResetDevice(shared, resetToken));
+        CHECK(c->m->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, reinterpret_cast<ULONG_PTR>(c->manager.p)));
+        c->dxva = true;
+        c->bitrate = target;
+    }
     CHECK(type(compressed.put(), *c, true));
-    if (c->enc) {
+    if (gpuRate) {
+        CHECK(type(raw.put(), *c, false));
+        c->option(CODECAPI_AVEncMPVGOPSize, c->fps * 10);
+        c->option(CODECAPI_AVEncMPVDefaultBPictureCount, 0);
+        c->option(CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_PeakConstrainedVBR);
+        c->option(CODECAPI_AVEncCommonMeanBitRate, target);
+        c->option(CODECAPI_AVEncCommonMaxBitRate, peak);
+        c->option(CODECAPI_AVEncCommonBufferSize, gpuRate->vbv_bits);
+        CHECK(setP010EncoderOutput(*c, compressed.p));
+        CHECK(c->m->SetInputType(c->in, raw.p, 0));
+        CHECK(c->m->GetInputCurrentType(c->in, raw.put()));
+        GUID input{};
+        CHECK(raw->GetGUID(MF_MT_SUBTYPE, &input));
+        if (input != MFVideoFormat_P010) return MF_E_INVALIDMEDIATYPE;
+    } else if (c->enc) {
         const bool hevc = c->codec == LR_VIDEO_CODEC_HEVC;
         if (!hevc) CHECK(compressed->SetUINT32(MF_MT_MPEG2_LEVEL, c->level));
         CHECK(type(raw.put(), *c, false));
@@ -626,11 +723,12 @@ static HRESULT openCodec(int encode, int width, int height, int fps, uint32_t bi
                          LRCodec **out, char *name, int cap, int32_t *hw_fallback, uint32_t *bitrate_limit,
                          ID3D11Device *shared, bool supportsExplicitColor = false,
                          int codec = LR_VIDEO_CODEC_H264, int chroma = LR_CHROMA_420,
-                         const decode::DecoderTuningV1 &tuning = {}) {
+                         const decode::DecoderTuningV1 &tuning = {}, bool p010 = false) {
     const bool hevc = codec == LR_VIDEO_CODEC_HEVC;
     const bool av1 = codec == LR_VIDEO_CODEC_AV1;
     const bool ayuv = chroma == LR_CHROMA_444;
     if (!out || !name || cap < 1 || !hw_fallback || !bitrate_limit || !tuning.valid() ||
+        (p010 && (encode || !shared || !allow_hw || ayuv || !(hevc || av1))) ||
         (!hevc && !av1 && codec != LR_VIDEO_CODEC_H264) || (av1 && encode) ||
         (chroma != LR_CHROMA_420 && !(hevc && ayuv && shared && !encode))) return E_INVALIDARG;
     *out = nullptr;
@@ -679,10 +777,11 @@ static HRESULT openCodec(int encode, int width, int height, int fps, uint32_t bi
             }
             c->codec = codec;
             c->ayuv = ayuv;
+            c->p010 = p010;
             c->enc = encode;
             c->surfaceMode = shared != nullptr;
             c->supportsExplicitColor = supportsExplicitColor || (ayuv && path == Software);
-            if (encode || av1) {
+            if (encode || av1 || p010) {
                 c->width = width;
                 c->height = height;
                 if (fps > 0) c->fps = fps;
@@ -731,13 +830,9 @@ extern "C" int32_t lr_codec_ex(int codec, int chroma, int encode, int width, int
 extern "C" int32_t lr_open_surface_decoder(ID3D11Device *device, LRCodec **out, char *name, int cap) {
     return lr_open_surface_decoder_ex(device, LR_VIDEO_CODEC_H264, LR_CHROMA_420, out, name, cap);
 }
-extern "C" int32_t lr_open_surface_decoder_ex(ID3D11Device *device, int codec, int chroma,
-                                              LRCodec **out, char *name, int cap) {
-    if (!device || !out || *out || !name || cap < 1) return E_INVALIDARG;
+static HRESULT checkSurfaceDevice(ID3D11Device *device) {
     if (!mf().ready()) return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
-    UINT flags = device->GetCreationFlags();
-    if ((flags & D3D11_CREATE_DEVICE_SINGLETHREADED) || !(flags & D3D11_CREATE_DEVICE_VIDEO_SUPPORT))
-        return DXGI_ERROR_UNSUPPORTED;
+    if (device->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED) return DXGI_ERROR_UNSUPPORTED;
     Ptr<IDXGIDevice> dxgi;
     Ptr<IDXGIAdapter> adapter;
     Ptr<IDXGIAdapter1> adapter1;
@@ -747,9 +842,32 @@ extern "C" int32_t lr_open_surface_decoder_ex(ID3D11Device *device, int codec, i
     CHECK(adapter->QueryInterface(__uuidof(IDXGIAdapter1), adapter1.out()));
     CHECK(adapter1->GetDesc1(&info));
     if (info.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) return DXGI_ERROR_UNSUPPORTED;
+    return device->GetDeviceRemovedReason();
+}
+extern "C" int32_t lr_open_surface_decoder_ex(ID3D11Device *device, int codec, int chroma,
+                                              LRCodec **out, char *name, int cap) {
+    if (!device || !out || *out || !name || cap < 1) return E_INVALIDARG;
+    if (!(device->GetCreationFlags() & D3D11_CREATE_DEVICE_VIDEO_SUPPORT)) return DXGI_ERROR_UNSUPPORTED;
+    CHECK(checkSurfaceDevice(device));
     int32_t fallback;
     uint32_t limit;
     return openCodec(0, 0, 0, LR_FPS, 0, 0, 0, 1, out, name, cap, &fallback, &limit, device, false, codec, chroma);
+}
+extern "C" int32_t lr_open_surface_decoder_v2(ID3D11Device *device, const LRVideoSpecV1 *s,
+                                              LRCodec **out, char *name, int32_t cap) {
+    if (!device || !s || !out || !name) return E_POINTER;
+    if (*out || cap < 1 || s->size < sizeof(*s) || s->version != 1 || s->flags ||
+        s->chroma != LR_CHROMA_420 || s->bit_depth != 10 || s->pixel_format != LR_PIX_P010 ||
+        s->color_encoding != LR_ENCODING_PQ2020 || s->fps < 15 || s->fps > 60 ||
+        (s->codec != LR_VIDEO_CODEC_HEVC && s->codec != LR_VIDEO_CODEC_AV1) ||
+        s->level != 51 ||
+        !s->width || !s->height || ((s->width | s->height) & 1) ||
+        s->width > 3840 || s->height > 2160) return E_INVALIDARG;
+    CHECK(checkSurfaceDevice(device));
+    int32_t fallback;
+    uint32_t limit;
+    return openCodec(0, s->width, s->height, s->fps, 0, 0, s->level, 1, out, name, cap,
+                     &fallback, &limit, device, true, s->codec, s->chroma, {}, true);
 }
 extern "C" int32_t lr_open_software_hevc444_decoder(ID3D11Device *device, LRCodec **out, char *name, int cap) {
     if (!device || !out || *out || !name || cap < 1) return E_INVALIDARG;
@@ -841,6 +959,8 @@ static HRESULT decodedTexture(const LRCodec &c, IMFDXGIBuffer *surface, Ptr<ID3D
         desc.MipLevels != 1 || subresource >= desc.ArraySize || desc.SampleDesc.Count != 1 ||
         desc.Width < UINT(c.codedW) || desc.Height < UINT(c.codedH))
         return MF_E_INVALIDMEDIATYPE;
+    if (c.p010 && (((desc.Width | desc.Height) & 1) || desc.SampleDesc.Quality ||
+                   desc.Width > 4096 || desc.Height > 2304)) return MF_E_INVALIDMEDIATYPE;
     // DXGI wrapping alone does not guarantee a hardware decoder target.
     if ((c.surfaceMode || c.codec == LR_VIDEO_CODEC_AV1) &&
         (!(desc.BindFlags & D3D11_BIND_DECODER) || desc.Usage != D3D11_USAGE_DEFAULT || desc.CPUAccessFlags))
@@ -1007,7 +1127,7 @@ static HRESULT prepareOutput(LRCodec &c, const MFT_OUTPUT_STREAM_INFO &info, Ptr
     if (info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES))
         return S_OK;
     const bool upload = c.software444();
-    if ((c.surfaceMode && !upload) || c.codec == LR_VIDEO_CODEC_AV1) return MF_E_INVALIDMEDIATYPE;
+    if ((c.surfaceMode && !upload) || (!c.enc && c.codec == LR_VIDEO_CODEC_AV1)) return MF_E_INVALIDMEDIATYPE;
     // StreamInfo specifies alignment in bytes. MFCreateAlignedMemoryBuffer takes a mask.
     if (info.cbAlignment > 8192 || (info.cbAlignment & (info.cbAlignment - 1)))
         return MF_E_INVALIDMEDIATYPE;
@@ -1120,9 +1240,15 @@ static PumpStatus pumpOutput(LRCodec &c, Ptr<IMFSample> &sample, std::shared_ptr
         supplied.reset();
         provided.reset();
         lease.reset();
-        if (c.enc || ++c.formatChanges > 4)
+        if ((c.enc && !c.p010) || ++c.formatChanges > 4)
             return {PumpResult::Failed, MF_E_INVALIDMEDIATYPE, result.incomplete, result.consumedCredit};
-        hr = c.setDecodedType();
+        if (c.enc) {
+            Ptr<IMFMediaType> compressed;
+            hr = type(compressed.put(), c, true);
+            if (SUCCEEDED(hr)) hr = setP010EncoderOutput(c, compressed.p);
+        } else {
+            hr = c.setDecodedType();
+        }
         if (FAILED(hr)) {
             const auto reason = hr == MF_E_NO_MORE_TYPES || hr == MF_E_INVALIDMEDIATYPE
                 ? PumpResult::UnsupportedOutput : PumpResult::Failed;
@@ -1153,7 +1279,7 @@ static HRESULT nextSample(LRCodec *c, Ptr<IMFSample> &sample) {
 extern "C" int32_t lr_pop(LRCodec *c, uint8_t *dst, int cap, int *len, int64_t *sample_time,
                           int *width, int *height) {
     *len = *width = *height = 0;
-    if (c->ayuv) return MF_E_INVALIDREQUEST;
+    if (c->ayuv || (c->p010 && !c->enc)) return MF_E_INVALIDREQUEST;
     Ptr<IMFSample> encoded;
     HRESULT hr = nextSample(c, c->enc ? encoded : c->decoded);
     if (hr != S_OK) return hr;
@@ -1416,7 +1542,7 @@ int32_t decode::uploadSoftwarePicture(LRCodec *c, const SoftPicture &picture, LR
     return S_OK;
 }
 
-extern "C" int32_t lr_pop_surface(LRCodec *c, LRDecodedSurface *out) {
+static HRESULT popSurface(LRCodec *c, LRDecodedSurface *out) {
     if (!c || !out || out->sample || out->texture || out->upload) return E_INVALIDARG;
     if (!c->surfaceMode || (!c->dxva && !c->software444())) return MF_E_INVALIDREQUEST;
     if (c->software444()) {
@@ -1429,6 +1555,14 @@ extern "C" int32_t lr_pop_surface(LRCodec *c, LRDecodedSurface *out) {
     if (hr != S_OK) return hr;
     Ptr<IMFSample> sample;
     std::swap(sample.p, c->decoded.p);
+    if (c->p010) {
+        if (!c->outputP010) return MF_E_INVALIDMEDIATYPE;
+        if (!c->codedW) {
+            Ptr<IMFMediaType> mt;
+            CHECK(c->m->GetOutputCurrentType(c->out, mt.put()));
+            CHECK(c->readDecodedLayout(mt.p, false, true));
+        }
+    }
     DWORD count;
     int64_t time;
     CHECK(surfaceMetadata(*c, sample.p, count, time));
@@ -1455,6 +1589,23 @@ extern "C" int32_t lr_pop_surface(LRCodec *c, LRDecodedSurface *out) {
 #endif
     return S_OK;
 }
+extern "C" int32_t lr_pop_surface(LRCodec *c, LRDecodedSurface *out) {
+    if (c && c->p010) return MF_E_INVALIDREQUEST;
+    return popSurface(c, out);
+}
+extern "C" int32_t lr_pop_surface_v2(LRCodec *c, LRDecodedSurface *out, LRDecodedColorV1 *color) {
+    if (!out || !color) return E_POINTER;
+    if (out->sample || out->texture || out->upload) return E_INVALIDARG;
+    *out = {};
+    if (color->size < sizeof(*color) || color->version != 1) return E_INVALIDARG;
+    *color = {sizeof(*color), 1};
+    if (!c) return E_POINTER;
+    if (!c->p010 || !c->dxva || !c->surfaceMode || c->enc) return MF_E_INVALIDREQUEST;
+    const HRESULT hr = popSurface(c, out);
+    if (hr == S_OK)
+        *color = {sizeof(*color), 1, LR_PIX_P010, 10, 9, 16, 9, 1, c->outputGeneration};
+    return hr;
+}
 extern "C" void lr_release_surface(LRDecodedSurface *lease) {
     if (!lease) return;
 #ifdef LANDREMOTE_OWN_WINDOW_TEST
@@ -1475,4 +1626,161 @@ extern "C" int32_t lr_header(LRCodec *c, uint8_t *bytes, int cap, int *len) {
     HRESULT hr = mt->GetBlob(MF_MT_MPEG_SEQUENCE_HEADER, bytes, cap, &n);
     *len = n;
     return hr == MF_E_ATTRIBUTENOTFOUND ? S_FALSE : hr;
+}
+
+namespace {
+// Only the tracked sample can return its surface. The callback owns no
+// reference to the encoder and may safely run after codec teardown.
+struct P010Input final : IMFAsyncCallback {
+    LONG refs = 1;
+    Ptr<ID3D11Texture2D> texture;
+    std::atomic<bool> busy{false};
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (iid != IID_IUnknown && iid != __uuidof(IMFAsyncCallback)) return E_NOINTERFACE;
+        *out = static_cast<IMFAsyncCallback *>(this);
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&refs); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        auto n = InterlockedDecrement(&refs);
+        if (!n) delete this;
+        return n;
+    }
+    HRESULT STDMETHODCALLTYPE GetParameters(DWORD *, DWORD *) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Invoke(IMFAsyncResult *) override {
+        busy.store(false, std::memory_order_release);
+        return S_OK;
+    }
+};
+
+struct P010Transform final : LRGPUEncoder {
+    using LRGPUEncoder::LRGPUEncoder;
+    std::unique_ptr<LRCodec, decltype(&lr_free_codec)> codec{nullptr, lr_free_codec};
+    Ptr<P010Input> surfaces[3];
+    Ptr<IMFSample> pending;
+
+    HRESULT initialize(IMFActivate *activation, const LRRateSpecV1 &rate) {
+        codec.reset(new(std::nothrow) LRCodec);
+        if (!codec) return E_OUTOFMEMORY;
+        codec->codec = spec.codec;
+        codec->enc = codec->hardware = codec->p010 = true;
+        codec->width = spec.width;
+        codec->height = spec.height;
+        codec->fps = spec.fps;
+        CHECK(setup(codec.get(), activation, false, false, device.p,
+                    rate.target_bps, rate.peak_bps, {}, &rate));
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = spec.width;
+        desc.Height = spec.height;
+        desc.ArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
+        desc.Format = DXGI_FORMAT_P010;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        for (auto &surface : surfaces) {
+            surface.p = new(std::nothrow) P010Input;
+            if (!surface.p) return E_OUTOFMEMORY;
+            CHECK(device->CreateTexture2D(&desc, nullptr, surface->texture.put()));
+        }
+        return S_OK;
+    }
+
+    P010Input *available() const {
+        for (auto &surface : surfaces)
+            if (!surface->busy.load(std::memory_order_acquire)) return surface.p;
+        return nullptr;
+    }
+    bool credit() override { return codec && codec->needs && available(); }
+    HRESULT push(ID3D11Texture2D *texture, int64_t ts, bool key) override {
+        CHECK(codec->poll());
+        P010Input *input = available();
+        if (!input || !codec->needs) return S_FALSE;
+        Ptr<LRTrackedSample> tracked;
+        Ptr<IMFSample> sample;
+        Ptr<IMFMediaBuffer> buffer;
+        CHECK(mf().tracked(tracked.put()));
+        CHECK(tracked->QueryInterface(IID_PPV_ARGS(sample.put())));
+        CHECK(mf().surface(__uuidof(ID3D11Texture2D), input->texture.p, 0, FALSE, buffer.put()));
+        CHECK(buffer->SetCurrentLength(spec.width * spec.height * 3));
+        CHECK(sample->AddBuffer(buffer.p));
+        CHECK(sample->SetSampleTime(ts));
+        CHECK(sample->SetSampleDuration(10000000 / spec.fps));
+        CHECK(tracked->SetAllocator(input, nullptr));
+        input->busy.store(true, std::memory_order_release);
+        codec->context->CopyResource(input->texture.p, texture);
+        CHECK(device->GetDeviceRemovedReason());
+        if (key && codec->inputAccepted) CHECK(codec->option(CODECAPI_AVEncVideoForceKeyFrame, 1));
+        const HRESULT hr = codec->m->ProcessInput(codec->in, sample.p, 0);
+        if (hr == MF_E_NOTACCEPTING) return S_FALSE;
+        if (hr != S_OK) return FAILED(hr) ? hr : E_UNEXPECTED;
+        --codec->needs;
+        codec->inputAccepted = true;
+        return S_OK;
+    }
+
+    HRESULT pop(uint8_t *dst, uint32_t cap, uint32_t *n, int64_t *ts) override {
+        const HRESULT hr = nextSample(codec.get(), pending);
+        if (hr != S_OK) return hr;
+        DWORD length = 0, count = 0;
+        CHECK(pending->GetTotalLength(&length));
+        if (!length || length > maxAU) return MF_E_INVALIDMEDIATYPE;
+        *n = length;
+        if (length > cap) return MF_E_BUFFERTOOSMALL;
+        CHECK(pending->GetSampleTime(ts));
+        CHECK(pending->GetBufferCount(&count));
+        Ptr<IMFMediaBuffer> bytes;
+        CHECK(boundedContiguous(pending.p, count, bytes));
+        BYTE *data = nullptr;
+        DWORD actual = 0;
+        CHECK(bytes->Lock(&data, nullptr, &actual));
+        if (actual == length && data) memcpy(dst, data, length);
+        CHECK(bytes->Unlock());
+        pending.reset();
+        return actual == length && data ? S_OK : E_UNEXPECTED;
+    }
+    HRESULT header(uint8_t *dst, uint32_t cap, uint32_t *n) override {
+        if (spec.codec == LR_VIDEO_CODEC_AV1) return S_OK;
+        int length = 0;
+        const HRESULT hr = lr_header(codec.get(), dst, std::min(cap, maxAU), &length);
+        if (hr == S_OK) *n = length;
+        return hr;
+    }
+    HRESULT stop(uint32_t timeout) override {
+        pending.reset();
+        LRCodec *c = codec.release();
+        if (!c) return S_OK;
+        // A queue that cannot fence is quarantined by LRCodec::shutdown.
+        if (!c->shutdown(timeout)) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        delete c;
+        return S_OK;
+    }
+};
+} // namespace
+
+extern "C" int32_t lr_mf_open_gpu_encoder_v1(void *device, const LRVideoSpecV1 *spec,
+                                             const LRRateSpecV1 *rate, LRGPUEncoder **out) {
+    CHECK(LRGPUEncoder::validate(device, spec, rate, out));
+    auto d = static_cast<ID3D11Device *>(device);
+    CHECK(checkSurfaceDevice(d));
+    if (!mf().deviceManager || !mf().surface || !mf().tracked) return DXGI_ERROR_UNSUPPORTED;
+    MFT_REGISTER_TYPE_INFO raw{MFMediaType_Video, MFVideoFormat_P010};
+    MFT_REGISTER_TYPE_INFO coded{MFMediaType_Video, codedType(spec->codec)};
+    IMFActivate **list = nullptr;
+    UINT32 count = 0;
+    CHECK(mf().enumerate(MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE,
+                         &raw, &coded, &list, &count));
+    HRESULT hr = MF_E_TOPO_CODEC_NOT_FOUND;
+    for (UINT32 i = 0; i < count; ++i) {
+        std::unique_ptr<P010Transform> encoder(new(std::nothrow) P010Transform(d, *spec));
+        if (!encoder) { hr = E_OUTOFMEMORY; break; }
+        hr = encoder->initialize(list[i], *rate);
+        if (hr == S_OK) {
+            *out = encoder.release();
+            break;
+        }
+    }
+    for (UINT32 i = 0; i < count; ++i) list[i]->Release();
+    CoTaskMemFree(list);
+    return hr;
 }

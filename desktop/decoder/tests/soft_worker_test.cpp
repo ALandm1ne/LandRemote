@@ -1,6 +1,9 @@
 // Test the real worker, packed GPU path and feed even on PCs without the
 // optional HEVC extension. The only synthetic boundary is the MFT API.
 #include "remote_video_decoder.h"
+#ifdef LANDREMOTE_HDR_SELFTEST
+#include "hdr_fixture.hpp"
+#endif
 #include <QCoreApplication>
 #include <d3d10.h>
 #include <mferror.h>
@@ -27,7 +30,15 @@ public:
 struct LRCodec {
     std::deque<int64_t> pts;
     unsigned events = 0;
+#ifdef LANDREMOTE_HDR_SELFTEST
+    ComPtr<ID3D11Texture2D> p010;
+#endif
 };
+#ifdef LANDREMOTE_HDR_SELFTEST
+// This executable supplies the entire codec ABI, including the opaque
+// sample. The companion pump test covers real MF sample ownership.
+struct IMFSample {};
+#endif
 static std::atomic<bool> bufferOutputs{false};
 
 int32_t lr_start() { return S_OK; }
@@ -36,6 +47,13 @@ void lr_free_codec(LRCodec *codec) { delete codec; }
 int lr_has_input_credit(LRCodec *) { return 1; }
 int32_t lr_pop_surface(LRCodec *, LRDecodedSurface *) { return MF_E_NO_MORE_TYPES; }
 void lr_release_surface(LRDecodedSurface *frame) {
+#ifdef LANDREMOTE_HDR_SELFTEST
+    if (frame->sample && frame->texture && !frame->upload) {
+        delete frame->sample;
+        frame->texture->Release();
+        *frame = {};
+    }
+#endif
     if (frame->sample || frame->texture || frame->upload) std::abort();
 }
 HRESULT openQuickSurfaceDecoderEx(ID3D11Device *, int, int, LRCodec **, char *, int) { return E_UNEXPECTED; }
@@ -110,6 +128,138 @@ bool until(Predicate ready)
 }
 
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "%d: %s\n", __LINE__, #expr); return false; } } while (false)
+
+#ifdef LANDREMOTE_HDR_SELFTEST
+std::atomic<bool> failP010{};
+HRESULT openP010(ID3D11Device *gpu, int codec, int chroma, const DecodeLimits &limits,
+                 const std::shared_ptr<PixelBudget> &, bool software, LRCodec **out, QuickOutput &output)
+{
+    if (software || codec != LR_VIDEO_CODEC_HEVC || chroma != LR_CHROMA_420 || !limits.hdr ||
+        limits.hdr->bit_depth != 10 || limits.hdr->pixel_format != LR_PIX_P010) return E_INVALIDARG;
+    auto owner = std::make_unique<LRCodec>();
+    D3D11_TEXTURE2D_DESC d{};
+    d.Width = d.Height = 64;
+    d.ArraySize = d.MipLevels = d.SampleDesc.Count = 1;
+    d.Format = DXGI_FORMAT_P010;
+    std::array<uint16_t, 64 * 64 * 3 / 2> image{};
+    image.fill(512 << 6);
+    const D3D11_SUBRESOURCE_DATA initial{image.data(), 128, 0};
+    const HRESULT hr = gpu->CreateTexture2D(&d, &initial, &owner->p010);
+    if (FAILED(hr)) return hr;
+    output.path = DecodePath::HardwareP010;
+    output.popP010 = [](LRCodec *c, LRDecodedSurface *lease, LRDecodedColorV1 *color) -> int32_t {
+        if (c->pts.empty()) return S_FALSE;
+        if (failP010.exchange(false)) return MF_E_INVALIDMEDIATYPE;
+        *color = {sizeof(*color), 1, LR_PIX_P010, 10, 9, 16, 9, 1, 1};
+        c->p010->AddRef();
+        *lease = {new IMFSample, c->p010.Get(), 0, 0, 0, 64, 64, c->pts.front(),
+                  LR_COLOR_MATRIX_BT2020, LR_COLOR_RANGE_LIMITED};
+        c->pts.pop_front();
+        return S_OK;
+    };
+    ++opens;
+    *out = owner.release();
+    return S_OK;
+}
+
+bool runP010(ID3D11Device *device)
+{
+    QQuickItem receiver;
+    auto feed = SurfaceFeedTestAccess::open(receiver);
+    RemoteVideoDecoder worker(device, feed, [] { ++requests; }, [](HRESULT hr, DecoderFailure failure) {
+        if (hr == MF_E_INVALIDMEDIATYPE && failure == DecoderFailure::Recovering) ++recoveries;
+        else ++errors;
+    },
+                              std::make_shared<DecoderClock>(), openP010);
+    VideoStreamConfig cfg;
+    cfg.configId = 3; cfg.epoch = 7; cfg.maxAU = 4096;
+    cfg.codec = "hevc"; cfg.profile = "main10"; cfg.level = 51; cfg.tier = "main";
+    cfg.framing = "annexb"; cfg.chroma = "4:2:0"; cfg.bitDepth = 10;
+    cfg.primaries = "bt2020"; cfg.transfer = "pq"; cfg.matrix = "bt2020nc"; cfg.range = "limited";
+    cfg.hdrOutput = true;
+    ConfigureTicket ticket;
+    CHECK(worker.configureAsync(cfg, &ticket).get().path == DecodePath::HardwareP010);
+    CHECK(worker.activeDecoderMode().isEmpty());
+    VideoAU au{hdrUnit(), {}, true, cfg.configId, cfg.epoch, LR_VIDEO_CODEC_HEVC};
+    au.meta.receivedNs = 1;
+    au.meta.seq = 1;
+    au.hdrTicket = {cfg.epoch, ticket.decoderGeneration, 2, 3, 4, cfg.configId};
+    CHECK(!worker.submit(au)); // restart must be verified
+    au.strictRestart = true;
+    std::array<P010Presenter::Frame, 3> held;
+    for (auto &frame : held) {
+        CHECK(worker.submit(au));
+        CHECK(until([&] { return bool(frame = worker.takeHdrFrame()); }));
+        CHECK(frame->p010 && frame->meta.seq == au.meta.seq && frame->ticket.layoutRevision == 4);
+        ++au.meta.seq;
+    }
+    CHECK(worker.submit(au));
+    Sleep(30);
+    CHECK(!worker.takeHdrFrame() && !feed->stats().submitted);
+    held[1].reset();
+    CHECK(until([&] { return bool(held[1] = worker.takeHdrFrame()); }));
+    CHECK(held[1]->meta.seq == 4 && worker.activeDecoderMode() == "hardware");
+    held = {};
+    ++au.meta.seq;
+    CHECK(worker.submit(au));
+    CHECK(until([&] { return worker.metrics().outcomes[size_t(FrameOutcome::HandedToFeed)] == 5; }));
+    failP010 = true;
+    ++au.meta.seq;
+    CHECK(worker.submit(au));
+    CHECK(until([] { return requests == 1 && recoveries == 1; }));
+    CHECK(!worker.takeHdrFrame() && worker.activeDecoderMode().isEmpty() && !worker.submit(au));
+    CHECK(worker.configureAsync(cfg, &ticket).get().ok);
+    CHECK(opens == 2 && ticket.decoderGeneration != au.hdrTicket.decoderGeneration && !worker.submit(au));
+    au.hdrTicket.decoderGeneration = ticket.decoderGeneration;
+    CHECK(worker.submit(au));
+    CHECK(until([&] { return worker.metrics().outcomes[size_t(FrameOutcome::HandedToFeed)] == 6; }));
+    ViewportRequest hidden;
+    ++hidden.visibilityEpoch;
+    worker.setViewport(hidden);
+    CHECK(!worker.takeHdrFrame());
+    cfg.hdrOutput = false;
+    ++cfg.configId;
+#if LANDREMOTE_ENABLE_DECODE_GUARD
+    cfg.guard = DecodeGuard{{3840, 2160, cfg.maxAU}, 4, 5};
+    CHECK(worker.configureAsync(cfg).get().ok);
+    auto guarded = au;
+    guarded.configId = cfg.configId;
+    guarded.recoveryId = 5;
+    guarded.strictRestart = false;
+    CHECK(!worker.submit(guarded)); // even an in-band restart needs a guard proof
+    cfg.guard.reset();
+#endif
+    CHECK(worker.configureAsync(cfg).get().path == DecodePath::HardwareP010);
+    CHECK(!worker.takeHdrFrame() && !worker.submit(au));
+    au.configId = cfg.configId;
+    au.hdrTicket = {};
+    au.strictRestart = false; // VideoAU2 has only an IDR hint
+    au.bytes = QByteArray::fromHex("0000012601af0ee0");
+    CHECK(!worker.submit(au)); // missing VPS/SPS/PPS
+    au.bytes = hdrUnit();
+    au.bytes.replace(QByteArray::fromHex("0000012601"), QByteArray::fromHex("0000012a01"));
+    CHECK(!worker.submit(au)); // CRA
+    au.bytes = hdrUnit();
+    CHECK(worker.submit(au));
+    CHECK(until([&] { return feed->stats().submitted == 1; }));
+    auto sdr = SurfaceFeedTestAccess::take(*feed);
+    CHECK(sdr && sdr->texture && sdr->lease && sdr->meta.seq == au.meta.seq && !worker.takeHdrFrame());
+    D3D11_TEXTURE2D_DESC d{};
+    sdr->texture->GetDesc(&d);
+    CHECK(d.Format == DXGI_FORMAT_R8G8B8A8_UNORM && d.Width == 64 && d.Height == 64);
+    ++au.meta.seq;
+    CHECK(worker.submit(au));
+    CHECK(until([&] { return feed->stats().submitted == 2; }));
+    failP010 = true;
+    ++au.meta.seq;
+    CHECK(worker.submit(au));
+    CHECK(until([] { return requests == 2 && recoveries == 2; }));
+    const auto cleared = SurfaceFeedTestAccess::take(*feed);
+    CHECK((!cleared || !cleared->texture) && !worker.submit(au));
+    CHECK(!errors && !worker.metrics().logicalUploadBytes);
+    return true;
+}
+#endif
 
 bool run(ID3D11Device *device)
 {
@@ -247,5 +397,13 @@ int main(int argc, char **argv)
     ComPtr<ID3D10Multithread> guard;
     if (FAILED(device.As(&guard))) return 1;
     guard->SetMultithreadProtected(TRUE);
+#ifdef LANDREMOTE_HDR_SELFTEST
+    if (argc == 2 && !strcmp(argv[1], "p010")) {
+        UINT support = 0;
+        if (FAILED(device->CheckFormatSupport(DXGI_FORMAT_P010, &support)) ||
+            !(support & D3D11_FORMAT_SUPPORT_TEXTURE2D)) return 77;
+        return runP010(device.Get()) ? 0 : 1;
+    }
+#endif
     return run(device.Get()) ? 0 : 1;
 }

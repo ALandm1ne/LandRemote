@@ -10,6 +10,8 @@ struct Transform final : IMFTransform, IMFMediaEventGenerator {
     int calls = 0;
     HRESULT result = S_OK;
     bool wrapCallerBuffer = false, supplyBuffer = false;
+    IMFMediaType *format = nullptr;
+    IMFMediaBuffer *surface = nullptr;
 
     ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
     ULONG STDMETHODCALLTYPE Release() override { return 1; }
@@ -28,10 +30,17 @@ struct Transform final : IMFTransform, IMFMediaEventGenerator {
     }
     HRESULT STDMETHODCALLTYPE GetOutputAvailableType(DWORD, DWORD index, IMFMediaType **type) override {
         if (index) return MF_E_NO_MORE_TYPES;
+        if (format) return GetOutputCurrentType(0, type);
         CHECK(mf().mediaType(type));
         CHECK((*type)->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_AYUV));
         CHECK((*type)->SetUINT32(MF_MT_DEFAULT_STRIDE, width)); // HEVC extension reports pixels.
         return (*type)->SetUINT64(MF_MT_FRAME_SIZE, (uint64_t(width) << 32) | 3);
+    }
+    HRESULT STDMETHODCALLTYPE GetOutputCurrentType(DWORD, IMFMediaType **type) override {
+        if (!format) return E_NOTIMPL;
+        format->AddRef();
+        *type = format;
+        return S_OK;
     }
     HRESULT STDMETHODCALLTYPE SetOutputType(DWORD, IMFMediaType *, DWORD) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE ProcessOutput(DWORD, DWORD, MFT_OUTPUT_DATA_BUFFER *o, DWORD *state) override {
@@ -39,6 +48,11 @@ struct Transform final : IMFTransform, IMFMediaEventGenerator {
         *state = status;
         o->dwStatus = flags;
         if (result != S_OK || (flags & 0x300)) return result;
+        if (surface) {
+            CHECK(mf().sample(&o->pSample));
+            CHECK(o->pSample->AddBuffer(surface));
+            return o->pSample->SetSampleTime(calls);
+        }
         Ptr<IMFMediaBuffer> buffer;
         if (supplyBuffer) {
             if (o->pSample) return E_UNEXPECTED;
@@ -74,7 +88,6 @@ struct Transform final : IMFTransform, IMFMediaEventGenerator {
     UNUSED_METHOD(GetInputAvailableType, DWORD, DWORD, IMFMediaType **)
     UNUSED_METHOD(SetInputType, DWORD, IMFMediaType *, DWORD)
     UNUSED_METHOD(GetInputCurrentType, DWORD, IMFMediaType **)
-    UNUSED_METHOD(GetOutputCurrentType, DWORD, IMFMediaType **)
     UNUSED_METHOD(GetInputStatus, DWORD, DWORD *)
     UNUSED_METHOD(GetOutputStatus, DWORD *)
     UNUSED_METHOD(SetOutputBounds, LONGLONG, LONGLONG)
@@ -83,6 +96,76 @@ struct Transform final : IMFTransform, IMFMediaEventGenerator {
     UNUSED_METHOD(ProcessInput, DWORD, IMFSample *, DWORD)
 #undef UNUSED_METHOD
 };
+
+#ifdef LANDREMOTE_HDR_SELFTEST
+// Exercise a real MF/DXGI sample on a host without the HEVC extension.
+// Only the transform is scripted. Use a padded decoder texture and slice 1.
+int p010Pump() {
+    Transform m;
+    LRCodec c;
+    c.codec = LR_VIDEO_CODEC_HEVC;
+    c.p010 = c.surfaceMode = c.dxva = c.supportsExplicitColor = true;
+    c.m.p = &m;
+    c.events.p = &m;
+    m.supplyBuffer = true;
+    Ptr<IMFMediaType> media;
+    REQUIRE(mf().mediaType(media.put()) == S_OK);
+    m.format = media.p;
+    REQUIRE(media->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12) == S_OK);
+    REQUIRE(c.setDecodedType() == S_OK && !c.outputP010);
+    c.started = true;
+    REQUIRE(c.setDecodedType() == MF_E_NO_MORE_TYPES);
+    REQUIRE(media->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_P010) == S_OK);
+    REQUIRE(media->SetUINT64(MF_MT_FRAME_SIZE, (128ull << 32) | 80) == S_OK);
+    const MFVideoArea aperture{{0, 8}, {0, 4}, {96, 64}};
+    REQUIRE(media->SetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE,
+        reinterpret_cast<const BYTE *>(&aperture), sizeof(aperture)) == S_OK);
+    REQUIRE(media->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709) == S_OK);
+    REQUIRE(c.setDecodedType() == LR_E_COLOR_INVALID && !c.outputP010);
+    REQUIRE(media->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_2084) == S_OK);
+    REQUIRE(media->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_0_255) == S_OK);
+    REQUIRE(c.setDecodedType() == LR_E_COLOR_INVALID && !c.outputP010);
+    REQUIRE(media->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235) == S_OK);
+    decode::SurfaceLease lease;
+    LRDecodedColorV1 color{sizeof(color), 1};
+    auto pop = [&] {
+        c.has = 1;
+        return lr_pop_surface_v2(&c, &lease.frame, &color);
+    };
+    m.result = MF_E_TRANSFORM_STREAM_CHANGE;
+    REQUIRE(pop() == S_FALSE && !color.generation && !lease.frame.texture && c.outputP010 && c.pitch == 256);
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                                  nullptr, 0, D3D11_SDK_VERSION, c.device.put(), nullptr, nullptr))) return 77;
+    D3D11_TEXTURE2D_DESC d{};
+    d.Width = 160; d.Height = 96; d.ArraySize = 2;
+    d.Format = DXGI_FORMAT_P010;
+    d.MipLevels = d.SampleDesc.Count = 1;
+    d.BindFlags = D3D11_BIND_DECODER;
+    Ptr<ID3D11Texture2D> texture;
+    if (FAILED(c.device->CreateTexture2D(&d, nullptr, texture.put()))) return 77;
+    const auto wrap = reinterpret_cast<decltype(&MFCreateDXGISurfaceBuffer)>(
+        GetProcAddress(GetModuleHandleW(L"mfplat.dll"), "MFCreateDXGISurfaceBuffer"));
+    Ptr<IMFMediaBuffer> buffer;
+    REQUIRE(wrap && wrap(__uuidof(ID3D11Texture2D), texture.p, 1, FALSE, buffer.put()) == S_OK);
+    m.surface = buffer.p;
+    m.result = S_OK;
+    REQUIRE(pop() == S_OK && color.generation && color.pixel_format == LR_PIX_P010 && color.bit_depth == 10);
+    REQUIRE(color.primaries == 9 && color.transfer == 16 && color.matrix == 9 && color.range == 1);
+    auto &f = lease.frame;
+    REQUIRE(f.texture == texture.p && f.sample && f.subresource == 1 && f.x == 8 && f.y == 4);
+    REQUIRE(f.width == 96 && f.height == 64 && f.time_100ns == 2 && !f.upload);
+    lr_release_surface(&f);
+    REQUIRE(!f.texture && !f.sample && !f.width);
+    REQUIRE(lr_pop_surface_v2(&c, &f, &color) == S_FALSE && !color.generation && !f.texture);
+    d.Format = DXGI_FORMAT_NV12;
+    REQUIRE(c.device->CreateTexture2D(&d, nullptr, texture.put()) == S_OK);
+    REQUIRE(wrap(__uuidof(ID3D11Texture2D), texture.p, 1, FALSE, buffer.put()) == S_OK);
+    m.surface = buffer.p;
+    REQUIRE(pop() == MF_E_INVALIDMEDIATYPE && !f.texture && !color.generation);
+    REQUIRE(c.transfers.leased_frames == 1 && !c.transfers.cpu_frames && !c.transfers.staging_copies);
+    return 0;
+}
+#endif
 
 int pump() {
     Transform m;
@@ -274,7 +357,15 @@ int budgetAndTuning() {
 }
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
+#ifdef LANDREMOTE_HDR_SELFTEST
+    if (argc == 2 && !strcmp(argv[1], "p010")) {
+        REQUIRE(SUCCEEDED(lr_start()));
+        const int result = p010Pump();
+        lr_stop();
+        return result;
+    }
+#endif
     REQUIRE(!budgetAndTuning());
     REQUIRE(!storageChecks());
     REQUIRE(SUCCEEDED(lr_start()));

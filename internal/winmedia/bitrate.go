@@ -58,6 +58,20 @@ const Mbps = 1_000_000
 const MaxBitrate = 500 * Mbps
 const MinAdaptiveBitrate = 300_000
 
+const hdrMaxTarget = 32 * Mbps
+
+// Main Tier 5.1. Initialization and live rate changes share the same
+// five-frame buffer and 15% peak allowance, rounded up in bits.
+func hdrRate(fps int, request uint32) (target, peak, vbv uint32) {
+	if fps < MinFPSCap || fps > 60 {
+		return 0, 0, 0
+	}
+	target = min(request, hdrMaxTarget)
+	peak = uint32(min((uint64(target)*115+99)/100, 38*Mbps))
+	vbv = uint32(min((5*uint64(peak)+uint64(fps)-1)/uint64(fps), 38*Mbps))
+	return
+}
+
 func ParseBitrate(s string) (uint32, error) {
 	text := strings.ToLower(strings.TrimSpace(s))
 	if text == "auto" {
