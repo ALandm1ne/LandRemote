@@ -82,6 +82,7 @@ type desktopDevice struct {
 
 // Qt v1 validates the exact key count inside mediaPrefs. Expose optional
 // video intent alongside that object, where older shells ignore extra keys.
+// An explicit false tells the editor this bridge supports HDR edits.
 func (d desktopDevice) MarshalJSON() ([]byte, error) {
 	type device desktopDevice
 	codec, chroma := d.MediaPrefs.VideoCodec, d.MediaPrefs.Chroma444
@@ -90,7 +91,8 @@ func (d desktopDevice) MarshalJSON() ([]byte, error) {
 		device
 		VideoCodec string `json:"videoCodec,omitempty"`
 		Chroma444  bool   `json:"chroma444,omitempty"`
-	}{device(d), codec, chroma})
+		HDR        bool   `json:"hdr"`
+	}{device(d), codec, chroma, d.MediaPrefs.HDR})
 }
 
 type desktopReply struct {

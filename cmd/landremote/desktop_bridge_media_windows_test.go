@@ -29,25 +29,37 @@ func TestDesktopBridgeMediaHDRLegacySnapshot(t *testing.T) {
 	model := &trayModel{ctx: t.Context(), o: residentOptions{dir: t.TempDir()}, id: &rendezvous.Identity{},
 		r: &residentRun{client: &rendezvous.Client{}, host: newHostDaemon(nil, nil, nil), tracker: tracker}}
 	bridge := desktopBridge{model: model}
-	base := `{"v":1,"op":"set-media-prefs","deviceId":"` + id + `","bitrateMbps":30,"fpsCap":60,"encoderMode":"auto","audioBitrateKbps":128,"audioJitterMode":"balanced","videoCodec":"hevc","chroma444":true,"hdr":true`
-	for _, output := range []string{"", `,"audioOutputDeviceId":"headphones"`} {
-		q, ok := parseDesktopRequest([]byte(base + output + "}"))
+	base := `{"v":1,"op":"set-media-prefs","deviceId":"` + id + `","bitrateMbps":30,"fpsCap":60,"encoderMode":"auto","audioBitrateKbps":128,"audioJitterMode":"balanced","videoCodec":"hevc","chroma444":true`
+	for _, tc := range []struct {
+		extra string
+		hdr   bool
+		keys  int
+	}{
+		{"", false, 5},
+		{`,"hdr":true`, true, 5},
+		{`,"audioOutputDeviceId":"headphones"`, true, 6},
+		{`,"hdr":false`, false, 6},
+	} {
+		q, ok := parseDesktopRequest([]byte(base + tc.extra + "}"))
 		if !ok {
-			t.Fatal("rejected HDR media command")
+			t.Fatalf("rejected media edit %s", tc.extra)
 		}
 		reply := bridge.handle(t.Context(), q)
-		if !reply.OK || len(reply.Devices) != 1 || !reply.Devices[0].MediaPrefs.HDR {
-			t.Fatalf("HDR preference lost: %s", reply.Code)
+		if !reply.OK || len(reply.Devices) != 1 {
+			t.Fatalf("media edit %s failed: %s", tc.extra, reply.Code)
 		}
-		row := reply.Devices[0]
-		raw, err := json.Marshal(row)
-		if err != nil {
-			t.Fatal(err)
+		saved, err := loadPeerMediaConfig(model.o.dir, id)
+		if err != nil || saved.HDR != tc.hdr {
+			t.Fatalf("HDR after reloading edit %s: %t, %v", tc.extra, saved.HDR, err)
 		}
-		row.MediaPrefs.HDR = false
-		legacy, err := json.Marshal(row)
-		if err != nil || string(raw) != string(legacy) {
-			t.Fatalf("HDR changed v1 projection: %s %v", raw, err)
+		raw, err := json.Marshal(reply.Devices[0])
+		var row struct {
+			HDR   *bool          `json:"hdr"`
+			Media map[string]any `json:"mediaPrefs"`
+		}
+		if err != nil || json.Unmarshal(raw, &row) != nil || row.HDR == nil || *row.HDR != tc.hdr ||
+			len(row.Media) != tc.keys || row.Media["hdr"] != nil {
+			t.Fatalf("wrong desktop snapshot after edit %s: %s %v", tc.extra, raw, err)
 		}
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/webrtc/v4"
@@ -82,8 +83,9 @@ func (l *gameLink) write(m inputwire.GameRecord) error {
 // Capture time belongs to the tag, never to receipt arrival. The small
 // ring is local to the capture owner and independent of the device lock.
 type gameHistory struct {
-	mu     sync.Mutex
-	frames [128]struct {
+	tracking atomic.Bool // only a pending or active game needs tagged AU inspection
+	mu       sync.Mutex
+	frames   [128]struct {
 		tag  winmedia.FrameTag
 		at   time.Time
 		sent bool
@@ -246,6 +248,7 @@ func (g *hostGame) closeLocked(reason uint16, reply bool) error {
 		return nil
 	}
 	g.session.Close() // seals both devices before any network write
+	g.history.tracking.Store(false)
 	op := inputwire.GameClose
 	if reply {
 		op = inputwire.GameClosed
@@ -298,8 +301,12 @@ func (g *hostGame) prepare(m inputwire.GameRecord) error {
 		}
 		opts.Gamepads = input.NewGamepadManager(nil)
 	}
+	// PrepareGame rotates the input epoch. Start recording before capture
+	// can issue its first tag in that epoch, even on a persistent source.
+	g.history.tracking.Store(true)
 	s, err := g.host.PrepareGame(opts)
 	if err != nil {
+		g.history.tracking.Store(false)
 		return reject(inputwire.GameDevice)
 	}
 	g.session, g.pads = s, opts.Gamepads
@@ -477,6 +484,14 @@ func (g *hostGame) capabilities() error {
 }
 
 func (g *hostGame) tick() error {
+	if g.enabled && g.owner.authorizedDesktop() != hostaccess.UserDesktop {
+		g.enabled = false
+		g.shown = input.Frame{}
+		if err := g.closeLocked(inputwire.GameRevoked, false); err != nil {
+			return err
+		}
+		return g.send([]byte{gameCapsKind, gameVersion, 0})
+	}
 	if g.session == nil {
 		return nil
 	}
