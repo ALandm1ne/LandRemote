@@ -399,7 +399,10 @@ func runClipboardTransfer(t *testing.T, v2 bool) {
 		if kind == transfer.Explicit {
 			op(desktopRequest{Op: "send-files", DeviceID: hid.DeviceID, Paths: []string{source}, DestDir: dir})
 		} else {
-			sharingWait(t, "remote pixel geometry", func() bool { return s.remoteGeometry.Load() != nil })
+			sharingWait(t, "remote pixel geometry", func() bool {
+				g := s.remoteGeometry.Load()
+				return g != nil && g.Width > 0 && g.Height > 0 && g.Video.Width > 0 && g.Video.Height > 0
+			})
 			s.viewerFiles([]string{source}, true, 23, 45)
 		}
 		o := simAwait(t, ctx, hstore.offers)

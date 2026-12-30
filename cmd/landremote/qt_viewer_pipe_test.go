@@ -1055,7 +1055,11 @@ func runQtViewerPairedLoopback(t *testing.T, service bool) {
 	}
 	sharingWait(t, "file channel and remote geometry", func() bool {
 		s := controllerSharing.Load()
-		return s != nil && s.fileReady() && s.remoteGeometry.Load() != nil
+		if s == nil || !s.fileReady() {
+			return false
+		}
+		g := s.remoteGeometry.Load()
+		return g != nil && g.Width > 0 && g.Height > 0 && g.Video.Width > 0 && g.Video.Height > 0
 	})
 	path := filepath.Join(t.TempDir(), "qt-drop.txt")
 	if err := os.WriteFile(path, []byte("pipe drop"), 0600); err != nil {
