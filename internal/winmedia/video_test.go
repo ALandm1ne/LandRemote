@@ -2,12 +2,42 @@ package winmedia
 
 import (
 	"bytes"
+	"encoding/hex"
 	"errors"
 	"math"
 	"slices"
 	"testing"
 	"time"
 )
+
+func TestAV1Normalizer(t *testing.T) {
+	// NVENC Main 640x360, 8-bit NV12, limited BT.709.
+	tu, err := hex.DecodeString("12000a0e00000046627fb380433202020208321c100102c100820820200080004098669d52e60883bb36cadfc548fdda")
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := normalizer{codec: "av1"}
+	if err := n.header(tu[:18]); err != nil {
+		t.Fatal(err)
+	}
+	b, err := n.sample(tu)
+	if err != nil || !bytes.Equal(b, tu) || &b[0] == &tu[0] || !sourceKeyFrame("av1", b) {
+		t.Fatalf("invalid normalized AV1 sample %x: %v", b, err)
+	}
+	bare := tu[18:]
+	if key, usable := InspectKeyFrame("av1", bare); !key || usable || sourceKeyFrame("av1", bare) {
+		t.Fatalf("key without sequence header: key %v usable %v", key, usable)
+	}
+	for _, bad := range [][]byte{bare, tu[:len(tu)-1], {0, 0, 0, 1, 0x65, 0xff}} {
+		if _, err := n.sample(bad); err == nil {
+			t.Errorf("accepted invalid sample %x", bad)
+		}
+	}
+	inter := []byte{0x32, 5, 0x30, 0, 0, 1, 0x65}
+	if got, err := n.sample(inter); err != nil || !bytes.Equal(got, inter) || sourceKeyFrame("av1", got) {
+		t.Fatalf("AV1 inter frame containing a start code: %x, %v", got, err)
+	}
+}
 
 func TestDXGIAcquireTimeout(t *testing.T) {
 	for fps, want := range map[int]int{30: 16, 60: 8, 120: 4, 144: 3, 240: 2, 2000: 1, 0: dxgiAcquireTimeoutMs(FPS)} {

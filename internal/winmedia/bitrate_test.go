@@ -1,9 +1,29 @@
 package winmedia
 
 import (
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestVideoAdaptiveFPSCap(t *testing.T) {
+	var user atomic.Uint32
+	var adaptive uint32
+	ctl := SourceControl{FPSCap: &user, AutoFPSCap: func() uint32 { return adaptive }}
+	for _, tc := range []struct {
+		userCap, autoCap uint32
+		want             int
+	}{
+		{0, 0, 120}, {0, 30, 30}, {30, 60, 30}, {90, 20, 20},
+		{60, 1, MinFPSCap}, {0, 200, 120}, {60, 0, 60},
+	} {
+		user.Store(tc.userCap)
+		adaptive = tc.autoCap
+		if got := ctl.requestedFPS(120); got != tc.want {
+			t.Errorf("user %d adaptive %d: got %d, want %d", tc.userCap, tc.autoCap, got, tc.want)
+		}
+	}
+}
 
 func TestBitrateInputs(t *testing.T) {
 	for text, want := range map[string]uint32{"auto": 0, "AUTO": 0, "8": 8, "14": 14, "30": 30, "8m": 8, "30M": 30, "30Mbps": 30, "1": 1, "500mbps": 500} {
@@ -24,8 +44,38 @@ func TestBitrateBounds(t *testing.T) {
 			t.Fatal(b, PeakBitrate(b))
 		}
 	}
-	if resolveBitrate(8*Mbps, 0) != 8*Mbps || resolveBitrate(8*Mbps, 1) != Mbps || resolveBitrate(8*Mbps, ^uint32(0)) != MaxBitrate {
+	if resolveBitrate(8*Mbps, 0) != 8*Mbps || resolveBitrate(8*Mbps, 1) != MinAdaptiveBitrate || resolveBitrate(8*Mbps, ^uint32(0)) != MaxBitrate {
 		t.Fatal("effective bounds")
+	}
+}
+
+func TestBitrateAdaptive(t *testing.T) {
+	for _, tc := range []struct{ base, cap, floor, want uint32 }{
+		{0, 1, 0, 0},
+		{200_000, 1, 200_000, 200_000},
+		{8 * Mbps, 0, 300_000, 8 * Mbps},
+		{8 * Mbps, 1, 300_000, 300_000},
+		{8 * Mbps, 600_000, 300_000, 600_000},
+		{8 * Mbps, 9 * Mbps, 300_000, 8 * Mbps},
+	} {
+		ctl := SourceControl{AutoBitrateCap: func() uint32 { return tc.cap }}
+		if got := AdaptiveAutoBitrateFloor(tc.base); got != tc.floor {
+			t.Errorf("base %d: floor %d, want %d", tc.base, got, tc.floor)
+		}
+		if got, uncapped := ctl.requestedBitrate(tc.base); got != tc.want || uncapped != (tc.want == tc.base) {
+			t.Errorf("base %d cap %d: rate %d, uncapped %v", tc.base, tc.cap, got, uncapped)
+		}
+	}
+	if resolveBitrate(8*Mbps, 600_000) != 600_000 {
+		t.Fatal("encoder raised a sub-Mbps adaptive target")
+	}
+	for b, want := range map[uint32]string{
+		0: "auto", 300_000: "300 kbps", 999_999: "999 kbps", Mbps: "1 Mbps",
+		1_470_000: "1.5 Mbps", 30 * Mbps: "30 Mbps",
+	} {
+		if got := FormatBitrate(b); got != want {
+			t.Errorf("FormatBitrate(%d) = %q, want %q", b, got, want)
+		}
 	}
 }
 

@@ -64,13 +64,13 @@ HRESULT openQuickSurfaceDecoder(ID3D11Device *device, LRCodec **out, char *name,
 // actual presentation format, including RGBA uploads on software decode.
 QJsonObject probeQuickDecodeCaps(ID3D11Device *device)
 {
-    bool nv12 = false;
+    bool hevcNv12 = false, av1Nv12 = false;
     DecodeMode mode = DecodeMode::Unsupported;
     if (device && SUCCEEDED(lr_start())) {
-        auto probe = [device](int chroma) {
+        auto probe = [device](int codec, int chroma) {
             LRCodec *raw = nullptr;
             char name[600]{};
-            const HRESULT hr = openQuickSurfaceDecoderEx(device, LR_VIDEO_CODEC_HEVC, chroma, &raw, name, sizeof(name));
+            const HRESULT hr = openQuickSurfaceDecoderEx(device, codec, chroma, &raw, name, sizeof(name));
             std::unique_ptr<LRCodec, decltype(&lr_free_codec)> owner(raw, lr_free_codec);
             if (FAILED(hr) || !owner) return DecodeMode::Unsupported;
             const bool hardware = lr_codec_is_hardware(raw);
@@ -80,14 +80,16 @@ QJsonObject probeQuickDecodeCaps(ID3D11Device *device)
                 return DecodeMode::Unsupported;
             return hardware ? DecodeMode::Hardware : DecodeMode::Software;
         };
-        nv12 = probe(LR_CHROMA_420) == DecodeMode::Hardware;
-        mode = probe(LR_CHROMA_444);
+        hevcNv12 = probe(LR_VIDEO_CODEC_HEVC, LR_CHROMA_420) == DecodeMode::Hardware;
+        mode = probe(LR_VIDEO_CODEC_HEVC, LR_CHROMA_444);
+        av1Nv12 = probe(LR_VIDEO_CODEC_AV1, LR_CHROMA_420) == DecodeMode::Hardware;
         lr_stop();
     }
     if (device) device->SetPrivateData(hevc444SupportGuid, sizeof(mode), &mode);
     const bool ayuv = mode != DecodeMode::Unsupported;
     return {{"h264", QJsonObject{{"nv12", true}}},
-            {"hevc", QJsonObject{{"nv12", nv12}, {"yuv444", ayuv}}}};
+            {"hevc", QJsonObject{{"nv12", hevcNv12}, {"yuv444", ayuv}}},
+            {"av1", QJsonObject{{"nv12", av1Nv12}}}};
 }
 
 // The shared MFT input path derives sample duration from the codec's nominal rate.

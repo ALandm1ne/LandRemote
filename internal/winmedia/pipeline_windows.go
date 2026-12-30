@@ -40,7 +40,7 @@ func runSourceWithBackend(ctx context.Context, mode string, force *atomic.Bool, 
 	if format.codec == "" {
 		format.codec = "h264"
 	}
-	if format.codec != "hevc" && (format.codec != "h264" || format.bgra) {
+	if format.codec != "hevc" && (format.bgra || (format.codec != "h264" && format.codec != "av1")) {
 		return fmt.Errorf("unsupported source codec %q (444=%t)", format.codec, format.bgra)
 	}
 	chroma := "4:2:0"
@@ -134,21 +134,15 @@ func runSourceWithBackend(ctx context.Context, mode string, force *atomic.Bool, 
 		allowHW      bool
 	}
 	level := encoderLevel(ctl.MaxH264Level)
-	if format.codec == "hevc" {
+	if format.codec != "h264" {
 		level = 0
 	}
 	requested := func(w, h int) settings {
-		var cap, mode uint32
-		if ctl.FPSCap != nil {
-			cap = ctl.FPSCap.Load()
-		}
+		var mode uint32
 		if ctl.EncoderMode != nil {
 			mode = ctl.EncoderMode.Load()
 		}
-		fps := format.maxFPS(w, h, level)
-		if cap != 0 {
-			fps = min(fps, int(cap))
-		}
+		fps := ctl.requestedFPS(format.maxFPS(w, h, level))
 		rate, uncappedAuto := ctl.requestedBitrate(TargetBitrate(w, h, fps))
 		return settings{fps: fps, bitrate: rate, allowHW: mode != EncoderModeSoftware, uncappedAuto: uncappedAuto}
 	}
@@ -267,9 +261,10 @@ func runSourceWithBackend(ctx context.Context, mode string, force *atomic.Bool, 
 		force.Store(true) // also submit a cached static frame; do not wait for motion
 	}
 	fallback := func(cause error) error {
-		if format.bgra {
+		// Only the session layer can negotiate a different codec or chroma.
+		if format.bgra || format.codec == "av1" {
 			return cause
-		} // Never retry a 4:4:4 stream through NV12.
+		}
 		retrySoftware := errors.Is(cause, errIDRTimeout) && !restarted
 		if !strings.HasPrefix(enc.Name, "hardware") && !retrySoftware {
 			return cause
@@ -468,6 +463,9 @@ func runSourceWithBackend(ctx context.Context, mode string, force *atomic.Bool, 
 				enc.close()
 				next, err := open(w, h, &desired)
 				if err != nil {
+					if format.codec == "av1" {
+						return fmt.Errorf("reopen AV1 encoder: %w", err)
+					}
 					log("encoder rejected requested settings; restoring previous settings: " + err.Error())
 					desired = active
 					desired.fps = min(active.fps, format.maxFPS(w, h, level))

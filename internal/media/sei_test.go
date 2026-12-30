@@ -77,3 +77,27 @@ func TestHEVCTagPreservesStartCodes(t *testing.T) {
 		t.Fatalf("%+v %x %v", got, clean, err)
 	}
 }
+
+func TestFrameTagAV1Golden(t *testing.T) {
+	tag := FrameTag{
+		Epoch: 0x0102030405060708, Serial: 0xfedcba9876543210,
+		Proof: [16]byte{0, 0, 0, 1, 0, 0, 2, 0, 0, 3, 0, 0, 4},
+	}
+	const prefix = "12000a0e0000006aa67fd9e00c10101010402a0404b5ff80"
+	const receipt = "2a3304b5c1cee24842954618b102516d79af43a9" +
+		"0102030405060708fedcba98765432100000000100000200000300000400000080"
+	const frame = "320110"
+	au := decodeHex(t, prefix+frame)
+	stamped, err := AttachFrameTagForCodec("av1", au, tag)
+	if err != nil || !bytes.Equal(stamped, decodeHex(t, prefix+receipt+frame)) {
+		t.Fatalf("got %x: %v", stamped, err)
+	}
+	clean, got, ok, err := ExtractFrameTagForCodec("av1", stamped)
+	if err != nil || !ok || got != tag || !bytes.Equal(clean, au) {
+		t.Fatalf("round trip: %+v, %x: %v", got, clean, err)
+	}
+	clean, _, ok, err = ExtractFrameTagForCodec("av1", au)
+	if err != nil || ok || &clean[0] != &au[0] {
+		t.Fatal("rewrote foreign AV1 metadata")
+	}
+}

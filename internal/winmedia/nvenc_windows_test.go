@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"landremote/internal/av1"
 	"landremote/internal/hostaccess"
 	"runtime"
 	"strings"
@@ -359,6 +360,10 @@ func TestNVENCFallback(t *testing.T) {
 	}
 	defer releaseD3D(warp)
 	for _, hw := range []bool{false, true} {
+		if fallback, err := (streamFormat{codec: "av1"}).openEncoderWithDevice(Width, Height, FPS, 8*Mbps, hw, 0, warp); err == nil {
+			fallback.close()
+			t.Fatalf("AV1 selected %s on WARP (allowHW=%t)", fallback.Name, hw)
+		}
 		e, err := openEncoderWithDevice(Width, Height, 60, 12*Mbps, hw, 52, warp)
 		if err != nil {
 			t.Fatal(err)
@@ -370,6 +375,167 @@ func TestNVENCFallback(t *testing.T) {
 		t.Logf("allowHW=%t WARP: %s", hw, e.Name)
 		e.close()
 	}
+}
+
+func nvAV1Encoder(t *testing.T, device unsafe.Pointer) *transform {
+	t.Helper()
+	enc, err := (streamFormat{codec: "av1"}).openEncoderWithDevice(Width, Height, FPS, 8*Mbps, true, 0, device)
+	if errors.Is(err, errNVENCUnsupported) && device == nil {
+		t.Skip(err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if enc.nv == nil || enc.device == nil || enc.bgra || enc.Level != 0 || enc.bitrateLimit != 300*Mbps ||
+		(device != nil && !enc.supportsZeroCopy(device)) {
+		enc.close()
+		t.Fatal("AV1 encoder contract", enc.Name)
+	}
+	return enc
+}
+
+type av1Sample struct {
+	data []byte
+	ts   int64
+	key  bool
+}
+
+func encodeAV1Samples(t *testing.T, enc *transform) []av1Sample {
+	t.Helper()
+	raw := make([]byte, rawSize)
+	Pattern(raw, 42)
+	tex := testNV12Texture(t, enc.device, Width, Height, raw)
+	defer releaseD3D(tex)
+	if ok, err := enc.push(raw[:rawSize-1], 0, true); ok || err == nil {
+		t.Fatal("accepted short NV12 upload")
+	}
+	session := enc.nv
+	var stats captureStats
+	var samples []av1Sample
+	var ts int64
+	buf := make([]byte, MaxAU)
+	for i := range 16 {
+		if i == 4 {
+			ok, err := enc.reconfigure(30, 600_000)
+			if !ok || err != nil || enc.nv != session || enc.FPS != 30 || enc.targetBitrate != 600_000 {
+				t.Fatal("AV1 live reconfigure", ok, err)
+			}
+			t.Log("live NVENC reconfigure 60 -> 30 fps, 8 Mbps -> 600 kbps")
+		}
+		force := i == 0 || i == 6
+		surface := i >= 3 && i < 10
+		var ok bool
+		var err error
+		if surface {
+			ok, err = enc.pushSurface(tex, ts, force, &stats)
+		} else {
+			Pattern(raw, uint32(i))
+			ok, err = enc.push(raw, ts, force)
+		}
+		if !ok || err != nil {
+			t.Fatalf("frame %d submit: %v %v", i, ok, err)
+		}
+		n, stamp, err := enc.pop(buf)
+		if err != nil || stamp != ts || n == 0 {
+			t.Fatalf("frame %d immediate output: bytes=%d ts=%d err=%v", i, n, stamp, err)
+		}
+		tu := buf[:n]
+		key, usable := av1.InspectKeyFrame(tu)
+		if err := av1.ValidateTemporalUnit(tu); err != nil || key != usable || key != force {
+			t.Fatalf("frame %d key=%v usable=%v err=%v prefix=%x", i, key, usable, err, tu[:min(n, 100)])
+		}
+		if key {
+			t.Logf("frame %d surface=%v, %d-byte AV1 sequence header + key", i, surface, n)
+		}
+		tag := FrameTag{Epoch: 7, Serial: uint64(i + 1), Proof: [16]byte{9, 7, 5}}
+		tagged, err := AttachFrameTagForCodec("av1", tu, tag)
+		if err != nil {
+			t.Fatal(err)
+		}
+		clean, got, found, err := ExtractFrameTagForCodec("av1", tagged)
+		if err != nil || !found || got != tag || !bytes.Equal(clean, tu) {
+			t.Fatal("AV1 receipt round trip", got, found, err)
+		}
+		samples = append(samples, av1Sample{clean, ts, key})
+		ts += 10_000_000 / int64(enc.FPS)
+	}
+	if stats.zeroCopy != 7 {
+		t.Fatal("AV1 surface submissions", stats.zeroCopy)
+	}
+	return samples
+}
+
+func TestNVENCAV1EncodeMain(t *testing.T) {
+	if err := start(); err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	enc := nvAV1Encoder(t, nil)
+	defer enc.close()
+	other := nvAV1Encoder(t, nil)
+	defer other.close()
+	foreign := testNV12Texture(t, other.device, Width, Height, make([]byte, rawSize))
+	defer releaseD3D(foreign)
+	if ok, err := enc.pushSurface(foreign, 0, true, nil); err == nil || ok {
+		t.Fatal("accepted texture from another D3D11 device")
+	}
+	encodeAV1Samples(t, enc)
+}
+
+func TestNVENCAV1RoundTrip(t *testing.T) {
+	if err := start(); err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	owner := nvAV1Encoder(t, nil)
+	defer owner.close()
+	enc := nvAV1Encoder(t, owner.device)
+	defer enc.close()
+	samples := encodeAV1Samples(t, enc)
+	dec, err := (streamFormat{codec: "av1"}).openSurfaceDecoder(owner.device)
+	if err != nil {
+		if strings.Contains(err.Error(), "0xc00d5212") {
+			caps, probeErr := ProbeHardwareCapabilities()
+			if probeErr == nil && !caps.Codecs[CodecAV1].DecodeHardware {
+				t.Skipf("%v: %v", err, caps.Codecs[CodecAV1].Notes)
+			}
+		}
+		t.Fatal(err)
+	}
+	defer dec.close()
+	t.Log(dec.Name)
+	// Require both the CPU-uploaded key and the forced surface key through
+	// DXVA. Later pictures allow for a decoder with internal buffering.
+	sent, received := 0, 0
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline) && received < 8; {
+		if sent < len(samples) {
+			s := samples[sent]
+			if ok, err := dec.push(s.data, s.ts, s.key); err != nil {
+				t.Fatal(err)
+			} else if ok {
+				sent++
+			}
+		}
+		var lease surfaceLease
+		f, err := dec.readFrame(nil, &lease)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if f.n == 0 {
+			time.Sleep(time.Millisecond)
+			continue
+		}
+		dxva := lease.texture != nil && lease.sample != nil && lease.upload == nil
+		releaseSurface(&lease)
+		if !dxva || !f.surface || f.w != Width || f.h != Height || f.ts != samples[received].ts {
+			t.Fatalf("frame %d: DXVA=%v %+v", received, dxva, f)
+		}
+		received++
+	}
+	if received < 8 || dec.stagingReads() != 0 {
+		t.Fatalf("AV1 DXVA sent=%d received=%d staging=%d", sent, received, dec.stagingReads())
+	}
+	t.Logf("%d AV1 DXVA NV12 surfaces, no staging reads", received)
 }
 
 // Single temporal layer. Skip the SPS header and profile_tier_level, then
