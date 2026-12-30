@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <chrono>
+#include <utility>
 using namespace wgc;
 // Distinguish observations about the selected item from failures returned by
 // its transient frame pool or capture session.
@@ -124,6 +125,8 @@ struct LRCapture {
     Ptr<ID3D11Texture2D> stage;
     Ptr<ID3D11Texture2D> nv12, bgraSurface, bgraStage;
     bool bgra = false;
+    bool nv12BaselineValid = false;
+    bool partialVPDisabled = false;
     VideoProcessor video;
     Ptr<ID3D11VideoProcessorOutputView> output;
     Size size{}, source{};
@@ -217,6 +220,7 @@ struct LRCapture {
         return S_OK;
     }
     void suspendSelected() {
+        nv12BaselineValid = false;
         wgc::close(session.p);
         session.reset();
         wgc::close(pool.p);
@@ -237,6 +241,7 @@ struct LRCapture {
     }
     HRESULT enableCursor() {
         if (!cursorExcluded) return S_OK;
+        nv12BaselineValid = false;
         if (backend != LR_CAPTURE_WGC) {
             cursorExcluded = false;
             refreshCursor = true;
@@ -254,21 +259,18 @@ struct LRCapture {
     HRESULT setGeometry(int w, int h) {
         if (!frameBytes(w, h) || w > 3840 || h > 2160 || w > size.w || h > size.h)
             return E_INVALIDARG;
+        nv12BaselineValid = false;
         width = w; height = h;
-        source = size;
-        dest = {0, 0, w, h};
-        if (size.w <= 3840 && size.h <= 2160) {
-            source = {w, h}; // Trim an odd final row/column without resampling.
-        } else {
-            int dw = w, dh = h;
-            if (int64_t(w) * size.h > int64_t(h) * size.w)
-                dw = std::max(2, int(int64_t(h) * size.w / size.h) & ~1);
-            else
-                dh = std::max(2, int(int64_t(w) * size.h / size.w) & ~1);
-            int x = ((w - dw) / 2) & ~1, y = ((h - dh) / 2) & ~1;
-            dest = {x, y, x + dw, y + dh};
-        }
+        const auto fit = fitCapture(size.w, size.h, w, h);
+        source = {fit.sourceW, fit.sourceH};
+        dest = fit.dest;
         return S_OK;
+    }
+    bool canRefreshNV12() const {
+        return backend == LR_CAPTURE_DXGI && !loginDesktop && cursorExcluded &&
+               !bgra && output.p && !partialVPDisabled &&
+               source.w == width && source.h == height &&
+               !dest.left && !dest.top && dest.right == width && dest.bottom == height;
     }
     HRESULT startSelectedItem(int w, int h, bool exclude) {
         if (!item.p || session.p) return E_UNEXPECTED;
@@ -308,6 +310,8 @@ struct LRCapture {
         return session->Start();
     }
     HRESULT initVideo() {
+        nv12BaselineValid = false;
+        partialVPDisabled = false;
         HRESULT hr = video.open(dev.p, ctx.p, size.w, size.h, width, height, true);
         if (hr != S_OK)
             return hr;
@@ -328,6 +332,7 @@ struct LRCapture {
         return hr;
     }
     HRESULT processorFailure(HRESULT hr) {
+        nv12BaselineValid = false;
         if (backend == LR_CAPTURE_DXGI) {
             CHECK(directProcessorFailure(hr, dev->GetDeviceRemovedReason()));
         } else if (!videoProcessingUnsupported(hr)) {
@@ -890,6 +895,9 @@ static HRESULT grabWGC(LRCapture *c, uint8_t *nv, void **surface) {
 }
 static HRESULT convertTexture(LRCapture *c, ID3D11Texture2D *texture, uint8_t *nv, void **surface) {
     int width = c->width, height = c->height;
+    // Once the output can be overwritten, only a successful delivery and
+    // ReleaseFrame may validate it again, including on the staging path.
+    const bool hadBaseline = std::exchange(c->nv12BaselineValid, false);
     // WGC and duplication own the acquired image only until frame release.
     // Retain an encoder-sized GPU copy for retries and static keepalives.
     if (c->bgra && surface && c->source.w == width && c->source.h == height) {
@@ -906,9 +914,23 @@ static HRESULT convertTexture(LRCapture *c, ID3D11Texture2D *texture, uint8_t *n
     if (!c->bgra && c->output.p) {
         Ptr<ID3D11VideoProcessorInputView> input;
         HRESULT hr = c->video.inputView(texture, 0, input);
-        if (SUCCEEDED(hr))
-            hr = c->video.blit(input.p, c->output.p, {0, 0, c->source.w, c->source.h},
-                               c->dest, {0, 0, width, height});
+        if (SUCCEEDED(hr)) {
+            const RECT source{0, 0, c->source.w, c->source.h};
+            RefreshPlan plan;
+            if (hadBaseline && c->canRefreshNV12() && c->pendingDamage.hasMetadata)
+                plan = c->duplication.damage.planRefresh(width, height);
+            if (plan.partial) {
+                hr = c->video.blitPartial(input.p, c->output.p, source, c->dest, plan);
+                // An earlier target may already have changed the texture.
+                // Retry the entire image on a healthy device and keep full VP.
+                if (FAILED(hr)) {
+                    c->partialVPDisabled = true;
+                    CHECK(directProcessorFailure(hr, c->dev->GetDeviceRemovedReason()));
+                }
+            }
+            if (!plan.partial || FAILED(hr))
+                hr = c->video.blit(input.p, c->output.p, source, c->dest, {0, 0, width, height});
+        }
         if (SUCCEEDED(hr)) {
             if (surface) {
                 *surface = c->nv12.p;
@@ -946,6 +968,7 @@ static HRESULT convertTexture(LRCapture *c, ID3D11Texture2D *texture, uint8_t *n
 }
 static HRESULT grabDIB(LRCapture *c, uint8_t *nv, const char *reason, bool mouseUpdated = false,
                        const DesktopCursorObservation *observed = nullptr) {
+    c->nv12BaselineValid = false;
     const char *stage = "dib-grab";
     HRESULT detail = LR_CAPTURE_LOST;
     HRESULT hr = c->dib.grab(c->size.w, c->size.h, c->cursorExcluded, &stage, &detail);
@@ -1005,14 +1028,19 @@ static HRESULT processDuplicate(LRCapture *c, IDXGIResource *resource,
     if (checkedCursor) cursor.read();
     auto action = dup.frameAction(desktopUpdated, c->cursorExcluded, cursor, c->deliveredInitial,
                                   GetTickCount64() - dup.openedTick >= 150);
+    if (!c->cursorExcluded || info.ProtectedContentMaskedOut) c->nv12BaselineValid = false;
     Ptr<ID3D11Texture2D> texture;
     if (desktopUpdated) {
         CHECK(resource->QueryInterface(__uuidof(ID3D11Texture2D), texture.out()));
         if (action == DupFrameAction::Texture || action == DupFrameAction::Composite) {
-            c->pendingDamage = dup.damage.read(dup.output.p, info.TotalMetadataBufferSize, c->size.w, c->size.h,
-                                               resetDamage || wasExcluded != c->cursorExcluded ||
-                                               (!c->cursorExcluded && (info.LastMouseUpdateTime.QuadPart ||
-                                                                      info.PointerShapeBufferSize)));
+            const bool cursorChanged = wasExcluded != c->cursorExcluded ||
+                (!c->cursorExcluded && (info.LastMouseUpdateTime.QuadPart || info.PointerShapeBufferSize));
+            const bool reset = resetDamage || cursorChanged || info.ProtectedContentMaskedOut ||
+                               (c->canRefreshNV12() && !c->nv12BaselineValid);
+            HRESULT metadataStatus;
+            c->pendingDamage = dup.damage.read(dup.output.p, info.TotalMetadataBufferSize, c->size.w,
+                                               c->size.h, reset, &metadataStatus);
+            if (duplicationMetadataFatal(metadataStatus)) return metadataStatus;
         }
         dup.hasDesktop = true;
         c->refreshCursor = false;
@@ -1052,6 +1080,7 @@ static HRESULT processDuplicate(LRCapture *c, IDXGIResource *resource,
     return S_FALSE;
 }
 static HRESULT recoverDuplicationAccessLost(LRCapture *c, const char *stage, HRESULT hr) {
+    c->nv12BaselineValid = false;
     HRESULT devStatus = c->dev.p ? c->dev->GetDeviceRemovedReason() : E_FAIL;
     if (!canRecoverDuplicationAccessLost(hr, unchangedPrimary(*c), c->loginDesktop,
                                          !c->loginDesktop && defaultInputDesktopActive(),
@@ -1113,6 +1142,15 @@ static HRESULT grabDuplication(LRCapture *c, uint8_t *nv, int timeout, void **su
         if (FAILED(released)) {
             return recoverDuplicationAccessLost(c, "dxgi-release", released);
         }
+        if (hr == DXGI_ERROR_ACCESS_LOST)
+            return recoverDuplicationAccessLost(c, "dxgi-process", hr);
+        // Timeout and pointer-only skips leave the last desktop untouched.
+        // A CPU fallback or BGRA delivery cannot initialize the NV12 surface.
+        if (hr == S_OK)
+            c->nv12BaselineValid = c->lastPath == DxgiVP && c->canRefreshNV12() &&
+                                   !info.ProtectedContentMaskedOut;
+        else if (FAILED(hr) || info.LastPresentTime.QuadPart)
+            c->nv12BaselineValid = false;
         recordDuplicationFrame(hr, c->deliveredInitial, c->consecutiveRecoveries);
         if (c->stats.pointerSkip == skips) return hr;
         if (!wait.retryAfterSkip) return S_FALSE;
@@ -1166,6 +1204,7 @@ extern "C" int32_t lr_grab_surface_ex(LRCapture *c, int chroma, int timeout, voi
     if (!nv || !nvBytes || length != (bgra ? size_t(width) * height * 4 : nvBytes)) return E_INVALIDARG;
     if (!c) return E_POINTER;
     if (width != c->width || height != c->height) return E_INVALIDARG;
+    if (bgra) c->nv12BaselineValid = false;
     c->bgra = bgra;
     struct GrabTimer {
         LRCaptureStats &stats;
@@ -1197,6 +1236,7 @@ extern "C" int32_t lr_grab_surface_ex(LRCapture *c, int chroma, int timeout, voi
     }
     // Publish only after ReleaseFrame and the desktop/geometry checks.
     if (hr == S_OK) c->latestDamage = c->pendingDamage;
+    if (FAILED(hr)) c->nv12BaselineValid = false;
     if (hr == S_OK && out) {
         *out = texture;
         if (used_gpu) *used_gpu = texture != nullptr;

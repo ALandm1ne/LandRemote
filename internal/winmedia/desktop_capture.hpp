@@ -93,6 +93,25 @@ inline bool sameDisplayMode(const DEVMODEW &a, const DEVMODEW &b) {
            a.dmDisplayFrequency == b.dmDisplayFrequency && a.dmDisplayFlags == b.dmDisplayFlags;
 }
 
+struct CaptureGeometry {
+    int sourceW, sourceH;
+    RECT dest;
+};
+
+// The caller validates the even output dimensions. Only a final odd pixel
+// may be cropped. A smaller negotiated size must show the entire desktop.
+inline CaptureGeometry fitCapture(int sw, int sh, int w, int h) {
+    if (w == (sw & ~1) && h == (sh & ~1))
+        return {w, h, {0, 0, w, h}};
+    int dw = w, dh = h;
+    if (int64_t(w) * sh > int64_t(h) * sw)
+        dw = std::max(2, int(int64_t(h) * sw / sh) & ~1);
+    else
+        dh = std::max(2, int(int64_t(w) * sh / sw) & ~1);
+    int x = ((w - dw) / 2) & ~1, y = ((h - dh) / 2) & ~1;
+    return {sw, sh, {x, y, x + dw, y + dh}};
+}
+
 enum class DupCursor { Texture, Composite, Dib };
 
 inline DupCursor duplicationCursor(bool exclude, bool separatePlane, bool haveShape) {
@@ -183,7 +202,7 @@ inline DupFrameAction duplicationFrameAction(bool desktopUpdated, bool exclude, 
     return (deliveredInitial || initialWaitElapsed) ? DupFrameAction::InitialDib : DupFrameAction::Skip;
 }
 
-inline bool pointerShapeFatal(HRESULT hr) {
+inline bool duplicationMetadataFatal(HRESULT hr) {
     switch (uint32_t(hr)) {
     case uint32_t(E_OUTOFMEMORY):
     case uint32_t(DXGI_ERROR_ACCESS_LOST):
@@ -419,7 +438,7 @@ struct DesktopDuplication {
         HRESULT hr = output->GetFramePointerShape(size, data.get(), &used, &nextShape);
         if (FAILED(hr)) {
             pointerBytes.reset();
-            return pointerShapeFatal(hr) ? hr : S_OK;
+            return duplicationMetadataFatal(hr) ? hr : S_OK;
         }
         if (!used || used > size || !validShape(nextShape, used)) {
             pointerBytes.reset();

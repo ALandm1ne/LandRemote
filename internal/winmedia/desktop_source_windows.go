@@ -96,6 +96,9 @@ type desktopSource struct {
 	stall                        captureStallGuard
 	opened, retry, checkGeometry time.Time
 	pacer                        capturePacer
+	refineDue                    time.Time
+	refinePending                bool
+	keyInput                     bool
 	lastPlaceholder              time.Time
 	forceIDR, waitIDR            bool
 	tags                         frameReceipts
@@ -116,6 +119,7 @@ func (d *desktopSource) d3dDevice() unsafe.Pointer {
 }
 func (d *desktopSource) close() {
 	d.lastGPUTex = nil
+	d.cancelRefinement()
 	d.clearFreshWait()
 	d.wgcProbeActive, d.wgcUpgraded = false, false
 	if d.cap != nil {
@@ -164,8 +168,19 @@ func (d *desktopSource) verifyDesktop(now time.Time) bool {
 	return true
 }
 
+const staticRefineDelay = 140 * time.Millisecond
+
+func (d *desktopSource) cancelRefinement() {
+	d.refinePending, d.refineDue = false, time.Time{}
+}
+
+func (d *desktopSource) refinementDue(now time.Time) bool {
+	return d.refinePending && !now.Before(d.refineDue)
+}
+
 func (d *desktopSource) transition() {
 	d.lastGPUTex = nil
+	d.cancelRefinement()
 	d.clearFreshWait()
 	d.forceIDR, d.waitIDR = true, true
 	d.tags = frameReceipts{}
@@ -425,7 +440,8 @@ const freshWaitTimeout = 2 * time.Second
 
 func (d *desktopSource) holdForFresh(now time.Time) {
 	d.lastGPUTex = nil
-	d.pacer.pending.clear()
+	d.pacer = capturePacer{}
+	d.cancelRefinement()
 	d.awaitFresh, d.awaitFreshSince = true, now
 }
 
@@ -569,12 +585,13 @@ func (d *desktopSource) nextFrame(now time.Time, timeout int, raw []byte, key, w
 	if rec, ok := d.cap.(interface{ takeRecoveries() int }); ok {
 		if n := rec.takeRecoveries(); n > 0 {
 			recovered = true
+			d.cancelRefinement()
 			if d.log != nil {
 				d.log(fmt.Sprintf("capture recovered in-place (dxgi access lost x%d)", n))
 			}
-			if !fresh && d.lastGPUTex != nil {
-				// ReleaseFrame can report access loss after the blit overwrote
-				// the borrowed texture. Wait for a verified fresh delivery.
+			if !fresh && d.ready && !d.awaitFresh {
+				// ReleaseFrame can fail after overwriting either the CPU buffer
+				// or borrowed texture. Repeated recoveries keep the first deadline.
 				d.holdForFresh(now)
 			}
 		}
@@ -714,6 +731,12 @@ func (d *desktopSource) nextFrame(now time.Time, timeout int, raw []byte, key, w
 		}
 	}
 	due := d.pacer.due(now, raw, fresh && tex == nil, key || (d.lastGPUTex != nil && d.forceIDR))
+	d.keyInput = key
+	// An emitted IDR restores two quick repeats in the pipeline. Do not
+	// add a delayed third one, even for an unsolicited keyframe.
+	if d.pacer.changed || key || d.forceIDR || d.pacer.trailing > 1 || d.capturedDesktop != hostaccess.UserDesktop {
+		d.cancelRefinement()
+	}
 	if fresh {
 		if d.pacer.changed {
 			d.stats.changed++
@@ -721,12 +744,17 @@ func (d *desktopSource) nextFrame(now time.Time, timeout int, raw []byte, key, w
 			d.stats.equal++
 		}
 	}
-	return due, nil
+	return due || d.refinementDue(now), nil
 }
 
 func (d *desktopSource) recordSubmission(at time.Time, pixels []byte, key, accepted bool) {
 	if d.awaitFresh {
 		return
+	}
+	// A drain wake or transition can add a key request after nextFrame.
+	d.keyInput = key
+	if key {
+		d.cancelRefinement()
 	}
 	p := &d.pacer
 	if p.changed {
@@ -738,7 +766,7 @@ func (d *desktopSource) recordSubmission(at time.Time, pixels []byte, key, accep
 				p.pending.key = p.pending.key || key
 			}
 		}
-	} else if p.trailing > 0 {
+	} else if p.trailing > 0 || d.refinementDue(at) {
 		d.stats.repeatInputs.record(accepted)
 	}
 }
@@ -770,7 +798,16 @@ func (d *desktopSource) accepted(now time.Time, ts int64, raw []byte) {
 		if d.lastGPUTex != nil {
 			raw = nil
 		}
+		changed := d.pacer.changed
 		d.pacer.accepted(now, raw)
+		if changed && d.capturedDesktop == hostaccess.UserDesktop && !d.keyInput && !d.forceIDR {
+			// Keep the first quick repeat. Start the quiet interval only once
+			// the encoder accepts the motion, including a retry on drain.
+			d.pacer.trailing = 1
+			d.refinePending, d.refineDue = true, now.Add(staticRefineDelay)
+		} else if d.refinementDue(now) {
+			d.cancelRefinement()
+		}
 		if !d.revoked && d.ctl.Issue != nil {
 			if f, ok := d.ctl.Issue(); ok {
 				tag = f

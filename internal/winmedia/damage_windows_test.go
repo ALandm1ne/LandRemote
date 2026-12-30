@@ -93,34 +93,37 @@ func TestDXGIDamagePacing(t *testing.T) {
 	}
 	tick(0, false, true, true)
 	tick(1, false, true, true)
-	tick(2, false, true, true)
-	tick(3, false, false, false)
-	tick(201, false, false, false)
-	tick(202, false, true, true)
-	tick(203, true, true, true)
+	tick(2, false, false, false)
+	tick(140, false, true, true) // delayed refinement
+	tick(339, false, false, false)
+	tick(340, false, true, true) // keepalive
+	tick(341, true, true, true)
 	d.forceIDR = true
-	tick(204, false, true, true)
+	tick(342, false, true, true)
 	c.info.DirtyAreaPixels = 1
-	tick(205, false, true, false) // busy
+	tick(343, false, true, false) // busy
 	c.info = static
-	tick(206, false, true, true) // still owe that motion
-	tick(207, false, true, true)
-	tick(208, false, true, true)
-	tick(209, false, false, false)
+	tick(344, false, true, true) // still owe that motion
+	tick(345, false, true, true)
+	tick(346, false, false, false)
+	tick(483, false, false, false)
 	if d.damage.Frames != 13 || d.damage.PartialFrames != 1 {
 		t.Fatal(d.damage)
 	}
 	c.info.MetadataOverflowFallback = true
-	tick(210, false, true, false)
+	tick(484, false, true, false) // new motion takes priority over refinement
+	if !d.pacer.changed || d.refinePending {
+		t.Fatal("metadata fallback did not replace delayed refinement")
+	}
 	d.pacer.changed = false
 	c.info = FrameDamageInfo{}
-	tick(211, false, true, false)
+	tick(485, false, true, false)
 	d.pacer.changed = false
 	c.info = static
 	c.recoveries = 1
-	tick(212, false, true, false)
+	tick(486, false, true, false)
 	d.pacer.changed = false
 	d.revoked = true
 	c.stats.cursorInVideo, c.stats.mouseUpdated = true, true
-	tick(213, false, true, false)
+	tick(487, false, true, false)
 }
