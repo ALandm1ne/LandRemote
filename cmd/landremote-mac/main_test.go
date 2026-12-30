@@ -173,6 +173,9 @@ func TestBuiltinSignalList(t *testing.T) {
 			if r.Status != "ready" || r.BuiltinSignal != enabled || r.BuiltinSignalHost != tc.wantHost {
 				t.Fatal("incorrect built-in signal metadata")
 			}
+			if r.BuiltinAssist != enabled || len(r.LocalID) != 64 || rv.ShortID(r.LocalID) != r.Local {
+				t.Fatal("incorrect assistance availability or public device ID")
+			}
 			for _, secret := range []string{token, pin, "wss://", "/v1/ws"} {
 				if strings.Contains(out.String(), secret) {
 					t.Fatal("list exposed private signal settings")
@@ -182,6 +185,14 @@ func TestBuiltinSignalList(t *testing.T) {
 				t.Fatal("empty address must select only a valid built-in signal")
 			}
 		})
+	}
+}
+
+func TestPairOnlySignalMetadata(t *testing.T) {
+	setBuiltinSignal(t, "wss://signal.example.test/other/ws", "", "")
+	r := run(t, state(t), request{Op: "list"})
+	if !r.BuiltinSignal || r.BuiltinSignalHost != "signal.example.test" || r.BuiltinAssist {
+		t.Fatal("a custom pairing path must not enable built-in assistance")
 	}
 }
 

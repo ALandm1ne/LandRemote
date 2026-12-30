@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -90,6 +91,10 @@ func verifyDestinationRoute(b EgressBinding, ip netip.Addr) error {
 	if !ip.Is4() || !routedMedia && !netip.PrefixFrom(b.Source, b.PrefixLen).Contains(ip) {
 		return ErrEgressDenied
 	}
+	return verifyMacSource(b, ip)
+}
+
+func verifyMacSource(b EgressBinding, ip netip.Addr) error {
 	c, e := net.DialUDP("udp4", nil, net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, rv.LANDiscoveryPort)))
 	if e != nil {
 		return e
@@ -100,6 +105,56 @@ func verifyDestinationRoute(b EgressBinding, ip netip.Addr) error {
 	}
 	return nil
 }
+
+// Only the configured WSS authority can be off-link. As in pair-helper,
+// resolve it once with the system resolver, then verify the kernel route
+// before and after connecting a numeric socket bound to a physical NIC.
+// Discovery and media continue to use verifyDestinationRoute above.
+type macAssistDialPolicy string
+
+func (p macAssistDialPolicy) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	host, rawPort, err := net.SplitHostPort(address)
+	port, parseErr := strconv.ParseUint(rawPort, 10, 16)
+	if network != "tcp" || address != string(p) || err != nil || parseErr != nil || port == 0 || !rv.ValidEndpointHost(host) {
+		return nil, ErrEgressDenied
+	}
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip4", host)
+	if err != nil {
+		return nil, err
+	}
+	s, err := networkInventory()
+	if err != nil {
+		return nil, err
+	}
+	bindings, err := (profileDialPolicy{}).bindings(s, netip.Addr{}, netip.Addr{})
+	if err != nil {
+		return nil, err
+	}
+	for _, ip := range ips {
+		ip = ip.Unmap()
+		dst := netip.AddrPortFrom(ip, uint16(port))
+		for _, b := range bindings {
+			if !ip.Is4() || !b.Physical || !b.AllowsPeer(ip) || verifyMacSource(b, ip) != nil {
+				continue
+			}
+			dialer := net.Dialer{LocalAddr: net.TCPAddrFromAddrPort(b.address(0)), Control: b.control}
+			conn, err := dialer.DialContext(ctx, "tcp4", dst.String())
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				continue
+			}
+			if !b.connectedOK(conn.LocalAddr(), conn.RemoteAddr(), dst) || verifyMacSource(b, ip) != nil || ctx.Err() != nil {
+				conn.Close()
+				return nil, ErrEgressUnverified
+			}
+			return &egressConn{conn, b}, nil
+		}
+	}
+	return nil, ErrEgressUnverified
+}
+
 func bindEgress(raw syscall.RawConn, b EgressBinding) error {
 	var e error
 	if err := raw.Control(func(fd uintptr) {

@@ -17,6 +17,10 @@ struct VideoConfig: Decodable, Sendable {
         else { return false }
         return codec == "h264" && chroma == "4:2:0" || hevc && (chroma == "4:2:0" || chroma == "4:4:4")
     }
+    // A session may fall back to a simpler format, never upgrade beyond its offer.
+    func accepted(by offer: String) -> Bool {
+        supported && (!hevc || offer == "hevc444" || (offer == "hevc" && chroma == "4:2:0"))
+    }
     func matches(_ body: Data) -> Bool {
         guard body.count > 48, body.count - 48 <= maxAU, body[24] <= 3, body[25] == (hevc ? 2 : 1) else {
             return false
@@ -298,6 +302,11 @@ final class VideoDecoder {
 // Probe an actual HEVC intra sample. The chip-wide HEVC flag alone does
 // not imply 4:4:4. Check both chroma plane geometry and GPU colour conversion.
 extension VideoDecoder {
+    static func offer(preference: String, best: String) -> String {
+        guard best == "hevc444" || best == "hevc", preference != "h264" else { return "h264" }
+        return preference == "hevc" ? "hevc" : best
+    }
+
     static func probe(_ data: Data, full: Bool) -> Bool {
         let decoder = VideoDecoder()
         decoder.config = VideoConfig(

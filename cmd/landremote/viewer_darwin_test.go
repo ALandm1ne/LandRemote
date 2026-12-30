@@ -1,10 +1,14 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http/httptest"
 	"net/netip"
 	"path/filepath"
 	"strings"
@@ -13,11 +17,143 @@ import (
 	"testing/synctest"
 	"time"
 
+	"landremote/internal/assist"
 	"landremote/internal/input"
 	"landremote/internal/peerstate"
 	rv "landremote/internal/rendezvous"
 	"landremote/internal/winmedia"
 )
+
+func TestMacAssistPreamble(t *testing.T) {
+	var stream bytes.Buffer
+	stream.WriteString(`{"code":"abcd-2345","address":"wss://host.test","pin":""}` + "\n")
+	if err := writeQtFrame(&stream, qtJSON(qtClearInput, struct{}{})); err != nil {
+		t.Fatal(err)
+	}
+	input := bufio.NewReader(&stream)
+	q, err := readMacAssistRequest(input)
+	if err != nil || q.Code != "ABCD2345" || q.Address != "wss://host.test" || q.Pin != "" {
+		t.Fatal("valid stdin preamble rejected")
+	}
+	if _, err := readQtFrame(input, func(k qtFrameType) bool { return k == qtClearInput }); err != nil {
+		t.Fatal("lost buffered control frame", err)
+	}
+	for _, raw := range []string{
+		`{"code":"ABCD2345"}`, "{}\n", "{\"code\":null}\n",
+		`{"code":"ABCD2345","code":"ABCD2346"}` + "\n",
+		`{"Code":"ABCD2345"}` + "\n", `{"code":"ABCD2345","token":"unused"}` + "\n",
+		`{"code":"ABCD2345","address":null}` + "\n", `{"code":"A0I1O678"}` + "\n",
+		`{"code":"ABCD2345"}{}` + "\n", `{"code":"ABCD2345"}` + strings.Repeat(" ", 4096) + "\n",
+	} {
+		if q, err := readMacAssistRequest(bufio.NewReader(strings.NewReader(raw))); err != errMacAssistInvalid || q != (macAssistRequest{}) {
+			t.Fatal("malformed request returned data or an unredacted error")
+		}
+	}
+	for _, args := range [][]string{
+		{}, {"assist-watch", "976035642", "20", "h264", "ABCD2345"},
+		{"assist-watch", "976 035 642", "20", "h264"}, {"assist-watch", "97603564", "20", "h264"},
+		{"assist-control", "976035642", "22", "h264"}, {"assist-control", "976035642", "20", "ABCD2345"},
+	} {
+		if err := macAssistSession(t.Context(), args, strings.NewReader(`{"code":"ABCD2345","address":"invalid"}`+"\n"), io.Discard); err != errMacAssistInvalid {
+			t.Fatal("accepted invalid assist arguments")
+		}
+	}
+}
+
+func TestMacAssistSignal(t *testing.T) {
+	oldURL, oldPin, oldToken := defaultSignalURL, defaultSignalCertPin, defaultSignalToken
+	t.Cleanup(func() {
+		defaultSignalURL, defaultSignalCertPin, defaultSignalToken = oldURL, oldPin, oldToken
+	})
+	defaultSignalURL, defaultSignalCertPin, defaultSignalToken = "", "", ""
+	const id = "976035642"
+	for _, mode := range []string{"assist-control", "assist-watch"} {
+		input := strings.NewReader(`{"code":"ABCD2345"}` + "\n")
+		if err := macAssistSession(t.Context(), []string{mode, id, "20", "h264"}, input, io.Discard); err != errMacAssistConfig {
+			t.Fatal("missing WSS profile did not surface the configuration error", err)
+		}
+	}
+	defaultSignalURL = "wss://signal.example.test/v1/ws"
+	defaultSignalCertPin, defaultSignalToken = strings.Repeat("a", 64), "paired-enrollment"
+	signal, err := macAssistSignal(macAssistRequest{}, id)
+	if err != nil || signal.origin != "wss://signal.example.test:443" || signal.cfg.CertPin != defaultSignalCertPin ||
+		signal.cfg.URL != signal.origin+"/v1/assist/ws" || signal.cfg.Route != assist.RouteKey(signal.origin, id) {
+		t.Fatal("wrong built-in destination")
+	}
+	custom, err := macAssistSignal(macAssistRequest{Address: "wss://CUSTOM.example.test:8443/v1/ws"}, id)
+	if err != nil || custom.origin != "wss://custom.example.test:8443" || custom.cfg.CertPin != "" || custom.cfg.Route == signal.cfg.Route {
+		t.Fatal("custom server inherited the built-in pin or route")
+	}
+	if _, err := custom.cfg.Policy.DialContext(t.Context(), "tcp", "other.example.test:8443"); !errors.Is(err, ErrEgressDenied) {
+		t.Fatal("dial policy allowed another server")
+	}
+	for _, bad := range []macAssistRequest{
+		{Address: "ws://plaintext.test"}, {Address: "wss://name:secret@host.test"},
+		{Address: "wss://host.test?token=secret"}, {Address: "wss://host.test/unrelated"},
+		{Address: "wss://host.test", Pin: "bad"}, {Pin: strings.Repeat("b", 64)},
+	} {
+		if _, err := macAssistSignal(bad, id); err != errMacAssistConfig {
+			t.Fatal("invalid custom profile fell back to release defaults")
+		}
+	}
+	for cause, tag := range map[error]string{
+		rv.ErrAssistRateLimited: "assist_rate", rv.ErrAssistSlotLocked: "assist_rate",
+		rv.ErrAssistUnavailable: "assist_unavailable", rv.ErrAssistUnsupported: "assist_unsupported",
+		assist.ErrAuthFailed: "assist_auth", errors.New("ABCD2345"): "assist_connection",
+	} {
+		if got := macAssistFailure(cause); got == nil || got.Error() != tag {
+			t.Fatal("expected fixed diagnostic", tag)
+		}
+	}
+}
+
+func TestMacAssistPipePermissions(t *testing.T) {
+	for _, watch := range []bool{false, true} {
+		s := qtViewerSession{Ephemeral: true, ReadOnly: watch}
+		if !s.allowMacInput(qtPresent2) || !s.allowMacInput(qtConfigAck) || !s.allowMacInput(qtCloseSession) ||
+			s.allowMacInput(qtPointer) == watch || s.allowMacInput(qtKey) == watch ||
+			s.allowMacInput(qtMsgSetMediaPrefs) || s.allowMacInput(qtSetClipboardSync) || s.allowMacInput(qtSendSAS) {
+			t.Fatal("invalid temporary viewer permissions")
+		}
+		p := newQtViewerPipe(nil, s)
+		p.state.Phase = "connected"
+		v := &assistViewer{model: new(trayModel), local: &localViewer{qt: p, readOnly: watch}}
+		v.setControl(true)
+		if p.state.ControlAuthorized == watch || p.state.ReadOnly != watch {
+			t.Fatal("host grant changed the requested mode")
+		}
+		v.setControl(false)
+		v.setControl(true)
+		if !p.state.ReadOnly || p.state.ControlAuthorized || v.control.Load() {
+			t.Fatal("revoked grant restored")
+		}
+	}
+}
+
+// A real, empty WSS directory exercises the inherited v2 hello, outbound
+// route and clean failure without a physical NIC, a paired store or a GPU.
+func TestMacAssistDirectoryUnavailable(t *testing.T) {
+	s := rv.NewServer(rv.ServerConfig{AssistEnable: true})
+	server := httptest.NewTLSServer(s.Handler())
+	defer server.Close()
+	defer s.CloseAll()
+	const id = "976035642"
+	signal, err := macAssistSignal(macAssistRequest{
+		Address: "wss://" + server.Listener.Addr().String(), Pin: rv.CertFingerprint(server.Certificate()),
+	}, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signal.cfg.Policy = profileDialPolicy{} // test-only numeric loopback
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	input, writer := io.Pipe()
+	defer writer.Close()
+	err = runMacAssist(ctx, signal, id, "ABCD2345", true, input, io.Discard)
+	if err == nil || err.Error() != "assist_unavailable" || ctx.Err() != nil {
+		t.Fatal("unexpected assist result", err)
+	}
+}
 
 func TestMacViewerSignalProfiles(t *testing.T) {
 	oldURL, oldPin, oldToken := defaultSignalURL, defaultSignalCertPin, defaultSignalToken

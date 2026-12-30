@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -11,10 +12,12 @@ import (
 	ossignal "os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 
+	"landremote/internal/assist"
 	"landremote/internal/peerstate"
 	rv "landremote/internal/rendezvous"
 )
@@ -26,6 +29,46 @@ type inheritedViewer struct{ net.Conn }
 func (v inheritedViewer) Accept() (net.Conn, error) { return v.Conn, nil }
 func (v inheritedViewer) Addr() net.Addr            { return v.LocalAddr() }
 func (v inheritedViewer) Close() error              { return nil }
+
+// An assist session never exposes paired media settings, even to a
+// modified GUI. The shared assistViewer also enforces host revocation.
+func (s qtViewerSession) allowMacInput(k qtFrameType) bool {
+	switch k {
+	case qtPresent2, qtConfigAck, qtClearInput, qtKeyframeRequest, qtCloseSession:
+		return true
+	case qtMsgSetMediaPrefs:
+		return !s.Ephemeral
+	case qtKey, qtPointer:
+		return !s.ReadOnly
+	}
+	return false
+}
+
+// Both launch modes use the same inherited Viewer Pipe v2.
+func (p *qtViewerPipe) serveMac(ctx context.Context, stop context.CancelFunc, app net.Conn, caps qtDecodeCapsMsg, input io.Reader, output io.Writer) error {
+	s := p.snapshot() // Advertise v2 before processing Hello.
+	go p.serve(stop)
+	hello := qtHelloMsg{Version: 2, Token: s.Token, DecodeCaps: &caps, MediaControls: !s.Ephemeral, AppliedMedia: true}
+	if writeQtFrame(app, qtJSON(qtHello, hello)) != nil {
+		return errors.New("pipe")
+	}
+	select {
+	case <-p.ready:
+	case <-ctx.Done():
+		return errors.New("pipe")
+	}
+	go func() {
+		defer stop()
+		for {
+			f, err := readQtFrame(input, s.allowMacInput)
+			if err != nil || writeQtFrame(app, f) != nil {
+				return
+			}
+		}
+	}()
+	go func() { defer stop(); io.Copy(output, app) }()
+	return nil
+}
 
 func viewerSignalProfiles(peer string) rv.ProfileConfig {
 	p, _, ok := builtinDefaultSignalProfile()
@@ -309,32 +352,13 @@ func viewerSession(ctx context.Context, dir, peer string, readOnly bool, rate ui
 		return err
 	}
 	caps := macVideoOffer(pipe, quality, codec)
-	pipe.snapshot() // Advertise Viewer Pipe v2 before processing Hello.
 	// Keep authenticated signaling alive until RunPairedVideoController sends its signed BYE.
 	viewCtx, stopView := context.WithCancel(ctx)
 	defer stopView()
-	go pipe.serve(stopView)
 	defer pipe.finish("local_close")
-	if writeQtFrame(app, qtJSON(qtHello, map[string]any{"version": 2, "token": token, "decodeCaps": caps, "mediaControls": true, "appliedMedia": true})) != nil {
-		return errors.New("pipe")
+	if err := pipe.serveMac(viewCtx, stopView, app, caps, os.Stdin, os.Stdout); err != nil {
+		return err
 	}
-	select {
-	case <-pipe.ready:
-	case <-viewCtx.Done():
-		return errors.New("pipe")
-	}
-	go func() {
-		defer stopView()
-		for {
-			f, e := readQtFrame(os.Stdin, func(k qtFrameType) bool {
-				return k == qtPresent2 || k == qtConfigAck || k == qtClearInput || k == qtKeyframeRequest || k == qtMsgSetMediaPrefs || k == qtCloseSession || (!readOnly && (k == qtKey || k == qtPointer))
-			})
-			if e != nil || writeQtFrame(app, f) != nil {
-				return
-			}
-		}
-	}()
-	go func() { defer stopView(); io.Copy(os.Stdout, app) }()
 	var budget connectBudget
 	defer budget.clear()
 	budget.arm(30*time.Second, stopView)
@@ -385,12 +409,151 @@ func viewerSession(ctx context.Context, dir, peer string, readOnly bool, rate ui
 	return nil
 }
 
+var (
+	errMacAssistInvalid = errors.New("assist_invalid")
+	errMacAssistConfig  = errors.New("assist_config")
+)
+
+type macAssistRequest struct {
+	Code    string `json:"code"`
+	Address string `json:"address"`
+	Pin     string `json:"pin"`
+}
+
+// One bounded JSON line precedes binary frames. Keep using this reader
+// for the frames, since the initial read may have buffered some of them.
+func readMacAssistRequest(input *bufio.Reader) (macAssistRequest, error) {
+	line, err := input.ReadSlice('\n')
+	if err != nil || len(line) > 4096 {
+		return macAssistRequest{}, errMacAssistInvalid
+	}
+	defer clear(line)
+	var q macAssistRequest
+	if _, err := qtFields(line, "code", "address", "pin"); err != nil || decodeQtJSON(line, &q) != nil {
+		return macAssistRequest{}, errMacAssistInvalid
+	}
+	q.Code, err = assist.NormalizeCode(q.Code)
+	if err != nil {
+		return macAssistRequest{}, errMacAssistInvalid
+	}
+	return q, nil
+}
+
+func macAssistSignal(q macAssistRequest, target string) (assistSignal, error) {
+	address, pin := strings.TrimSpace(q.Address), strings.TrimSpace(q.Pin)
+	if address == "" {
+		p, _, ok := builtinDefaultSignalProfile()
+		if !ok || pin != "" {
+			return assistSignal{}, errMacAssistConfig
+		}
+		address, pin = p.URL, p.CertPinSHA256
+	}
+	origin, endpoint, err := assist.CanonicalOrigin(address)
+	if err != nil {
+		return assistSignal{}, errMacAssistConfig
+	}
+	if pin != "" {
+		if _, err := rv.NormalizePin(pin); err != nil {
+			return assistSignal{}, errMacAssistConfig
+		}
+	}
+	// The assist directory uses its own authentication. Neither a built-in
+	// nor a paired enrollment token belongs in this handshake.
+	return assistSignal{origin: origin, cfg: rv.AssistDialConfig{
+		URL: endpoint, CertPin: pin, Route: assist.RouteKey(origin, target),
+		Policy: macAssistDialPolicy(strings.TrimPrefix(origin, "wss://")),
+	}}, nil
+}
+
+// The UI localizes only fixed tags. Never print errors from the transport,
+// the remote description or the credential decoder.
+func macAssistFailure(err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, rv.ErrAssistRateLimited), errors.Is(err, rv.ErrAssistSlotLocked):
+		return errors.New("assist_rate")
+	case errors.Is(err, rv.ErrAssistUnavailable):
+		return errors.New("assist_unavailable")
+	case errors.Is(err, rv.ErrAssistUnsupported):
+		return errors.New("assist_unsupported")
+	case errors.Is(err, assist.ErrAuthFailed):
+		return errors.New("assist_auth")
+	default:
+		return errors.New("assist_connection")
+	}
+}
+
+func macAssistSession(parent context.Context, args []string, stdin io.Reader, stdout io.Writer) error {
+	if len(args) != 4 || (args[0] != "assist-control" && args[0] != "assist-watch") {
+		return errMacAssistInvalid
+	}
+	target, err := assist.NormalizeID(args[1])
+	if err != nil || target != args[1] {
+		return errMacAssistInvalid
+	}
+	// Keep the viewer launch slots consistent, but assistance v1 always
+	// uses baseline H.264 and host-selected bitrate.
+	rate, err := strconv.ParseUint(args[2], 10, 32)
+	if err != nil || args[3] != "h264" {
+		return errMacAssistInvalid
+	}
+	if _, err := lanMedia(uint32(rate)); err != nil {
+		return errMacAssistInvalid
+	}
+	input := bufio.NewReaderSize(stdin, 4096)
+	q, err := readMacAssistRequest(input)
+	if err != nil {
+		return err
+	}
+	signal, err := macAssistSignal(q, target)
+	if err != nil {
+		return err
+	}
+	return runMacAssist(parent, signal, target, q.Code, args[0] == "assist-watch", input, stdout)
+}
+
+func runMacAssist(parent context.Context, signal assistSignal, target, code string, readOnly bool, input io.Reader, output io.Writer) error {
+	token, err := rv.RandomHex(32)
+	if err != nil {
+		return errors.New("token")
+	}
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	local, app := net.Pipe()
+	defer app.Close()
+	peer := "assist:" + target
+	p := newQtViewerPipe(inheritedViewer{local}, qtViewerSession{
+		Token: token, DeviceID: peer, DeviceName: "远程协助 · " + assist.FormatID(target),
+		ReadOnly: readOnly, Ephemeral: true, State: "connecting",
+	})
+	// Only the in-memory viewer reservation is needed. Do not open a
+	// Windows listener, initialize a host or touch the paired identity.
+	viewer := &localViewer{peer: peer, qt: p, readOnly: readOnly, cancel: cancel, done: make(chan struct{})}
+	model := &trayModel{ctx: ctx, viewer: viewer}
+	v := &assistViewer{model: model, local: viewer, verified: make(chan struct{})}
+	defer v.close()
+	caps := qtDecodeCapsMsg{Codecs: map[string]qtCodecFormatCaps{"h264": {NV12: true}}, MaxFPS: 60}
+	if err := p.serveMac(ctx, cancel, app, caps, input, output); err != nil {
+		return err
+	}
+	a := assistRuntime{model: model}
+	return macAssistFailure(a.runHelper(ctx, signal, v, target, code, readOnly))
+}
+
 func main() {
 	// A closing GUI can break stdout before its close message is consumed.
 	// Let the input goroutine stop the viewer and send the signed goodbye.
 	broken := make(chan os.Signal, 1)
 	ossignal.Notify(broken, syscall.SIGPIPE)
 	defer ossignal.Stop(broken)
+	if len(os.Args) > 1 && (os.Args[1] == "assist-control" || os.Args[1] == "assist-watch") {
+		if err := macAssistSession(context.Background(), os.Args[1:], os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "viewer:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if (len(os.Args) < 2 || len(os.Args) > 4) || (os.Args[1] != "watch" && os.Args[1] != "control") {
 		os.Exit(2)
 	}
