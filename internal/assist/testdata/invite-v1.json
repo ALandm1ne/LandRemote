@@ -1,0 +1,176 @@
+{
+  "valid": [
+    {
+      "name": "standard",
+      "text": "【LandRemote】完整复制本消息，打开 LandRemote「远程协助」即可对我发起远程协助\n设备ID：976 035 642\n设备验证码：ABCD2345",
+      "id": "976035642",
+      "code": "ABCD2345"
+    },
+    {
+      "name": "ascii-colons",
+      "text": "【LandRemote】完整复制本消息，打开 LandRemote「远程协助」即可对我发起远程协助\n设备ID:976 035 642\n设备验证码:ABCD2345",
+      "id": "976035642",
+      "code": "ABCD2345"
+    },
+    {
+      "name": "compact-id",
+      "text": "【LandRemote】完整复制本消息，打开 LandRemote「远程协助」即可对我发起远程协助\n设备ID：976035642\n设备验证码：ABCD2345",
+      "id": "976035642",
+      "code": "ABCD2345"
+    },
+    {
+      "name": "lowercase-code",
+      "text": "【LandRemote】完整复制本消息，打开 LandRemote「远程协助」即可对我发起远程协助\n设备ID：976 035 642\n设备验证码：abcd2345",
+      "id": "976035642",
+      "code": "ABCD2345"
+    },
+    {
+      "name": "crlf",
+      "text": "【LandRemote】完整复制本消息，打开 LandRemote「远程协助」即可对我发起远程协助\r\n设备ID：976 035 642\r\n设备验证码：ABCD2345",
+      "id": "976035642",
+      "code": "ABCD2345"
+    },
+    {
+      "name": "spaces",
+      "text": "  【LandRemote】完整复制本消息，打开 LandRemote「远程协助」即可对我发起远程协助  \n   设备ID：  976 035 642  \n  设备验证码： ABCD 2345  ",
+      "id": "976035642",
+      "code": "ABCD2345"
+    },
+    {
+      "name": "blank-lines-and-cr",
+      "text": "\r\r【LandRemote】完整复制本消息，打开 LandRemote「远程协助」即可对我发起远程协助\r\r  \r设备ID:976035642\r设备验证码：aBcd-23 45\r",
+      "id": "976035642",
+      "code": "ABCD2345"
+    },
+    {
+      "name": "trailing-lines",
+      "text": "【LandRemote】完整复制本消息，打开 LandRemote「远程协助」即可对我发起远程协助\n设备ID：976 035 642\n设备验证码：ABCD2345\n请及时使用\n\n仅供本次协助\n谢谢",
+      "id": "976035642",
+      "code": "ABCD2345"
+    },
+    {
+      "name": "minimal-header-reordered",
+      "text": "【LandRemote】\n设备验证码：z9xy 2w34\n设备ID：001 234 567",
+      "id": "001234567",
+      "code": "Z9XY2W34"
+    }
+  ],
+  "invalid": [
+    {
+      "name": "missing-prefix",
+      "text": "完整复制本消息，打开 LandRemote「远程协助」即可对我发起远程协助\n设备ID：976 035 642\n设备验证码：ABCD2345"
+    },
+    {
+      "name": "wrong-prefix",
+      "text": "【网易UU远程】完整复制本消息，打开 LandRemote「远程协助」即可对我发起远程协助\n设备ID：976 035 642\n设备验证码：ABCD2345"
+    },
+    {
+      "name": "prefixed-garbage",
+      "text": "a\n【LandRemote】完整复制本消息，打开 LandRemote「远程协助」即可对我发起远程协助\n设备ID：976 035 642\n设备验证码：ABCD2345"
+    },
+    {
+      "name": "duplicate-invite",
+      "text": "【LandRemote】完整复制本消息，打开 LandRemote「远程协助」即可对我发起远程协助\n设备ID：976 035 642\n设备验证码：ABCD2345\n【LandRemote】完整复制本消息，打开 LandRemote「远程协助」即可对我发起远程协助\n设备ID：976 035 642\n设备验证码：ABCD2345"
+    },
+    {
+      "name": "embedded-invite",
+      "text": "【LandRemote】完整复制本消息，打开 LandRemote「远程协助」即可对我发起远程协助\n设备ID：976 035 642\n设备验证码：ABCD2345\n引用【LandRemote】"
+    },
+    {
+      "name": "duplicate-id",
+      "text": "【LandRemote】完整复制本消息，打开 LandRemote「远程协助」即可对我发起远程协助\n设备ID：976 035 642\n设备验证码：ABCD2345\n设备ID:976035642"
+    },
+    {
+      "name": "duplicate-code",
+      "text": "【LandRemote】完整复制本消息，打开 LandRemote「远程协助」即可对我发起远程协助\n设备ID：976 035 642\n设备验证码：ABCD2345\n设备验证码：ABCD2345"
+    },
+    {
+      "name": "embedded-id",
+      "text": "【LandRemote】完整复制本消息，打开 LandRemote「远程协助」即可对我发起远程协助\n设备ID：976 035 642\n设备验证码：ABCD2345\n请使用设备ID：976035642"
+    },
+    {
+      "name": "missing-id",
+      "text": "【LandRemote】完整复制本消息，打开 LandRemote「远程协助」即可对我发起远程协助\n设备验证码：ABCD2345"
+    },
+    {
+      "name": "missing-code",
+      "text": "【LandRemote】完整复制本消息，打开 LandRemote「远程协助」即可对我发起远程协助\n设备ID：976 035 642\n"
+    },
+    {
+      "name": "malformed-label",
+      "text": "【LandRemote】完整复制本消息，打开 LandRemote「远程协助」即可对我发起远程协助\n设备ID 976 035 642\n设备验证码：ABCD2345"
+    },
+    {
+      "name": "invalid-digits",
+      "text": "【LandRemote】完整复制本消息，打开 LandRemote「远程协助」即可对我发起远程协助\n设备ID：976 035 64a\n设备验证码：ABCD2345"
+    },
+    {
+      "name": "wide-digits",
+      "text": "【LandRemote】完整复制本消息，打开 LandRemote「远程协助」即可对我发起远程协助\n设备ID：９７６ 035 642\n设备验证码：ABCD2345"
+    },
+    {
+      "name": "short-id",
+      "text": "【LandRemote】完整复制本消息，打开 LandRemote「远程协助」即可对我发起远程协助\n设备ID：76 035 642\n设备验证码：ABCD2345"
+    },
+    {
+      "name": "tab-id",
+      "text": "【LandRemote】完整复制本消息，打开 LandRemote「远程协助」即可对我发起远程协助\n设备ID：976 035\t642\n设备验证码：ABCD2345"
+    },
+    {
+      "name": "hyphen-id",
+      "text": "【LandRemote】完整复制本消息，打开 LandRemote「远程协助」即可对我发起远程协助\n设备ID：976 035-642\n设备验证码：ABCD2345"
+    },
+    {
+      "name": "short-code",
+      "text": "【LandRemote】完整复制本消息，打开 LandRemote「远程协助」即可对我发起远程协助\n设备ID：976 035 642\n设备验证码：ABCD234"
+    },
+    {
+      "name": "long-code",
+      "text": "【LandRemote】完整复制本消息，打开 LandRemote「远程协助」即可对我发起远程协助\n设备ID：976 035 642\n设备验证码：ABCD23455"
+    },
+    {
+      "name": "bad-alphabet",
+      "text": "【LandRemote】完整复制本消息，打开 LandRemote「远程协助」即可对我发起远程协助\n设备ID：976 035 642\n设备验证码：A0I1O678"
+    },
+    {
+      "name": "non-ascii-code",
+      "text": "【LandRemote】完整复制本消息，打开 LandRemote「远程协助」即可对我发起远程协助\n设备ID：976 035 642\n设备验证码：KBCD2345"
+    },
+    {
+      "name": "zero-width",
+      "text": "【LandRemote】完整复制本消息，打开 LandRemote「远程协助」即可对我发起远程协助\n设备ID：976 035 642\n设备验证码：ABCD2345\u200b"
+    },
+    {
+      "name": "bidi",
+      "text": "【LandRemote】完整复制本消息，打开 LandRemote「远程协助」即可对我发起远程协助\u202e\n设备ID：976 035 642\n设备验证码：ABCD2345"
+    },
+    {
+      "name": "nul",
+      "text": "【LandRemote】完整复制本消息，打开 LandRemote「远程协助」即可对我发起远程协助\n设备ID：976 035 642\n设备验证码：ABCD2345\u0000"
+    },
+    {
+      "name": "bom",
+      "text": "\ufeff【LandRemote】完整复制本消息，打开 LandRemote「远程协助」即可对我发起远程协助\n设备ID：976 035 642\n设备验证码：ABCD2345"
+    },
+    {
+      "name": "embedded-bom",
+      "text": "【LandRemote】完整复制本消息，打开 LandRemote「远程协助」即可对我发起远程协助\n设备ID：976 035 642\n设备验证码：ABCD2345\ufeff"
+    },
+    {
+      "name": "too-many-lines",
+      "text": "【LandRemote】完整复制本消息，打开 LandRemote「远程协助」即可对我发起远程协助\n设备ID：976 035 642\n设备验证码：ABCD2345\n1\n2\n3\n4"
+    },
+    {
+      "name": "too-many-runes",
+      "text": "【LandRemote】完整复制本消息，打开 LandRemote「远程协助」即可对我发起远程协助\n设备ID：976 035 642\n设备验证码：ABCD2345\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "name": "too-many-bytes",
+      "text": "【LandRemote】完整复制本消息，打开 LandRemote「远程协助」即可对我发起远程协助\n设备ID：976 035 642\n设备验证码：ABCD2345\n字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字"
+    },
+    {
+      "name": "url-only",
+      "text": "landremote://assist?id=976035642&code=ABCD2345"
+    }
+  ]
+}
