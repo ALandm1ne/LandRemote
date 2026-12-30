@@ -2,14 +2,25 @@ package prefs
 
 import "encoding/json"
 
-// PeerOverride stores only choices made for this device. A nil member inherits
-// from the global settings, even after multiple disk round trips.
+// PeerOverride stores device-specific choices and the last outbound connection.
+// A nil preference inherits from the global settings. History never inherits.
 type PeerOverride struct {
-	Media    MediaOverride    `json:"media,omitzero"`
-	Viewport ViewportOverride `json:"viewport,omitzero"`
-	Audio    AudioOverride    `json:"audio,omitzero"`
-	Display  DisplayOverride  `json:"display,omitzero"`
-	Transfer TransferOverride `json:"transfer,omitzero"`
+	LastConnectedAt int64            `json:"lastConnectedAt,omitempty"`
+	LastRoute       string           `json:"lastRoute,omitempty"`
+	LastRTTMs       int              `json:"lastRttMs,omitempty"`
+	Media           MediaOverride    `json:"media,omitzero"`
+	Viewport        ViewportOverride `json:"viewport,omitzero"`
+	Audio           AudioOverride    `json:"audio,omitzero"`
+	Display         DisplayOverride  `json:"display,omitzero"`
+	Transfer        TransferOverride `json:"transfer,omitzero"`
+}
+
+func (o PeerOverride) validHistory() bool {
+	switch o.LastRoute {
+	case "", "lan", "mesh", "direct", "signal":
+		return o.LastConnectedAt > 0 || o.LastConnectedAt == 0 && o.LastRoute == "" && o.LastRTTMs <= 0
+	}
+	return false
 }
 
 // Absent flags inherit. An explicit null must not turn a damaged sharing

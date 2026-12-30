@@ -20,6 +20,50 @@ func readFile(t *testing.T, path string) []byte {
 	return b
 }
 
+func TestStoreConnectionSummary(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "prefs.json")
+	const legacy = `{"version":1,"peers":{"host":{"transfer":{"clipboardSync":false}}}}`
+	if err := os.WriteFile(path, []byte(legacy), 0600); err != nil {
+		t.Fatal(err)
+	}
+	read := func() PeerOverride {
+		t.Helper()
+		cfg, err := NewStore(path).LoadExisting()
+		if err != nil || cfg.ForPeer("host").Transfer.ClipboardSync {
+			t.Fatalf("lost sharing restriction, err=%v", err)
+		}
+		return cfg.Peers["host"]
+	}
+	o := read()
+	if o.LastConnectedAt != 0 || o.LastRoute != "" || o.LastRTTMs != 0 {
+		t.Fatal("legacy peer unexpectedly has history")
+	}
+	save := func() error {
+		return NewStore(path).Update(func(cfg *Config) error {
+			cfg.SetPeer("host", o)
+			return nil
+		})
+	}
+	o.LastConnectedAt, o.LastRTTMs = 1730000000, 21
+	for _, route := range []string{"", "lan", "mesh", "direct", "signal"} {
+		o.LastRoute = route
+		if err := save(); err != nil || !reflect.DeepEqual(read(), o) {
+			t.Fatalf("route %q did not round-trip, err=%v", route, err)
+		}
+	}
+	o.LastRoute = "signal/untrusted"
+	before := readFile(t, path)
+	if save() == nil || !bytes.Equal(before, readFile(t, path)) {
+		t.Fatal("saved a noncanonical route")
+	}
+	if err := os.WriteFile(path, bytes.Replace(before, []byte(`"signal"`), []byte(`"signal/untrusted"`), 1), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(); got.LastConnectedAt != 0 || got.LastRoute != "" || got.LastRTTMs != 0 {
+		t.Fatal("untrusted history was projected")
+	}
+}
+
 func TestStoreRoundTrip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state", "prefs.json")
 	s := NewStore(path)

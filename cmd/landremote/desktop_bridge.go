@@ -29,6 +29,7 @@ type desktopRequest struct {
 	ServiceAction   string `json:"-"`
 	launch          *qtViewerLaunch
 	viewportEdit    *qtViewportEdit
+	hostUpdate      *qtHostUpdateIntent
 	PreflightID     string                 `json:"-"`
 	UpdateRequestID string                 `json:"-"`
 	ReleaseID       string                 `json:"-"`
@@ -60,6 +61,9 @@ type desktopRequest struct {
 	ReadOnly            bool               `json:"readOnly,omitempty"`
 }
 type desktopDevice struct {
+	LastConnectedAt      int64           `json:"lastConnectedAt,omitempty"`
+	LastRoute            string          `json:"lastRoute,omitempty"`
+	LastRTTMs            int             `json:"lastRttMs,omitempty"`
 	FirewallBlocked      bool            `json:"firewallBlocked,omitempty"`
 	CanAttemptViewer     bool            `json:"canAttemptViewer,omitempty"`
 	CanFileManager       bool            `json:"canFileManager"`
@@ -157,6 +161,9 @@ func parseDesktopRequest(line []byte) (desktopRequest, bool) {
 		return q, false
 	}
 	switch header.Op {
+	case "request_host_update":
+		intent, err := decodeHostUpdateIntent(line)
+		return desktopRequest{Version: 1, Op: header.Op, hostUpdate: &intent}, err == nil
 	case "get-cache-info", "clear-cache", "get-firewall-status", "repair-firewall":
 		var msg struct {
 			Version int    `json:"v"`
@@ -716,6 +723,9 @@ func (b *desktopBridge) handle(ctx context.Context, q desktopRequest) desktopRep
 	}
 	if b.launch != nil && (b.launch.enhanced || q.Op == "start") && !b.launch.parent.live() {
 		return idleDesktopReply("identity-changed", "无法验证工作台进程")
+	}
+	if q.Op == "request_host_update" {
+		return b.requestHostUpdate(q.hostUpdate)
 	}
 	var reply desktopReply
 	if b.managed != nil {
