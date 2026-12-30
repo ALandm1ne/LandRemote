@@ -102,6 +102,11 @@ Item {
             tryCompare(detail, "truncated", true)
             compare(detailTip.contentItem.textFormat, Text.PlainText)
             verify(detailTip.contentItem.text.includes(output.activeName))
+            output.errorText = "所选设备不可用"
+            compare(detail.color, Views.Theme.warningText)
+            verify(detailTip.contentItem.text.includes(output.activeName))
+            verify(detailTip.contentItem.text.includes("已回退默认"))
+            verify(detailTip.contentItem.text.includes(output.errorText))
         }
         function test_singleSelectionDuringRefresh() {
             const picker = findChild(output, "audioOutputPicker")

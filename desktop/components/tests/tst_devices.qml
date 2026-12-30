@@ -26,6 +26,7 @@ Item {
     SignalSpy { id: watch; target: page; signalName: "readOnlyRequested" }
     SignalSpy { id: reveal; target: page; signalName: "revealViewerRequested" }
     SignalSpy { id: selection; target: page; signalName: "selectionRequested" }
+    SignalSpy { id: settingsRequests; target: page; signalName: "settingsRequested" }
     SignalSpy { id: clipboard; target: page; signalName: "clipboardRequested" }
     SignalSpy { id: transfer; target: page; signalName: "fileTransferRequested" }
     SignalSpy { id: superScreen; target: page; signalName: "superScreenRequested" }
@@ -37,6 +38,7 @@ Item {
         function init() {
             page.devices = []; page.selectedId = ""; page.settingsEnabled = true
             refreshRequests.clear()
+            settingsRequests.clear()
             start.clear(); watch.clear(); reveal.clear(); selection.clear()
             clipboard.clear(); transfer.clear(); superScreen.clear(); media.clear(); send.clear(); unpair.clear()
         }
@@ -45,7 +47,85 @@ Item {
             page.refreshing = false
             page.sidebarFooter = null; page.canvasFooter = null; page.managedContent = null
             page.actionsEnabled = true
+            page.showingAssistance = false
+            page.updateAvailable = false
             harness.width = 800; harness.height = 480
+        }
+        function test_unifiedSidebar() {
+            const assistance = findChild(page, "startAssistance")
+            const settings = findChild(page, "openSettings")
+            const heading = findChild(page, "myDevices")
+            const panel = findChild(page, "assistancePanel")
+            const list = findChild(page, "deviceList")
+            compare(heading.text, "我的设备")
+            compare(findChild(page, "assistanceHeading").text, "远程协助")
+            compare(assistance.text, "开始协助")
+            compare(settings.text, "设置")
+            compare(settings.y + settings.height, harness.height - Views.Theme.spacingSm)
+            mouseClick(assistance)
+            verify(assistance.selected && panel.visible && !findChild(page, "emptyPairButton").visible)
+            mouseClick(heading)
+            verify(!panel.visible && findChild(page, "emptyPairButton").visible)
+            page.devices = Array.from({length: 16}, (_, i) => ({deviceId: "p" + i, name: "工作站 " + i, phase: "ready"}))
+            page.selectedId = "p0"
+            page.updateAvailable = true
+            tryVerify(() => !!list.itemAtIndex(0) && list.contentHeight > list.height)
+            verify(list.y + list.height <= assistance.y && assistance.y + assistance.height < settings.y)
+            verify(settings.updateDot)
+            for (const width of [800, 540]) {
+                harness.width = width
+                waitForRendering(page)
+                tryVerify(() => !!list.itemAtIndex(0), 1000, "Selected device remains in view at " + width)
+                mouseClick(assistance)
+                verify(panel.visible && !findChild(page, "deviceAction").visible)
+                verify(!list.itemAtIndex(0).selected)
+                compare(page.selectedId, "p0")
+                mouseClick(settings)
+                mouseClick(list.itemAtIndex(0))
+                verify(!panel.visible && list.itemAtIndex(0).selected)
+            }
+            compare(settingsRequests.count, 2)
+            compare(start.count + watch.count + reveal.count, 0)
+            mouseClick(assistance)
+            page.managedContent = serviceCard
+            verify(!panel.visible && !assistance.enabled && settings.enabled)
+        }
+        function test_lastConnection() {
+            const row = {deviceId: "p", phase: "connected", name: "工作站", fileTransfer: true,
+                         canSendFiles: true, canFileManager: true}
+            page.selectedId = "p"
+            const summary = findChild(page, "lastConnectionSummary")
+            for (const value of [undefined, null, 0, -1, "2026-01-01", Infinity]) {
+                page.devices = [Object.assign({}, row, {lastConnectedAt: value, lastRoute: "lan", lastRttMs: 4})]
+                verify(!summary.visible && !summary.text)
+            }
+            const time = Date.now() - 125 * 60000
+            page.devices = [Object.assign({}, row, {lastConnectedAt: time})]
+            tryCompare(summary, "text", "上次连接 · 2 小时前")
+            compare(summary.font.family, Views.Theme.monoFontFamily)
+            page.devices = [Object.assign({}, row, {lastConnectedAt: Math.floor(time / 1000), lastRoute: "LAN", lastRttMs: 4})]
+            compare(summary.text, "上次连接 · 2 小时前 · 局域网 · 4 ms")
+            harness.width = 540
+            waitForRendering(page)
+            verify(!summary.truncated)
+            for (const name of ["deviceAction", "sendFiles", "openFileManagerBtn"]) {
+                const button = findChild(page, name)
+                verify(button.visible && button.width >= button.implicitWidth)
+                verify(button.mapToItem(page, 0, 0).y > summary.mapToItem(page, 0, summary.height).y)
+                verify(button.mapToItem(page, button.width, 0).x <= harness.width)
+            }
+            page.devices = [Object.assign({}, row, {lastConnectedAt: time, lastRoute: "relay", lastRttMs: -1})]
+            compare(summary.text, "上次连接 · 2 小时前 · 中继")
+            page.devices = [row]
+            verify(!summary.visible && !summary.text)
+        }
+        function test_deviceProblems() {
+            for (const [phase, tone] of [["waiting", "neutral"], ["blocked", "warning"], ["error", "danger"], ["failed", "danger"]]) {
+                page.devices = [{ deviceId: "peer", name: "工作站", phase: phase }]
+                page.selectedId = "peer"
+                compare(findChild(page, "deviceStatus").tone, tone)
+                verify(!findChild(page, "deviceAction").enabled)
+            }
         }
         function test_refreshSpinAnimation() {
             const button = findChild(page, "refreshDevices")

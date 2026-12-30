@@ -11,6 +11,7 @@ Popup {
     property string deviceName: ""
     property var actions: []
     property var viewerShortcuts: ({})
+    property var remoteHostUpdate: null
     property bool fileManagerAvailable: false
     property QtObject viewport: null
     property Item returnFocusTo: null
@@ -63,6 +64,8 @@ Popup {
                 title: qsTr("会话控制中心")
                 deviceName: panel.deviceName
                 viewerShortcuts: panel.viewerShortcuts
+                remoteHostUpdate: panel.remoteHostUpdate
+                canRequestHostUpdate: panel.remoteHostUpdate?.eligible === true
                 actions: panel.actions
                 actionsAvailable: !!panel.sessionId
                 fileManagerAvailable: panel.fileManagerAvailable

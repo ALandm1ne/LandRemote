@@ -29,7 +29,8 @@ Views.KleinDialog {
         && (host ? !direct || portValid : codeValid && (!direct || addressValid))
     property bool checkCode: false
     property bool retrying: false
-    allowOutsideDismiss: idle && !submitted && !code.text && !address.text && !port.text && !label.text
+    // Changing role or transport is input too. Closing is always explicit.
+    allowOutsideDismiss: false
     title: paired ? qsTr("核对安全码") : waiting ? qsTr("一次性配对码")
         : phase === "failed" ? qsTr("配对失败") : qsTr("配对新设备")
     // Normal pairing exposes a short ID. Only the device list provides a revocable full ID.
@@ -58,7 +59,10 @@ Views.KleinDialog {
     }
     onPhaseChanged: {
         if (phase !== "idle") submitted = false
-        if (phase === "waiting") addressIndex = 0
+        if (phase === "waiting") {
+            addressIndex = 0
+            addressDisclosure.expanded = false
+        }
         if (visible) scroll.contentItem.contentY = 0
     }
 
@@ -289,11 +293,16 @@ Views.KleinDialog {
             ColumnLayout {
                 visible: dialog.waiting && dialog.info.transport === "direct"
                 Layout.fillWidth: true
-                Hint { text: dialog.endpoints.length ? qsTr("同局域网设备只需输入配对码即可自动发现；跨网段请同时发送下方地址。")
-                                                     : qsTr("同局域网设备只需输入配对码即可自动发现。") + (dialog.info.notice || "") }
-                Hint { visible: dialog.endpoints.length > 0; text: qsTr("直连地址（可选）") }
-                RowLayout {
+                Hint { text: qsTr("同一局域网内输入配对码即可自动发现。") + (!dialog.endpoints.length ? dialog.info.notice || "" : "") }
+                Views.KleinDisclosure {
+                    id: addressDisclosure
+                    objectName: "pairAddressDisclosure"
                     visible: dialog.endpoints.length > 0
+                    text: qsTr("直连地址")
+                    detail: qsTr("跨网段时一并发送")
+                }
+                RowLayout {
+                    visible: addressDisclosure.visible && addressDisclosure.expanded
                     CopyField {
                         id: endpoint
                         objectName: "pairEndpointField"
@@ -334,7 +343,7 @@ Views.KleinDialog {
                 }
                 Hint {
                     text: dialog.canUnpair ? qsTr("请核对两端的 6 位数字。若不一致，请立即解除配对，切勿连接。")
-                        : qsTr("若两端的 6 位数字不一致，切勿连接。未找到唯一匹配的设备，请在“配对与身份”中管理配对。")
+                        : qsTr("若两端的 6 位数字不一致，切勿连接。未找到唯一匹配的设备，请在“常规与权限”中管理配对。")
                 }
             }
             Hint {

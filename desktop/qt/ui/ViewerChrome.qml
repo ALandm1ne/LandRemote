@@ -70,20 +70,24 @@ Item {
     }
 
     // Passive video overlay. Never enter local UI mode or intercept remote input.
-    Timer {
-        id: exitHintTimer
-        interval: 2800
+    SequentialAnimation {
+        id: exitHintAnimation
+        PropertyAction { target: exitHint; property: "opacity"; value: 1 }
+        PauseAnimation { duration: 2400 }
+        NumberAnimation { target: exitHint; property: "opacity"; to: 0; duration: Views.Theme.motion }
     }
     Connections {
         target: chrome.root
         function onVisibilityChanged() {
-            if (chrome.root.visibility === Window.FullScreen) exitHintTimer.restart()
-            else exitHintTimer.stop()
+            if (chrome.root.visibility === Window.FullScreen) exitHintAnimation.restart()
+            else exitHintAnimation.stop()
         }
     }
     Views.PlainLabel {
+        id: exitHint
         objectName: "fullscreenExitHint"
-        visible: exitHintTimer.running
+        visible: exitHintAnimation.running
+        onTextChanged: if (chrome.root.visibility === Window.FullScreen) exitHintAnimation.restart()
         enabled: false
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.bottom: parent.bottom
@@ -342,6 +346,11 @@ Item {
         contentItem: Views.ControlCenterContent {
             viewport: client
             viewerShortcuts: client.shortcuts
+            // Prefer a live decision over the one-use viewerSession snapshot.
+            remoteHostUpdate: client["remoteHostUpdate"] ?? client.session.remoteHostUpdate
+                ?? root.descriptor.remoteHostUpdate
+            canRequestHostUpdate: root.canControl && client.session.phase === "connected"
+                && typeof client["requestRemoteHostUpdate"] === "function"
             fileManagerName: "viewerFileManager"
             fileManagerAvailable: root.canControl && client.session.phase === "connected" && root.fileManagerAvailable
             onFileManagerRequested: {
@@ -355,7 +364,11 @@ Item {
             ]
             onActionRequested: action => {
                 if (action === "disconnect") root.finish(true)
-                else if (action === "sas" && root.canControl) {
+                else if (action === "remoteHostUpdate" && actionsAvailable && canRequestHostUpdate
+                         && remoteHostUpdate?.eligible === true) {
+                    quickSettingsMenu.close()
+                    client["requestRemoteHostUpdate"]()
+                } else if (action === "sas" && root.canControl) {
                     quickSettingsMenu.close()
                     client.sas()
                 }
@@ -365,6 +378,7 @@ Item {
                     actionKey: "fullscreen"
                     id: fullscreenButton
                     objectName: "fullscreenButton"
+                    enabled: root.canEnterFullscreen
                     horizontalPadding: 10; implicitHeight: 30
                     text: root.titleBarVisible ? qsTr("进入全屏") : qsTr("退出全屏")
                     onClicked: {
@@ -408,6 +422,10 @@ Item {
             navigation: Views.KleinGroup {
                 variant: "plain"
                 padding: Views.Theme.spaceSM
+                MenuCaption {
+                    visible: !root.canEnterFullscreen
+                    text: qsTr("系统托盘不可用，请先在设置中启用全屏快捷键。")
+                }
                 MenuLink {
                     objectName: "qualityButton"; glyph: "sliders"; text: qsTr("画质")
                     summary: (root.media.bitrateMbps ? root.media.bitrateMbps + " Mbps" : qsTr("自动"))
@@ -563,6 +581,7 @@ Item {
         MenuCaption {
             visible: !!text; padding: 8
             text: root.media.notice || ""
+            color: Views.Theme.warningText
             background: Rectangle {
                 color: Views.Theme.warningBg; border.color: Views.Theme.warningBorder; radius: Views.Theme.smallRadius
             }

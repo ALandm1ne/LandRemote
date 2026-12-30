@@ -56,7 +56,14 @@ Item {
         return null
     }
     readonly property bool valid: editable && !invalidProfile
-    readonly property string validationError: invalidProfile ? invalidProfile.issue.message : qsTr("当前无法编辑连接配置。")
+    readonly property string validationError: {
+        if (!invalidProfile) return qsTr("当前无法编辑连接配置。")
+        if (profiles.length === 1) return invalidProfile.issue.message
+        const name = (profiles[invalidProfile.index]?.name || "").trim()
+        const label = name && name.length <= 20 ? qsTr("「%1」").arg(name)
+                                               : qsTr("第 %1 项 · ").arg(invalidProfile.index + 1)
+        return label + invalidProfile.issue.message
+    }
     readonly property var result: bridge.signalProbe || ({})
     readonly property bool probing: probeRequested || result.running === true
     readonly property bool confirming: bundleDialog.visible || selector.popup.visible
@@ -822,7 +829,7 @@ Item {
             objectName: "signalCampusHint"
             visible: pane.showReport && pane.current.id === "builtin-default"
                 && pane.result.profileId === pane.current.id && !pane.probing && !pane.result.ok && !pane.result.cancelled
-            text: qsTr("默认内测信令公开可用，配对请求受频率限制。同一局域网内选择「局域网 / 直连」，只需配对码即可配对，之后会自动发现设备，无需配置端点。")
+            text: qsTr("默认内测信令公开可用，配对请求受频率限制。同一局域网内选择「局域网直连」，只需配对码即可配对，之后会自动发现设备，无需配置端点。")
         }
         Row {
             visible: pane.stage >= 0 && !!pane.result.observed_pin
@@ -921,33 +928,32 @@ Item {
                         + (missing.length ? qsTr("有 %1 项需要本机令牌或 TURN 密码，请在保存前核对。").arg(missing.length) : "")
                 }
             }
-            Row {
-                Item { Layout.fillWidth: true }
-                Views.ViewButton {
-                    objectName: "signalBundleAction"
-                    text: bundleDialog.exporting ? qsTr("复制") : bundleDialog.preview ? qsTr("载入草稿") : qsTr("预览")
-                    variant: "primary"
-                    enabled: bundleDialog.exporting || (!pane.bridge.busy && !!area.text.trim() && pane.editable)
-                    onClicked: {
-                        if (bundleDialog.exporting) {
-                            area.selectAll()
-                            area.copy()
-                        } else if (!bundleDialog.preview) {
-                            bundleDialog.waiting = true
-                            pane.bridge.previewSignalImport(area.text)
-                        } else {
-                            pane.clearSecret()
-                            pane.load(bundleDialog.preview)
-                            pane.imported = true
-                            bundleDialog.close()
-                            pane.contentItem.contentY = 0
-                        }
+        }
+        footer: Views.KleinDialogActions {
+            Views.ViewButton {
+                objectName: "signalBundleClose"
+                text: bundleDialog.exporting ? qsTr("关闭") : qsTr("取消")
+                onClicked: bundleDialog.close()
+            }
+            Views.ViewButton {
+                objectName: "signalBundleAction"
+                text: bundleDialog.exporting ? qsTr("复制") : bundleDialog.preview ? qsTr("载入草稿") : qsTr("预览")
+                variant: "primary"
+                enabled: bundleDialog.exporting || (!bundleDialog.waiting && !pane.bridge.busy && !!area.text.trim() && pane.editable)
+                onClicked: {
+                    if (bundleDialog.exporting) {
+                        area.selectAll()
+                        area.copy()
+                    } else if (!bundleDialog.preview) {
+                        bundleDialog.waiting = true
+                        pane.bridge.previewSignalImport(area.text)
+                    } else {
+                        pane.clearSecret()
+                        pane.load(bundleDialog.preview)
+                        pane.imported = true
+                        bundleDialog.close()
+                        pane.contentItem.contentY = 0
                     }
-                }
-                Views.ViewButton {
-                    objectName: "signalBundleClose"
-                    text: bundleDialog.exporting ? qsTr("关闭") : qsTr("取消")
-                    onClicked: bundleDialog.close()
                 }
             }
         }

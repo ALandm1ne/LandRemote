@@ -94,15 +94,25 @@ QtObject {
     readonly property int cardRadius: 10
     readonly property int largeRadius: 12
 
-    readonly property int spaceXS: 4
-    readonly property int spaceSM: 8
-    readonly property int spaceMD: 12
-    readonly property int spaceLG: 16
+    readonly property int spacingXs: 4
+    readonly property int spacingSm: 8
+    readonly property int spacingMd: 12
+    readonly property int spacingLg: 16
+    readonly property int groupSpacing: spacingLg
+    readonly property int controlHeightSm: 28
+    readonly property int controlHeightMd: 32
+    readonly property int controlHeightLg: 34
+
+    // Existing controls use the original names for these same measures.
+    readonly property int spaceXS: spacingXs
+    readonly property int spaceSM: spacingSm
+    readonly property int spaceMD: spacingMd
+    readonly property int spaceLG: spacingLg
     readonly property int spaceXL: 20
     readonly property int spaceXXL: 24
-    readonly property int compactControlHeight: 28
-    readonly property int controlHeight: 32
-    readonly property int primaryActionHeight: 34
+    readonly property int compactControlHeight: controlHeightSm
+    readonly property int controlHeight: controlHeightMd
+    readonly property int primaryActionHeight: controlHeightLg
     readonly property int rowHeight: 42
     readonly property int dialogPadding: spaceXL
     readonly property int dialogActionSpacing: spaceSM

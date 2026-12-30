@@ -5,6 +5,7 @@ ColumnLayout {
     id: group
     property string title: ""
     property string caption: ""
+    property bool flat: false
     property string variant: "grouped"
     property int padding: 14
     property int verticalPadding: Theme.spaceXS
@@ -27,7 +28,7 @@ ColumnLayout {
         implicitHeight: body.implicitHeight + group.verticalPadding * 2
         radius: Theme.cardRadius
         color: group.variant === "transparent" ? "transparent" : Theme.groupSurface
-        border.width: group.variant === "grouped" ? 1 : 0
+        border.width: group.variant === "grouped" && !group.flat ? 1 : 0
         border.color: Theme.line
         ColumnLayout {
             id: body

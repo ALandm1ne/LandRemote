@@ -108,10 +108,10 @@ All measurements are logical pixels. Use these `Theme` tokens for new layouts.
 
 | Spacing | px | Control or dialog | px |
 | --- | ---: | --- | ---: |
-| `spaceXS` | 4 | `compactControlHeight` | 28 |
-| `spaceSM` | 8 | `controlHeight` | 32 |
-| `spaceMD` | 12 | `primaryActionHeight` | 34 |
-| `spaceLG` | 16 | `rowHeight` | 42 |
+| `spacingXs` / `spaceXS` | 4 | `controlHeightSm` / `compactControlHeight` | 28 |
+| `spacingSm` / `spaceSM` | 8 | `controlHeightMd` / `controlHeight` | 32 |
+| `spacingMd` / `spaceMD` | 12 | `controlHeightLg` / `primaryActionHeight` | 34 |
+| `spacingLg` / `spaceLG` / `groupSpacing` | 16 | `rowHeight` | 42 |
 | `spaceXL` | 20 | `dialogPadding` | 20 |
 | `spaceXXL` | 24 | `dialogActionSpacing` | 8 |
 
@@ -125,15 +125,15 @@ Use `controlHeight` for aligned dialog actions and `primaryActionHeight` for the
 
 ### 4.3 Apple-Tactile Primitives (`desktop/components/`)
 - **`KleinFocusRing`** draws a 2px `focusRing` stroke with a 3px outward offset. Bind `focused` to the control’s `visualFocus`, or `activeFocus` for a text field. Match `cornerRadius` to the outlined shape. Reserve room for the ring at clipped edges.
-- **`KleinCheckbox`** uses a 16×16 square with a 4px radius and vector checkmark. Use `text` and optional `description` for a suppression choice or independent option. The whole row toggles, with at least 28px of hit height. Give an unlabelled option an accessible name.
+- **`KleinCheckbox`** uses a 16×16 square with a 4px radius and vector checkmark. Use `text` and optional `description` for an independent option. The entire row toggles, with at least 28px of hit height. Support Space, Return and keypad Enter. Give an unlabelled option an accessible name.
 - **`KleinSwitch`** represents a binary choice with a 38×22 track and 18px thumb. **`KleinSlider`** uses a 4px track and 16px thumb. Both share hover, press and disabled colors and knob feedback. The owning pane determines when a change is saved.
 - **`KleinSegmented`** presents one choice per group with a 120ms sliding thumb. Left and Right move focus and emit `chosen(value)`, skipping disabled choices. The caller supplies `currentValue` and can set a contextual `Accessible.name`.
 - **`KleinComboBox`** handles longer lists. Bind the selected index to the model and the stored value, and handle `activated` for user changes. **`KleinToolTip`** shows truncated values and menu choices as plain text. A healthy `AudioOutputSelector` occupies one row. Show routing details only for missing devices, fallback or errors.
 - **`KleinDisclosure`** uses a full `rowHeight` toggle, a chevron, an optional `detail` summary and an accessible expanded state. Bind the detail section’s visibility to `expanded`. Reveal hidden fields before focusing a validation error.
-- **`KleinGroup.variant`** defaults to `grouped` with a subtle hairline. Use `plain` for a borderless inset fill and `transparent` for spacing alone in dialogs and popovers.
+- **`KleinGroup.variant`** defaults to `grouped` with a subtle hairline. Use `flat: true` or `variant: "plain"` for a borderless inset fill and `transparent` for spacing alone in dialogs and popovers.
 - **`KleinDialog.dialogRole`** supports `alert` for confirmations, `form` (default) for editing and `workspace` for larger tools. Their preferred widths are 420, 480 and 680px respectively, capped by the available window width. Alerts and forms use `dialogPadding`. Workspaces use `spaceLG`. Outside dismissal requires `allowOutsideDismiss`. Explicit `closePolicy` still takes precedence, including dirty-state guards. Supply a single implicit-height layout through `body` to scroll within `maximumHeight` while the header and footer stay in place. An explicit `contentItem` owns its own scrolling.
 - **`KleinDialogActions`** goes in `footer`. Declare buttons in display order, right-aligned by default with `dialogActionSpacing`, a 72px minimum width and `controlHeight`. Set `balanced` for equal widths or provide a `leading` component for an auxiliary action.
-- **`ViewButton.role`** supports `primary`, `secondary`, `quiet` and `destructive`. Reserve the red border and tint for destructive actions. Quiet actions gain a neutral surface on hover or press. Legacy `primary`, `selected`, `highlighted` and `variant` bindings remain supported, including `danger`, `quiet-danger`, `ghost` and `dark`. An explicit `variant` takes precedence over `role`.
+- **`ViewButton.role`** supports `primary`, `secondary`, `quiet` and `destructive`. Default destructive buttons use red ink and a neutral border. Set `highConsequence` on irreversible confirmations such as deleting remote files or discarding a checkpoint. Quiet actions gain a neutral surface on hover or press. Legacy `primary`, `selected`, `highlighted` and `variant` bindings remain supported, including `danger`, `quiet-danger`, `ghost` and `dark`. An explicit `variant` takes precedence over `role`.
 - **`PlainLabel.textRole`** defaults to `body`. Use `caption` for metadata, `numeric` for tabular readouts and `mono` for technical strings. Keep peer and host text in `Text.PlainText`.
 - **`KleinProgress`** uses `indeterminate` while preparing a transfer with unknown progress. Switch to the measured fraction once available. **`TransferFormat.size`** and **`TransferFormat.speed`** share 1024-based units from B through PB, with whole bytes, one decimal for larger units and `/s` for rates.
 - **`StatusBadge.mode`** defaults to `dot` with a 6px indicator and quiet text. Reserve `pill` for a standalone state. Use the `warning` or `danger` tone for problems. The existing `pill` boolean remains supported.
@@ -151,11 +151,15 @@ Use `controlHeight` for aligned dialog actions and `primaryActionHeight` for the
 ## 5. View Blueprints
 
 1. **Main Workbench (`Main.qml` + `DeviceWorkspace.qml`)**:
-   - `40px` frameless titlebar: brand mark + `LandRemote` left; theme toggle, `+` pair icon/action, `设置` button, Win32 window controls right.
-   - Resizable dual-pane (`~208px` sidebar default, collapses cleanly `<720px` so `540px` minimum width never cramps):
-     - Sidebar: `我的设备` + inline refresh icon + `+` pair trigger + compact `50px` device rows with `3px` Klein-blue active pill, status dot, and subtle secondary connection hint.
-     - Right canvas: compact device header (device name `20px` DemiBold + status dot + metadata left; primary `进入桌面` + subtle `只读观察` + `文件管理` right), followed by macOS-style `KleinGroup` inset sections (`连接偏好`, `画质与音频` disclosure row) with indented `1px` dividers.
-   - The 30px status bar shows service and sharing state. During inbound control, the `InboundBanner` keeps `切换为仅观看` and `停止共享` in reach.
+   - Keep the brand at the left of the 40px title bar. The update action, theme toggle and Win32 window controls sit on the right.
+   - Windows and the planned SwiftUI client share the same navigation order. The 204px sidebar resizes from 176 to 280px. Below 720px it becomes a horizontal device strip with accessible assistance and settings icons.
+     1. **我的设备** contains refresh, a pairing shortcut when populated, and 50px device rows. Use a neutral selection with a 3px Klein blue indicator. With no devices, put the only pairing action on the canvas.
+     2. **远程协助** contains **开始协助**. Selecting it retains the selected device and shows the v0.3.7 placeholder. It never starts a session or reads the clipboard. Return through the device heading or a device row.
+     3. **设置** stays pinned above the status area and shows an update dot when applicable. Opening settings preserves the current page.
+   - The canvas header groups the 20px device name, state, metadata and optional connection history. Move actions to a second row when space is tight. Keep `进入桌面` primary. Group connection preferences and the media editor entry below.
+   - The 30px status bar expands for inbound control. Both `InboundBanner` and the tray offer `切换为仅观看` and `停止共享`. Keep the tray status label non-interactive. Waiting is neutral, blocked states use `warningText` and failures use danger ink.
+   - **关闭主窗口？** is a 420px alert with a suppression checkbox and one primary button, `隐藏到托盘`. Esc cancels. Return selects the safe default. On save failure show only `取消 / 仅本次执行 / 重试保存`. Explain whether exiting stops an active share.
+   - **配对新设备** separates role from transport. Keep the footer fixed while the form scrolls and require explicit dismissal. Hide the optional address behind a disclosure. Clear submitted codes, retain non-sensitive fields for retry and show the six-digit SAS with an explicit mismatch action.
 2. **Settings Dialog (`SettingsDialog.qml` + `MediaInteractPane.qml` + `UpdatePane.qml` + `SignalPane.qml` + `DiagPane.qml`)**:
    - The dialog fits within 720×580px. Its 172px sidebar becomes a single page selector below 640px of dialog width. Each detail pane scrolls independently. Keep the Windows Property Sheet footer in `确定` / `取消` / `应用` order and guard unsaved drafts on dismissal. Mark invalid pages in both navigation modes. A persistent inline message names the problem and `前往修正` opens the pane and focuses the affected field.
    - **常规与权限** groups appearance, close behavior and host permissions. Label service actions as immediate. Collapse cache cleanup, clearing all pairings and resetting device identity under `高级维护`.
@@ -166,18 +170,29 @@ Use `controlHeight` for aligned dialog actions and `primaryActionHeight` for the
    - **Device and session media** share `MediaPrefsEditor.qml`. Automatic bitrate uses value 0. Manual mode recalls the last value during editing, starting at 30 Mbps, with 15, 30 and 50 Mbps presets. The 1–300 Mbps slider and editable readout share one value. Commit numbers on Enter or focus loss. The frame cap menu includes matching the local display and custom 15–240 fps. Keep encoder and audio choices within their respective sections.
 3. **File Manager Dialog (`FileManagerDialog.qml`)**:
    - Unified dual-pane local + remote Windows explorer (`此电脑` / `C:\` / `D:\` + `此电脑 · 主目录 · 桌面 · 下载 · 文档` quick chips on both sides), crisp vector folder/drive/file icons, tabular byte sizes/speeds (`Inter` with `tnum`), auto-refresh on upload/download completion, and a transfer queue.
-   - `清空已完成` removes only `complete`, `skipped` and `cancelled` tasks. Failed tasks retain their checkpoints until the user resumes or chooses `放弃传输` for that row.
+   - At dialog widths up to 620px, switch between `主控端 / 被控端` with direction and destination always visible. Plain click replaces the selection, Ctrl toggles, Shift selects a range and Ctrl+A selects the active pane. Show counts and confirm remote deletion separately with `包含子项` unchecked.
+   - `清空已完成` uses the backend's locked `clear-tasks` filter for `complete` (UI also accepts `completed`), `skipped` and `cancelled`. Failed rows retain their checkpoints and expose `继续`, expandable error details and copy. `放弃传输` warns about loss of progress and defaults to Cancel. Only a confirmed, still-failed transfer sends a per-ID `cancel`. Preserve the string ID through queue changes.
 4. **Remote Viewer (`RemoteViewerWindow.qml`, `ViewerChrome.qml`, `StatusHud.qml`)**
    - Light/dark theme harmony on non-fullscreen `36px` titlebar (subtle hairline, refined status dot, `Inter` session clock with `tnum`, compact right-aligned tools).
    - `ViewerChrome` owns the Windows popups, local input handling and command dispatch. It shares `ControlCenterContent` with the reusable `SessionControlCenter` overlay. The 368px home view exposes fit, 1:1, fill, frequent actions and short page summaries. Gate actions by session capabilities and pin `断开连接` below a divider outside the scroll area.
    - In `画面与窗口`, show manual zoom, dimensions, panning and supported per-device startup and inheritance options. `状态浮窗` contains visibility, detail and `背景不透明度`. Keep playback, quality, clipboard and display controls on their own pages.
    - `DisplayControls` filters refresh rates by the chosen resolution. Mark the current values and the host-recommended DPI. Apply the valid edits together. Keep follow, restore, virtual display and cursor actions available according to the host state.
-   - Fullscreen hides the title bar. A passive hint shows the configured exit chord for 2.8 seconds or directs users to the native tray action `退出远控全屏` when disabled. Keep Esc available to remote applications.
+   - Fullscreen hides the title bar. A passive hint shows the configured exit chord or directs users to the native tray action `退出远控全屏` when disabled. Hold for 2.4 seconds and fade over 100ms. Preserve ordinary Esc for remote applications. If the shortcut is disabled and the tray is unavailable, prevent entry or restore the previous window.
    - `StatusHud` passes input through to the canvas. Use 104px in compact mode. In expanded mode measure visible telemetry in JetBrains Mono, grow from 156 to 264px and wrap longer rows. When space permits, reserve the HUD width as the Control Center opens. Keep the menu position stable during navigation and telemetry updates.
 
 ---
 
-## 6. Verification & Visual Critique Gate
+## 6. Optional snapshot fields
+
+Keep older clients functional when these fields are absent. The bridge must forward each optional field to the relevant QML map.
+
+| Source | Contract | UI behavior |
+| --- | --- | --- |
+| Selected device | Positive numeric `lastConnectedAt` in Unix seconds or milliseconds. Optional `lastRoute` string and nonnegative numeric `lastRttMs`. | Display a quiet monospace summary such as `上次连接 · 2 小时前 · 局域网 · 4 ms`. Omit missing fragments. Hide the line without a valid timestamp. |
+| `bridge.update` | `uacFreeEligible === true` | Explain installation through the system service. Keep the session interruption warning and existing preflight checks. An actual authorization request takes precedence. |
+| Viewer controller or `viewerSession` descriptor | `remoteHostUpdate.eligible === true` | Show the official host update notice in Control Center. Windows enables the action only for connected, authorized control with a callable `requestRemoteHostUpdate()`. The controller must recheck eligibility on request. |
+
+## 7. Verification & Visual Critique Gate
 
 Every UI iteration must pass:
 1. All automated tests (`qt_components`, `qt_shell_*`, `qt_frameless_win`, `qt_viewer_*`).

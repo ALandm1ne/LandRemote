@@ -16,6 +16,10 @@ Pane {
     property Component managedContent: null
     property bool actionsEnabled: true
     property bool settingsEnabled: true
+    property bool updateAvailable: false
+    property bool assistanceEnabled: !managedContent
+    property bool showingAssistance: false
+    onAssistanceEnabledChanged: if (!assistanceEnabled) showingAssistance = false
     property bool refreshEnabled: actionsEnabled
     property bool refreshing: false
     signal refreshRequested()
@@ -59,6 +63,8 @@ Pane {
         switch (row.phase) {
         case "offline": return qsTr("离线")
         case "waiting": return qsTr("等待就绪")
+        case "blocked": return qsTr("连接受阻")
+        case "failed": case "error": return qsTr("连接失败")
         case "connecting": return qsTr("正在连接")
         case "reconnecting": return qsTr("重连中")
         case "ready": return qsTr("在线就绪")
@@ -73,7 +79,8 @@ Pane {
         }
     }
     function phaseTone(row) {
-        if (row.phase === "reconnecting"
+        if (row.phase === "failed" || row.phase === "error") return "danger"
+        if (row.phase === "blocked" || row.phase === "reconnecting"
             || (row.phase === "connected" && row.deviceId === viewerDeviceId && viewerMode === "reconnecting"))
             return "warning"
         return row.phase === "ready" || row.phase === "connected" ? "online" : "neutral"
@@ -84,6 +91,32 @@ Pane {
     }
     readonly property string metadata: device
         ? [resolution(device.pixelWidth, device.pixelHeight), (device.detail || "").trim()].filter(Boolean).join(" · ") : ""
+    function connectionSummary(row, now) {
+        const timestamp = row?.lastConnectedAt
+        if (!Number.isFinite(timestamp) || timestamp <= 0) return ""
+        // Device snapshots may use Unix seconds or milliseconds.
+        const date = new Date(timestamp < 1e11 ? timestamp * 1000 : timestamp)
+        if (!Number.isFinite(date.getTime())) return ""
+        const minutes = Math.floor((now - date.getTime()) / 60000)
+        const age = minutes < 1 ? qsTr("刚刚")
+            : minutes < 60 ? qsTr("%1 分钟前").arg(minutes)
+            : minutes < 1440 ? qsTr("%1 小时前").arg(Math.floor(minutes / 60))
+            : minutes < 10080 ? qsTr("%1 天前").arg(Math.floor(minutes / 1440))
+            : Qt.formatDate(date, "yyyy-MM-dd")
+        const parts = [qsTr("上次连接"), age]
+        const route = typeof row.lastRoute === "string" ? row.lastRoute.trim() : ""
+        switch (route.toLowerCase()) {
+        case "lan": parts.push(qsTr("局域网")); break
+        case "direct": case "p2p": parts.push(qsTr("直连")); break
+        case "turn": case "relay": parts.push(qsTr("中继")); break
+        case "ipv6": parts.push("IPv6"); break
+        case "mesh": parts.push("Mesh"); break
+        default: if (route && route !== "unknown") parts.push(route)
+        }
+        if (Number.isFinite(row.lastRttMs) && row.lastRttMs >= 0)
+            parts.push(qsTr("%1 ms").arg(Math.round(row.lastRttMs)))
+        return parts.join(" · ")
+    }
     readonly property string mediaSummary: [
         prefs.bitrateMbps ? prefs.bitrateMbps + " Mbps" : qsTr("自动画质"),
         prefs.fpsCap ? prefs.fpsCap + " fps" : qsTr("匹配本机"),
@@ -100,12 +133,63 @@ Pane {
         Layout.preferredHeight: Theme.rowHeight
         trailingIndicator: true
     }
+    component NavigationBackground: Rectangle {
+        required property ViewButton button
+        radius: Theme.radius
+        color: button.down ? Theme.pressedSurface : button.selected ? Theme.rowSelected
+            : button.hovered ? Theme.hoverSurface : "transparent"
+        KleinFocusRing { focused: parent.button.visualFocus; offset: 0 }
+        Rectangle {
+            objectName: "selectionIndicator"
+            visible: parent.button.selected
+            width: 3; height: Math.min(26, parent.height - 8); radius: 1.5
+            anchors.verticalCenter: parent.verticalCenter
+            color: Theme.indicator
+        }
+    }
+    component NavigationButton: ViewButton {
+        id: nav
+        required property string glyph
+        property bool updateDot: false
+        width: page.horizontalList ? Theme.controlHeightMd : sidebar.width - 2 * Theme.spacingSm
+        height: page.horizontalList ? Theme.controlHeightMd : 36
+        role: "quiet"
+        horizontalPadding: page.horizontalList ? 0 : Theme.spacingMd
+        Accessible.name: text
+        ToolTip.visible: page.horizontalList && (hovered || visualFocus)
+        ToolTip.text: text
+        ToolTip.delay: 400
+        background: NavigationBackground { button: nav }
+        contentItem: RowLayout {
+            spacing: Theme.spacingSm
+            Icons.UtilityIcon {
+                implicitWidth: 18; implicitHeight: 18
+                Layout.alignment: Qt.AlignCenter
+                glyph: nav.glyph
+                ink: nav.selected ? Theme.indicator : nav.foreground
+            }
+            PlainLabel {
+                visible: !page.horizontalList
+                Layout.fillWidth: true
+                text: nav.text; font: nav.font
+                color: nav.enabled ? Theme.ink : Theme.muted
+            }
+        }
+        Rectangle {
+            visible: nav.updateDot
+            anchors.right: parent.right; anchors.rightMargin: page.horizontalList ? 2 : Theme.spacingMd
+            y: page.horizontalList ? 3 : (parent.height - height) / 2
+            width: 6; height: 6; radius: 3; color: Theme.indicator
+        }
+    }
 
     implicitWidth: 940
     implicitHeight: 520
     padding: 0
     background: Rectangle { color: Theme.canvas }
     contentItem: Item {
+        // Loader retains its geometry when a footer is detached.
+        readonly property real workspaceBottom: status.item ? status.y : height
         Loader {
             id: status
             anchors.left: parent.left; anchors.right: parent.right
@@ -116,23 +200,35 @@ Pane {
             id: sidebar
             objectName: "deviceSidebar"
             width: page.horizontalList ? parent.width : page.sidebarWidth
-            height: page.horizontalList ? (list.count ? 62 : page.managedContent ? 0 : 40) : status.y
+            height: page.horizontalList ? (list.count ? 62 : 40) : parent.workspaceBottom
             visible: height > 0
             color: Theme.sidebar
 
-            RowLayout {
+            ViewButton {
+                id: devicesHeading
+                objectName: "myDevices"
                 visible: !page.horizontalList || !list.count
-                x: 16; height: 40; spacing: 8
-                PlainLabel {
-                    text: qsTr("我的设备")
-                    font.weight: Font.DemiBold; font.pixelSize: Theme.compact
-                    color: Theme.secondary
-                }
-                PlainLabel {
-                    objectName: "deviceCount"
-                    visible: !page.managedContent
-                    text: list.count
-                    color: Theme.secondary; font.pixelSize: Theme.caption
+                x: Theme.spacingSm; y: Theme.spacingXs; height: Theme.controlHeightMd
+                horizontalPadding: Theme.spacingSm
+                text: qsTr("我的设备")
+                role: "quiet"
+                enabled: page.showingAssistance
+                onClicked: page.showingAssistance = false
+                contentItem: Row {
+                    spacing: Theme.spacingSm
+                    PlainLabel {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: devicesHeading.text
+                        font.weight: Font.DemiBold; font.pixelSize: Theme.compact
+                        color: devicesHeading.enabled ? Theme.ink : Theme.secondary
+                    }
+                    PlainLabel {
+                        anchors.verticalCenter: parent.verticalCenter
+                        objectName: "deviceCount"
+                        visible: !page.managedContent
+                        text: list.count
+                        color: Theme.secondary; font.pixelSize: Theme.caption
+                    }
                 }
             }
             ViewButton {
@@ -156,7 +252,8 @@ Pane {
             ViewButton {
                 id: refresh
                 objectName: "refreshDevices"
-                anchors.right: parent.right; anchors.rightMargin: 8
+                anchors.right: page.horizontalList ? assistance.left : parent.right
+                anchors.rightMargin: page.horizontalList ? Theme.spacingXs : Theme.spacingSm
                 y: page.horizontalList && list.count ? 17 : 6
                 width: 28; height: 28
                 padding: 0; leftPadding: 0; rightPadding: 0
@@ -260,17 +357,57 @@ Pane {
                 active: !page.horizontalList
                 sourceComponent: page.sidebarFooter
             }
+            PlainLabel {
+                id: assistanceHeading
+                objectName: "assistanceHeading"
+                visible: !page.horizontalList
+                x: Theme.spacingLg
+                y: list.y + (list.count ? list.height : Theme.controlHeightMd) + Theme.groupSpacing
+                height: Theme.controlHeightSm
+                verticalAlignment: Text.AlignVCenter
+                text: qsTr("远程协助")
+                font.pixelSize: Theme.compact; font.weight: Font.DemiBold
+                color: Theme.secondary
+            }
+            NavigationButton {
+                id: assistance
+                objectName: "startAssistance"
+                x: page.horizontalList ? settings.x - width - Theme.spacingXs : Theme.spacingSm
+                y: page.horizontalList ? settings.y : assistanceHeading.y + assistanceHeading.height
+                glyph: "assistance"
+                text: qsTr("开始协助")
+                Accessible.name: qsTr("远程协助，开始协助")
+                Accessible.checkable: true; Accessible.checked: selected
+                enabled: page.assistanceEnabled
+                selected: page.showingAssistance
+                onClicked: page.showingAssistance = true
+            }
+            NavigationButton {
+                id: settings
+                objectName: "openSettings"
+                x: page.horizontalList ? sidebar.width - width - Theme.spacingSm : Theme.spacingSm
+                y: page.horizontalList ? (sidebar.height - height) / 2
+                    : (toolbar.item ? toolbar.y : sidebar.height) - height - Theme.spacingSm
+                glyph: "gear"
+                text: qsTr("设置")
+                updateDot: page.updateAvailable
+                Accessible.description: updateDot ? qsTr("有可用更新") : ""
+                onClicked: page.settingsRequested()
+            }
             ListView {
                 id: list
                 objectName: "deviceList"
                 x: 8; y: page.horizontalList ? 6 : 40
                 width: page.horizontalList ? addDevice.x - x - 4 : sidebar.width - 16
-                // An inactive footer Loader can retain its last height after a resize.
-                height: Math.max(0, page.horizontalList ? sidebar.height - 2 * y : toolbar.y - y - 8)
+                // Leave the area immediately below a short list to the assistance entry.
+                readonly property int deviceRowHeight: 50
+                readonly property int listLimit: settings.y - y - assistanceHeading.height - assistance.height - 2 * Theme.groupSpacing
+                height: Math.max(0, page.horizontalList ? sidebar.height - 2 * y
+                    : Math.min(listLimit, count * (deviceRowHeight + spacing) - spacing))
                 orientation: page.horizontalList ? ListView.Horizontal : ListView.Vertical
                 clip: true; spacing: 4
                 // Fit whole rows in the narrow switcher. At 540 px four peers still fit.
-                readonly property int stripSlots: Math.max(1, Math.min(count, Math.floor((width + spacing) / (112 + spacing))))
+                readonly property int stripSlots: Math.max(1, Math.min(count, Math.floor((width + spacing) / (94 + spacing))))
                 readonly property int stripWidth: Math.min(150, Math.floor((width + spacing) / stripSlots) - spacing)
                 enabled: page.actionsEnabled
                 model: page.devices || []
@@ -278,7 +415,14 @@ Pane {
                 function showSelection() {
                     if (currentIndex >= 0) positionViewAtIndex(currentIndex, ListView.Contain)
                 }
-                onOrientationChanged: Qt.callLater(showSelection)
+                // A recycled delegate can still have the previous axis' size
+                // during a resize. Rebase the strip before revealing the peer.
+                function resetOrientation() {
+                    forceLayout()
+                    positionViewAtBeginning()
+                    showSelection()
+                }
+                onOrientationChanged: Qt.callLater(resetOrientation)
                 onCurrentIndexChanged: Qt.callLater(showSelection)
                 ScrollBar.vertical: ScrollBar { policy: page.horizontalList ? ScrollBar.AlwaysOff : ScrollBar.AsNeeded }
                 ScrollBar.horizontal: ScrollBar { policy: page.horizontalList ? ScrollBar.AsNeeded : ScrollBar.AlwaysOff }
@@ -286,26 +430,14 @@ Pane {
                     id: row
                     required property var modelData
                     width: page.horizontalList ? list.stripWidth : list.width
-                    height: 50
+                    height: list.deviceRowHeight
                     padding: 0; leftPadding: 14; rightPadding: 10
-                    selected: modelData.deviceId === page.selectedId
+                    selected: !page.showingAssistance && modelData.deviceId === page.selectedId
                     enabled: !!modelData.deviceId
                     text: modelData.name || qsTr("未命名设备")
                     Accessible.name: text + "，" + page.phaseName(modelData)
                     Accessible.checkable: true; Accessible.checked: selected
-                    background: Rectangle {
-                        radius: Theme.radius
-                        color: row.down ? Theme.pressedSurface : row.selected ? Theme.rowSelected
-                            : row.hovered ? Theme.hoverSurface : "transparent"
-                        border.color: row.visualFocus ? Theme.accent : "transparent"
-                        Rectangle {
-                            objectName: "selectionIndicator"
-                            visible: row.selected
-                            width: 3; height: 26; radius: 1.5
-                            anchors.verticalCenter: parent.verticalCenter
-                            color: Theme.indicator
-                        }
-                    }
+                    background: NavigationBackground { button: row }
                     contentItem: ColumnLayout {
                         spacing: 0
                         PlainLabel {
@@ -320,7 +452,10 @@ Pane {
                             tone: page.phaseTone(row.modelData)
                         }
                     }
-                    onClicked: page.selectionRequested(modelData.deviceId)
+                    onClicked: {
+                        page.showingAssistance = false
+                        page.selectionRequested(modelData.deviceId)
+                    }
                     TapHandler {
                         acceptedButtons: Qt.RightButton
                         onTapped: {
@@ -393,14 +528,35 @@ Pane {
             color: Theme.surface
             x: page.horizontalList ? 0 : sidebar.width
             y: page.horizontalList ? sidebar.height : 0
-            width: parent.width - x; height: Math.max(0, status.y - y)
+            width: parent.width - x; height: Math.max(0, parent.workspaceBottom - y)
 
             Loader {
                 anchors.fill: parent
                 sourceComponent: page.managedContent
             }
             ColumnLayout {
-                visible: !page.device && !page.managedContent
+                objectName: "assistancePanel"
+                visible: page.showingAssistance
+                anchors.centerIn: parent
+                width: Math.min(360, parent.width - 2 * page.gutter)
+                spacing: Theme.spacingMd
+                PlainLabel {
+                    Layout.alignment: Qt.AlignHCenter
+                    font.pixelSize: Theme.heading; font.weight: Font.DemiBold
+                    text: qsTr("远程协助")
+                }
+                PlainLabel {
+                    objectName: "assistanceDescription"
+                    Layout.fillWidth: true
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.Wrap
+                    lineHeight: 1.3
+                    color: Theme.secondary
+                    text: qsTr("临时远程协助将在下一版本（v0.3.7）上线，\n支持一键复制口令与剪贴板自动识别。")
+                }
+            }
+            ColumnLayout {
+                visible: !page.device && !page.managedContent && !page.showingAssistance
                 anchors.centerIn: parent
                 width: Math.max(0, Math.min(parent.width - 32, 360)); spacing: 8
                 PlainLabel {
@@ -428,7 +584,7 @@ Pane {
             }
             ScrollView {
                 id: details
-                visible: !!page.device && !page.managedContent
+                visible: !!page.device && !page.managedContent && !page.showingAssistance
                 enabled: page.actionsEnabled
                 anchors.fill: parent
                 clip: true; contentWidth: availableWidth
@@ -443,9 +599,11 @@ Pane {
                     spacing: 0
                     GridLayout {
                         Layout.fillWidth: true; Layout.minimumWidth: 0
-                        Layout.topMargin: Theme.spaceLG
-                        Layout.bottomMargin: Theme.spaceLG
-                        columns: width < Math.max(520, detailTitle.implicitWidth + deviceActions.implicitWidth + 24) ? 1 : 2
+                        Layout.topMargin: Theme.groupSpacing
+                        Layout.bottomMargin: Theme.groupSpacing
+                        readonly property real labelWidth: Math.max(detailTitle.implicitWidth, history.implicitWidth,
+                            connectionState.implicitWidth + (deviceMetadata.visible ? deviceMetadata.implicitWidth + 10 : 0))
+                        columns: width < Math.max(520, labelWidth + deviceActions.implicitWidth + Theme.spaceXXL) ? 1 : 2
                         columnSpacing: Theme.spaceLG
                         rowSpacing: Theme.spaceMD
                         ColumnLayout {
@@ -463,6 +621,7 @@ Pane {
                             RowLayout {
                                 Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 10
                                 StatusBadge {
+                                    id: connectionState
                                     objectName: "deviceStatus"
                                     tone: page.device ? page.phaseTone(page.device) : "neutral"
                                     text: page.device ? page.phaseName(page.device) : ""
@@ -486,6 +645,24 @@ Pane {
                                         }
                                     }
                                 }
+                            }
+                            PlainLabel {
+                                id: history
+                                objectName: "lastConnectionSummary"
+                                Layout.fillWidth: true; Layout.minimumWidth: 0
+                                visible: !!text
+                                property double now: Date.now()
+                                text: page.connectionSummary(page.device, now)
+                                textRole: "mono"
+                                font.pixelSize: Theme.caption
+                                color: Theme.secondary
+                                Timer {
+                                    interval: 60000; repeat: true; triggeredOnStart: true
+                                    running: history.visible
+                                    onTriggered: history.now = Date.now()
+                                }
+                                HoverHandler { id: historyHover }
+                                KleinToolTip { visible: history.truncated && historyHover.hovered; text: history.text }
                             }
                         }
                         RowLayout {

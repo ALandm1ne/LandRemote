@@ -16,6 +16,10 @@ CheckBox {
     padding: Theme.spaceXS
     spacing: Theme.spaceSM
     hoverEnabled: true
+    // Qt's Basic checkbox already handles Space. Use the same click path
+    // for both Enter keys so toggled() and the owning binding stay in sync.
+    Keys.onReturnPressed: event => { if (!event.isAutoRepeat) control.click() }
+    Keys.onEnterPressed: event => { if (!event.isAutoRepeat) control.click() }
     font.family: Theme.fontFamily
     font.pixelSize: Theme.body
     background: null

@@ -95,6 +95,7 @@ ColumnLayout {
     }
 
     Views.KleinGroup {
+        flat: true
         title: qsTr("画质与帧率")
         visible: editor.quality
         Views.KleinSwitch {
@@ -214,6 +215,7 @@ ColumnLayout {
         }
     }
     Views.KleinGroup {
+        flat: true
         title: qsTr("编码与色彩")
         visible: editor.quality
         PropertyRow {
@@ -268,6 +270,7 @@ ColumnLayout {
     }
 
     Views.KleinGroup {
+        flat: true
         title: qsTr("音频设置")
         visible: editor.audio
         verticalPadding: 8

@@ -81,8 +81,11 @@ ColumnLayout {
             const reason = errorText || qsTr("切换失败，继续使用原设备")
             return activeName ? qsTr("%1 · %2").arg(reason).arg(activeName) : reason
         }
+        if (status === "fallback") {
+            const route = qsTr("当前输出 · %1（已回退默认）").arg(playingName || qsTr("系统默认"))
+            return errorText ? route + " · " + errorText : route
+        }
         if (errorText) return errorText
-        if (status === "fallback") return qsTr("当前输出 · %1（已回退默认）").arg(playingName || qsTr("系统默认"))
         if (status === "playing" || status === "follow_default" || status === "active") {
             if (playingName) return qsTr("当前输出 · %1").arg(playingName)
             if (activeId) return qsTr("正在获取设备名称…")
@@ -163,8 +166,8 @@ ColumnLayout {
                 text: detail.text
                 visible: detailHover.hovered && detail.truncated
             }
-            color: selector.status === "failed" || selector.errorText ? Theme.danger
-                : selector.status === "fallback" ? Theme.warningText : Theme.secondary
+            color: selector.status === "fallback" ? Theme.warningText
+                : selector.status === "failed" || selector.errorText ? Theme.danger : Theme.secondary
         }
     }
 }

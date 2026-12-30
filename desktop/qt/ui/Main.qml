@@ -205,6 +205,7 @@ ApplicationWindow {
         RemoteViewerWindow {
             id: viewerWindow
             viewerShortcuts: root.bridge.viewerShortcuts
+            trayAvailable: root.shell.trayAvailable
             globalOutputId: root.bridge.audioOutputDeviceId
             fileManagerAvailable: !!root.bridge.fileManager.available
                 && root.bridge.fileManager.deviceId === descriptor.deviceId
@@ -538,27 +539,6 @@ ApplicationWindow {
                     root.bridge.setThemeMode(root.pendingTheme)
                 }
             }
-            Views.ViewButton {
-                id: openSettings
-                objectName: "openSettings"; text: qsTr("设置")
-                variant: "quiet"
-                implicitHeight: 30
-                horizontalPadding: 10
-                contentItem: Row {
-                    spacing: 6
-                    UtilityIcon {
-                        anchors.verticalCenter: parent.verticalCenter
-                        width: 16; height: 16
-                        glyph: "gear"; ink: openSettings.foreground
-                    }
-                    Views.PlainLabel {
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: openSettings.text; color: openSettings.foreground
-                        font: openSettings.font
-                    }
-                }
-                onClicked: settings.showPage(0)
-            }
         }
         // A disabled button does not receive hover events for its tooltip.
         Item {
@@ -685,6 +665,8 @@ ApplicationWindow {
         viewerMode: !root.viewer ? "" : root.viewer.reconnecting ? "reconnecting"
             : root.viewer.canControl ? "control" : root.viewer.descriptor.readOnly ? "readOnly" : ""
         actionsEnabled: root.bridge.controllerAvailable && !root.bridge.busy && !root.accessBlocked
+        assistanceEnabled: !root.managed && !root.accessBlocked
+        updateAvailable: root.hasUpdate
         managedContent: root.managed ? managedState : null
         canvasFooter: statusFooter
         refreshEnabled: actionsEnabled
@@ -733,7 +715,7 @@ ApplicationWindow {
                 RowLayout {
                     id: attempt
                     readonly property bool canTry: workspace.device?.canAttemptViewer === true
-                    visible: root.bridge.managedMode && !root.accessBlocked && workspace.phase === "unknown"
+                    visible: !workspace.showingAssistance && root.bridge.managedMode && !root.accessBlocked && workspace.phase === "unknown"
                         && workspace.device?.canAttemptViewer !== undefined
                     Layout.fillWidth: true; Layout.margins: 8
                     Views.PlainLabel {
@@ -899,21 +881,15 @@ ApplicationWindow {
                 }
             }
         }
-        footer: DialogButtonBox {
-            alignment: Qt.AlignRight
-            padding: 20; topPadding: 12; bottomPadding: 16; spacing: 8
-            background: Item {
-                Rectangle { x: 20; width: parent.width - 40; height: 1; color: Views.Theme.line }
+        footer: Views.KleinDialogActions {
+            Views.ViewButton {
+                text: qsTr("取消")
+                onClicked: deviceMedia.reject()
             }
             Views.ViewButton {
-                text: qsTr("取消"); implicitWidth: 76
-                DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
-            }
-            Views.ViewButton {
-                variant: "primary"; objectName: "saveDeviceMedia"; text: qsTr("保存")
-                implicitWidth: 76
+                role: "primary"; objectName: "saveDeviceMedia"; text: qsTr("保存")
                 enabled: root.bridge.controllerAvailable && !root.bridge.busy && !!workspace.device
-                DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
+                onClicked: deviceMedia.accept()
             }
         }
         onAccepted: {
@@ -931,17 +907,16 @@ ApplicationWindow {
         contentItem: ColumnLayout {
             Views.PlainLabel { text: qsTr("对方保存目录（可选）") }
             Views.KleinField { id: destDir; objectName: "transferDestDir"; Layout.fillWidth: true; placeholderText: qsTr("留空默认保存到对方下载目录") }
-            RowLayout {
-                Item { Layout.fillWidth: true }
-                Views.ViewButton { text: qsTr("取消"); onClicked: sendDialog.close() }
-                Views.ViewButton {
-                    text: qsTr("选择文件…"); primary: true
-                    onClicked: {
-                        const peer = sendDialog.peer, dir = destDir.text
-                        sendDialog.close()
-                        const paths = root.bridge.pickFiles()
-                        if (paths.length) root.bridge.sendFiles(peer, paths, dir)
-                    }
+        }
+        footer: Views.KleinDialogActions {
+            Views.ViewButton { text: qsTr("取消"); onClicked: sendDialog.close() }
+            Views.ViewButton {
+                text: qsTr("选择文件…"); role: "primary"
+                onClicked: {
+                    const peer = sendDialog.peer, dir = destDir.text
+                    sendDialog.close()
+                    const paths = root.bridge.pickFiles()
+                    if (paths.length) root.bridge.sendFiles(peer, paths, dir)
                 }
             }
         }
@@ -1048,7 +1023,10 @@ ApplicationWindow {
                 Layout.fillWidth: true; Layout.minimumWidth: 0
                 wrapMode: Text.Wrap; elide: Text.ElideNone; lineHeight: 1.3
                 color: Views.Theme.secondary
-                text: qsTr("点击「继续安装」后，将先请求 Windows 管理员授权。授权通过后会自动断开当前远程连接、恢复本机显示器并重启 LandRemote 与系统服务。如果你正在远程操作本机，请在断开前完成管理员授权，更新完成后稍等片刻即可重新连接。")
+                text: (root.updateInfo.uacFreeEligible === true
+                    ? qsTr("将通过系统服务静默安装，无需管理员确认。")
+                    : qsTr("将先请求 Windows 管理员授权。"))
+                    + qsTr("安装会断开当前远程连接、恢复本机显示器并重启 LandRemote 与系统服务。更新完成后即可重新连接。")
             }
         }
         footer: Views.KleinDialogActions {

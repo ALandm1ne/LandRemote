@@ -49,11 +49,14 @@ Shell::Shell(Bridge &backend, Foreground adapter) : bridge(backend), foreground(
     auto *label = new QLabel;
     label->setObjectName("traySharingHeader");
     label->setTextFormat(Qt::PlainText);
+    label->setFocusPolicy(Qt::NoFocus);
     label->setAttribute(Qt::WA_TransparentForMouseEvents);
     header->setDefaultWidget(label);
     status = header;
     connect(status, &QAction::changed, label, [this, label] { label->setText(status->text()); });
     status->setObjectName("trayInboundStatus");
+    // Skip the label during menu keyboard navigation. Give the widget its own
+    // secondary ink below, independent of the menu's disabled action palette.
     status->setEnabled(false);
     revoke = new QAction(tr("切换为仅观看"), this);
     disconnectInbound = new QAction(tr("停止共享"), this);
@@ -176,7 +179,7 @@ void Shell::syncTheme(bool dark) {
         "QMenu::item { padding: 7px 22px; border-radius: 5px; color: %2; }"
         "QMenu::item:selected:enabled { background: %4; color: %2; }"
         "QMenu::item:disabled { color: %5; }"
-        "QLabel#traySharingHeader { padding: 7px 22px; color: %6; background: %1;"
+        "QLabel#traySharingHeader, QLabel#traySharingHeader:disabled { padding: 7px 22px; color: %6; background: %1;"
         " font: 13px 'Inter', 'Noto Sans SC', 'Microsoft YaHei UI'; }"
         "QMenu::separator { height: 1px; background: %3; margin: 4px; }")
         .arg(surface, ink, line, hover, disabled, dark ? "#9A9FA8" : "#6E6E73"));
