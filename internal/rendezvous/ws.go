@@ -46,6 +46,7 @@ type WSConn struct {
 	maxMessage int
 	writeMu    sync.Mutex
 	closeOnce  sync.Once
+	socketOnce sync.Once
 	closed     chan struct{}
 	onPong     func()
 	allowFrame func(int) bool // optional server-side budget, owned by the reader
@@ -89,6 +90,10 @@ func headerContainsToken(h http.Header, name, token string) bool {
 
 // UpgradeWS upgrades an incoming HTTP/1.1 request to an RFC 6455 WebSocket.
 func UpgradeWS(w http.ResponseWriter, r *http.Request, maxMessage int) (*WSConn, error) {
+	return upgradeWS(w, r, maxMessage, nil)
+}
+
+func upgradeWS(w http.ResponseWriter, r *http.Request, maxMessage int, onHijack func(net.Conn) bool) (*WSConn, error) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return nil, errors.New("websocket: expected GET")
@@ -113,6 +118,10 @@ func UpgradeWS(w http.ResponseWriter, r *http.Request, maxMessage int) (*WSConn,
 	conn, rw, err := hj.Hijack()
 	if err != nil {
 		return nil, err
+	}
+	if onHijack != nil && !onHijack(conn) {
+		abortStream(conn)
+		return nil, errWSClosed
 	}
 	resp := "HTTP/1.1 101 Switching Protocols\r\n" +
 		"Upgrade: websocket\r\n" +
@@ -230,16 +239,29 @@ func (c *WSConn) SetReadDeadline(t time.Time) error {
 }
 
 func (c *WSConn) abort() {
-	abortStream(c.conn)
+	c.Abort()
+}
+
+// Abort interrupts pending I/O without waiting for writeMu or sending a
+// WebSocket or TLS close frame. It can also interrupt a concurrent Close.
+func (c *WSConn) Abort() {
+	c.closeOnce.Do(func() { close(c.closed) })
+	_ = c.conn.SetDeadline(time.Now().Add(-time.Second))
+	c.socketOnce.Do(func() { abortStream(c.conn) })
 }
 
 func (c *WSConn) Close() error {
-	var err error
+	graceful := false
 	c.closeOnce.Do(func() {
 		close(c.closed)
-		_ = c.writeControl(wsOpClose, []byte{0x03, 0xe8}) // 1000 normal closure
-		err = c.conn.Close()
+		graceful = true
 	})
+	if !graceful {
+		return nil
+	}
+	_ = c.writeControl(wsOpClose, []byte{0x03, 0xe8}) // 1000 normal closure
+	var err error
+	c.socketOnce.Do(func() { err = c.conn.Close() })
 	return err
 }
 
@@ -318,6 +340,16 @@ func (c *WSConn) writeFrame(opcode byte, payload []byte) error {
 // ReadMessage reads a complete text or binary WebSocket message, handling
 // control frames (ping/pong/close) and RFC 6455 fragmentation transparently.
 func (c *WSConn) ReadMessage() ([]byte, error) {
+	return c.readMessage(false)
+}
+
+// ReadTextMessage handles control frames and fragmentation like ReadMessage,
+// but rejects binary messages, including the first fragment of one.
+func (c *WSConn) ReadTextMessage() ([]byte, error) {
+	return c.readMessage(true)
+}
+
+func (c *WSConn) readMessage(textOnly bool) ([]byte, error) {
 	var assembled []byte
 	inFrag := false
 	for {
@@ -338,7 +370,7 @@ func (c *WSConn) ReadMessage() ([]byte, error) {
 			_ = c.Close()
 			return nil, errWSClosed
 		case wsOpText, wsOpBinary:
-			if inFrag {
+			if inFrag || textOnly && opcode == wsOpBinary {
 				return nil, errWSProtocol
 			}
 			if fin {
